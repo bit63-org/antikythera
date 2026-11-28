@@ -376,9 +376,12 @@ CREATE_VOLUME is about to create, `.kiro/specs/oar-blk-data-plane/` task 15),
 a GroupMembers frame), `instance_metadata` (type 16, an
 InstanceMetadata frame), `security_policy` (type 19, a SecurityPolicy
 frame, `.kiro/specs/vpc-security-groups/`), and from fleet-scale-networking
-`vtep_credential` (type 30), `credential_revocations` (type 31) and
-`rotate_vtep_key` (type 35); the other numbers below 36 are reserved by
-specs still being built and refused until built. Helm to controller: `hello` (`server_id u64 |
+`vtep_credential` (type 30), `credential_revocations` (type 31),
+`frame_notice` (type 33: `server_id u64` then a 56-byte FrameNotice,
+`src/proto/frame_notice.hpp`, unsigned since the fetched frame is checked
+against its digest and its own signature) and `rotate_vtep_key` (type 35);
+the other numbers below 36 are reserved by specs still being built and
+refused until built. Helm to controller: `hello` (`server_id u64 |
 boot_id u64`, the first record on every connection) and `report`. Report sequence
 numbers restart when helm reboots, so the controller keys them by the
 connection's boot ID and drops any `(boot_id, report_seq)` it has already

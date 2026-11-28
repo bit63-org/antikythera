@@ -102,6 +102,7 @@ constexpr auto known_vendor_type(std::uint8_t raw) noexcept -> bool {
         case VendorType::nat_usage:
         case VendorType::edge_status:
         case VendorType::edge_mapping:
+        case VendorType::frame_notice:
             return true;
     }
     return false;

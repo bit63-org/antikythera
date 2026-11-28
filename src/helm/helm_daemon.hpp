@@ -510,6 +510,8 @@ struct DaemonStats {
     // OarLink scheduling (fleet-scale-networking task 11): chunks of bulk
     // transfers sent, one per link per pass.
     std::uint64_t bulk_chunks{0};
+    std::uint64_t frame_notices{0};          // forwarded to every network role
+    std::uint64_t frame_notices_refused{0};  // a network role refused one
 };
 
 class HelmDaemon final : public ControllerSink, public ReportSink, public SequencerObserver {
@@ -650,6 +652,7 @@ public:
     // host may run and records are taken.
     [[nodiscard]] auto enrolled() const noexcept -> bool;
     auto on_rotate_vtep_key(const proto::RotateVtepKey& request) -> void override;
+    auto on_frame_notice(const proto::FrameNotice& notice) -> void override;
     auto on_vtep_credential(const proto::VtepCredential& credential,
                             std::span<const std::byte> frame) -> void override;
     auto on_cell_key_certificate(const proto::CellKeyCertificate& certificate,
@@ -784,7 +787,7 @@ private:
                      VpcFrame, PolicyFrame, MembersFrame, MetadataFrame, LayoutFrame,
                      proto::SelfTest, PowerPolicyFrame, StandingSetFrame, BootImageFrame,
                      HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
-                     RevocationsFrame, SecurityFrame, CellKeyFrame, EdgeFrame>;
+                     RevocationsFrame, SecurityFrame, CellKeyFrame, EdgeFrame, proto::FrameNotice>;
     // Where a NIC with a kept record is plugged: its network role's slot
     // and function.
     struct MetadataHome {
@@ -972,6 +975,8 @@ private:
     auto poll_credential(SlotState& slot) -> void;
     auto keep_credential(CredentialFrame& credential) -> void;
     auto keep_revocations(RevocationsFrame& list) -> void;
+    // Frame notices go to every network role at once, as control traffic.
+    auto forward_notice(const proto::FrameNotice& notice) -> void;
     auto send_credentials(SlotState& slot) -> void;
     auto keep_cell_key(CellKeyFrame& frame) -> void;
     auto send_cell_keys(SlotState& slot) -> void;

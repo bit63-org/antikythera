@@ -21,6 +21,7 @@
 #include "proto/link.hpp"
 #include "proto/group_members.hpp"
 #include "proto/instance_metadata.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/vpc_config.hpp"
 #include "test_support.hpp"
 
@@ -51,6 +52,7 @@ struct RecordingSink final : helm::ControllerSink {
     std::vector<std::pair<proto::VpcConfigFrame, std::vector<std::byte>>> vpc_configs;
     std::vector<std::pair<proto::GroupMembers, std::vector<std::byte>>> members;
     std::vector<std::pair<proto::InstanceMetadata, std::vector<std::byte>>> metadata;
+    std::vector<std::pair<proto::SecurityPolicy, std::vector<std::byte>>> security;
 
     auto on_envelope(const proto::Envelope& e) -> void override { envelopes.push_back(e); }
     auto on_map_update(const proto::MapUpdate& u, std::span<const std::byte> frame)
@@ -91,6 +93,10 @@ struct RecordingSink final : helm::ControllerSink {
     auto on_instance_metadata(const proto::InstanceMetadata& m, std::span<const std::byte> frame)
         -> void override {
         metadata.emplace_back(m, std::vector<std::byte>{frame.begin(), frame.end()});
+    }
+    auto on_security_policy(const proto::SecurityPolicy& p, std::span<const std::byte> frame)
+        -> void override {
+        security.emplace_back(p, std::vector<std::byte>{frame.begin(), frame.end()});
     }
     std::vector<std::pair<proto::VolumeLayout, std::vector<std::byte>>> layouts;
     auto on_volume_layout(const proto::VolumeLayout& l, std::span<const std::byte> frame)
@@ -335,6 +341,24 @@ auto instance_metadata_record(std::uint64_t to) -> std::vector<std::byte> {
     auto b = proto::encode_instance_metadata(m);
     BOOST_REQUIRE(b.has_value());
     return framed(RecordType::instance_metadata, *b);
+}
+
+auto security_policy_record(std::uint64_t to) -> std::vector<std::byte> {
+    const proto::SecurityPolicy p{
+        .server_id = to,
+        .key_id = key,
+        .vni = 5,
+        .policy_version = 3,
+        .groups = {{.group_id = 0x5600,
+                    .inbound = {},
+                    .outbound = {{.flags = proto::security_rule_all_protocols,
+                                  .family = proto::security_family_ipv4}}}},
+        .members = {{.nic_id = 0x11, .groups = {0x5600}}},
+        .tracking = {},
+    };
+    auto b = proto::encode_security_policy(p);
+    BOOST_REQUIRE(b.has_value());
+    return framed(RecordType::security_policy, *b);
 }
 
 auto volume_layout_record(std::uint64_t to) -> std::vector<std::byte> {
@@ -871,6 +895,8 @@ BOOST_FIXTURE_TEST_CASE(protocol_violations_end_the_connection, Fixture) {
     auto bad_members = group_members_record(server);
     bad_members[proto::record_header_size] = std::byte{0};  // GroupMembers magic
     auto bad_metadata = instance_metadata_record(server);
+    auto bad_security = security_policy_record(server);
+    bad_security[proto::record_header_size] = std::byte{0};  // SecurityPolicy magic
     bad_metadata[proto::record_header_size] = std::byte{0};  // InstanceMetadata magic
     const Case cases[] = {
         {envelope_record(other_server, 10), SessionError::wrong_server},
@@ -884,6 +910,8 @@ BOOST_FIXTURE_TEST_CASE(protocol_violations_end_the_connection, Fixture) {
         {bad_members, SessionError::bad_record},
         {instance_metadata_record(other_server), SessionError::wrong_server},
         {bad_metadata, SessionError::bad_record},
+        {security_policy_record(other_server), SessionError::wrong_server},
+        {bad_security, SessionError::bad_record},
         {bad_envelope, SessionError::bad_record},
         {bad_peers, SessionError::bad_record},
         {framed(RecordType::report, *report_payload), SessionError::wrong_direction},
@@ -904,6 +932,7 @@ BOOST_FIXTURE_TEST_CASE(protocol_violations_end_the_connection, Fixture) {
         BOOST_TEST(f.sink.vpc_configs.empty());
         BOOST_TEST(f.sink.members.empty());
         BOOST_TEST(f.sink.metadata.empty());
+        BOOST_TEST(f.sink.security.empty());
     }
 }
 
@@ -917,6 +946,30 @@ BOOST_FIXTURE_TEST_CASE(instance_metadata_reaches_the_sink_unmodified, Fixture) 
     BOOST_TEST(sink.metadata[0].first.nic_id == 0x11U);
     BOOST_TEST(sink.metadata[0].first.metadata_version == 6U);
     BOOST_TEST(std::ranges::equal(sink.metadata[0].second,
+                                  std::span{rec}.subspan(proto::record_header_size)));
+    // A sink that predates it drops it quietly.
+    DefaultSink quiet;
+    helm::ControllerSession other{server, boot,
+                                  [] {
+                                      proto::Inventory inv;
+                                      inv.boot_id = 1;
+                                      return inv;
+                                  },
+                                  quiet};
+    other.on_connected();
+    BOOST_TEST(other.on_bytes(rec).has_value());
+}
+
+// vpc-security-groups Requirement 5.4: a SecurityPolicy frame for this
+// server reaches the sink as its exact frame, for helm to forward unmodified.
+BOOST_FIXTURE_TEST_CASE(security_policy_reaches_the_sink_unmodified, Fixture) {
+    session.on_connected();
+    const auto rec = security_policy_record(server);
+    BOOST_REQUIRE(session.on_bytes(rec).has_value());
+    BOOST_REQUIRE(sink.security.size() == 1U);
+    BOOST_TEST(sink.security[0].first.policy_version == 3U);
+    BOOST_TEST(sink.security[0].first.members.size() == 1U);
+    BOOST_TEST(std::ranges::equal(sink.security[0].second,
                                   std::span{rec}.subspan(proto::record_header_size)));
     // A sink that predates it drops it quietly.
     DefaultSink quiet;

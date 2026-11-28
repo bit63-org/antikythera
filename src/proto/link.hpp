@@ -65,8 +65,12 @@
 //   boot_image    controller -> helm   a BootImage (boot_image.hpp): the hull
 //                                      image this server should boot
 //
-// Record numbers 19-20 are claimed by specs still being built
-// (vpc-security-groups, vpc-internet-gateways) and 30-35 by
+//   security_policy controller -> helm a SecurityPolicy
+//                                      (security_policy.hpp), for the
+//                                      network roles
+//
+// Record number 20 is claimed by a spec still being built
+// (vpc-internet-gateways) and 30-35 by
 // fleet-scale-networking; the AZ cold start (.kiro/specs/cold-start/) owns
 // 23-24 and server provisioning (.kiro/specs/server-provisioning/) 21-22
 // and 25.
@@ -143,6 +147,7 @@
 #include "proto/power_policy.hpp"
 #include "proto/replica_config.hpp"
 #include "proto/report.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/standing_set.hpp"
 #include "proto/tunnel_peers.hpp"
 #include "proto/volume_key.hpp"
@@ -183,7 +188,8 @@ inline constexpr std::size_t max_record_payload =
               power_policy_size,
               host_power_size,
               decommission_size,
-              boot_image_size});
+              boot_image_size,
+              max_security_policy_size});
 
 // Values are part of the wire protocol: never renumber.
 enum class RecordType : std::uint16_t {
@@ -205,6 +211,7 @@ enum class RecordType : std::uint16_t {
     instance_metadata = 16,
     volume_layout = 17,
     self_test = 18,
+    security_policy = 19,
     host_power = 21,
     decommission = 22,
     standing_set = 23,
@@ -267,7 +274,7 @@ struct RoleCertificate {
 namespace detail {
 
 [[nodiscard]] constexpr auto known(RecordType t) noexcept -> bool {
-    return (t >= RecordType::envelope && t <= RecordType::self_test) ||
+    return (t >= RecordType::envelope && t <= RecordType::security_policy) ||
            (t >= RecordType::host_power && t <= RecordType::boot_image);
 }
 

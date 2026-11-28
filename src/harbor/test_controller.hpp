@@ -88,6 +88,17 @@
 //                        device, launch, pending, user-data, each with a
 //                        sample default, e.g. instance-metadata 17 100 1
 //                        i-0123456789abcdef0 tokens=required hop=2
+//   security-policy VNI VERSION [group=ID] [in=GROUP,PROTO,PORTS|TYPE/CODE,PEER]
+//                   [out=...] [member=NIC,GROUP[,GROUP ...]]
+//                   [track=NIC,TCP,UDPSTREAM,UDP,MAX] ...
+//                        a VPC's security groups for this server
+//                        (vpc-security-groups Requirement 5); PROTO tcp, udp,
+//                        icmp, icmpv6, all or a number; PORTS N, N-M or any;
+//                        ICMP TYPE/CODE with any for either; PEER a prefix or
+//                        sg:ID, e.g. security-policy 100 1
+//                        in=0x5601,tcp,8080,sg:0x5600 in=0x5600,tcp,80,0.0.0.0/0
+//                        out=0x5600,all,any,0.0.0.0/0 member=17,0x5600,0x5601
+//                        track=17,3600,120,45,1000
 //   tunnel-peers VTEP VERSION [PEER_VTEP,KEY ...]
 //                        the WireGuard peers of this server's VTEP; KEY is the
 //                        peer's X25519 public key as 64 hex digits
@@ -122,6 +133,7 @@
 #include "proto/group_policy.hpp"
 #include "proto/map_update.hpp"
 #include "proto/report.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/tunnel_peers.hpp"
 #include "proto/group_members.hpp"
 #include "proto/instance_metadata.hpp"
@@ -167,6 +179,9 @@ public:
         -> std::optional<std::vector<std::byte>>;
     // `metadata` encoded and signed (its signature field is ignored).
     [[nodiscard]] auto instance_metadata(const proto::InstanceMetadata& metadata) const
+        -> std::optional<std::vector<std::byte>>;
+    // `policy` encoded and signed (its signature field is ignored).
+    [[nodiscard]] auto security_policy(const proto::SecurityPolicy& policy) const
         -> std::optional<std::vector<std::byte>>;
     // `peers` encoded and signed (its signature field is ignored).
     [[nodiscard]] auto tunnel_peers(const proto::TunnelPeers& peers) const
@@ -222,6 +237,10 @@ struct SendGroupMembers {
 struct SendInstanceMetadata {
     proto::InstanceMetadata metadata;
 };
+// Every field of the frame but the server and key.
+struct SendSecurityPolicy {
+    proto::SecurityPolicy policy;
+};
 struct ExpectOutcome {
     proto::CommandStatus status{proto::CommandStatus::ok};
 };
@@ -229,9 +248,9 @@ struct WaitReport {
     proto::ReportKind kind{proto::ReportKind::inventory};
 };
 
-using Action =
-    std::variant<SendCommand, SendMapUpdate, SendGroupPolicy, SendTunnelPeers, SendVpcConfig,
-                 SendGroupMembers, SendInstanceMetadata, ExpectOutcome, WaitReport>;
+using Action = std::variant<SendCommand, SendMapUpdate, SendGroupPolicy, SendTunnelPeers,
+                            SendVpcConfig, SendGroupMembers, SendInstanceMetadata,
+                            SendSecurityPolicy, ExpectOutcome, WaitReport>;
 
 // One script line: an action, nothing (blank or comment), or a message
 // saying what is wrong with it.

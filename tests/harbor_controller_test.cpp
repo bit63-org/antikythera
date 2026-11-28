@@ -373,6 +373,73 @@ BOOST_AUTO_TEST_CASE(group_members_parse_and_sort) {
                    .find("group-members") != std::string::npos);
 }
 
+BOOST_AUTO_TEST_CASE(security_policies_parse_and_sort) {
+    auto a = action(
+        "security-policy 100 2 group=0x5602 in=0x5601,tcp,8080,sg:0x5600 "
+        "in=0x5601,icmp,8/any,10.0.0.0/16 in=0x5600,tcp,443,::/0 in=0x5600,tcp,80,0.0.0.0/0 "
+        "out=0x5600,all,any,0.0.0.0/0 out=0x5601,udp,1000-2000,fd00::/8 "
+        "out=0x5601,47,-,10.1.0.0/16 member=0x20,0x5600 member=0x10,0x5601,0x5600 "
+        "track=0x10,3600,120,45,1000");
+    BOOST_REQUIRE(std::holds_alternative<harbor::SendSecurityPolicy>(a));
+    const auto& p = std::get<harbor::SendSecurityPolicy>(a).policy;
+    BOOST_TEST(p.vni == 100U);
+    BOOST_TEST(p.policy_version == 2U);
+    BOOST_REQUIRE(p.groups.size() == 3U);
+    BOOST_TEST(p.groups[0].group_id == 0x5600U);
+    BOOST_TEST(p.groups[2].group_id == 0x5602U);
+    BOOST_TEST(p.groups[2].inbound.empty());
+    // Rules in the frame's byte order: protocol first, then flags, family.
+    const auto& web_in = p.groups[0].inbound;
+    BOOST_REQUIRE(web_in.size() == 2U);
+    BOOST_TEST(web_in[0].family == proto::security_family_ipv4);
+    BOOST_TEST(web_in[0].from == 80U);
+    BOOST_TEST(web_in[1].family == proto::security_family_ipv6);
+    const auto& app_in = p.groups[1].inbound;
+    BOOST_REQUIRE(app_in.size() == 2U);
+    BOOST_TEST(app_in[0].protocol == proto::security_protocol_icmp);
+    BOOST_TEST(app_in[0].from == 8U);
+    BOOST_TEST(app_in[0].to == proto::security_icmp_any);
+    BOOST_TEST(app_in[0].length == 16U);
+    BOOST_TEST(app_in[1].peer_is_group());
+    BOOST_TEST(app_in[1].peer_group() == 0x5600U);
+    BOOST_TEST(p.groups[0].outbound[0].all_protocols());
+    const auto& app_out = p.groups[1].outbound;
+    BOOST_REQUIRE(app_out.size() == 2U);
+    BOOST_TEST(app_out[0].protocol == proto::security_protocol_udp);
+    BOOST_TEST(app_out[0].to == 2000U);
+    BOOST_TEST(app_out[1].protocol == 47U);
+    BOOST_REQUIRE(p.members.size() == 2U);
+    BOOST_TEST(p.members[0].nic_id == 0x10U);
+    BOOST_TEST((p.members[0].groups == std::vector<std::uint64_t>{0x5600, 0x5601}));
+    BOOST_REQUIRE(p.tracking.size() == 1U);
+    BOOST_TEST(p.tracking[0].max_flows == 1000U);
+    // No groups at all is a valid (empty) policy.
+    BOOST_TEST(std::get<harbor::SendSecurityPolicy>(action("security-policy 100 3"))
+                   .policy.groups.empty());
+
+    BOOST_TEST(parse_error("security-policy 100").find("want VNI") != std::string::npos);
+    BOOST_TEST(parse_error("security-policy 100 1 color=red").find("unknown option") !=
+               std::string::npos);
+    BOOST_TEST(parse_error("security-policy 100 1 in=1,tcp,80").find("rule wants") !=
+               std::string::npos);
+    BOOST_TEST(
+        parse_error("security-policy 100 1 in=1,tcp,90-80,0.0.0.0/0").find("security-policy") !=
+        std::string::npos);
+    BOOST_TEST(parse_error("security-policy 100 1 in=1,icmp,8,::/0").find("security-policy") !=
+               std::string::npos);
+    BOOST_TEST(parse_error("security-policy 100 1 in=1,all,80,0.0.0.0/0").find("no ports") !=
+               std::string::npos);
+    BOOST_TEST(
+        parse_error("security-policy 100 1 in=1,tcp,80,10.0.0.1/8").find("security-policy") !=
+        std::string::npos);
+    BOOST_TEST(parse_error("security-policy 100 1 member=5").find("security-policy") !=
+               std::string::npos);
+    BOOST_TEST(parse_error("security-policy 100 1 track=5,10,120,45,0").find("security-policy") !=
+               std::string::npos);
+    BOOST_TEST(parse_error("security-policy 100 1 track=5,3600").find("track wants") !=
+               std::string::npos);
+}
+
 BOOST_AUTO_TEST_CASE(group_policies_parse_in_both_versions) {
     auto d = std::get<harbor::SendGroupPolicy>(action("group-policy 100 1 drop"));
     BOOST_TEST((d.mode == proto::GroupMode::drop));

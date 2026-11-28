@@ -78,6 +78,7 @@
 #include "proto/tunnel_peers.hpp"
 #include "proto/group_members.hpp"
 #include "proto/instance_metadata.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/vpc_config.hpp"
 #include "tls/tls.hpp"
 
@@ -125,6 +126,11 @@ public:
     // role (oar-net task 21). The default drops it.
     virtual auto on_instance_metadata(const proto::InstanceMetadata& /*metadata*/,
                                       std::span<const std::byte> /*frame*/) -> void {}
+    // A VPC's security groups as this server needs them; `frame` is its
+    // exact encoding, which helm forwards unmodified to the network roles
+    // (vpc-security-groups task 6). The default drops it.
+    virtual auto on_security_policy(const proto::SecurityPolicy& /*policy*/,
+                                    std::span<const std::byte> /*frame*/) -> void {}
     // Block volumes (.kiro/specs/block-volume-service/ task 12). A volume's
     // replica set and attachments at one epoch; `frame` is its exact
     // encoding, which the storage roles verify.

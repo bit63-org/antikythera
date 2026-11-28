@@ -28,6 +28,7 @@
 #include "proto/host_lifecycle.hpp"
 #include "proto/power_policy.hpp"
 #include "proto/replica_config.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/standing_set.hpp"
 #include "proto/test_vectors.hpp"
 #include "proto/volume_layout.hpp"
@@ -511,6 +512,63 @@ BOOST_AUTO_TEST_CASE(standing14_reproduces_and_verifies) {
         [](std::span<const std::byte> b) { return proto::decode_standing_set(b); },
         [](std::span<const std::byte> b) { return proto::standing_set_signed_bytes(b); },
         [](std::span<std::byte> b, const auto& sig) { proto::set_standing_set_signature(b, sig); });
+}
+
+BOOST_AUTO_TEST_CASE(sp23_reproduces_and_verifies) {
+    using proto::SecurityRule;
+    constexpr std::uint16_t http = 80;
+    constexpr std::uint16_t https = 443;
+    constexpr std::uint16_t app_port = 8080;
+    constexpr std::uint16_t echo_request = 8;
+    constexpr std::uint64_t web = 0x5600;
+    constexpr std::uint64_t app = 0x5601;
+    SecurityRule icmp{.protocol = proto::security_protocol_icmp,
+                      .family = proto::security_family_ipv4,
+                      .length = 16,
+                      .from = echo_request,
+                      .to = proto::security_icmp_any};
+    icmp.peer[0] = std::byte{guest_net};
+    const proto::SecurityPolicy fields{
+        .server_id = vec::sp23_server_id,
+        .key_id = vec::sp23_key_id,
+        .vni = vec::sp23_vni,
+        .policy_version = vec::sp23_policy_version,
+        .groups = {{.group_id = web,
+                    .inbound = {{.protocol = proto::security_protocol_tcp,
+                                 .family = proto::security_family_ipv4,
+                                 .from = http,
+                                 .to = http},
+                                {.protocol = proto::security_protocol_tcp,
+                                 .family = proto::security_family_ipv6,
+                                 .from = https,
+                                 .to = https}},
+                    .outbound = {{.flags = proto::security_rule_all_protocols,
+                                  .family = proto::security_family_ipv4}}},
+                   {.group_id = app,
+                    .inbound = {icmp,
+                                {.protocol = proto::security_protocol_tcp,
+                                 .flags = proto::security_rule_peer_group,
+                                 .from = app_port,
+                                 .to = app_port,
+                                 .peer = proto::security_group_peer(web)}},
+                    .outbound = {}}},
+        .members = {{.nic_id = 0x10, .groups = {web, app}},
+                    {.nic_id = 0x11, .groups = {app}},
+                    {.nic_id = 0x20, .groups = {web}}},
+        .tracking = {{.nic_id = 0x10,
+                      .tcp_established = 3600,
+                      .udp_stream = 120,
+                      .udp = 45,
+                      .max_flows = 1000}},
+    };
+    check_signed_vector(
+        vec::sp23, vec::sp23_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::SecurityPolicy& p) { return proto::encode_security_policy(p); },
+        [](std::span<const std::byte> b) { return proto::decode_security_policy(b); },
+        [](std::span<const std::byte> b) { return proto::security_policy_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) {
+            proto::set_security_policy_signature(b, sig);
+        });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

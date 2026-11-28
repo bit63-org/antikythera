@@ -178,6 +178,40 @@ BOOST_AUTO_TEST_CASE(boot_function_directives_parse) {
     BOOST_TEST(contains(error_of(base + "host-start-timeout-ms 0\n"), "bad milliseconds"));
 }
 
+// server-provisioning Requirement 2: helm enrolls itself.
+BOOST_AUTO_TEST_CASE(enrollment_directives_parse) {
+    const auto plain = helm::parse_helm_config(base);
+    BOOST_REQUIRE(plain.has_value());
+    BOOST_TEST(plain->enroll_host.empty());
+    BOOST_TEST(!plain->attestation.has_value());
+
+    const std::string store = "store /s\nstore-anchor /a\n";
+    auto c = helm::parse_helm_config(base + store +
+                                     "enroll metal.example:8443\n"
+                                     "attestation /var/lib/helm/tpm\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST(c->enroll_host == "metal.example");
+    BOOST_TEST(c->enroll_port == 8443U);
+    BOOST_TEST(c->enroll_name == "metal.example");          // default HOST
+    BOOST_TEST(c->enroll_ca.string() == "/etc/ak/ca.pem");  // default ca
+    BOOST_TEST(c->attestation->string() == "/var/lib/helm/tpm");
+
+    c = helm::parse_helm_config(base + store +
+                                "enroll 10.0.0.2:8443\nenroll-name metal\n"
+                                "enroll-ca /etc/ak/metal-ca.pem\nattestation /t\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST(c->enroll_name == "metal");
+    BOOST_TEST(c->enroll_ca.string() == "/etc/ak/metal-ca.pem");
+
+    BOOST_TEST(contains(error_of(base + store + "enroll m:1\n"), "enroll without attestation"));
+    BOOST_TEST(contains(error_of(base + "enroll m:1\nattestation /t\n"), "enroll without store"));
+    BOOST_TEST(contains(error_of(base + "attestation /t\n"), "attestation without enroll"));
+    BOOST_TEST(contains(error_of(base + "enroll-name m\n"), "enroll-name without enroll"));
+    BOOST_TEST(contains(error_of(base + "enroll-ca /c\n"), "enroll-ca without enroll"));
+    BOOST_TEST(contains(error_of(base + store + "enroll nowhere\nattestation /t\n"),
+                        "enroll must be HOST:PORT"));
+}
+
 // server-provisioning Requirement 6: the board's own identity.
 BOOST_AUTO_TEST_CASE(board_identity_directives) {
     const auto plain = helm::parse_helm_config(base);

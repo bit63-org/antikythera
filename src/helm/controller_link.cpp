@@ -477,6 +477,21 @@ auto ControllerLink::stats() const -> ControllerLinkStats {
     return s;
 }
 
+auto ControllerLink::reload(tls::Config config) -> std::expected<void, tls::Error> {
+    config.role = tls::Role::client;
+    auto ctx = tls::Context::create(config);
+    if (!ctx) {
+        return std::unexpected(ctx.error());
+    }
+    {
+        const std::scoped_lock lock{_mutex};
+        _next_ctx = std::move(*ctx);
+        _reconnect = true;
+    }
+    wake();
+    return {};
+}
+
 auto ControllerLink::flush(tls::Stream& stream) -> bool {
     std::vector<std::byte> out;
     {
@@ -504,6 +519,10 @@ auto ControllerLink::serve(tls::Stream& stream, const std::stop_token& stop) -> 
             }
             if ((fds[1].revents & POLLIN) != 0) {
                 drain_wake();
+                const std::scoped_lock lock{_mutex};
+                if (_reconnect) {
+                    return;  // reload(): reconnect with the new certificate
+                }
             }
             if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
                 continue;
@@ -550,6 +569,19 @@ auto ControllerLink::run(const std::stop_token& stop) -> void {
     const std::stop_callback on_stop{stop, [this] { wake(); }};
     auto delay = _options.min_backoff;
     while (!stop.stop_requested()) {
+        {
+            const std::scoped_lock lock{_mutex};
+            if (_next_ctx) {
+                _ctx = std::move(*_next_ctx);
+                _next_ctx.reset();
+            }
+            _reconnect = false;
+        }
+        if (_options.may_connect && !_options.may_connect()) {
+            sleep_backoff(delay, stop);
+            delay = std::min(delay * 2, _options.max_backoff);
+            continue;
+        }
         auto stream = tls::Stream::connect(_ctx, _options.host, _options.port,
                                            tls::Clock::now() + _options.io_timeout);
         if (!stream) {
@@ -569,14 +601,16 @@ auto ControllerLink::run(const std::stop_token& stop) -> void {
         delay = _options.min_backoff;
         serve(*stream, stop);
         stream->close();
+        bool reloaded = false;
         {
             const std::scoped_lock lock{_mutex};
             _session->on_disconnected();
-            if (!stop.stop_requested()) {
+            reloaded = _reconnect;
+            if (!stop.stop_requested() && !reloaded) {
                 ++_stats.failures;
             }
         }
-        if (!stop.stop_requested()) {
+        if (!stop.stop_requested() && !reloaded) {
             sleep_backoff(delay, stop);
         }
     }

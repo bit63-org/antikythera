@@ -408,6 +408,59 @@ BOOST_AUTO_TEST_CASE(registers_relays_and_reconciles_after_reconnect) {
     BOOST_TEST(stats.protocol_errors == 1U);
 }
 
+BOOST_AUTO_TEST_CASE(a_renewed_certificate_reconnects_and_an_expired_one_stays_closed) {
+    Pki pki;
+    auto server_ctx = tls::Context::create(pki.controller_config());
+    BOOST_REQUIRE(server_ctx.has_value());
+    auto listener = tls::Listener::bind(loopback, 0);
+    BOOST_REQUIRE(listener.has_value());
+    WaitingSink sink;
+    helm::ControllerSession session{server, boot, inventory, sink};
+    std::atomic<bool> valid{true};
+    auto link = helm::ControllerLink::create({.host = loopback,
+                                              .port = listener->port(),
+                                              .tls = pki.helm_config(),
+                                              .min_backoff = 20ms,
+                                              .max_backoff = 50ms,
+                                              .io_timeout = 5s,
+                                              .may_connect = [&valid] { return valid.load(); }},
+                                             session);
+    BOOST_REQUIRE(link.has_value());
+    std::jthread runner{[&](const std::stop_token& st) { (*link)->run(st); }};
+
+    auto fd = listener->accept_fd(soon());
+    BOOST_REQUIRE(fd.has_value());
+    auto first = tls::Stream::accept(*server_ctx, *fd, soon());
+    BOOST_REQUIRE(first.has_value());
+    BOOST_TEST(first->peer_uris().empty());
+
+    // A configuration that does not load changes nothing.
+    auto broken = pki.helm_config();
+    broken.key_pem = pki.controller.key;
+    BOOST_TEST(!(*link)->reload(broken).has_value());
+
+    // Renewed: the link closes and comes straight back presenting it.
+    const auto renewed = pki.server_ca.issue("server-5e0001", "URI:urn:antikythera:server:1");
+    auto cfg = pki.helm_config();
+    cfg.cert_pem = renewed.cert;
+    cfg.key_pem = renewed.key;
+    BOOST_REQUIRE((*link)->reload(cfg).has_value());
+    fd = listener->accept_fd(soon());
+    BOOST_REQUIRE(fd.has_value());
+    auto second = tls::Stream::accept(*server_ctx, *fd, soon());
+    BOOST_REQUIRE(second.has_value());
+    BOOST_TEST(second->peer_uris() == (std::vector<std::string>{"urn:antikythera:server:1"}));
+
+    // Expired: once this connection drops, no other is opened.
+    valid = false;
+    second->close();
+    BOOST_TEST(!listener->accept_fd(tls::Clock::now() + 300ms).has_value());
+    const auto stats = (*link)->stats();
+    BOOST_TEST(stats.connects == 2U);
+    runner.request_stop();
+    runner.join();
+}
+
 BOOST_AUTO_TEST_CASE(retries_until_the_controller_appears_and_stops_promptly) {
     const Pki pki;
     auto server_ctx = tls::Context::create(pki.controller_config());

@@ -9,7 +9,7 @@ and 16 there). Each task is one PR unless noted.
     `src/proto/report.hpp`; vectors and fuzz targets
   - _Requirements: 3.1, 5.1, 5.4, 6.1, 7.1_
 
-- [ ] 2. helm enrollment states
+- [x] 2. helm enrollment states
   - `unenrolled`, `enrolling`, `enrolled`, `decommissioning`; host held
     in reset until enrolled; AK and TLS key in the secure element;
     certificate renewal; exhaustive transition tests
@@ -46,10 +46,20 @@ and 16 there). Each task is one PR unless noted.
     codec, verifier and a stand-in CA issued through it end to end,
     renewed, refused a changed PCR 11 and had a wrong SAN refused by
     helm when this was built; `fuzz_enrollment_wire` covers the replies.
-    Left (2b-3): helm's flow through enrolling (measuring its own image
-    into PCR 11), the EK hash in the hardware identity, renewal at a
-    third of the lifetime left with the link picking up the new
-    certificate, and forget_keys() at decommission.
+    Built (2b-3): ak-helm's `enroll HOST:PORT` (with `attestation DIR`
+    and a sealed store) measures `/proc/self/exe` into PCR 11 and runs
+    `ensure_enrolled()` (`src/helm/enrollment_flow.hpp`) before anything
+    else starts, retrying from 5 s to 5 min: an interrupted `enrolling`
+    is aborted and begun again with fresh keys, a failure aborts to
+    `unenrolled`, and the certificate and chain are kept at `cert`. The
+    master key is created only after that (2.2). The hardware identity
+    reports the EK hash. A renewer thread renews over mTLS a third of
+    the lifetime before expiry (retrying from a minute to an hour) and
+    `ControllerLink::reload()` reconnects with the new certificate; the
+    link stays closed while the certificate has expired (2.3). A
+    finished decommission stops the renewer and calls `forget_keys()`.
+    Without `enroll`, hand-provisioned helms adopt their configuration
+    as before.
 
 - [x] 3. Host power records
   - Verify, sequence and apply `host_power`; refusal with running VMs

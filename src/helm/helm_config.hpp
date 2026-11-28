@@ -13,6 +13,19 @@
 //   ca PATH                     PEM trust anchor for the controller's chain
 //   cert PATH                   helm's certificate chain (PEM)
 //   key PATH                    helm's private key (PEM)
+//   enroll HOST:PORT            kythira metal's enrollment endpoint: helm
+//                               then enrolls itself (server-provisioning
+//                               Requirement 2), writing its TLS key to
+//                               `key` and the certificate it is issued to
+//                               `cert`, and renews it while it runs.
+//                               Requires attestation and store. Optional:
+//                               without, `cert` and `key` are provisioned
+//                               by hand and helm adopts them as enrolled
+//   enroll-name NAME            the endpoint's certificate name (default HOST)
+//   enroll-ca PATH              PEM trust anchor for the endpoint (default ca)
+//   attestation DIR             the software secure element's TPM half
+//                               (attestation.hpp): the endorsement seed and
+//                               attestation key, created 0700/0600
 //   audit-log PATH              hash-chained audit log (created 0600)
 //   master-key PATH|ephemeral   software secure element master key file
 //                               (created 0600); `ephemeral` keeps a random
@@ -113,6 +126,11 @@ struct HelmConfig {
     std::string controller_host;
     std::uint16_t controller_port{0};
     std::string controller_name;
+    std::string enroll_host;  // empty: no enrollment endpoint
+    std::uint16_t enroll_port{0};
+    std::string enroll_name;
+    std::filesystem::path enroll_ca;
+    std::optional<std::filesystem::path> attestation;
     std::filesystem::path ca;
     std::filesystem::path cert;
     std::filesystem::path key;

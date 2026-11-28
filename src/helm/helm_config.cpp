@@ -164,6 +164,26 @@ public:
         if (_config.controller_name.empty()) {
             _config.controller_name = _config.controller_host;
         }
+        if (_config.enroll_host.empty()) {
+            for (const auto* needs : {"enroll-name", "enroll-ca", "attestation"}) {
+                if (_seen.contains(needs)) {
+                    return std::unexpected(std::string{needs} + " without enroll");
+                }
+            }
+        } else {
+            if (!_config.attestation) {
+                return std::unexpected("enroll without attestation");
+            }
+            if (!_config.store) {
+                return std::unexpected("enroll without store");
+            }
+            if (_config.enroll_name.empty()) {
+                _config.enroll_name = _config.enroll_host;
+            }
+            if (_config.enroll_ca.empty()) {
+                _config.enroll_ca = _config.ca;
+            }
+        }
         return std::move(_config);
     }
 
@@ -200,6 +220,19 @@ private:
             _config.controller_port = ep->second;
         } else if (name == "controller-name") {
             _config.controller_name = value;
+        } else if (name == "enroll") {
+            auto ep = parse_endpoint(value);
+            if (!ep) {
+                return fail("enroll must be HOST:PORT, got '" + std::string{value} + "'");
+            }
+            _config.enroll_host = std::move(ep->first);
+            _config.enroll_port = ep->second;
+        } else if (name == "enroll-name") {
+            _config.enroll_name = value;
+        } else if (name == "enroll-ca") {
+            _config.enroll_ca = value;
+        } else if (name == "attestation") {
+            _config.attestation = std::filesystem::path{value};
         } else if (name == "ca") {
             _config.ca = value;
         } else if (name == "cert") {

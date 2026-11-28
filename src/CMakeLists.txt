@@ -99,6 +99,7 @@ add_library(ak_helm
   helm/attestation.cpp
   helm/enrollment_wire.cpp
   helm/enrollment_client.cpp
+  helm/enrollment_flow.cpp
   helm/hpke.cpp
   helm/image_cache.cpp
   helm/key_store.cpp

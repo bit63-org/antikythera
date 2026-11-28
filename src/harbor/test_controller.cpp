@@ -2273,6 +2273,7 @@ auto TestController::handle(const proto::Record& rec)
         case proto::RecordType::rotate_vtep_key:
         case proto::RecordType::cell_key_certificate:
         case proto::RecordType::cell_key_revocations:
+        case proto::RecordType::vpc_stream:
         case proto::RecordType::frame_notice:
             break;
     }

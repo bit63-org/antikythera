@@ -281,6 +281,7 @@ enum class VendorType : std::uint8_t {
     security_policy = 0x25,
     security_usage = 0x26,
     edge_mapping = 0x27,
+    vpc_stream = 0x30,
     vtep_credential = 0x31,
     credential_revocations = 0x32,
     frame_notice = 0x33,

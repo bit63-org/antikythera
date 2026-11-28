@@ -95,6 +95,8 @@ add_library(ak_helm
   helm/decommission.cpp
   helm/media_sanitize.cpp
   helm/enrollment.cpp
+  helm/tpm2.cpp
+  helm/attestation.cpp
   helm/hpke.cpp
   helm/image_cache.cpp
   helm/key_store.cpp

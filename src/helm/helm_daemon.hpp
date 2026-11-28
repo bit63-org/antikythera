@@ -54,6 +54,17 @@
 // is kept if it is newer than the one held for its VTEP and forwarded
 // unmodified to that VTEP's role, which verifies it.
 //
+// Stable tunnel keys (fleet-scale-networking Requirement 1, task 1). The
+// keyring derives each VTEP's pair from the KeyStore's secure element, the
+// server ID and the slot's key epoch (DaemonConfig::key_epochs, loaded
+// from helm's state file), so a helm restart provisions every role with
+// the key it had. A controller rotate_vtep_key raises the slot's epoch
+// (saved first) and, when a network role is attached there, delivers the
+// new key with a tunnel_key_grace period in which the role keeps the old
+// one; the inventory's new public key goes to the controller with the
+// next publish. A rotation whose epoch cannot be saved changes nothing
+// and is counted; the controller sends it again.
+//
 // Network health (oar-net Requirement 6, task 11). Every check helm asks
 // each network role for its health; a degraded role (a peer VTEP down, a
 // path that does not carry full-size frames, an unkeyed tunnel: the
@@ -213,6 +224,11 @@ struct DaemonConfig {
     // How often network roles' group meters are read and reported
     // (Requirement 11.2: at least every minute).
     std::chrono::milliseconds group_usage_interval{std::chrono::minutes{1}};
+    // Each slot's tunnel key epoch (helm's state file; empty: all 1, kept
+    // in memory), and how long a network role keeps its old key after a
+    // rotation (Requirement 1.3: 10 minutes).
+    KeyEpochs key_epochs;
+    std::chrono::seconds tunnel_key_grace{std::chrono::minutes{10}};
     // How often network roles are asked whether their snooped joins
     // changed (one small message each when they did not).
     std::chrono::milliseconds membership_interval{std::chrono::seconds{1}};
@@ -369,13 +385,16 @@ struct DaemonStats {
     std::uint64_t hardware_changes{0};   // reports that differed from the baseline
     std::uint64_t identity_failures{0};  // a role's identity could not be read (not unsupported)
     // Decommission (server-provisioning Requirement 5).
-    std::uint64_t decommissions{0};          // accepted (or resumed)
-    std::uint64_t decommissions_refused{0};  // unsigned, stale, or something still on the server
-    std::uint64_t decommission_retries{0};   // a step failed and is retried on the next pass
-    std::uint64_t drives_sanitized{0};       // drives a storage role sanitized
-    std::uint64_t drives_failed{0};          // drives reported failed (to be destroyed)
-    std::uint64_t decommission_dropped{0};   // records dropped meanwhile
-    std::uint64_t unenrolled_dropped{0};     // records dropped while not enrolled
+    std::uint64_t decommissions{0};            // accepted (or resumed)
+    std::uint64_t decommissions_refused{0};    // unsigned, stale, or something still on the server
+    std::uint64_t decommission_retries{0};     // a step failed and is retried on the next pass
+    std::uint64_t drives_sanitized{0};         // drives a storage role sanitized
+    std::uint64_t drives_failed{0};            // drives reported failed (to be destroyed)
+    std::uint64_t decommission_dropped{0};     // records dropped meanwhile
+    std::uint64_t unenrolled_dropped{0};       // records dropped while not enrolled
+    std::uint64_t tunnel_rotations{0};         // epochs raised by the controller
+    std::uint64_t tunnel_rotations_stale{0};   // at or below the epoch held: ignored
+    std::uint64_t tunnel_rotations_failed{0};  // not saved, not derived, or not delivered
 };
 
 class HelmDaemon final : public ControllerSink, public ReportSink, public SequencerObserver {
@@ -501,6 +520,7 @@ public:
     // Enrolled under this server's ID (or no enrollment configured): the
     // host may run and records are taken.
     [[nodiscard]] auto enrolled() const noexcept -> bool;
+    auto on_rotate_vtep_key(const proto::RotateVtepKey& request) -> void override;
     // A slot hull wrote (RSP_SLOT or EVT_SLOT), from the MailboxDevice.
     auto post_host_slot(const mailbox::Slot& slot) -> void;
     // The newest published snapshot (ControllerSession's InventorySource).
@@ -597,11 +617,12 @@ private:
         std::optional<Clock::time_point> media_deadline;
         Clock::time_point next_media{};
     };
-    using Item = std::variant<proto::Envelope, MapFrame, mailbox::Slot, ConfigFrame, OpFrame,
-                              proto::LeaseGrant, KeyFrame, proto::RoleCertificate, PeersFrame,
-                              ImageKeyFrame, VpcFrame, PolicyFrame, MembersFrame, MetadataFrame,
-                              LayoutFrame, proto::SelfTest, PowerPolicyFrame, StandingSetFrame,
-                              BootImageFrame, HostPowerFrame, DecommissionFrame>;
+    using Item =
+        std::variant<proto::Envelope, MapFrame, mailbox::Slot, ConfigFrame, OpFrame,
+                     proto::LeaseGrant, KeyFrame, proto::RoleCertificate, PeersFrame, ImageKeyFrame,
+                     VpcFrame, PolicyFrame, MembersFrame, MetadataFrame, LayoutFrame,
+                     proto::SelfTest, PowerPolicyFrame, StandingSetFrame, BootImageFrame,
+                     HostPowerFrame, DecommissionFrame, proto::RotateVtepKey>;
     // Where a NIC with a kept record is plugged: its network role's slot
     // and function.
     struct MetadataHome {
@@ -757,6 +778,7 @@ private:
     // (cold-start Requirement 5.4), opened in the secure element for the
     // send and wiped after it. Nothing for a NIC no pinned instance names.
     auto send_secrets(SlotState& slot, std::uint64_t nic_id) -> void;
+    auto rotate_tunnel_key(const proto::RotateVtepKey& request) -> void;
     auto poll_health(SlotState& slot) -> void;
     // Opens the sideband, reads the inventory, registers with the router.
     auto attach(SlotState& slot) -> bool;

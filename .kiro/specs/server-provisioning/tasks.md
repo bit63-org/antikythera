@@ -37,10 +37,19 @@ and 16 there). Each task is one PR unless noted.
     and kythira's `finish_tpm_enrollment` accepted the quote, certify
     and CSR (and a renewal, and refused a changed PCR 11) when this was
     built; `fuzz_tpm2_credential` covers the untrusted blobs.
-    Left (2b-2): the HTTPS enrollment client, helm's flow through
-    enrolling (measuring its own image into PCR 11), the EK hash in the
-    hardware identity, renewal at a third of the lifetime left, and
-    forget_keys() at decommission.
+    Built (2b-2): the endpoint's JSON (`src/helm/enrollment_wire.hpp`:
+    strict RFC 8259 replies at most 64 KiB, canonical base64, unknown
+    fields skipped), `EnrollmentClient` (enroll and renew; a
+    certificate that does not name `urn:antikythera:server:<id>` or
+    carry helm's TLS key is refused) and `https_post` over ak::tls,
+    whose client may now go without a certificate. kythira's JSON
+    codec, verifier and a stand-in CA issued through it end to end,
+    renewed, refused a changed PCR 11 and had a wrong SAN refused by
+    helm when this was built; `fuzz_enrollment_wire` covers the replies.
+    Left (2b-3): helm's flow through enrolling (measuring its own image
+    into PCR 11), the EK hash in the hardware identity, renewal at a
+    third of the lifetime left with the link picking up the new
+    certificate, and forget_keys() at decommission.
 
 - [x] 3. Host power records
   - Verify, sequence and apply `host_power`; refusal with running VMs

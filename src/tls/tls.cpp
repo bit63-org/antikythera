@@ -214,11 +214,17 @@ auto Context::create(const Config& config) -> std::expected<Context, Error> {
     if (config.role == Role::client && config.peer_name.empty()) {
         return std::unexpected(Error::bad_config);
     }
+    // A client may go without a certificate (helm's first enrollment, before
+    // it has one); a server never does, and a key never comes alone.
+    const bool anonymous = config.cert_pem.empty() && config.key_pem.empty();
+    if (anonymous && config.role == Role::server) {
+        return std::unexpected(Error::bad_config);
+    }
     SslCtxPtr ctx{
         SSL_CTX_new(config.role == Role::client ? TLS_client_method() : TLS_server_method())};
     if (!ctx || SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) != 1 ||
         !load_ca(ctx.get(), config.ca_pem) ||
-        !load_identity(ctx.get(), config.cert_pem, config.key_pem)) {
+        (!anonymous && !load_identity(ctx.get(), config.cert_pem, config.key_pem))) {
         ERR_clear_error();
         return std::unexpected(Error::bad_config);
     }

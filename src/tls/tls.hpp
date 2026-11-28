@@ -12,6 +12,8 @@
 //   - Both sides present a certificate and verify the other's chain
 //     against one trust anchor (the CA in Config::ca_pem): for helm that is
 //     kythira's CA, for the controller the CA that issues server certs.
+//     The one exception is a client with no certificate at all, which
+//     only verifies the server (helm enrolling for its first one).
 //   - The client checks the server's name (DNS SAN, or IP SAN when
 //     peer_name is an address). The server optionally pins the client's
 //     name the same way; empty accepts any certificate the CA issued.
@@ -41,9 +43,12 @@ enum class Role : std::uint8_t {
 
 struct Config {
     Role role{Role::client};
-    std::string ca_pem;    // trust anchor for the peer's chain
-    std::string cert_pem;  // our certificate, then any intermediates
-    std::string key_pem;   // our private key
+    std::string ca_pem;  // trust anchor for the peer's chain
+    // Our certificate, then any intermediates, and our private key. A
+    // client may leave both empty to present no certificate (helm's first
+    // enrollment); a server may not.
+    std::string cert_pem;
+    std::string key_pem;
     // Client: the server's expected DNS name or IP address (required).
     // Server: the client's expected name, or empty for any CA-issued cert.
     std::string peer_name;

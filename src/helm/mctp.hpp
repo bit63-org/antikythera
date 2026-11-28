@@ -269,6 +269,10 @@ enum class VendorType : std::uint8_t {
     instance_secrets = 0x1F,
     role_identity = 0x20,
     sanitize = 0x21,
+    // 0x22-0x2F: claimed by specs still being built (security groups,
+    // internet gateways). fleet-scale-networking owns 0x30-0x35.
+    vtep_credential = 0x31,
+    credential_revocations = 0x32,
 };
 
 struct VendorHeader {

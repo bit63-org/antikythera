@@ -96,6 +96,8 @@ enum class DecodeError : std::uint8_t {
     bad_text,            // a fixed text field that is not printable ASCII padded with zeros
     bad_security_rule,   // a security group rule outside its rules
     bad_security_policy,  // a security group, member or tracking entry outside its rules
+    bad_validity,         // a credential's not_before is not before its not_after
+    bad_list_version,     // revocation list version 0 (versions start at 1)
 };
 
 [[nodiscard]] inline constexpr auto to_string(DecodeError e) noexcept -> const char* {
@@ -230,6 +232,10 @@ enum class DecodeError : std::uint8_t {
             return "security group rule outside its rules";
         case DecodeError::bad_security_policy:
             return "security group, member or tracking entry outside its rules";
+        case DecodeError::bad_validity:
+            return "credential validity window is empty";
+        case DecodeError::bad_list_version:
+            return "revocation list version is zero";
     }
     return "unknown";
 }

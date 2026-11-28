@@ -146,7 +146,7 @@
 //     zero = none, and no previous without an LKG)
 //     standing_generation u64 | policy_version u64 (0 = none stored)
 //     store_free_bytes u64 | store_total_bytes u64 (free <= total)
-//   Kinds 21-24 and 29-31 belong to other specs still being built, so the
+//   Kinds 21-24, 29 and 30 belong to other specs still being built, so the
 //   known kinds are not one contiguous range: report_kind() maps each body
 //   to its kind.
 //
@@ -186,6 +186,15 @@
 //   cert_request  -- a storage role asks for its storage certificate
 //     slot u8 | role u8 (StorageRole) | csr_len u16 | rsvd u32
 //     csr [csr_len] (a DER PKCS#10 request, 1..max_csr_size bytes)
+//
+// VTEP credentials (.kiro/specs/fleet-scale-networking/ Requirement 2,
+// task 2), from helm for one of its network roles:
+//   credential_request  -- kind 31: certify the VTEP's current tunnel key
+//     slot u8 | rsvd [3] | key_epoch u32 (1..65535) | vtep [16] (unicast)
+//     public_key [32] (never all zero)
+//   The controller answers with a vtep_credential link record. Kinds 21-24,
+//   29 and 30 belong to specs still being built (30 is this spec's
+//   stream_status); report_kind() maps each body to its kind.
 //
 // The controller seals every VolumeKey for this server to the newest
 // transport key it holds. A cert_request's CSR is the role's own key pair
@@ -338,6 +347,7 @@ inline constexpr std::uint8_t identity_iommu = 0x02;
 inline constexpr std::uint8_t identity_host_reported = 0x04;
 inline constexpr std::uint8_t known_identity_flags =
     identity_secure_boot | identity_iommu | identity_host_reported;
+inline constexpr std::size_t credential_request_size = 8 + vtep_address_size + tunnel_key_size;
 
 inline constexpr std::size_t max_report_size =
     report_header_size +
@@ -370,6 +380,7 @@ enum class ReportKind : std::uint16_t {
     decommission_progress = 26,
     cold_start = 27,
     boot_cache = 28,
+    credential_request = 31,
 };
 
 // What a data-plane slot holds (hardware_identity).
@@ -955,6 +966,14 @@ struct DecommissionProgress {
         -> bool = default;
 };
 
+struct CredentialRequest {
+    std::uint8_t slot{0};
+    std::uint32_t key_epoch{0};
+    VtepAddress vtep{};
+    TunnelPublicKey public_key{};
+    friend auto operator==(const CredentialRequest&, const CredentialRequest&) -> bool = default;
+};
+
 struct CertRequest {
     std::uint8_t slot{0};
     StorageRole role{StorageRole::hold};
@@ -967,7 +986,7 @@ using ReportBody =
                  HostFaultReport, GroupUsage, ReplicaStatus, VolumeFault, AttachmentStatus,
                  DemotionConfirmed, OpOutcome, SnapshotProgress, Enrollment, CertRequest,
                  GroupMembership, GroupStatus, Capacity, GroupFault, ConversionProgress, ColdStart,
-                 BootCache, HardwareIdentity, DecommissionProgress>;
+                 BootCache, HardwareIdentity, DecommissionProgress, CredentialRequest>;
 
 struct Report {
     std::uint64_t server_id{0};
@@ -981,7 +1000,7 @@ struct Report {
 // they were added, not their kind numbers).
 inline constexpr std::array report_kinds_after_contiguous{
     ReportKind::cold_start, ReportKind::boot_cache, ReportKind::hardware_identity,
-    ReportKind::decommission_progress};
+    ReportKind::decommission_progress, ReportKind::credential_request};
 [[nodiscard]] inline auto report_kind(const ReportBody& body) noexcept -> ReportKind {
     constexpr auto contiguous = static_cast<std::size_t>(ReportKind::conversion_progress);
     if (body.index() < contiguous) {
@@ -1509,6 +1528,21 @@ namespace detail {
         return std::unexpected(DecodeError::unknown_value);
     }
     if (all_zero(e.transport_key)) {
+        return std::unexpected(DecodeError::bad_public_key);
+    }
+    return {};
+}
+
+[[nodiscard]] inline auto check_body(const CredentialRequest& c) noexcept
+    -> std::expected<void, DecodeError> {
+    constexpr std::uint32_t max_epoch = 0xFFFF;
+    if (c.key_epoch == 0 || c.key_epoch > max_epoch) {
+        return std::unexpected(DecodeError::bad_id);
+    }
+    if (all_zero(c.vtep) || std::to_integer<std::uint8_t>(c.vtep[0]) == ipv6_multicast_prefix) {
+        return std::unexpected(DecodeError::bad_vtep);
+    }
+    if (all_zero(c.public_key)) {
         return std::unexpected(DecodeError::bad_public_key);
     }
     return {};
@@ -2180,6 +2214,30 @@ inline auto write_volume_event(wire::Writer& w, const ConversionProgress& b) -> 
     return out;
 }
 
+[[nodiscard]] inline auto decode_credential_request(std::span<const std::byte> body)
+    -> std::expected<CredentialRequest, DecodeError> {
+    if (body.size() < credential_request_size) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (body.size() > credential_request_size) {
+        return std::unexpected(DecodeError::trailing_bytes);
+    }
+    BodyReader in{.r = wire::Reader{body}};
+    CredentialRequest out;
+    out.slot = in.u8();
+    const bool zero = in.zeros(3);
+    out.key_epoch = in.le32();
+    in.bytes(out.vtep);
+    in.bytes(out.public_key);
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = check_body(out); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return out;
+}
+
 [[nodiscard]] inline auto decode_cert_request(std::span<const std::byte> body)
     -> std::expected<CertRequest, DecodeError> {
     wire::Reader r{body};
@@ -2702,6 +2760,12 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
                 w.le16(b.kem);
                 w.bytes(std::array<std::byte, 6>{});
                 w.bytes(b.transport_key);
+            } else if constexpr (std::is_same_v<T, CredentialRequest>) {
+                w.u8(b.slot);
+                w.bytes(std::array<std::byte, 3>{});
+                w.le32(b.key_epoch);
+                w.bytes(b.vtep);
+                w.bytes(b.public_key);
             } else if constexpr (std::is_same_v<T, CertRequest>) {
                 w.u8(b.slot);
                 w.u8(static_cast<std::uint8_t>(b.role));
@@ -2816,6 +2880,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
             return wrap(detail::decode_hardware_identity(body));
         case ReportKind::decommission_progress:
             return wrap(detail::decode_decommission_progress(body));
+        case ReportKind::credential_request:
+            return wrap(detail::decode_credential_request(body));
     }
     return std::unexpected(DecodeError::unknown_value);
 }

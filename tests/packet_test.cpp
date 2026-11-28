@@ -8,6 +8,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <cstdint>
+#include <deque>
 #include <span>
 #include <vector>
 
@@ -112,7 +113,15 @@ BOOST_AUTO_TEST_CASE(tcp_and_icmp, *boost::unit_test::timeout(unit_timeout_secon
     BOOST_REQUIRE(t.has_value());
     BOOST_REQUIRE(t->l4.has_value());
     BOOST_TEST(t->l4->dst_port == https_port);
+    BOOST_TEST(t->l4->tcp_flags == pk::tcp_syn);
     BOOST_TEST(t->payload.empty());
+
+    const auto fin =
+        pk::parse(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_tcp,
+                           fr::tcp(client_port, https_port, {}, pk::tcp_fin | pk::tcp_ack)));
+    BOOST_REQUIRE(fin.has_value());
+    BOOST_REQUIRE(fin->l4.has_value());
+    BOOST_TEST(fin->l4->tcp_flags == (pk::tcp_fin | pk::tcp_ack));
 
     std::vector<std::byte> echo{std::byte{icmp_echo_request},
                                 std::byte{0},
@@ -124,7 +133,26 @@ BOOST_AUTO_TEST_CASE(tcp_and_icmp, *boost::unit_test::timeout(unit_timeout_secon
     BOOST_REQUIRE(i.has_value());
     BOOST_REQUIRE(i->l4.has_value());
     BOOST_TEST(i->l4->icmp_type == icmp_echo_request);
+    BOOST_TEST(i->l4->icmp_id == 1U);  // bytes 4-5
     BOOST_TEST(i->payload.size() == 2);
+    const auto bare = pk::parse(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_icmp,
+                                         std::span{echo}.first(pk::icmp_header_size)));
+    BOOST_REQUIRE(bare.has_value());
+    BOOST_REQUIRE(bare->l4.has_value());
+    BOOST_TEST(bare->l4->icmp_id == 0U);  // too short for an identifier
+
+    const std::vector<std::byte> full_echo{std::byte{icmp_echo_request},
+                                           std::byte{0},
+                                           std::byte{0},
+                                           std::byte{0},
+                                           std::byte{0x12},
+                                           std::byte{0x34},
+                                           std::byte{0},
+                                           std::byte{1}};
+    const auto e = pk::parse(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_icmp, full_echo));
+    BOOST_REQUIRE(e.has_value());
+    BOOST_REQUIRE(e->l4.has_value());
+    BOOST_TEST(e->l4->icmp_id == 0x1234U);
 }
 
 BOOST_AUTO_TEST_CASE(padding_ignored, *boost::unit_test::timeout(unit_timeout_seconds)) {
@@ -201,20 +229,30 @@ BOOST_AUTO_TEST_CASE(fragments, *boost::unit_test::timeout(unit_timeout_seconds)
     auto u = fr::udp(client_port, dns_port, bytes(8));
     u[5] = std::byte{200};
     const auto first =
-        pk::parse(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_udp, u, more_fragments));
+        pk::parse(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_udp, u, more_fragments, 0xBEEF));
     BOOST_REQUIRE(first.has_value());
     BOOST_TEST(first->fragment);
     BOOST_TEST(first->first_fragment);
+    BOOST_TEST(first->fragment_id == 0xBEEFU);
+    BOOST_TEST(first->fragment_offset == 0U);
     BOOST_REQUIRE(first->l4.has_value());
     BOOST_TEST(first->l4->dst_port == dns_port);
 
     // A later fragment carries no L4 header, whatever its bytes say.
     const auto later = pk::parse(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_tcp, bytes(3),
-                                          static_cast<std::uint16_t>(185)));
+                                          static_cast<std::uint16_t>(185), 0xBEEF));
     BOOST_REQUIRE(later.has_value());
     BOOST_TEST(later->fragment);
     BOOST_TEST(!later->first_fragment);
+    BOOST_TEST(later->fragment_id == 0xBEEFU);
+    BOOST_TEST(later->fragment_offset == 185U);
     BOOST_TEST(!later->l4.has_value());
+
+    // An unfragmented packet reports no identification, whatever it holds.
+    const auto whole = pk::parse(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_udp,
+                                          fr::udp(client_port, dns_port, {}), 0x4000, 0xBEEF));
+    BOOST_REQUIRE(whole.has_value());
+    BOOST_TEST(whole->fragment_id == 0U);
 
     // A first fragment too short for its TCP header (RFC 1858).
     BOOST_TEST(
@@ -324,6 +362,8 @@ BOOST_AUTO_TEST_CASE(fragments, *boost::unit_test::timeout(unit_timeout_seconds)
     BOOST_REQUIRE(first.has_value());
     BOOST_TEST(first->fragment);
     BOOST_TEST(first->first_fragment);
+    BOOST_TEST(first->fragment_id == 0x1234U);
+    BOOST_TEST(first->fragment_offset == 0U);
     BOOST_REQUIRE(first->l4.has_value());
 
     const auto later =
@@ -332,6 +372,8 @@ BOOST_AUTO_TEST_CASE(fragments, *boost::unit_test::timeout(unit_timeout_seconds)
     BOOST_REQUIRE(later.has_value());
     BOOST_TEST(later->fragment);
     BOOST_TEST(!later->first_fragment);
+    BOOST_TEST(later->fragment_id == 0x1234U);
+    BOOST_TEST(later->fragment_offset == 100U);
     BOOST_TEST(later->protocol == pk::ipproto_tcp);
     BOOST_TEST(!later->l4.has_value());
 
@@ -388,6 +430,182 @@ BOOST_AUTO_TEST_CASE(address_classes, *boost::unit_test::timeout(unit_timeout_se
     a[0] = std::byte{0xff};
     BOOST_TEST(pk::is_ipv6_multicast(a));
     BOOST_TEST(!pk::is_unspecified(a));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(quoted)
+
+namespace {
+
+// An ICMP error message body: type, code, zero checksum, four bytes of
+// `rest` (unused, MTU, pointer), then the quoted bytes.
+auto icmp_error(std::uint8_t type, std::uint8_t code, std::span<const std::byte> quoted,
+                std::uint32_t rest = 0) -> std::vector<std::byte> {
+    std::vector<std::byte> m;
+    ak::wire::Writer w{m};
+    w.u8(type);
+    w.u8(code);
+    w.be16(0);
+    w.be32(rest);
+    w.bytes(quoted);
+    return m;
+}
+
+// Keeps a frame alive to the end of the test run: a parsed packet and its
+// quote are views into it.
+auto kept(std::vector<std::byte> frame) -> std::span<const std::byte> {
+    static std::deque<std::vector<std::byte>> frames;
+    return frames.emplace_back(std::move(frame));
+}
+
+// The IP packet inside an Ethernet frame (what an error quotes).
+auto ip_of(const std::vector<std::byte>& frame) -> std::vector<std::byte> {
+    return {frame.begin() + static_cast<std::ptrdiff_t>(ethernet_header_size), frame.end()};
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(ipv4_unreachable_quotes_udp,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // b sent a UDP datagram to a; a router answers b with port unreachable.
+    const auto sent = ip_of(fr::ipv4(mac_a, mac_b, ip4_b, ip4_a, pk::ipproto_udp,
+                                     fr::udp(client_port, dns_port, bytes(100))));
+    const auto quote = std::span{sent}.first(pk::ipv4_min_header_size + pk::quoted_l4_size);
+    const auto err =
+        pk::parse(kept(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_icmp,
+                                icmp_error(pk::icmp_destination_unreachable, 3, quote))));
+    BOOST_REQUIRE(err.has_value());
+    BOOST_TEST(pk::is_icmp_error(*err));
+    const auto q = pk::parse_quoted(*err);
+    BOOST_REQUIRE(q.has_value());
+    BOOST_TEST((q->family == pk::IpFamily::ipv4));
+    BOOST_TEST((q->src4 == ip4_b));
+    BOOST_TEST((q->dst4 == ip4_a));
+    BOOST_TEST(q->protocol == pk::ipproto_udp);
+    BOOST_REQUIRE(q->l4.has_value());
+    BOOST_TEST(q->l4->src_port == client_port);
+    BOOST_TEST(q->l4->dst_port == dns_port);
+    // The quote stops where the error does, not where the datagram did.
+    BOOST_TEST(q->ip.size() == quote.size());
+    BOOST_TEST(q->ip.data() + q->ip.size() == err->ip.data() + err->ip.size());
+}
+
+BOOST_AUTO_TEST_CASE(ipv4_quotes_tcp_and_echo, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto sent = ip_of(
+        fr::ipv4(mac_a, mac_b, ip4_b, ip4_a, pk::ipproto_tcp, fr::tcp(client_port, https_port)));
+    const auto err = pk::parse(kept(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_icmp,
+                                             icmp_error(pk::icmp_time_exceeded, 0, sent))));
+    BOOST_REQUIRE(err.has_value());
+    const auto q = pk::parse_quoted(*err);
+    BOOST_REQUIRE(q.has_value());
+    BOOST_REQUIRE(q->l4.has_value());
+    BOOST_TEST(q->l4->dst_port == https_port);
+    BOOST_TEST(q->l4->tcp_flags == 0);  // quoted headers never report flags
+    BOOST_TEST(q->payload.empty());
+
+    const std::vector<std::byte> echo{std::byte{pk::icmp_echo_request},
+                                      std::byte{0},
+                                      std::byte{0},
+                                      std::byte{0},
+                                      std::byte{0xAB},
+                                      std::byte{0xCD},
+                                      std::byte{0},
+                                      std::byte{7}};
+    const auto ping = ip_of(fr::ipv4(mac_a, mac_b, ip4_b, ip4_a, pk::ipproto_icmp, echo));
+    const auto err2 =
+        pk::parse(kept(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_icmp,
+                                icmp_error(pk::icmp_destination_unreachable, 1, ping))));
+    BOOST_REQUIRE(err2.has_value());
+    const auto q2 = pk::parse_quoted(*err2);
+    BOOST_REQUIRE(q2.has_value());
+    BOOST_REQUIRE(q2->l4.has_value());
+    BOOST_TEST(q2->l4->icmp_type == pk::icmp_echo_request);
+    BOOST_TEST(q2->l4->icmp_id == 0xABCDU);
+}
+
+BOOST_AUTO_TEST_CASE(ipv6_packet_too_big, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto sent = ip_of(fr::ipv6(mac_a, mac_b, ip6(2), ip6(1), pk::ipproto_tcp,
+                                     fr::tcp(client_port, https_port, bytes(1400))));
+    const auto quote = std::span{sent}.first(1232);
+    const auto err =
+        pk::parse(kept(fr::ipv6(mac_b, mac_a, ip6(1), ip6(2), pk::ipproto_icmpv6,
+                                icmp_error(pk::icmpv6_packet_too_big, 0, quote, 1280))));
+    BOOST_REQUIRE(err.has_value());
+    BOOST_TEST(pk::is_icmp_error(*err));
+    const auto q = pk::parse_quoted(*err);
+    BOOST_REQUIRE(q.has_value());
+    BOOST_TEST((q->family == pk::IpFamily::ipv6));
+    BOOST_TEST((q->src6 == ip6(2)));
+    BOOST_TEST((q->dst6 == ip6(1)));
+    BOOST_REQUIRE(q->l4.has_value());
+    BOOST_TEST(q->l4->src_port == client_port);
+    BOOST_TEST(q->ip.size() == quote.size());
+
+    // A quoted fragment past the first has no L4 header, as parse() says.
+    const auto frag = concat({fragment_header(pk::ipproto_udp, 3, false), bytes(8)});
+    const auto sent2 = ip_of(fr::ipv6(mac_a, mac_b, ip6(2), ip6(1), pk::ipproto_fragment, frag));
+    const auto err2 = pk::parse(kept(fr::ipv6(mac_b, mac_a, ip6(1), ip6(2), pk::ipproto_icmpv6,
+                                              icmp_error(pk::icmpv6_time_exceeded, 1, sent2))));
+    BOOST_REQUIRE(err2.has_value());
+    const auto q2 = pk::parse_quoted(*err2);
+    BOOST_REQUIRE(q2.has_value());
+    BOOST_TEST(!q2->first_fragment);
+    BOOST_TEST(q2->fragment_id == 0x1234U);
+    BOOST_TEST(!q2->l4.has_value());
+}
+
+BOOST_AUTO_TEST_CASE(refusals, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // Not an error: echo requests, TCP.
+    const std::vector<std::byte> echo(8, std::byte{0});
+    const auto ping = pk::parse(kept(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_icmp,
+                                              icmp_error(pk::icmp_echo_request, 0, echo))));
+    BOOST_REQUIRE(ping.has_value());
+    BOOST_TEST(!pk::is_icmp_error(*ping));
+    BOOST_TEST((pk::parse_quoted(*ping).error() == PacketError::not_icmp_error));
+    const auto tcp =
+        pk::parse(kept(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_tcp, fr::tcp(1, 2))));
+    BOOST_REQUIRE(tcp.has_value());
+    BOOST_TEST((pk::parse_quoted(*tcp).error() == PacketError::not_icmp_error));
+
+    // ICMPv4 types are not ICMPv6 errors, and the reverse.
+    const auto sent = ip_of(
+        fr::ipv4(mac_a, mac_b, ip4_b, ip4_a, pk::ipproto_udp, fr::udp(client_port, dns_port, {})));
+    const auto v6_type = pk::parse(kept(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_icmp,
+                                                 icmp_error(pk::icmpv6_packet_too_big, 0, sent))));
+    BOOST_REQUIRE(v6_type.has_value());
+    BOOST_TEST(!pk::is_icmp_error(*v6_type));
+
+    // An IPv4 error quoting IPv6 is refused.
+    const auto six = ip_of(fr::ipv6(mac_a, mac_b, ip6(2), ip6(1), pk::ipproto_udp,
+                                    fr::udp(client_port, dns_port, {})));
+    const auto mixed =
+        pk::parse(kept(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_icmp,
+                                icmp_error(pk::icmp_destination_unreachable, 0, six))));
+    BOOST_REQUIRE(mixed.has_value());
+    BOOST_TEST((pk::parse_quoted(*mixed).error() == PacketError::bad_version));
+
+    // Fewer than eight quoted L4 bytes.
+    const auto short_quote = std::span{sent}.first(pk::ipv4_min_header_size + 4);
+    const auto cut =
+        pk::parse(kept(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_icmp,
+                                icmp_error(pk::icmp_destination_unreachable, 0, short_quote))));
+    BOOST_REQUIRE(cut.has_value());
+    BOOST_TEST((pk::parse_quoted(*cut).error() == PacketError::truncated));
+
+    // A quoted IP header cut inside itself.
+    const auto header_cut = pk::parse(
+        kept(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_icmp,
+                      icmp_error(pk::icmp_destination_unreachable, 0, std::span{sent}.first(12)))));
+    BOOST_REQUIRE(header_cut.has_value());
+    BOOST_TEST((pk::parse_quoted(*header_cut).error() == PacketError::truncated));
+
+    // The error's own header cut short (four bytes of ICMP only).
+    const std::vector<std::byte> four{std::byte{pk::icmp_destination_unreachable}, std::byte{0},
+                                      std::byte{0}, std::byte{0}};
+    const auto bare = pk::parse(kept(fr::ipv4(mac_b, mac_a, ip4_a, ip4_b, pk::ipproto_icmp, four)));
+    BOOST_REQUIRE(bare.has_value());
+    BOOST_TEST((pk::parse_quoted(*bare).error() == PacketError::truncated));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

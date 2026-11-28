@@ -55,8 +55,8 @@ inline auto ethernet(ak::wire::Writer& w, const net::MacAddress& dst, const net:
 // `fragment` is the raw flags/offset field (DF by default).
 inline auto ipv4(const net::MacAddress& dst_mac, const net::MacAddress& src_mac,
                  const pk::Ipv4Address& src, const pk::Ipv4Address& dst, std::uint8_t protocol,
-                 std::span<const std::byte> l4, std::uint16_t fragment = ipv4_dont_fragment)
-    -> std::vector<std::byte> {
+                 std::span<const std::byte> l4, std::uint16_t fragment = ipv4_dont_fragment,
+                 std::uint16_t identification = 0) -> std::vector<std::byte> {
     std::vector<std::byte> f;
     ak::wire::Writer w{f};
     ethernet(w, dst_mac, src_mac, net::neighbor::ethertype_ipv4);
@@ -64,7 +64,7 @@ inline auto ipv4(const net::MacAddress& dst_mac, const net::MacAddress& src_mac,
     w.u8(ipv4_vihl);
     w.u8(0);
     w.be16(static_cast<std::uint16_t>(pk::ipv4_min_header_size + l4.size()));
-    w.be16(0);  // identification
+    w.be16(identification);
     w.be16(fragment);
     w.u8(default_ttl);
     w.u8(protocol);
@@ -111,11 +111,11 @@ inline auto udp(std::uint16_t src_port, std::uint16_t dst_port, std::span<const 
     return u;
 }
 
-// A 20-byte TCP header (SYN) plus `payload`.
+// A 20-byte TCP header (SYN unless `flags` says otherwise) plus `payload`.
 inline auto tcp(std::uint16_t src_port, std::uint16_t dst_port,
-                std::span<const std::byte> payload = {}) -> std::vector<std::byte> {
+                std::span<const std::byte> payload = {}, std::uint8_t flags = pk::tcp_syn)
+    -> std::vector<std::byte> {
     constexpr std::uint8_t data_offset_5 = 0x50;
-    constexpr std::uint8_t syn = 0x02;
     constexpr std::uint16_t window = 0xFFFF;
     std::vector<std::byte> t;
     ak::wire::Writer w{t};
@@ -124,7 +124,7 @@ inline auto tcp(std::uint16_t src_port, std::uint16_t dst_port,
     w.be32(0);
     w.be32(0);
     w.u8(data_offset_5);
-    w.u8(syn);
+    w.u8(flags);
     w.be16(window);
     w.be32(0);  // checksum, urgent pointer
     w.bytes(payload);

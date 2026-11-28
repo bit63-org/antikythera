@@ -20,7 +20,7 @@ task 13.
 
 ### Phase A: parsing and the frame
 
-- [ ] 1. Packet parser additions: TCP flags in `L4Header`, the IPv4 and
+- [x] 1. Packet parser additions: TCP flags in `L4Header`, the IPv4 and
   IPv6 fragment identification and offset in `ParsedPacket`, and
   `packet::parse_quoted` for the IP header and first eight L4 bytes
   quoted in ICMP and ICMPv6 errors; tests and `fuzz_packet` extended

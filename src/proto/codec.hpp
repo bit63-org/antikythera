@@ -102,6 +102,7 @@ enum class DecodeError : std::uint8_t {
     bad_batch_proof,      // a batch trailer deeper than 12 levels or an index outside its depth
     bad_gateway,          // a VPC gateway, its addresses or port blocks outside their rules
     bad_edge_mapping,     // an edge mapping part, sequence or entry outside its rules
+    bad_frame_size,       // a frame notice's size is 0 or over max_notice_frame_size
 };
 
 [[nodiscard]] inline constexpr auto to_string(DecodeError e) noexcept -> const char* {
@@ -248,6 +249,8 @@ enum class DecodeError : std::uint8_t {
             return "VPC gateway, address or port block outside its rules";
         case DecodeError::bad_edge_mapping:
             return "edge mapping part, sequence or entry outside its rules";
+        case DecodeError::bad_frame_size:
+            return "frame notice size is zero or too large";
     }
     return "unknown";
 }

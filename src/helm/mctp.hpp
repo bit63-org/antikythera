@@ -283,6 +283,7 @@ enum class VendorType : std::uint8_t {
     edge_mapping = 0x27,
     vtep_credential = 0x31,
     credential_revocations = 0x32,
+    frame_notice = 0x33,
     // fleet-cells owns 0x38-0x3F.
     cell_key = 0x38,
 };

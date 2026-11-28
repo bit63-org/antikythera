@@ -190,6 +190,7 @@ ak_add_test(host_boot_test SOURCES host_boot_test.cpp LIBS ak::helm OpenSSL::Cry
 ak_add_test(hardware_identity_test SOURCES hardware_identity_test.cpp LIBS ak::helm OpenSSL::Crypto)
 ak_add_test(decommission_test SOURCES decommission_test.cpp LIBS ak::helm)
 ak_add_test(media_sanitize_test SOURCES media_sanitize_test.cpp LIBS ak::helm)
+ak_add_test(enrollment_test SOURCES enrollment_test.cpp LIBS ak::helm)
 ak_add_test(boot_function_test SOURCES boot_function_test.cpp LIBS ak::helm)
 ak_add_test(measured_boot_test SOURCES measured_boot_test.cpp LIBS ak::hull)
 ak_add_test(boot_state_test SOURCES boot_state_test.cpp LIBS ak::helm)

@@ -245,7 +245,15 @@ auto HelmDaemon::boot() -> BootResult {
     _booted = true;
     // The boot function is filled before the host can read it
     // (cold-start Requirement 2.1); with no image the host stays held.
-    const bool release = !_decommission && !_decommissioned &&
+    if (_config.enrollment != nullptr && _config.enrollment->enrolled() && !enrolled() &&
+        !_mismatch_reported) {
+        // Requirement 2.4: enrolled as another server than configured.
+        report(proto::HostFaultReport{.code = proto::FaultCode::server_id_mismatch,
+                                      .slot = 0xFF,
+                                      .detail = _config.enrollment->server_id()});
+        _mismatch_reported = true;
+    }
+    const bool release = enrolled() && !_decommission && !_decommissioned &&
                          (_config.host_booter == nullptr || fill_boot_function(std::nullopt));
     auto result = _sequencer.boot(release);
     if (result.host_released) {
@@ -462,6 +470,13 @@ auto HelmDaemon::apply_decommission(const proto::Decommission& order,
             return answer(proto::CommandStatus::internal_error);
         }
     }
+    if (_config.enrollment != nullptr && !enrollment_event(EnrollmentEvent::decommission)) {
+        _decommission.reset();
+        if (_config.store != nullptr) {
+            (void)_config.store->remove(decommission_object);
+        }
+        return answer(proto::CommandStatus::internal_error);
+    }
     hold_host_for_decommission();
     return answer(proto::CommandStatus::ok);
 }
@@ -493,12 +508,28 @@ auto HelmDaemon::hold_host_for_decommission() -> void {
 }
 
 auto HelmDaemon::load_decommission() -> bool {
+    // helm's own state says a decommission was accepted: it resumes
+    // whatever became of the record (without one, from the keys step;
+    // the order is only re-checked when it is there to check).
+    const bool accepted = _config.enrollment != nullptr &&
+                          _config.enrollment->state() == EnrollmentState::decommissioning;
+    const auto resume_unrecorded = [this] {
+        _decommission = DecommissionRun{.phase = DecommissionPhase::keys,
+                                        .frame = {},
+                                        .slots = {},
+                                        .media_deadline = std::nullopt,
+                                        .next_media = {}};
+        hold_host_for_decommission();
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.decommissions;
+        return true;
+    };
     if (_config.store == nullptr) {
-        return false;
+        return accepted && resume_unrecorded();
     }
     const auto bytes = _config.store->get(decommission_object);
     if (!bytes || !*bytes) {
-        return false;
+        return accepted && resume_unrecorded();
     }
     const auto state = decode_decommission_state(**bytes);
     const auto order = state ? proto::decode_decommission(state->frame)
@@ -509,7 +540,11 @@ auto HelmDaemon::load_decommission() -> bool {
         !_config.controller_keys->verify(proto::host_lifecycle_signed_bytes(state->frame),
                                          order->signature, order->key_id)) {
         (void)_config.store->remove(decommission_object);
-        return false;
+        return accepted && resume_unrecorded();
+    }
+    // A power loss between keeping the record and the enrollment state.
+    if (_config.enrollment != nullptr && _config.enrollment->enrolled()) {
+        (void)enrollment_event(EnrollmentEvent::decommission);
     }
     _decommission = DecommissionRun{.phase = state->phase,
                                     .frame = state->frame,
@@ -689,6 +724,9 @@ auto HelmDaemon::finish_decommission() -> void {
     if (_config.identity != nullptr) {
         _config.identity->clear_baseline();
     }
+    if (_config.enrollment != nullptr) {
+        (void)enrollment_event(EnrollmentEvent::decommissioned);  // back to unenrolled
+    }
     _decommission.reset();
     _decommissioned = true;
     _boot_at.reset();
@@ -701,6 +739,21 @@ auto HelmDaemon::finish_decommission() -> void {
     } else if (_config.store != nullptr) {
         (void)_config.store->remove(decommission_object);
     }
+}
+
+auto HelmDaemon::enrolled() const noexcept -> bool {
+    return _config.enrollment == nullptr ||
+           (_config.enrollment->enrolled() &&
+            _config.enrollment->server_id() == _router.server_id());
+}
+
+auto HelmDaemon::enrollment_event(EnrollmentEvent event) -> bool {
+    if (_config.enrollment->apply(event)) {
+        return true;
+    }
+    const std::scoped_lock lock{_inbox_mutex};
+    ++_stats.decommission_retries;
+    return false;
 }
 
 auto HelmDaemon::power_host_on() -> proto::CommandStatus {
@@ -940,13 +993,27 @@ auto HelmDaemon::boot_cache() const -> std::optional<proto::BootCache> {
 // ---- loop thread --------------------------------------------------------------
 
 auto HelmDaemon::handle(Item& item) -> void {
-    if (const auto* env = std::get_if<proto::Envelope>(&item)) {
-        if (_decommission || _decommissioned) {
-            // No VM may start on a server whose keys are going or gone.
-            const std::scoped_lock lock{_inbox_mutex};
-            ++_stats.decommission_dropped;
-            return;
+    if ((_decommission || _decommissioned) && !std::holds_alternative<DecommissionFrame>(item)) {
+        // Nothing but the decommission's own steps (design "helm
+        // states"): no VM may start, and no frame or key is kept, on a
+        // server whose keys are going or gone.
+        if (const auto* order = std::get_if<HostPowerFrame>(&item)) {
+            _router.record_outcome(order->order.seq,
+                                   proto::link_record_command(proto::RecordType::host_power),
+                                   proto::CommandStatus::conflict);
         }
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.decommission_dropped;
+        return;
+    }
+    if (!enrolled() && !_decommission) {
+        // Requirement 1.1: an unenrolled helm accepts no envelope, frame
+        // or key record.
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.unenrolled_dropped;
+        return;
+    }
+    if (const auto* env = std::get_if<proto::Envelope>(&item)) {
         {
             const std::scoped_lock lock{_inbox_mutex};
             ++_stats.envelopes;
@@ -1064,15 +1131,6 @@ auto HelmDaemon::handle(Item& item) -> void {
             watch_host_start();
         }
     } else if (const auto* order = std::get_if<HostPowerFrame>(&item)) {
-        if (_decommission || _decommissioned) {
-            // The host stays held to the end (Requirement 5).
-            _router.record_outcome(order->order.seq,
-                                   proto::link_record_command(proto::RecordType::host_power),
-                                   proto::CommandStatus::conflict);
-            const std::scoped_lock lock{_inbox_mutex};
-            ++_stats.decommission_dropped;
-            return;
-        }
         const auto status = apply_host_power(order->order, order->frame);
         const std::scoped_lock lock{_inbox_mutex};
         ++(status == proto::CommandStatus::ok ? _stats.host_power : _stats.host_power_refused);

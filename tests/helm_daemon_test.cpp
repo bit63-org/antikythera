@@ -2942,6 +2942,152 @@ BOOST_AUTO_TEST_CASE(an_interrupted_decommission_resumes_before_anything_else) {
     BOOST_TEST(!b.store->contains(helm::decommission_object));
 }
 
+// ---- enrollment (server-provisioning task 2, Requirements 1.1, 2.4) ----
+
+namespace {
+
+auto enrollment_rig(BootRig& b, helm::Enrollment& en, int& finished,
+                    std::uint64_t router_server = server) -> std::unique_ptr<Rig> {
+    return std::make_unique<Rig>(link_timeout, nullptr, true, false, nullptr, nullptr,
+                                 std::function<proto::BootCache()>{}, nullptr, nullptr, nullptr,
+                                 [&b, &en, &finished, router_server](helm::DaemonConfig& c) {
+                                     c.controller_keys = &b.verifier;
+                                     c.store = b.store.get();
+                                     c.enrollment = &en;
+                                     c.router.server_id = router_server;
+                                     c.on_decommissioned = [&finished] { ++finished; };
+                                 });
+}
+
+auto enroll(helm::Enrollment& en, std::uint64_t id) -> void {
+    BOOST_REQUIRE(en.apply(helm::EnrollmentEvent::begin).has_value());
+    BOOST_REQUIRE(en.apply(helm::EnrollmentEvent::complete, id).has_value());
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(an_unenrolled_helm_holds_the_host_and_takes_no_record) {
+    BootRig b;
+    helm::Enrollment en{b.store.get()};
+    int finished = 0;
+    auto r = enrollment_rig(b, en, finished);
+    BOOST_TEST(!r->daemon.enrolled());
+    BOOST_TEST(!r->daemon.boot().host_released);
+    BOOST_TEST(!r->backplane.host);
+    r->daemon.on_envelope(
+        envelope(1, mb::CreateVm{.vm_id = vm_one, .vcpus = vcpus, .memory_mib = memory_mib}));
+    const auto [d, f] = decommission_order(2);
+    r->daemon.on_decommission(d, f);
+    r->daemon.run_once(0ms);
+    BOOST_TEST(r->daemon.stats().unenrolled_dropped == 2U);
+    BOOST_TEST(r->daemon.stats().envelopes == 0U);
+    BOOST_TEST(r->host.posted.empty());
+    BOOST_TEST(!r->daemon.decommissioning());
+    BOOST_TEST(r->count<proto::HostFaultReport>() == 0U);  // not a mismatch
+
+    // Mid-enrollment is still not enrolled.
+    BOOST_REQUIRE(en.apply(helm::EnrollmentEvent::begin).has_value());
+    BOOST_TEST(!r->daemon.enrolled());
+    BOOST_REQUIRE(en.apply(helm::EnrollmentEvent::complete, server).has_value());
+    BOOST_TEST(r->daemon.enrolled());
+}
+
+BOOST_AUTO_TEST_CASE(an_enrolled_helm_runs_the_host) {
+    BootRig b;
+    helm::Enrollment en{b.store.get()};
+    enroll(en, server);
+    int finished = 0;
+    auto r = enrollment_rig(b, en, finished);
+    BOOST_TEST(r->daemon.enrolled());
+    BOOST_TEST(r->daemon.boot().host_released);
+    r->daemon.on_envelope(
+        envelope(1, mb::CreateVm{.vm_id = vm_one, .vcpus = vcpus, .memory_mib = memory_mib}));
+    r->daemon.run_once(0ms);
+    BOOST_TEST(r->daemon.stats().unenrolled_dropped == 0U);
+    BOOST_TEST(r->daemon.stats().envelopes == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_server_id_mismatch_is_reported_once_and_holds_the_host) {
+    BootRig b;
+    helm::Enrollment en{b.store.get()};
+    enroll(en, server + 1);
+    int finished = 0;
+    auto r = enrollment_rig(b, en, finished);
+    BOOST_TEST(!r->daemon.enrolled());
+    BOOST_TEST(!r->daemon.boot().host_released);
+    BOOST_TEST(!r->daemon.boot().host_released);
+    BOOST_TEST(!r->backplane.host);
+    BOOST_REQUIRE(r->count<proto::HostFaultReport>() == 1U);
+    const auto fault = r->last<proto::HostFaultReport>();
+    BOOST_TEST((fault.code == proto::FaultCode::server_id_mismatch));
+    BOOST_TEST(fault.detail == server + 1);
+    r->daemon.on_envelope(
+        envelope(1, mb::CreateVm{.vm_id = vm_one, .vcpus = vcpus, .memory_mib = memory_mib}));
+    r->daemon.run_once(0ms);
+    BOOST_TEST(r->daemon.stats().unenrolled_dropped == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_decommission_returns_helm_to_unenrolled) {
+    BootRig b;
+    helm::Enrollment en{b.store.get()};
+    enroll(en, server);
+    int finished = 0;
+    {
+        auto r = enrollment_rig(b, en, finished);
+        r->hold.role.set_sanitize(
+            oar::SanitizeStatus{.state = oar::SanitizeState::running, .drives = {}});
+        BOOST_REQUIRE(r->daemon.boot().host_released);
+        const auto [d, f] = decommission_order(1);
+        r->daemon.on_decommission(d, f);
+        r->daemon.run_once(0ms);
+        BOOST_TEST((en.state() == helm::EnrollmentState::decommissioning));
+        BOOST_TEST(!r->daemon.enrolled());
+        // Power is lost, and the record with it (a rolled-back store).
+        BOOST_REQUIRE(b.store->remove(helm::decommission_object).has_value());
+    }
+    // helm's own state resumes it from the keys step without the record.
+    helm::Enrollment reloaded{b.store.get()};
+    BOOST_REQUIRE(reloaded.load().has_value());
+    BOOST_TEST((reloaded.state() == helm::EnrollmentState::decommissioning));
+    auto r = enrollment_rig(b, reloaded, finished);
+    r->hold.role.set_sanitize(oar::SanitizeStatus{
+        .state = oar::SanitizeState::done,
+        .drives = {drive_result("D-A", proto::SanitizeResult::sanitized_crypto)}});
+    BOOST_REQUIRE(r->daemon.load_decommission());
+    BOOST_TEST(!r->daemon.boot().host_released);
+    r->daemon.run_once(0ms);
+    r->daemon.run_once(0ms);
+    BOOST_TEST(finished == 1);
+    BOOST_TEST(r->daemon.decommissioned());
+    const auto steps = progress(*r);
+    BOOST_REQUIRE(!steps.empty());
+    BOOST_TEST((steps.front().step == proto::DecommissionStep::keys_destroyed));
+    BOOST_TEST((steps.back().step == proto::DecommissionStep::identity_cleared));
+    BOOST_TEST((reloaded.state() == helm::EnrollmentState::unenrolled));
+    BOOST_TEST(reloaded.server_id() == 0U);
+    helm::Enrollment after{b.store.get()};
+    BOOST_REQUIRE(after.load().has_value());
+    BOOST_TEST((after.state() == helm::EnrollmentState::unenrolled));
+}
+
+BOOST_AUTO_TEST_CASE(a_kept_decommission_moves_an_enrolled_helm_to_decommissioning) {
+    // Power lost between keeping the record and the enrollment state.
+    BootRig b;
+    helm::Enrollment en{b.store.get()};
+    enroll(en, server);
+    const auto [d, f] = decommission_order(1);
+    BOOST_REQUIRE(b.store
+                      ->put(helm::decommission_object,
+                            *helm::encode_decommission_state(
+                                {.phase = helm::DecommissionPhase::media, .frame = f}))
+                      .has_value());
+    int finished = 0;
+    auto r = enrollment_rig(b, en, finished);
+    BOOST_REQUIRE(r->daemon.load_decommission());
+    BOOST_TEST((en.state() == helm::EnrollmentState::decommissioning));
+    BOOST_TEST(!r->daemon.boot().host_released);
+}
+
 BOOST_AUTO_TEST_CASE(the_boot_cache_is_read_before_each_publish) {
     // Without a source there is nothing to send behind the inventory.
     {

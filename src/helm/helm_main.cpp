@@ -50,6 +50,7 @@
 #include "helm/boot_state.hpp"
 #include "helm/cold_start_reports.hpp"
 #include "helm/controller_link.hpp"
+#include "helm/enrollment.hpp"
 #include "helm/flash.hpp"
 #include "helm/hardware_identity.hpp"
 #include "helm/helm_config.hpp"
@@ -344,6 +345,27 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // host_power records (server-provisioning Requirement 3) under the
     // same controller keys.
     daemon_config.controller_keys = verifier.get();
+    // helm's enrollment state (server-provisioning task 2). Enrollment by
+    // credential activation with the metal module is not built yet, so a
+    // helm configured with its server ID and certificate (as every ak-helm
+    // is today) adopts that enrollment the first time. Once enrolled, a
+    // configuration naming another server keeps the host in reset
+    // (Requirement 2.4).
+    helm::Enrollment enrollment{store ? &*store : nullptr};
+    if (auto ok = enrollment.load(); !ok) {
+        std::println(stderr, "{}: stored enrollment: {}", log_name, helm::to_string(ok.error()));
+    }
+    if (enrollment.state() == helm::EnrollmentState::unenrolled) {
+        if (!enrollment.apply(helm::EnrollmentEvent::begin) ||
+            !enrollment.apply(helm::EnrollmentEvent::complete, cfg.server_id)) {
+            std::println(stderr, "{}: cannot keep the configured enrollment", log_name);
+            return exit_failed;
+        }
+    } else if (enrollment.enrolled() && enrollment.server_id() != cfg.server_id) {
+        std::println(stderr, "{}: enrolled as server {} but configured as {}: host held", log_name,
+                     enrollment.server_id(), cfg.server_id);
+    }
+    daemon_config.enrollment = &enrollment;
     // The hardware identity report (server-provisioning Requirement 6):
     // the secure element's transport key stands for the EK until helm has
     // a TPM-backed one (task 2), and each slot's board answers for itself.
@@ -587,9 +609,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
     session.set_boot_cache_source([&daemon] { return daemon.boot_cache(); });
     // Enrollment: the controller seals volume keys to this key.
     if (auto pk = se->transport_public_key(); pk) {
-        ak::proto::Enrollment enrollment;
-        std::ranges::copy(*pk, enrollment.transport_key.begin());
-        session.set_enrollment(enrollment);
+        ak::proto::Enrollment transport;
+        std::ranges::copy(*pk, transport.transport_key.begin());
+        session.set_enrollment(transport);
     } else {
         std::println(stderr, "{}: secure element transport key: {}", log_name,
                      helm::to_string(pk.error()));

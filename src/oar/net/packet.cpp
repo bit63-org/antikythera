@@ -28,6 +28,11 @@ constexpr std::size_t ah_length_bias = 2;
 constexpr std::size_t fragment_header_size = 8;
 constexpr std::uint16_t ipv6_offset_mask = 0xFFF8;
 constexpr std::size_t tcp_data_offset_index = 12;
+constexpr std::size_t tcp_flags_index = 13;
+constexpr std::size_t icmp_id_index = 4;
+constexpr std::size_t icmp_id_end = 6;
+constexpr unsigned ipv6_offset_shift = 3;
+constexpr std::size_t ipv6_fragment_id_index = 4;
 constexpr std::uint8_t tcp_min_data_offset = 5;
 constexpr std::byte ipv4_multicast_mask{0xF0};
 constexpr std::byte ipv4_multicast_bits{0xE0};
@@ -51,11 +56,63 @@ auto array_at(std::span<const std::byte> s, std::size_t i) noexcept -> std::arra
     return a;
 }
 
+auto be32_at(std::span<const std::byte> s, std::size_t i) noexcept -> std::uint32_t {
+    return (std::uint32_t{be16_at(s, i)} << 16U) | be16_at(s, i + 2);
+}
+
+// Whole packets are checked against their own lengths; a packet quoted in
+// an ICMP error is cut short, so only its first bytes are checked.
+enum class Mode : std::uint8_t {
+    whole,
+    quoted,
+};
+
+// The first quoted_l4_size bytes of a quoted TCP, UDP, ICMP or ICMPv6
+// header: ports, or type, code and echo identifier.
+auto parse_quoted_l4(ParsedPacket& p, std::span<const std::byte> rest)
+    -> std::expected<void, PacketError> {
+    switch (p.protocol) {
+        case ipproto_tcp:
+        case ipproto_udp:
+            if (rest.size() < quoted_l4_size) {
+                return std::unexpected(PacketError::truncated);
+            }
+            p.l4 = L4Header{.src_port = be16_at(rest, 0), .dst_port = be16_at(rest, 2)};
+            // A quoted TCP header is cut inside itself: no payload.
+            p.payload = p.protocol == ipproto_udp ? rest.subspan(udp_header_size)
+                                                  : std::span<const std::byte>{};
+            break;
+        case ipproto_icmp:
+        case ipproto_icmpv6: {
+            const bool family_matches =
+                (p.protocol == ipproto_icmp) == (p.family == IpFamily::ipv4);
+            if (!family_matches) {
+                return {};
+            }
+            if (rest.size() < quoted_l4_size) {
+                return std::unexpected(PacketError::truncated);
+            }
+            p.l4 = L4Header{.icmp_type = u8_at(rest, 0),
+                            .icmp_code = u8_at(rest, 1),
+                            .icmp_id = be16_at(rest, icmp_id_index)};
+            p.payload = rest.subspan(icmp_header_size);
+            break;
+        }
+        default:
+            return {};
+    }
+    p.l4_data = rest;
+    return {};
+}
+
 // Reads the L4 header of `protocol` at the start of `rest`, the remainder
 // of the IP packet. `fragmented` relaxes the UDP length check, since the
 // datagram continues in later fragments.
-auto parse_l4(ParsedPacket& p, std::span<const std::byte> rest, bool fragmented)
+auto parse_l4(ParsedPacket& p, std::span<const std::byte> rest, bool fragmented, Mode mode)
     -> std::expected<void, PacketError> {
+    if (mode == Mode::quoted) {
+        return parse_quoted_l4(p, rest);
+    }
     const auto short_header = fragmented ? PacketError::tiny_fragment : PacketError::truncated;
     switch (p.protocol) {
         case ipproto_tcp: {
@@ -70,7 +127,9 @@ auto parse_l4(ParsedPacket& p, std::span<const std::byte> rest, bool fragmented)
                 return std::unexpected(fragmented ? PacketError::tiny_fragment
                                                   : PacketError::bad_l4_header);
             }
-            p.l4 = L4Header{.src_port = be16_at(rest, 0), .dst_port = be16_at(rest, 2)};
+            p.l4 = L4Header{.src_port = be16_at(rest, 0),
+                            .dst_port = be16_at(rest, 2),
+                            .tcp_flags = u8_at(rest, tcp_flags_index)};
             p.payload = rest.subspan(offset * word);
             break;
         }
@@ -100,7 +159,10 @@ auto parse_l4(ParsedPacket& p, std::span<const std::byte> rest, bool fragmented)
             if (rest.size() < icmp_header_size) {
                 return std::unexpected(short_header);
             }
-            p.l4 = L4Header{.icmp_type = u8_at(rest, 0), .icmp_code = u8_at(rest, 1)};
+            p.l4 = L4Header{.icmp_type = u8_at(rest, 0),
+                            .icmp_code = u8_at(rest, 1),
+                            .icmp_id = rest.size() >= icmp_id_end ? be16_at(rest, icmp_id_index)
+                                                                  : std::uint16_t{0}};
             p.payload = rest.subspan(icmp_header_size);
             break;
         }
@@ -111,7 +173,8 @@ auto parse_l4(ParsedPacket& p, std::span<const std::byte> rest, bool fragmented)
     return {};
 }
 
-auto parse_ipv4(std::span<const std::byte> l3) -> std::expected<ParsedPacket, PacketError> {
+auto parse_ipv4(std::span<const std::byte> l3, Mode mode)
+    -> std::expected<ParsedPacket, PacketError> {
     if (l3.size() < ipv4_min_header_size) {
         return std::unexpected(PacketError::truncated);
     }
@@ -126,14 +189,19 @@ auto parse_ipv4(std::span<const std::byte> l3) -> std::expected<ParsedPacket, Pa
         return std::unexpected(PacketError::bad_header_length);
     }
     static_cast<void>(r.skip(1));  // DSCP/ECN
-    const std::size_t total = r.be16().value_or(0);
-    if (total > l3.size()) {
+    const std::size_t claimed = r.be16().value_or(0);
+    if (claimed > l3.size() && mode == Mode::whole) {
         return std::unexpected(PacketError::bad_total_length);
     }
-    if (header > total) {
+    if (header > claimed) {
         return std::unexpected(PacketError::bad_header_length);
     }
-    static_cast<void>(r.skip(2));  // identification
+    // A quote holds what fitted in the error, however long the packet was.
+    const std::size_t total = std::min(claimed, l3.size());
+    if (header > total) {
+        return std::unexpected(PacketError::truncated);
+    }
+    const std::uint16_t identification = r.be16().value_or(0);
     const std::uint16_t frag = r.be16().value_or(0);
     const std::uint8_t ttl = r.u8().value_or(0);
     const std::uint8_t protocol = r.u8().value_or(0);
@@ -151,20 +219,23 @@ auto parse_ipv4(std::span<const std::byte> l3) -> std::expected<ParsedPacket, Pa
         .hop_limit = ttl,
         .fragment = more || offset != 0,
         .first_fragment = offset == 0,
+        .fragment_id = (more || offset != 0) ? identification : 0U,
+        .fragment_offset = offset,
         .l4 = std::nullopt,
         .ip = l3.first(total),
         .l4_data = {},
         .payload = {},
     };
     if (p.first_fragment) {
-        if (auto ok = parse_l4(p, p.ip.subspan(header), p.fragment); !ok) {
+        if (auto ok = parse_l4(p, p.ip.subspan(header), p.fragment, mode); !ok) {
             return std::unexpected(ok.error());
         }
     }
     return p;
 }
 
-auto parse_ipv6(std::span<const std::byte> l3) -> std::expected<ParsedPacket, PacketError> {
+auto parse_ipv6(std::span<const std::byte> l3, Mode mode)
+    -> std::expected<ParsedPacket, PacketError> {
     if (l3.size() < ipv6_header_size) {
         return std::unexpected(PacketError::truncated);
     }
@@ -174,10 +245,11 @@ auto parse_ipv6(std::span<const std::byte> l3) -> std::expected<ParsedPacket, Pa
         return std::unexpected(PacketError::bad_version);
     }
     static_cast<void>(r.skip(3));  // traffic class, flow label
-    const std::size_t payload = r.be16().value_or(0);
-    if (payload > l3.size() - ipv6_header_size) {
+    const std::size_t claimed = r.be16().value_or(0);
+    if (claimed > l3.size() - ipv6_header_size && mode == Mode::whole) {
         return std::unexpected(PacketError::truncated);
     }
+    const std::size_t payload = std::min(claimed, l3.size() - ipv6_header_size);
     std::uint8_t next = r.u8().value_or(0);
     const std::uint8_t hop_limit = r.u8().value_or(0);
     const auto src = r.bytes(ipv6_address_size).value_or(std::span<const std::byte>{});
@@ -223,14 +295,17 @@ auto parse_ipv6(std::span<const std::byte> l3) -> std::expected<ParsedPacket, Pa
                 // The M flag does not matter: with or without it this is a
                 // fragment, and only the offset says whether L4 is here.
                 p.fragment = true;
-                p.first_fragment = (be16_at(rest, 2) & ipv6_offset_mask) == 0;
+                p.fragment_offset = static_cast<std::uint16_t>(
+                    (be16_at(rest, 2) & ipv6_offset_mask) >> ipv6_offset_shift);
+                p.first_fragment = p.fragment_offset == 0;
+                p.fragment_id = be32_at(rest, ipv6_fragment_id_index);
                 length = fragment_header_size;
                 break;
             }
             default:
                 p.protocol = next;
                 if (p.first_fragment) {
-                    if (auto ok = parse_l4(p, rest, p.fragment); !ok) {
+                    if (auto ok = parse_l4(p, rest, p.fragment, mode); !ok) {
                         return std::unexpected(ok.error());
                     }
                 }
@@ -418,6 +493,8 @@ auto to_string(PacketError e) noexcept -> const char* {
             return "bad_l4_header";
         case PacketError::tiny_fragment:
             return "tiny_fragment";
+        case PacketError::not_icmp_error:
+            return "not_icmp_error";
     }
     return "unknown";
 }
@@ -436,12 +513,39 @@ auto parse(std::span<const std::byte> frame) -> std::expected<ParsedPacket, Pack
     const auto l3 = frame.subspan(ethernet_header_size);
     switch (ethertype(frame)) {
         case neighbor::ethertype_ipv4:
-            return parse_ipv4(l3);
+            return parse_ipv4(l3, Mode::whole);
         case neighbor::ethertype_ipv6:
-            return parse_ipv6(l3);
+            return parse_ipv6(l3, Mode::whole);
         default:
             return std::unexpected(PacketError::not_ip);
     }
+}
+
+auto is_icmp_error(const ParsedPacket& p) noexcept -> bool {
+    if (!p.l4) {
+        return false;  // no ICMP header: another protocol, or a later fragment
+    }
+    const std::uint8_t type = p.l4->icmp_type;
+    if (p.family == IpFamily::ipv4) {
+        return p.protocol == ipproto_icmp &&
+               (type == icmp_destination_unreachable || type == icmp_time_exceeded ||
+                type == icmp_parameter_problem);
+    }
+    return p.protocol == ipproto_icmpv6 &&
+           (type == icmpv6_destination_unreachable || type == icmpv6_packet_too_big ||
+            type == icmpv6_time_exceeded || type == icmpv6_parameter_problem);
+}
+
+auto parse_quoted(const ParsedPacket& error) -> std::expected<ParsedPacket, PacketError> {
+    if (!is_icmp_error(error)) {
+        return std::unexpected(PacketError::not_icmp_error);
+    }
+    if (error.l4_data.size() < icmp_error_header_size) {
+        return std::unexpected(PacketError::truncated);
+    }
+    const auto quoted = error.l4_data.subspan(icmp_error_header_size);
+    return error.family == IpFamily::ipv4 ? parse_ipv4(quoted, Mode::quoted)
+                                          : parse_ipv6(quoted, Mode::quoted);
 }
 
 auto is_ipv4_multicast(const Ipv4Address& a) noexcept -> bool {

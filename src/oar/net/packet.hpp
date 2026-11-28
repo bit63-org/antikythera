@@ -32,6 +32,11 @@
 // of the IP payload; ICMP and ICMPv6 four bytes. A first fragment too short
 // to hold its L4 header is refused (RFC 1858: tiny fragments are how port
 // filters are evaded).
+//
+// Security groups (.kiro/specs/vpc-security-groups/ task 1) also need the
+// TCP flags, the fragment identification and offset (the fragment cache
+// keys on them), and the packet an ICMP or ICMPv6 error quotes
+// (parse_quoted, for related-ICMP tracking and path MTU discovery).
 
 #include <array>
 #include <cstddef>
@@ -82,9 +87,35 @@ enum class PacketError : std::uint8_t {
     too_many_extensions,  // more than max_extension_headers
     bad_l4_header,        // TCP data offset < 5 or past the packet; UDP length wrong
     tiny_fragment,        // a first fragment without its whole L4 header
+    not_icmp_error,       // parse_quoted: the packet is not an ICMP or ICMPv6 error
 };
 
 [[nodiscard]] auto to_string(PacketError e) noexcept -> const char*;
+
+inline constexpr std::uint8_t tcp_fin = 0x01;
+inline constexpr std::uint8_t tcp_syn = 0x02;
+inline constexpr std::uint8_t tcp_rst = 0x04;
+inline constexpr std::uint8_t tcp_ack = 0x10;
+
+// ICMP and ICMPv6 message types the security engine tells apart.
+inline constexpr std::uint8_t icmp_echo_reply = 0;
+inline constexpr std::uint8_t icmp_destination_unreachable = 3;
+inline constexpr std::uint8_t icmp_echo_request = 8;
+inline constexpr std::uint8_t icmp_time_exceeded = 11;
+inline constexpr std::uint8_t icmp_parameter_problem = 12;
+inline constexpr std::uint8_t icmpv6_destination_unreachable = 1;
+inline constexpr std::uint8_t icmpv6_packet_too_big = 2;
+inline constexpr std::uint8_t icmpv6_time_exceeded = 3;
+inline constexpr std::uint8_t icmpv6_parameter_problem = 4;
+inline constexpr std::uint8_t icmpv6_echo_request = 128;
+inline constexpr std::uint8_t icmpv6_echo_reply = 129;
+
+// An ICMP or ICMPv6 error: four bytes of type, code and checksum, four
+// more (unused, MTU or pointer), then the quoted packet.
+inline constexpr std::size_t icmp_error_header_size = 8;
+// The quoted L4 bytes an error must carry: RFC 792 promises the first 64
+// bits, which hold the TCP and UDP ports and the ICMP echo identifier.
+inline constexpr std::size_t quoted_l4_size = 8;
 
 // Ports for TCP and UDP; type and code for ICMP and ICMPv6.
 struct L4Header {
@@ -92,6 +123,12 @@ struct L4Header {
     std::uint16_t dst_port{0};
     std::uint8_t icmp_type{0};
     std::uint8_t icmp_code{0};
+    // ICMP and ICMPv6 bytes 4-5: the echo identifier in an echo request or
+    // reply. Zero when the message is shorter than six bytes.
+    std::uint16_t icmp_id{0};
+    // TCP flags (byte 13: FIN, SYN, RST, PSH, ACK, URG, ECE, CWR). Zero in
+    // a quoted TCP header, which stops after eight bytes.
+    std::uint8_t tcp_flags{0};
 };
 
 struct ParsedPacket {
@@ -102,10 +139,14 @@ struct ParsedPacket {
     Ipv4Address dst4{};
     Ipv6Address src6{};
     Ipv6Address dst6{};
-    std::uint8_t protocol{0};            // IPv4 protocol, or the IPv6 upper-layer next header
-    std::uint8_t hop_limit{0};           // TTL for IPv4
-    bool fragment{false};                // part of a fragmented packet
-    bool first_fragment{false};          // fragment offset 0 (true for unfragmented packets)
+    std::uint8_t protocol{0};    // IPv4 protocol, or the IPv6 upper-layer next header
+    std::uint8_t hop_limit{0};   // TTL for IPv4
+    bool fragment{false};        // part of a fragmented packet
+    bool first_fragment{false};  // fragment offset 0 (true for unfragmented packets)
+    // A fragment's identification (IPv4: 16 bits; IPv6: the fragment
+    // header's 32 bits) and offset in 8-byte units. Zero when unfragmented.
+    std::uint32_t fragment_id{0};
+    std::uint16_t fragment_offset{0};
     std::optional<L4Header> l4;          // TCP, UDP, ICMP or ICMPv6 when present
     std::span<const std::byte> ip;       // the IP header through the end of the IP packet
     std::span<const std::byte> l4_data;  // the L4 header onward (empty without one)
@@ -114,6 +155,23 @@ struct ParsedPacket {
 
 // Parses an untagged Ethernet frame carrying IPv4 or IPv6.
 [[nodiscard]] auto parse(std::span<const std::byte> frame)
+    -> std::expected<ParsedPacket, PacketError>;
+
+// Whether `p` is an ICMP error that quotes a packet: ICMP destination
+// unreachable, time exceeded or parameter problem in IPv4, ICMPv6
+// destination unreachable, packet too big, time exceeded or parameter
+// problem in IPv6, and not a fragment past the first.
+[[nodiscard]] auto is_icmp_error(const ParsedPacket& p) noexcept -> bool;
+
+// The packet an ICMP or ICMPv6 error quotes. The error's sender saw the
+// quoted packet travel the other way, so its addresses are the error's
+// reversed. The quote is usually cut short, so the IP length may run past
+// it: every view is bounded by the error's own payload (`ip` is what was
+// quoted, never more), the quoted packet must be of the error's family,
+// and a quoted first fragment must hold quoted_l4_size bytes of TCP, UDP,
+// ICMP or ICMPv6. Fragment fields, protocol and extension headers are read
+// as parse() reads them; the TCP flags stay zero.
+[[nodiscard]] auto parse_quoted(const ParsedPacket& error)
     -> std::expected<ParsedPacket, PacketError>;
 
 // The frame's EtherType (bytes 12-13); 0 for frames shorter than that.

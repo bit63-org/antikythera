@@ -14,6 +14,21 @@ and 16 there). Each task is one PR unless noted.
     in reset until enrolled; AK and TLS key in the secure element;
     certificate renewal; exhaustive transition tests
   - _Requirements: 1.1-1.4, 2.1-2.4, 7.2_
+  - Built (2a): the state machine and its sealed record
+    (`src/helm/enrollment.hpp`, object `helm.enrollment`), tested from
+    every state with every event and reloaded after each. The daemon
+    holds the host and drops every envelope, frame and key record until
+    helm is enrolled under the server ID its router is configured with;
+    an enrolled helm configured for another server raises
+    `server_id_mismatch` (fault 7) once and stays held. A decommission
+    moves helm to `decommissioning` before its first step and back to
+    `unenrolled` at the end, and a boot that finds `decommissioning`
+    resumes from the keys step even when the record was lost. ak-helm
+    adopts its configured identity (begin, complete) while unenrolled,
+    so today's hand-configured helms keep working.
+    Left (2b): credential activation and the quote, the AK and TLS key
+    in the secure element, certificate renewal, and the enrollment
+    protocol itself, which wait on kythira metal-host-lifecycle task 8.
 
 - [x] 3. Host power records
   - Verify, sequence and apply `host_power`; refusal with running VMs

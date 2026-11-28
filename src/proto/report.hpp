@@ -576,6 +576,10 @@ enum class FaultCode : std::uint16_t {
     // helm's: the hardware identity differs from the one recorded at
     // enrollment (.kiro/specs/server-provisioning/ Requirement 6.2)
     hardware_changed = 6,
+    // helm's: the server ID helm enrolled with is not the one it is
+    // configured with; the host stays in reset (Requirement 2.4). detail
+    // is the enrolled server ID.
+    server_id_mismatch = 7,
 };
 
 struct InventoryFunction {
@@ -1007,7 +1011,7 @@ namespace detail {
     return r >= ExitReason::guest_shutdown && r <= ExitReason::vmm_failure;
 }
 [[nodiscard]] constexpr auto known(FaultCode c) noexcept -> bool {
-    return c >= FaultCode::iommu_fault && c <= FaultCode::hardware_changed;
+    return c >= FaultCode::iommu_fault && c <= FaultCode::server_id_mismatch;
 }
 [[nodiscard]] constexpr auto known(ReplicaState s) noexcept -> bool {
     return s >= ReplicaState::in_sync && s <= ReplicaState::stale;

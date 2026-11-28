@@ -164,6 +164,7 @@
 #include "helm/controller_link.hpp"
 #include "helm/decommission.hpp"
 #include "helm/device_pool.hpp"
+#include "helm/enrollment.hpp"
 #include "helm/group_usage.hpp"
 #include "helm/key_store.hpp"
 #include "helm/mailbox.hpp"
@@ -269,6 +270,13 @@ struct DaemonConfig {
     // thread at construction and before every publish; boot_cache() hands
     // the newest to other threads. Empty: no boot_cache reports.
     std::function<proto::BootCache()> boot_cache;
+    // helm's enrollment state (server-provisioning task 2). Until it is
+    // enrolled, under the server ID the router is configured with, the
+    // host stays in reset and every envelope, frame and key record is
+    // dropped (Requirement 1.1, 2.4); a decommission moves it through
+    // decommissioning back to unenrolled. Null: helm acts as enrolled.
+    // Not owned.
+    Enrollment* enrollment{nullptr};
     // Keeps a decommission in progress (server-provisioning Requirement
     // 5.5) so the next boot resumes it (load_decommission). Null: a power
     // loss part-way leaves it to the controller to send again. Not owned.
@@ -366,7 +374,8 @@ struct DaemonStats {
     std::uint64_t decommission_retries{0};   // a step failed and is retried on the next pass
     std::uint64_t drives_sanitized{0};       // drives a storage role sanitized
     std::uint64_t drives_failed{0};          // drives reported failed (to be destroyed)
-    std::uint64_t decommission_dropped{0};   // envelopes and host_power dropped meanwhile
+    std::uint64_t decommission_dropped{0};   // records dropped meanwhile
+    std::uint64_t unenrolled_dropped{0};     // records dropped while not enrolled
 };
 
 class HelmDaemon final : public ControllerSink, public ReportSink, public SequencerObserver {
@@ -489,6 +498,9 @@ public:
         return _decommission.has_value();
     }
     [[nodiscard]] auto decommissioned() const noexcept -> bool { return _decommissioned; }
+    // Enrolled under this server's ID (or no enrollment configured): the
+    // host may run and records are taken.
+    [[nodiscard]] auto enrolled() const noexcept -> bool;
     // A slot hull wrote (RSP_SLOT or EVT_SLOT), from the MailboxDevice.
     auto post_host_slot(const mailbox::Slot& slot) -> void;
     // The newest published snapshot (ControllerSession's InventorySource).
@@ -727,6 +739,8 @@ private:
     // cannot sanitize, or did not answer in time).
     auto report_failed_drives(SlotNumber slot) -> void;
     auto finish_decommission() -> void;
+    // Applies an enrollment event, counting a failure; true if applied.
+    auto enrollment_event(EnrollmentEvent event) -> bool;
     [[nodiscard]] static auto is_storage(const SlotState& slot) -> bool;
     auto poll_identity(SlotState& slot) -> void;
     auto deliver_certificate(const proto::RoleCertificate& certificate) -> void;
@@ -769,6 +783,7 @@ private:
     bool _booted{false};
     std::optional<DecommissionRun> _decommission;
     bool _decommissioned{false};
+    bool _mismatch_reported{false};
     std::map<SlotNumber, std::unique_ptr<SlotState>> _slots;
     Clock::time_point _next_check;
     Clock::time_point _next_reports;

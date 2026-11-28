@@ -47,6 +47,7 @@ struct MapEntry {
     Ipv6Address owner_vtep{};
     bool source_dest_check{true};  // false: may send and receive for others (Requirement 11.10)
     std::uint64_t subnet_id{0};    // MapUpdate v4; 0 = none (vpc-subnets-routing Requirement 2.6)
+    bool security_groups_enforced{false};  // MapUpdate v4 bit 1 (vpc-security-groups Req. 6)
     friend auto operator==(const MapEntry&, const MapEntry&) -> bool = default;
 };
 

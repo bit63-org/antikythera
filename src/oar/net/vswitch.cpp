@@ -19,6 +19,12 @@ namespace ak::oar::net {
 
 namespace {
 
+// Whole seconds on the steady clock, the flow table's time base.
+auto seconds_since(std::chrono::steady_clock::time_point t) -> security::Seconds {
+    return static_cast<security::Seconds>(
+        std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count());
+}
+
 constexpr std::size_t dst_mac_offset = 0;
 constexpr std::size_t src_mac_offset = 6;
 constexpr std::byte group_bit{0x01};
@@ -823,6 +829,9 @@ auto VSwitch::handle_rs(geneve::NicId src, const NicBinding& binding, const pack
 
 auto VSwitch::poll() -> void {
     const Clock::time_point now = _now();
+    if (_security) {
+        static_cast<void>(_security->poll(seconds_since(now)));
+    }
     const auto snap = _mappings->snapshot();
     for (auto& [nic, state] : _group) {
         const auto erased =
@@ -1165,8 +1174,68 @@ auto VSwitch::NicIdHash::operator()(geneve::NicId id) const noexcept -> std::siz
     return std::hash<std::uint64_t>{}(id.value);
 }
 
-VSwitch::VSwitch(const MappingTable& mappings, Underlay& underlay, Now now)
-    : _mappings{&mappings}, _underlay{&underlay}, _now{std::move(now)} {}
+VSwitch::VSwitch(const MappingTable& mappings, Underlay& underlay, Now now,
+                 security::FlowTableConfig flows)
+    : _mappings{&mappings}, _underlay{&underlay}, _now{std::move(now)}, _flow_config{flows} {}
+
+auto VSwitch::engine() -> security::SecurityEngine& {
+    if (!_security) {
+        _security =
+            std::make_unique<security::SecurityEngine>(_flow_config, security::random_sip_key());
+        for (const auto& [nic, port] : _ports) {
+            _security->attach(nic.value);
+        }
+    }
+    return *_security;
+}
+
+auto VSwitch::secure(geneve::NicId nic, const NicBinding& binding, security::Direction d,
+                     const packet::ParsedPacket& p, bool stateless, std::uint64_t& drops) -> bool {
+    if (!binding.security_groups_enforced) {
+        if (_security) {
+            _security->unenforced(nic.value);  // flushes a NIC that just left the enforced set
+        }
+        return true;
+    }
+    if (security::exempt(p)) {
+        return true;
+    }
+    const auto remote = owner(binding.vni, p, d == security::Direction::inbound);
+    const std::uint64_t remote_nic = remote ? remote->value : 0;
+    auto& e = engine();
+    const auto verdict =
+        stateless ? e.check_stateless(nic.value, binding.vni, d, p, remote_nic)
+                  : e.check(nic.value, binding.vni, d, p, remote_nic, seconds_since(_now()));
+    if (verdict != security::Verdict::allow) {
+        ++drops;
+        return false;
+    }
+    return true;
+}
+
+auto VSwitch::set_security_policy(std::uint32_t vni,
+                                  std::shared_ptr<const proto::SecurityPolicy> policy)
+    -> std::expected<void, security::SetPolicyError> {
+    if (!policy && !_security) {
+        return {};  // nothing held, nothing to remove
+    }
+    const auto snap = _mappings->snapshot();
+    std::vector<std::uint64_t> locals;
+    for (const MapEntry& e : snap->entries(vni)) {
+        if (snap->is_local(e.nic_id) && attached(e.nic_id)) {
+            locals.push_back(e.nic_id.value);
+        }
+    }
+    return engine().set_policy(vni, std::move(policy), locals);
+}
+
+auto VSwitch::security_policy(std::uint32_t vni) const -> const proto::SecurityPolicy* {
+    return _security ? _security->policy(vni) : nullptr;
+}
+
+auto VSwitch::security_meter(geneve::NicId nic) const -> std::optional<security::SecurityMeter> {
+    return _security ? _security->meter(nic.value) : std::nullopt;
+}
 
 auto VSwitch::attach(geneve::NicId nic, RxPort& port, std::uint16_t mtu)
     -> std::expected<void, AttachError> {
@@ -1178,6 +1247,9 @@ auto VSwitch::attach(geneve::NicId nic, RxPort& port, std::uint16_t mtu)
     }
     _mtus.insert_or_assign(nic, mtu);
     _group.insert_or_assign(nic, NicGroupState{.attachment = ++_attachments});
+    if (_security) {
+        _security->attach(nic.value);
+    }
     return {};
 }
 
@@ -1188,6 +1260,9 @@ auto VSwitch::detach(geneve::NicId nic) -> bool {
     _mtus.erase(nic);
     _last_ra.erase(nic);
     _metadata_buckets.erase(nic);
+    if (_security) {
+        _security->detach(nic.value);
+    }
     const auto it = _group.find(nic);
     if (it != _group.end()) {
         if (!it->second.groups.empty()) {
@@ -1555,6 +1630,17 @@ auto VSwitch::forward(const MappingSnapshot& snap, geneve::NicId src, const NicB
         ++_counters.tx_drop_ip_dst;
         return;
     }
+    if (ip != nullptr) {
+        if (!secure(src, binding, security::Direction::outbound, *ip, false,
+                    _counters.tx_drop_security)) {
+            return;
+        }
+        if (snap.is_local(*dst) && attached(*dst) &&
+            !secure(*dst, *dst_binding, security::Direction::inbound, *ip, false,
+                    _counters.tx_drop_security)) {
+            return;
+        }
+    }
     static_cast<void>(send_unicast(snap, src, binding.vni, *dst, frame));
 }
 
@@ -1647,6 +1733,17 @@ auto VSwitch::route(const MappingSnapshot& snap, geneve::NicId src, const NicBin
     }
     if (p.hop_limit <= 1) {
         ++_counters.tx_drop_ttl;
+        return;
+    }
+    // The sender's outbound rules once the router chose the target, then a
+    // local target's inbound rules (vpc-security-groups Requirement 3.1).
+    if (!secure(src, binding, security::Direction::outbound, p, false,
+                _counters.tx_drop_security)) {
+        return;
+    }
+    if (snap.is_local(dst) && attached(dst) &&
+        !secure(dst, dst_binding, security::Direction::inbound, p, false,
+                _counters.tx_drop_security)) {
         return;
     }
     // A router's rewrite: the target's MAC from the gateway's, one hop
@@ -1776,6 +1873,12 @@ auto VSwitch::replicate(const MappingSnapshot& snap, geneve::NicId src, std::uin
         ++_counters.tx_drop_ip_dst;
         return;
     }
+    // The sender's outbound rules once per frame, without tracking
+    // (vpc-security-groups Requirement 1.6).
+    if (ip != nullptr && !secure(src, *snap.lookup(src), security::Direction::outbound, *ip, true,
+                                 _counters.tx_drop_security)) {
+        return;
+    }
     const GroupPolicy& policy = *policy_ptr;
 
     // A listed group goes to its VTEPs and the local NICs that joined it;
@@ -1829,6 +1932,10 @@ auto VSwitch::replicate(const MappingSnapshot& snap, geneve::NicId src, std::uin
     ++meter.frames;
     meter.bytes += frame.size();
     for (const geneve::NicId nic : locals) {
+        if (ip != nullptr && !secure(nic, *snap.lookup(nic), security::Direction::inbound, *ip,
+                                     true, _counters.tx_drop_security)) {
+            continue;
+        }
         if (deliver(nic, frame)) {
             ++_counters.tx_replicas_local;
             ++meter.replicas_local;
@@ -1892,21 +1999,24 @@ auto VSwitch::receive(const geneve::Packet& packet, const Ipv6Address& outer_src
             ++_counters.rx_drop_group;
             return dst;
         }
-        if (!inner_allowed(packet, *dst)) {
+        std::optional<packet::ParsedPacket> ip;
+        if (!inner_allowed(packet, *dst, &ip)) {
             return dst;
         }
         // A listed group reaches only the local NICs that joined it.
-        std::optional<packet::ParsedPacket> ip;
-        if (_group_members.contains(packet.vni)) {
-            if (auto parsed = packet::parse(packet.inner); parsed) {
-                ip = *parsed;
-            }
-        }
         const bool listed = listed_vteps(packet.vni, ip ? &*ip : nullptr) != nullptr;
         const igmp::Group group = ip ? igmp::destination_group(*ip) : igmp::Group{};
         for (const MapEntry& e : snap->entries(packet.vni)) {
-            if (snap->is_local(e.nic_id) && (!subnets || e.subnet_id == subnet) &&
-                (!listed || joined(e.nic_id, group)) && deliver(e.nic_id, packet.inner)) {
+            if (!snap->is_local(e.nic_id) || (subnets && e.subnet_id != subnet) ||
+                (listed && !joined(e.nic_id, group))) {
+                continue;
+            }
+            // Each receiver's inbound rules, without tracking.
+            if (ip && !secure(e.nic_id, *snap->lookup(e.nic_id), security::Direction::inbound, *ip,
+                              true, _counters.rx_drop_security)) {
+                continue;
+            }
+            if (deliver(e.nic_id, packet.inner)) {
                 ++_counters.rx_delivered;
             }
         }
@@ -1916,19 +2026,29 @@ auto VSwitch::receive(const geneve::Packet& packet, const Ipv6Address& outer_src
         ++_counters.rx_drop_cross_subnet;
         return dst;
     }
-    if (!inner_allowed(packet, *dst)) {
+    std::optional<packet::ParsedPacket> ip;
+    if (!inner_allowed(packet, *dst, &ip)) {
         return dst;
     }
     RxPort* const p = port(*dst);
     if (p == nullptr) {
         ++_counters.rx_drop_unattached;
-    } else if (deliver_to(*p, packet.inner)) {
+        return dst;
+    }
+    // The destination's inbound rules, judged by this VTEP's own mapping
+    // (vpc-security-groups Requirements 3.2, 3.3 and 6.4).
+    if (ip && !secure(*dst, *snap->lookup(*dst), security::Direction::inbound, *ip, false,
+                      _counters.rx_drop_security)) {
+        return dst;
+    }
+    if (deliver_to(*p, packet.inner)) {
         ++_counters.rx_delivered;
     }
     return dst;
 }
 
-auto VSwitch::inner_allowed(const geneve::Packet& packet, geneve::NicId dst) -> bool {
+auto VSwitch::inner_allowed(const geneve::Packet& packet, geneve::NicId dst,
+                            std::optional<packet::ParsedPacket>* parsed) -> bool {
     const std::uint16_t type = packet::ethertype(packet.inner);
     if (type == neighbor::ethertype_arp) {
         return true;
@@ -1962,6 +2082,9 @@ auto VSwitch::inner_allowed(const geneve::Packet& packet, geneve::NicId dst) -> 
     if (!dst_ok) {
         ++_counters.rx_drop_ip_dst;
         return false;
+    }
+    if (parsed != nullptr) {
+        *parsed = *pkt;
     }
     return true;
 }

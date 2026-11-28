@@ -85,7 +85,8 @@ auto to_map_update(const proto::MapUpdate& u) -> MapUpdate {
                                .mac = e.mac,
                                .owner_vtep = e.owner_vtep,
                                .source_dest_check = e.source_dest_check,
-                               .subnet_id = e.subnet_id});
+                               .subnet_id = e.subnet_id,
+                               .security_groups_enforced = e.security_groups_enforced});
     }
     return out;
 }

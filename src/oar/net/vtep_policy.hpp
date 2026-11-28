@@ -39,6 +39,9 @@ struct NicBinding {
     // The NIC's subnet (MapUpdate v4); 0 when the mapping names none
     // (vpc-subnets-routing Requirement 2.6).
     std::uint64_t subnet_id{0};
+    // True when the mapping enforces the NIC's security groups (MapUpdate
+    // v4 flags bit 1, vpc-security-groups Requirement 6).
+    bool security_groups_enforced{false};
 };
 
 // Read-only view of the controller-pushed mapping table.

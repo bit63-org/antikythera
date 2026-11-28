@@ -170,6 +170,24 @@
 // endpoint's replies to that NIC only, and only from the metadata address
 // to one of the NIC's own addresses.
 //
+// Security groups (.kiro/specs/vpc-security-groups/, task 5): a NIC whose
+// mapping entry enforces security groups has its rules and connection
+// tracking applied here, at its own VTEP, in both directions
+// (security_engine.hpp). Its outbound rules run once the destination is
+// known: after the router chose the target, or once the unicast
+// destination NIC is found; a local target's inbound rules run next, before
+// delivery. On receive, the destination's inbound rules run after the
+// ingress policy, the inner checks and the routed-frame recheck. Group
+// frames meet the sender's outbound rules once and each local receiver's
+// inbound rules per copy, without tracking. The gateway's own answers
+// (ARP, ND, DHCP, router advertisements, queries, metadata) never meet
+// rules, nor do neighbor solicitations and advertisements between guests
+// (Requirement 1.5), nor ARP. set_security_policy() holds each VNI's
+// policy; the engine, with its flow table, is only built once a policy
+// arrives or an enforced NIC sends, so fabric tests without security
+// groups pay nothing. Drops count tx_drop_security / rx_drop_security and
+// the NIC's SecurityMeter.
+//
 // Threading: a VSwitch belongs to one data-plane thread. transmit(),
 // receive(), attach(), detach(), set_neighbors() and set_vpc_config() must
 // all be called from it. The MappingTable is the only structure shared with
@@ -183,6 +201,7 @@
 #include <expected>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -195,6 +214,7 @@
 #include "oar/net/neighbor.hpp"
 #include "oar/net/packet.hpp"
 #include "oar/net/route_trie.hpp"
+#include "oar/net/security_engine.hpp"
 #include "oar/net/virtio_net.hpp"
 #include "oar/net/vtep_policy.hpp"
 
@@ -522,6 +542,7 @@ struct SwitchCounters {
     std::uint64_t tx_drop_cross_subnet{0};      // unicast to a NIC's MAC in another subnet
     std::uint64_t tx_drop_arp_other_subnet{0};  // ARP for another subnet's gateway address
     std::uint64_t tx_drop_no_neighbor{0};  // a local route's destination no NIC in the VPC owns
+    std::uint64_t tx_drop_security{0};     // refused by the sender's or a local receiver's rules
     std::uint64_t snoop_reports{0};        // IGMP/MLD membership reports read
     std::uint64_t snoop_joins{0};          // new joins recorded
     std::uint64_t snoop_leaves{0};         // joins removed by a leave or done
@@ -563,7 +584,8 @@ struct SwitchCounters {
     // source subnet's table does not send to the destination NIC.
     std::uint64_t rx_drop_route_mismatch{0};
     std::array<std::uint64_t, policy_error_count> rx_drop_policy{};  // by PolicyError
-    std::uint64_t deliver_failed{0};  // a port refused a frame (it counts why)
+    std::uint64_t rx_drop_security{0};  // refused by a destination NIC's rules
+    std::uint64_t deliver_failed{0};    // a port refused a frame (it counts why)
 };
 
 class VSwitch final : public FrameSink {
@@ -571,8 +593,10 @@ public:
     using Clock = std::chrono::steady_clock;
     using Now = std::function<Clock::time_point()>;
 
-    // `now` drives the group rate limiters; tests pass a fake clock.
-    VSwitch(const MappingTable& mappings, Underlay& underlay, Now now = Clock::now);
+    // `now` drives the group rate limiters and connection tracking; tests
+    // pass a fake clock. `flows` sizes the security groups' flow table.
+    VSwitch(const MappingTable& mappings, Underlay& underlay, Now now = Clock::now,
+            security::FlowTableConfig flows = {});
 
     // Connects the function serving `nic` (its NicIdentity::nic_id). `mtu`
     // is what the function advertises (VIRTIO_NET_F_MTU), handed to DHCP;
@@ -637,6 +661,22 @@ public:
     // are due and expires stale joins (Requirements 12.4 and 10.5). Called
     // from the data-plane loop, as often as it likes.
     auto poll() -> void;
+
+    // Replaces one VNI's security policy (null removes it). Refused whole,
+    // changing nothing, when a NIC attached here and mapped in the VNI is
+    // in a group whose rules the policy lacks, or holds too many rules
+    // (vpc-security-groups Requirement 5.5). NICs whose groups changed lose
+    // their flows (Requirement 2.8).
+    auto set_security_policy(std::uint32_t vni, std::shared_ptr<const proto::SecurityPolicy> policy)
+        -> std::expected<void, security::SetPolicyError>;
+    [[nodiscard]] auto security_policy(std::uint32_t vni) const -> const proto::SecurityPolicy*;
+    // An attached NIC's security meter, once the engine exists.
+    [[nodiscard]] auto security_meter(geneve::NicId nic) const
+        -> std::optional<security::SecurityMeter>;
+    // The engine, or null until a policy or an enforced NIC needed it.
+    [[nodiscard]] auto security() const noexcept -> const security::SecurityEngine* {
+        return _security.get();
+    }
 
     // The metadata endpoint, or null to drop intercepted packets.
     auto set_metadata_endpoint(MetadataEndpoint* endpoint) -> void { _metadata = endpoint; }
@@ -726,7 +766,9 @@ private:
     auto forward(const MappingSnapshot& snap, geneve::NicId src, const NicBinding& binding,
                  std::span<const std::byte> frame, const packet::ParsedPacket* ip) -> void;
     // The inner-frame checks of receive(); false if the frame was dropped.
-    auto inner_allowed(const geneve::Packet& packet, geneve::NicId dst) -> bool;
+    // `parsed` receives the inner IP packet when there is one.
+    auto inner_allowed(const geneve::Packet& packet, geneve::NicId dst,
+                       std::optional<packet::ParsedPacket>* parsed = nullptr) -> bool;
     auto take_tokens(Bucket& bucket, const GroupPolicy& policy, std::size_t bytes) -> bool;
     // The NIC whose guest address is the packet's source (or destination).
     [[nodiscard]] auto owner(std::uint32_t vni, const packet::ParsedPacket& p, bool source) const
@@ -774,6 +816,12 @@ private:
     [[nodiscard]] auto dhcp4_address(std::uint32_t vni, geneve::NicId nic,
                                      const Ipv4Prefix& prefix) const
         -> std::optional<neighbor::Ipv4Address>;
+    // The security hook: true if `nic` (bound by `binding`) may send
+    // (outbound) or receive (inbound) `p`. Unenforced NICs always may.
+    // A refusal also counts `drops`.
+    auto secure(geneve::NicId nic, const NicBinding& binding, security::Direction d,
+                const packet::ParsedPacket& p, bool stateless, std::uint64_t& drops) -> bool;
+    auto engine() -> security::SecurityEngine&;
     auto deliver(geneve::NicId nic, std::span<const std::byte> frame) -> bool;
     auto deliver_to(RxPort& port, std::span<const std::byte> frame) -> bool;
     [[nodiscard]] auto port(geneve::NicId nic) const -> RxPort*;
@@ -802,6 +850,8 @@ private:
     std::vector<GroupUsage> _retired;
     std::uint64_t _attachments{0};
     Now _now;
+    security::FlowTableConfig _flow_config;
+    std::unique_ptr<security::SecurityEngine> _security;
     SwitchCounters _counters;
 };
 

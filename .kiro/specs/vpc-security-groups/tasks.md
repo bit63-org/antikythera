@@ -46,7 +46,7 @@ task 13.
   fragment cache, related ICMP through `parse_quoted`, per-NIC flushing;
   tests on a fake clock and `fuzz_flow_table` with hostile flow streams.
   _Requirements: 2, 4.1-4.4, 8.1_ (cloud)
-- [ ] 5. `SecurityEngine` in the VSwitch: egress after the router or
+- [x] 5. `SecurityEngine` in the VSwitch: egress after the router or
   unicast lookup, ingress for local targets and on receive, local
   responders exempt, group frames checked statelessly, enforcement from
   the mapping bit, deny-all without membership, `set_security_policy`

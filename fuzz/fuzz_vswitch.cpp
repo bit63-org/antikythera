@@ -30,6 +30,13 @@
 //         gateway MAC as source, a TTL one lower than the sender's (on
 //         transmit), and reaches only the NIC the source subnet's table
 //         names, on transmit and on receive.
+//         Bits 1 and 2 of the first byte turn on security groups
+//         (vpc-security-groups Requirement 8.1): b and remote c enforce.
+//         With bit 2 clear b is in no group, so no IP from another
+//         guest's address reaches b and nothing b sends leaves it, except
+//         neighbor discovery (Requirement 1.4, 1.5); with bit 2 set b's
+//         group allows SSH in, DNS out and UDP in from e's group, and the
+//         flow table must stay within its budget and its meters agree.
 
 #include <algorithm>
 #include <array>
@@ -37,6 +44,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -45,6 +53,7 @@
 #include "oar/net/neighbor.hpp"
 #include "oar/net/packet.hpp"
 #include "oar/net/vswitch.hpp"
+#include "proto/security_policy.hpp"
 
 namespace {
 
@@ -252,13 +261,69 @@ auto fuzz_parsers(std::span<const std::byte> in) -> void {
     }
 }
 
-auto fuzz_switch(std::span<const std::byte> in) -> void {
+enum class Security : std::uint8_t {
+    off,
+    no_group,  // b and c enforce; b is in no group
+    rules,     // b and c enforce; b's group has rules
+};
+
+constexpr std::uint32_t fuzz_flow_budget = 32;
+constexpr std::uint64_t group_b = 0x5601;
+constexpr std::uint64_t group_e = 0x5602;
+
+// b's group: SSH in from anywhere, UDP in from e's group, DNS out.
+auto security_policy() -> std::shared_ptr<const ak::proto::SecurityPolicy> {
+    namespace proto = ak::proto;
+    proto::SecurityRule ssh{.protocol = proto::security_protocol_tcp,
+                            .family = proto::security_family_ipv4,
+                            .from = 22,
+                            .to = 22};
+    proto::SecurityRule from_e{.protocol = proto::security_protocol_udp,
+                               .flags = proto::security_rule_peer_group,
+                               .from = 0,
+                               .to = 0xFFFF,
+                               .peer = proto::security_group_peer(group_e)};
+    proto::SecurityRule dns{.protocol = proto::security_protocol_udp,
+                            .family = proto::security_family_ipv6,
+                            .from = 53,
+                            .to = 53};
+    return std::make_shared<const proto::SecurityPolicy>(proto::SecurityPolicy{
+        .server_id = 1,
+        .key_id = 1,
+        .vni = vpc_one,
+        .policy_version = 1,
+        .groups = {{.group_id = group_b, .inbound = {ssh, from_e}, .outbound = {dns}},
+                   {.group_id = group_e}},
+        .members = {{.nic_id = nic_ids[1], .groups = {group_b}},
+                    {.nic_id = nic_ids[e_index], .groups = {group_e}}}});
+}
+
+// Neighbor discovery between guests, which rules never govern.
+auto neighbor_discovery(const pk::ParsedPacket& p) -> bool {
+    return p.family == pk::IpFamily::ipv6 && p.protocol == pk::ipproto_icmpv6 && p.l4 &&
+           (p.l4->icmp_type == 135 || p.l4->icmp_type == 136);
+}
+
+// From another guest's address: what security groups govern.
+auto from_guest(const pk::ParsedPacket& p) -> bool {
+    for (const std::size_t i : {remote_index, e_index}) {
+        if (p.family == pk::IpFamily::ipv4 ? p.src4 == ip4_of(i) : p.src6 == ip6_of(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto fuzz_switch(std::span<const std::byte> in, Security security) -> void {
     net::MappingTable table{vtep(self_tail)};
-    const auto entry = [](std::size_t i, std::uint8_t tail) {
-        return net::MapEntry{.nic_id = geneve::NicId{nic_ids.at(i)},
-                             .mac = mac(i),
-                             .owner_vtep = vtep(tail),
-                             .subnet_id = subnet_id_base + nic_subnets.at(i)};
+    const bool enforce = security != Security::off;
+    const auto entry = [enforce](std::size_t i, std::uint8_t tail) {
+        return net::MapEntry{
+            .nic_id = geneve::NicId{nic_ids.at(i)},
+            .mac = mac(i),
+            .owner_vtep = vtep(tail),
+            .subnet_id = subnet_id_base + nic_subnets.at(i),
+            .security_groups_enforced = enforce && (i == b_index || i == remote_index)};
     };
     if (!table.apply({.vni = vpc_one,
                       .version = 1,
@@ -269,7 +334,10 @@ auto fuzz_switch(std::span<const std::byte> in) -> void {
     }
     Recorder underlay;
     net::VSwitch::Clock::time_point now{};
-    net::VSwitch sw{table, underlay, [&now] { return now; }};
+    net::VSwitch sw{table,
+                    underlay,
+                    [&now] { return now; },
+                    {.budget = fuzz_flow_budget, .default_nic_flows = 8}};
     // vpc_one opts in to multicast (one remote VTEP, cap 1); vpc_two keeps
     // the default drop policy. Odd-length inputs set the same limits per
     // subnet instead (GroupPolicy version 2), which must behave alike.
@@ -354,6 +422,9 @@ auto fuzz_switch(std::span<const std::byte> in) -> void {
     if (!sw.set_vpc_config(vpc_one, config)) {
         std::abort();
     }
+    if (security == Security::rules && !sw.set_security_policy(vpc_one, security_policy())) {
+        std::abort();
+    }
 
     Endpoint endpoint;
     sw.set_metadata_endpoint(&endpoint);
@@ -400,6 +471,18 @@ auto fuzz_switch(std::span<const std::byte> in) -> void {
                     std::abort();
                 }
             }
+            // A NIC in no group sends nothing governed anywhere.
+            if (security == Security::no_group && src == b_index && sent_ip != nullptr &&
+                !neighbor_discovery(*sent_ip)) {
+                if (!underlay.sent.empty()) {
+                    std::abort();
+                }
+                for (std::size_t i = 0; i < nic_count; ++i) {
+                    if (i != src && ports.at(i).frames != before.at(i)) {
+                        std::abort();
+                    }
+                }
+            }
             for (const auto& c : endpoint.calls) {
                 const auto framed = pk::build_ethernet(net::MacAddress{}, net::MacAddress{}, c.ip);
                 if (c.nic.value != nic_ids.at(src) || !forwarded_ok(framed, src)) {
@@ -443,6 +526,26 @@ auto fuzz_switch(std::span<const std::byte> in) -> void {
                 std::abort();
             }
         }
+        // ...nor receives anything governed from another guest.
+        if (security == Security::no_group && ports.at(b_index).frames != before.at(b_index)) {
+            const auto p = pk::parse(ports.at(b_index).last);
+            if (p && from_guest(*p) && !neighbor_discovery(*p)) {
+                std::abort();
+            }
+        }
+        if (const auto* engine = sw.security(); engine != nullptr) {
+            const auto& flows = engine->flows();
+            std::size_t counted = 0;
+            for (const std::size_t i : {std::size_t{0}, b_index, std::size_t{3}}) {
+                if (const auto m = sw.security_meter(geneve::NicId{nic_ids.at(i)}); m) {
+                    counted += m->flows_in_use;
+                }
+            }
+            if (flows.size() > fuzz_flow_budget || counted != flows.size() ||
+                (security == Security::off)) {
+                std::abort();  // only enforced NICs build the engine
+            }
+        }
         if (!transmit && !endpoint.calls.empty()) {
             std::abort();  // received traffic never reaches the endpoint
         }
@@ -482,7 +585,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     if ((data[0] & 1U) == 0) {
         fuzz_parsers(in.subspan(1));
     } else {
-        fuzz_switch(in.subspan(1));
+        const auto security = (data[0] & 2U) == 0   ? Security::off
+                              : (data[0] & 4U) == 0 ? Security::no_group
+                                                    : Security::rules;
+        fuzz_switch(in.subspan(1), security);
     }
     return 0;
 }

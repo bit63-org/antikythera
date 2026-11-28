@@ -374,7 +374,7 @@ On host servers helm reads `nat_usage` (vendor type 0x23, paged) every
 10 seconds from roles with NAT blocks and reports it as report kind 24
 `nat_usage`. Record and number reservations: link record 20; vendor
 types 0x21-0x24; report kinds 22-24 (security groups hold record 19,
-vendor types 0x1F-0x20 and report kind 21).
+vendor types 0x25-0x26 and report kind 21).
 
 ## InstanceMetadata version 2
 

@@ -71,6 +71,9 @@
 //   sanitize            0  op u8 (SanitizeOp) | 1  reserved [7]
 //   instance_secrets    0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
 //                          InstanceSecrets frame (below), for the net role
+//   security_policy     0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
+//                          controller proto::SecurityPolicy (signed; at most
+//                          max_security_policy_frame bytes), for the net role
 //   vtep_credential     0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
 //                          controller proto::VtepCredential (signed,
 //                          vtep_credential_frame bytes) for this role's VTEP
@@ -133,6 +136,12 @@
 // and DHCP settings) unmodified, in map_update's chunks: a version 2 frame
 // is up to 136 KiB (.kiro/specs/vpc-subnets-routing/ task 3). Only the
 // network role implements it (oar-net task 20).
+//
+// security_policy forwards one controller SecurityPolicy frame
+// (src/proto/security_policy.hpp: a VPC's security group rules, every
+// NIC's membership and the local NICs' tracking settings) unmodified, in
+// map_update's chunks: up to 360 KiB (.kiro/specs/vpc-security-groups/
+// task 6). Only the network role implements it.
 //
 // tunnel_peers forwards one controller TunnelPeers frame
 // (src/proto/tunnel_peers.hpp: the signed public keys of one VTEP's
@@ -381,6 +390,11 @@ static_assert(max_vpc_config_frame <= max_map_frame);
 // pinned the same way.
 inline constexpr std::size_t max_group_members_frame = 0x20 + (512 * 0x18) + (4096 * 0x10) + 64;
 static_assert(max_group_members_frame <= max_map_frame);
+// Largest SecurityPolicy frame (proto::max_security_policy_size: 1,024
+// groups, 4,096 rules, 4,096 members, 16,384 memberships, 1,024 tracking
+// entries and the signature), pinned the same way.
+inline constexpr std::size_t max_security_policy_frame = 368'744;
+static_assert(max_security_policy_frame <= max_map_frame);
 // Largest InstanceMetadata frame (proto::max_instance_metadata_size: a
 // 56-byte header, nine strings of up to 255 bytes with their sizes, 16 KiB
 // of user data, a 64-byte signature), pinned the same way.

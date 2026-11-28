@@ -138,8 +138,8 @@ auto guest_ip(std::uint64_t nic) -> proto::Ipv4Address {
 auto signed_map(std::uint64_t server, std::uint64_t version,
                 const std::vector<std::pair<std::uint64_t, std::uint8_t>>& nics,
                 const std::vector<std::uint64_t>& addressed = {},
-                const std::map<std::uint64_t, std::uint64_t>& subnets = {})
-    -> std::vector<std::byte> {
+                const std::map<std::uint64_t, std::uint64_t>& subnets = {},
+                const std::vector<std::uint64_t>& enforced = {}) -> std::vector<std::byte> {
     // Member by member, so the frame format can grow fields (v2's guest
     // addresses) without this needing every one spelled out.
     proto::MapUpdate m{};
@@ -152,6 +152,7 @@ auto signed_map(std::uint64_t server, std::uint64_t version,
         m.entries.push_back({.nic_id = nic,
                              .mac = mac_of(nic),
                              .owner_vtep = vtep(tail),
+                             .security_groups_enforced = std::ranges::contains(enforced, nic),
                              .subnet_id = subnet == subnets.end() ? vpc_subnet : subnet->second});
     }
     for (const std::uint64_t nic : addressed) {  // ascending NIC IDs give ascending addresses
@@ -269,6 +270,38 @@ auto signed_members(std::uint64_t server, std::uint64_t version) -> std::vector<
     BOOST_REQUIRE(bytes.has_value());
     const auto sig = signer().sign(proto::group_members_signed_bytes(*bytes));
     proto::set_group_members_signature(*bytes, sig);
+    return *bytes;
+}
+
+// A SecurityPolicy for `vpc`: group 1 lets its members send UDP to
+// udp_port when `udp_out`, group 2 has no rules; nic_a is in `a_group`
+// (none when 0), signed like the controller signs it.
+constexpr std::uint64_t sg_one = 1;
+constexpr std::uint64_t sg_two = 2;
+
+auto signed_security(std::uint64_t server, std::uint64_t version, bool udp_out = true,
+                     std::uint64_t a_group = sg_one, bool carry_two = true)
+    -> std::vector<std::byte> {
+    proto::SecurityPolicy p{
+        .server_id = server, .key_id = key_id, .vni = vpc, .policy_version = version};
+    proto::SecurityGroup one{.group_id = sg_one};
+    if (udp_out) {
+        one.outbound.push_back({.protocol = proto::security_protocol_udp,
+                                .family = proto::security_family_ipv4,
+                                .from = udp_port,
+                                .to = udp_port});
+    }
+    p.groups.push_back(one);
+    if (carry_two) {
+        p.groups.push_back({.group_id = sg_two});
+    }
+    if (a_group != 0) {
+        p.members.push_back({.nic_id = nic_a, .groups = {a_group}});
+    }
+    auto bytes = proto::encode_security_policy(p);
+    BOOST_REQUIRE(bytes.has_value());
+    proto::set_security_policy_signature(
+        *bytes, signer().sign(proto::security_policy_signed_bytes(*bytes)));
     return *bytes;
 }
 
@@ -1283,6 +1316,89 @@ BOOST_FIXTURE_TEST_CASE(group_members_are_checked, One,
     BOOST_TEST(role->counters().members_stale == 1U);
     BOOST_TEST((role->group_members(signed_members(server_one, 3)) == Status::ok));
     BOOST_TEST(role->counters().members_applied == 2U);
+}
+
+BOOST_FIXTURE_TEST_CASE(security_policies_are_checked, One,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // a enforces security groups, b does not.
+    BOOST_REQUIRE(
+        role->map_update(signed_map(server_one, 1, {{nic_a, self_tail}, {nic_b, self_tail}},
+                                    {nic_a, nic_b}, {}, {nic_a})) == Status::ok);
+    BOOST_REQUIRE(prepare(fn0, nic_a) == Status::ok);
+    BOOST_REQUIRE(prepare(fn1, nic_b) == Status::ok);
+    driver(fn0);
+    driver(fn1);
+
+    const auto good = signed_security(server_one, 2);
+    BOOST_TEST((role->security_policy(std::span{good}.first(good.size() - 1)) == Status::failed));
+    BOOST_TEST(role->counters().security_undecodable == 1U);
+    BOOST_TEST((role->security_policy(signed_security(server_two, 2)) == Status::failed));
+    BOOST_TEST(role->counters().security_wrong_server == 1U);
+    auto tampered = good;
+    tampered[0x18] ^= std::byte{0x01};  // policy_version
+    BOOST_TEST((role->security_policy(tampered) == Status::failed));
+    BOOST_TEST(role->counters().security_bad_signature == 1U);
+    BOOST_TEST(role->vswitch().security_policy(vpc) == nullptr);
+
+    // Until a policy arrives, a (enforced) is in no group: its UDP to b
+    // is dropped. b is unfiltered.
+    const auto buf_b = post_rx(fn1);
+    send(fn0, frame(nic_b, nic_a));
+    BOOST_TEST(role->vswitch().counters().tx_drop_security == 1U);
+
+    BOOST_TEST((role->security_policy(good) == Status::ok));
+    BOOST_TEST(role->counters().security_applied == 1U);
+    BOOST_REQUIRE(role->vswitch().security_policy(vpc) != nullptr);
+    send(fn0, frame(nic_b, nic_a));
+    BOOST_TEST(role->vswitch().counters().tx_local == 1U);
+    BOOST_TEST(received(fn1, buf_b).has_value());
+
+    // Redelivery answers ok untouched; an older version is refused.
+    BOOST_TEST((role->security_policy(good) == Status::ok));
+    BOOST_TEST(role->counters().security_redelivered == 1U);
+    BOOST_TEST((role->security_policy(signed_security(server_one, 1)) == Status::failed));
+    BOOST_TEST(role->counters().security_stale == 1U);
+
+    // A frame listing a (local) in a group it does not carry is refused
+    // whole; the previous policy stays.
+    BOOST_TEST((role->security_policy(signed_security(server_one, 3, true, sg_two, false)) ==
+                Status::failed));
+    BOOST_TEST(role->counters().security_rejected == 1U);
+    BOOST_TEST(role->vswitch().security_policy(vpc)->policy_version == 2U);
+
+    // Removing the rule keeps the flow it admitted (EC2's behaviour).
+    BOOST_TEST((role->security_policy(signed_security(server_one, 4, false)) == Status::ok));
+    const auto buf_b2 = post_rx(fn1);
+    send(fn0, frame(nic_b, nic_a));
+    BOOST_TEST(role->vswitch().counters().tx_local == 2U);
+    BOOST_TEST(received(fn1, buf_b2).has_value());
+    // Moving a to group 2 (no rules) changes its membership: flows go.
+    BOOST_TEST((role->security_policy(signed_security(server_one, 5, true, sg_two)) == Status::ok));
+    send(fn0, frame(nic_b, nic_a));
+    BOOST_TEST(role->vswitch().counters().tx_drop_security == 2U);
+    BOOST_TEST(role->counters().security_applied == 3U);
+}
+
+BOOST_FIXTURE_TEST_CASE(security_policy_and_mapping_in_either_order, One,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // The policy first: a is not mapped yet, so nothing checks its groups.
+    BOOST_TEST((role->security_policy(signed_security(server_one, 1)) == Status::ok));
+    BOOST_REQUIRE(
+        role->map_update(signed_map(server_one, 1, {{nic_a, self_tail}, {nic_b, self_tail}},
+                                    {nic_a, nic_b}, {}, {nic_a})) == Status::ok);
+    BOOST_REQUIRE(prepare(fn0, nic_a) == Status::ok);
+    BOOST_REQUIRE(prepare(fn1, nic_b) == Status::ok);
+    driver(fn0);
+    driver(fn1);
+    const auto buf_b = post_rx(fn1);
+    // a's membership, held since before its mapping, applies at once.
+    send(fn0, frame(nic_b, nic_a));
+    BOOST_TEST(role->vswitch().counters().tx_local == 1U);
+    BOOST_TEST(received(fn1, buf_b).has_value());
+    // Cleaning a's function drops its flows with it.
+    BOOST_TEST(role->vswitch().security()->flows().size() == 1U);
+    BOOST_REQUIRE(role->clean_function({.fn = fn0}) == Status::ok);
+    BOOST_TEST(role->vswitch().security()->flows().size() == 0U);
 }
 
 // The policy's group cap reaches the VSwitch, and helm reads the joins

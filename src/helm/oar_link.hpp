@@ -153,6 +153,10 @@ public:
     // fails without sending if it is empty or larger than
     // oar::max_group_members_frame.
     auto group_members(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
+    // Sends one controller SecurityPolicy frame in chunks, like
+    // tunnel_peers; fails without sending if it is empty or larger than
+    // oar::max_security_policy_frame.
+    auto security_policy(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
     // The role's snooped joins: nullopt when they are still the list of
     // generation `since`, otherwise every page of one snapshot. Pages that
     // disagree on the generation or total, or break the order, are a
@@ -341,6 +345,12 @@ public:
     virtual auto group_membership(const oar::MembershipRequest& /*request*/)
         -> std::expected<oar::MembershipPage, oar::Status> {
         return std::unexpected(oar::Status::unsupported);
+    }
+    // A VPC's security policy, which only the network role enforces
+    // (vpc-security-groups Requirement 5.5): a whole, reassembled
+    // SecurityPolicy frame, not yet decoded or verified.
+    virtual auto security_policy(std::span<const std::byte> /*frame*/) -> oar::Status {
+        return oar::Status::unsupported;
     }
     // A NIC's instance metadata record, which only the network role keeps
     // (oar-net Requirement 13.4): whole and reassembled, not yet decoded

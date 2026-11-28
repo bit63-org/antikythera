@@ -27,6 +27,7 @@
 #include "proto/map_update.hpp"
 #include "proto/standing_set.hpp"
 #include "proto/tunnel_peers.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/vpc_config.hpp"
 #include "test_support.hpp"
 
@@ -106,6 +107,18 @@ auto vpc(std::uint32_t net, std::uint64_t version) -> std::vector<std::byte> {
     c.lease_seconds = 60;
     c.signature.fill(good_sig);
     auto b = proto::encode_vpc_config(c);
+    BOOST_REQUIRE(b.has_value());
+    return *b;
+}
+
+auto security(std::uint32_t net, std::uint64_t version, std::byte sig = good_sig)
+    -> std::vector<std::byte> {
+    proto::SecurityPolicy p{
+        .server_id = server, .key_id = 1, .vni = net, .policy_version = version};
+    p.groups = {{.group_id = 1}};
+    p.members = {{.nic_id = nic, .groups = {1}}};
+    p.signature.fill(sig);
+    auto b = proto::encode_security_policy(p);
     BOOST_REQUIRE(b.has_value());
     return *b;
 }
@@ -259,6 +272,38 @@ BOOST_AUTO_TEST_CASE(frames_survive_a_restart_in_replay_order) {
     BOOST_TEST((out[3] == helm::StandingFrame{.type = RecordType::instance_metadata, .frame = m}));
     // The stored versions still bound what is newer.
     BOOST_TEST((f.offer(RecordType::map_update, map(vni, 3)) == FrameVerdict::stale));
+}
+
+// vpc-security-groups task 6: a standing NIC's VNI's security policy is
+// kept like its mapping, verified, newest only, and survives a restart.
+BOOST_AUTO_TEST_CASE(security_policies_of_standing_vnis_are_kept) {
+    helm::MemoryFlash flash{flash_size};
+    auto anchor = make_anchor();
+    FakeVerifier v;
+    const auto set = standing();
+    const auto two = security(vni, 2);
+    {
+        auto store = open_store(flash, *anchor);
+        helm::StandingFrames f{server, &store, &v};
+        (void)f.load(&set);
+        BOOST_TEST((f.offer(RecordType::security_policy, security(vni, 1)) == FrameVerdict::kept));
+        BOOST_TEST((f.offer(RecordType::security_policy, two) == FrameVerdict::kept));
+        BOOST_TEST((f.offer(RecordType::security_policy, security(vni, 2)) == FrameVerdict::stale));
+        BOOST_TEST((f.offer(RecordType::security_policy, security(vni, 3, bad_sig)) ==
+                    FrameVerdict::bad_signature));
+        BOOST_TEST((f.offer(RecordType::security_policy, security(other_vni, 1)) ==
+                    FrameVerdict::not_standing));
+        BOOST_REQUIRE((f.offer(RecordType::map_update, map(vni, 1)) == FrameVerdict::kept));
+    }
+    auto store = open_store(flash, *anchor);
+    helm::StandingFrames f{server, &store, &v};
+    BOOST_TEST(f.load(&set) == 2U);
+    const auto out = f.frames();
+    BOOST_REQUIRE(out.size() == 2U);
+    BOOST_TEST((out[1] == helm::StandingFrame{.type = RecordType::security_policy, .frame = two}));
+    // A set that no longer names the VNI drops it.
+    f.retain(nullptr);
+    BOOST_TEST(f.frames().empty());
 }
 
 BOOST_AUTO_TEST_CASE(a_new_set_drops_the_frames_of_nics_it_no_longer_names) {

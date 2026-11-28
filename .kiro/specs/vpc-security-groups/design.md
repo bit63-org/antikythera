@@ -122,8 +122,10 @@ The largest frame (1,024 groups, 4,096 rules, 4,096 members, 16,384
 memberships, 1,024 tracking entries) is 368,744 bytes: under the largest
 MapUpdate, so `proto::max_record_payload` does not grow. It travels as
 link record type 19 (`security_policy`; 17 and 18 are khold's) and over
-OarLink as vendor type 0x1F (`security_policy`), in chunks like
-`group_members`.
+OarLink as vendor type 0x25 (`security_policy`), in chunks like
+`group_members`. (This spec first named 0x1F and 0x20, which cold
+start's `instance_secrets` and server provisioning's `role_identity`
+took first; 0x21-0x24 are the internet gateways'.)
 
 ## Rule compiler
 
@@ -275,7 +277,7 @@ Per NIC attachment (`SecurityMeter`, cumulative, like `GroupMeter`):
 `drop_no_group`, `drop_fragment`, `drop_flow_limit`, `drop_flow_budget`,
 `flows_evicted`, plus the gauge `flows_in_use`. Role-wide: flows in use
 against the budget. helm reads them with a paged OarLink read
-`security_usage` (vendor type 0x20, like `group_usage`) and reports them
+`security_usage` (vendor type 0x26, like `group_usage`) and reports them
 as report kind 21 `security_usage`, keyed like `group_usage` by
 `(server_id, boot_id, slot, nic_id, attachment)`. The controller exposes
 `drop_flow_limit` as EC2's `conntrack_allowance_exceeded` and the rest as

@@ -227,7 +227,8 @@ auto NetRole::create(NetRoleConfig config, const std::vector<NetTransport*>& tra
         return std::unexpected(std::format("vtep: {}", to_string(vtep.error())));
     }
     role->_vtep = std::move(*vtep);
-    role->_vswitch = std::make_unique<VSwitch>(role->_mappings, *role->_vtep);
+    role->_vswitch = std::make_unique<VSwitch>(role->_mappings, *role->_vtep, VSwitch::Clock::now,
+                                               role->_config.flows);
     role->_started = role->_config.clock();
     role->_slots.resize(transports.size());
     // One record per NIC the role can host; the same controller keys sign
@@ -654,6 +655,43 @@ auto NetRole::group_members(std::span<const std::byte> frame) -> oar::Status {
     }
     _members_versions.insert_or_assign(members->vni, members->members_version);
     ++_counters.members_applied;
+    return oar::Status::ok;
+}
+
+auto NetRole::security_policy(std::span<const std::byte> frame) -> oar::Status {
+    auto policy = proto::decode_security_policy(frame);
+    if (!policy) {
+        ++_counters.security_undecodable;
+        return oar::Status::failed;
+    }
+    if (policy->server_id != _config.server_id) {
+        ++_counters.security_wrong_server;
+        return oar::Status::failed;
+    }
+    if (!_verifier(proto::security_policy_signed_bytes(frame), policy->signature, policy->key_id)) {
+        ++_counters.security_bad_signature;
+        return oar::Status::failed;
+    }
+    const auto applied = _security_versions.find(policy->vni);
+    if (applied != _security_versions.end()) {
+        if (applied->second == policy->policy_version) {
+            ++_counters.security_redelivered;
+            return oar::Status::ok;
+        }
+        if (applied->second > policy->policy_version) {
+            ++_counters.security_stale;
+            return oar::Status::failed;
+        }
+    }
+    const std::uint32_t vni = policy->vni;
+    const std::uint64_t version = policy->policy_version;
+    if (!_vswitch->set_security_policy(
+            vni, std::make_shared<const proto::SecurityPolicy>(std::move(*policy)))) {
+        ++_counters.security_rejected;
+        return oar::Status::failed;
+    }
+    _security_versions.insert_or_assign(vni, version);
+    ++_counters.security_applied;
     return oar::Status::ok;
 }
 

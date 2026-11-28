@@ -747,6 +747,11 @@ public:
         members.emplace_back(frame.begin(), frame.end());
         return oar::Status::ok;
     }
+    std::vector<std::vector<std::byte>> security;
+    auto security_policy(std::span<const std::byte> frame) -> oar::Status override {
+        security.emplace_back(frame.begin(), frame.end());
+        return oar::Status::ok;
+    }
     std::vector<oar::MembershipEntry> joins;
     std::uint32_t generation{0};
     int membership_snapshots{0};
@@ -853,6 +858,39 @@ BOOST_AUTO_TEST_CASE(group_members_are_forwarded_in_chunks) {
     BOOST_REQUIRE(role.members.size() == 2U);
     BOOST_TEST(role.members[0] == small);
     BOOST_TEST(role.members[1] == largest);
+}
+
+// vpc-security-groups Requirement 5.4: helm relays a SecurityPolicy to
+// the network role byte for byte, in chunks.
+BOOST_AUTO_TEST_CASE(security_policies_are_forwarded_in_chunks) {
+    auto [helm_b, oar_b] = InProcessBinding::make_pair();
+    MeterRole role;
+    OarEndpoint endpoint{*oar_b, oar_config()};
+    OarLink link{*helm_b, config()};
+    const auto small = pattern(200);
+    const auto largest = pattern(oar::max_security_policy_frame);  // about 90 chunks
+    {
+        const Server server{endpoint, role};
+        BOOST_TEST(link.security_policy(small).has_value());
+        BOOST_TEST(link.security_policy(largest).has_value());
+        BOOST_TEST((link.security_policy({}).error().code == LinkErrc::bad_request));
+        BOOST_TEST(
+            (link.security_policy(pattern(oar::max_security_policy_frame + 1)).error().code ==
+             LinkErrc::bad_request));
+    }
+    BOOST_REQUIRE(role.security.size() == 2U);
+    BOOST_TEST(role.security[0] == small);
+    BOOST_TEST(role.security[1] == largest);
+
+    // Roles other than the network role answer unsupported.
+    auto [helm_c, oar_c] = InProcessBinding::make_pair();
+    FakeOar fake;
+    OarEndpoint other{*oar_c, oar_config()};
+    OarLink other_link{*helm_c, config()};
+    const Server server{other, fake};
+    const auto refused = other_link.security_policy(small);
+    BOOST_REQUIRE(!refused.has_value());
+    BOOST_TEST((refused.error().status == oar::Status::unsupported));
 }
 
 // kythira khold-block-service Requirement 11.5: helm relays a khold

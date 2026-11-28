@@ -51,6 +51,7 @@ enum class EnrollFailure : std::uint8_t {
     bad_reply,       // a reply that does not decode
     element,         // the secure element failed
     wrong_identity,  // the certificate does not name this server or its TLS key
+    store_failed,    // the certificate or the enrollment state could not be kept
 };
 
 [[nodiscard]] auto to_string(EnrollFailure f) noexcept -> const char*;

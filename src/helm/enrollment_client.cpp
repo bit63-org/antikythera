@@ -54,6 +54,8 @@ auto to_string(EnrollFailure f) noexcept -> const char* {
             return "secure element";
         case EnrollFailure::wrong_identity:
             return "wrong identity";
+        case EnrollFailure::store_failed:
+            return "store failed";
     }
     return "unknown";
 }

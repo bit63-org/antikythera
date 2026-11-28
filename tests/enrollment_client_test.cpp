@@ -5,7 +5,8 @@
 // against a stand-in endpoint (MakeCredential for the element's EK and AK,
 // a throwaway CA for the certificate), and https_post against a local TLS
 // server that, like the metal endpoint's begin and finish, asks for no
-// client certificate.
+// client certificate. Task 2b-3: helm's flow around it (enrollment_flow.hpp)
+// against the same stand-in.
 
 #define BOOST_TEST_MODULE enrollment_client_test
 #include <boost/test/unit_test.hpp>
@@ -19,6 +20,10 @@
 #include <openssl/ssl.h>
 
 #include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -29,6 +34,7 @@
 #include <vector>
 
 #include "helm/enrollment_client.hpp"
+#include "helm/enrollment_flow.hpp"
 #include "tls_test_support.hpp"
 
 namespace {
@@ -72,6 +78,7 @@ struct Endpoint {
     std::vector<std::string> paths;
     std::vector<std::string> bodies;
     tpm2::Bytes nonce = tpm2::Bytes(32, std::byte{0x6E});
+    long valid_for = 3600;  // seconds, from a minute ago
 
     auto post() -> helm::EnrollPost {
         return [this](std::string_view path,
@@ -115,7 +122,7 @@ struct Endpoint {
                     csr.push_back(body[i]);
                 }
             }
-            const auto leaf = der_to_pem(ca.sign_request(pem_to_der(csr), san));
+            const auto leaf = der_to_pem(ca.sign_request(pem_to_der(csr), san, -60, valid_for));
             std::string escaped;
             for (const char c : leaf) {
                 escaped += c == '\n' ? std::string{"\\n"} : std::string{c};
@@ -131,6 +138,29 @@ auto element() -> std::unique_ptr<helm::SoftwareAttestation> {
     auto se = helm::SoftwareAttestation::ephemeral();
     BOOST_REQUIRE(se.has_value());
     return std::move(*se);
+}
+
+// A private directory, removed at the end.
+struct TempDir {
+    std::filesystem::path path;
+    TempDir() {
+        std::string tmpl = (std::filesystem::temp_directory_path() / "ak-enroll-XXXXXX").string();
+        BOOST_REQUIRE(::mkdtemp(tmpl.data()) != nullptr);
+        path = tmpl;
+    }
+    TempDir(const TempDir&) = delete;
+    auto operator=(const TempDir&) -> TempDir& = delete;
+    TempDir(TempDir&&) = delete;
+    auto operator=(TempDir&&) -> TempDir& = delete;
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+auto slurp(const std::filesystem::path& p) -> std::string {
+    std::ifstream in{p, std::ios::binary};
+    return {std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
 }
 
 }  // namespace
@@ -335,4 +365,122 @@ BOOST_AUTO_TEST_CASE(https_post_speaks_http_over_tls_without_a_client_certificat
                                           .key_pem = {},
                                           .peer_name = {}})
                     .has_value());
+}
+
+BOOST_AUTO_TEST_CASE(ensure_enrolled_takes_helm_from_unenrolled_to_enrolled) {
+    const TempDir dir;
+    const auto cert = dir.path / "helm.crt";
+    auto se = element();
+    Endpoint ep;
+    ep.element = se.get();
+    helm::EnrollmentClient client{*se, ep.post()};
+    helm::Enrollment enrollment{nullptr};
+
+    auto ok = helm::ensure_enrolled(enrollment, client, server, cert);
+    BOOST_REQUIRE_MESSAGE(ok.has_value(), (ok ? std::string{} : ok.error().detail));
+    BOOST_TEST(enrollment.enrolled());
+    BOOST_TEST(enrollment.server_id() == server);
+    BOOST_TEST(ep.paths.size() == 2U);
+    // The certificate file names this server and carries the TLS key.
+    const auto pem = slurp(cert);
+    BOOST_TEST(helm::check_issued(pem, server, *se->tls_key()).has_value());
+    BOOST_TEST(((std::filesystem::status(cert).permissions() & std::filesystem::perms::all) ==
+                (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+                 std::filesystem::perms::group_read | std::filesystem::perms::others_read)));
+
+    // Enrolled: nothing more to do, and nothing is asked.
+    BOOST_TEST(helm::ensure_enrolled(enrollment, client, server, cert).has_value());
+    BOOST_TEST(ep.paths.size() == 2U);
+
+    // Decommissioning: left for the daemon to resume.
+    BOOST_REQUIRE(enrollment.apply(helm::EnrollmentEvent::decommission).has_value());
+    BOOST_TEST(helm::ensure_enrolled(enrollment, client, server, cert).has_value());
+    BOOST_TEST((enrollment.state() == helm::EnrollmentState::decommissioning));
+    BOOST_TEST(ep.paths.size() == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(a_failed_or_interrupted_enrollment_starts_again) {
+    const TempDir dir;
+    const auto cert = dir.path / "helm.crt";
+    auto se = element();
+    Endpoint ep;
+    ep.element = se.get();
+    helm::EnrollmentClient client{*se, ep.post()};
+    helm::Enrollment enrollment{nullptr};
+
+    // Refused: back to unenrolled, no certificate.
+    ep.refuse = helm::HttpReply{.status = 403, .body = R"({"error":"x","message":"y"})"};
+    auto r = helm::ensure_enrolled(enrollment, client, server, cert);
+    BOOST_REQUIRE(!r.has_value());
+    BOOST_TEST((r.error().failure == helm::EnrollFailure::refused));
+    BOOST_TEST((enrollment.state() == helm::EnrollmentState::unenrolled));
+    BOOST_TEST(!std::filesystem::exists(cert));
+
+    // A certificate that cannot be kept is no enrollment either.
+    const auto nowhere = dir.path / "missing" / "helm.crt";
+    r = helm::ensure_enrolled(enrollment, client, server, nowhere);
+    BOOST_REQUIRE(!r.has_value());
+    BOOST_TEST((r.error().failure == helm::EnrollFailure::store_failed));
+    BOOST_TEST((enrollment.state() == helm::EnrollmentState::unenrolled));
+
+    // A power loss left helm enrolling: it begins again with fresh keys.
+    BOOST_REQUIRE(enrollment.apply(helm::EnrollmentEvent::begin).has_value());
+    const auto old_ak = tpm2::tpm2b_public(*se->attestation_key());
+    const auto sent = ep.paths.size();
+    auto ok = helm::ensure_enrolled(enrollment, client, server, cert);
+    BOOST_REQUIRE_MESSAGE(ok.has_value(), (ok ? std::string{} : ok.error().detail));
+    BOOST_TEST(enrollment.enrolled());
+    BOOST_TEST(ep.paths[sent] == "/v1/enroll/begin");
+    BOOST_TEST(tpm2::tpm2b_public(*se->attestation_key()) != old_ak);
+}
+
+BOOST_AUTO_TEST_CASE(renewal_keeps_the_new_certificate_and_is_due_a_third_before_expiry) {
+    const TempDir dir;
+    const auto cert = dir.path / "helm.crt";
+    auto se = element();
+    Endpoint ep;
+    ep.element = se.get();
+    helm::EnrollmentClient client{*se, ep.post()};
+    helm::Enrollment enrollment{nullptr};
+    BOOST_REQUIRE(helm::ensure_enrolled(enrollment, client, server, cert).has_value());
+    const auto first = helm::certificate_lifetime(slurp(cert));
+    BOOST_REQUIRE(first.has_value());
+    BOOST_TEST(first->not_after - first->not_before == 3660);
+
+    ep.valid_for = 7 * 24 * 3600;
+    const auto renewed = helm::renew_certificate(client, server, cert);
+    BOOST_REQUIRE_MESSAGE(renewed.has_value(), (renewed ? std::string{} : renewed.error().detail));
+    BOOST_TEST(ep.paths.back() == "/v1/enroll/renew/finish");
+    BOOST_TEST((*helm::certificate_lifetime(slurp(cert)) == *renewed));
+    BOOST_TEST(renewed->not_after > first->not_after);
+
+    // A failed renewal leaves the certificate as it was.
+    const auto kept = slurp(cert);
+    ep.refuse = helm::HttpReply{.status = 500, .body = ""};
+    BOOST_TEST(!helm::renew_certificate(client, server, cert).has_value());
+    BOOST_TEST(slurp(cert) == kept);
+
+    BOOST_TEST(helm::renewal_due({.not_before = 0, .not_after = 7 * 86400}) ==
+               7 * 86400 - (7 * 86400 / 3));
+    BOOST_TEST(helm::renewal_due({.not_before = 100, .not_after = 400}) == 300);
+    BOOST_TEST(!helm::certificate_lifetime("not a certificate").has_value());
+}
+
+BOOST_AUTO_TEST_CASE(helm_measures_its_image_into_pcr_11) {
+    const TempDir dir;
+    const auto image = dir.path / "helm.efi";
+    {
+        std::ofstream out{image, std::ios::binary};
+        out << "helm image";
+    }
+    auto se = element();
+    BOOST_REQUIRE(helm::measure_image(*se, image).has_value());
+    // PCR 11 = SHA-256(zeros || SHA-256(image)), as a TPM extends.
+    auto expected = element();
+    const std::string text = "helm image";
+    BOOST_REQUIRE(expected->extend(11, std::as_bytes(std::span{text})).has_value());
+    BOOST_TEST((*se->pcr(11) == *expected->pcr(11)));
+    BOOST_TEST((*se->pcr(11) != tpm2::Digest{}));
+    BOOST_TEST((*se->pcr(0) == tpm2::Digest{}));
+    BOOST_TEST(!helm::measure_image(*se, dir.path / "missing").has_value());
 }

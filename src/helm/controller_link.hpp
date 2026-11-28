@@ -53,6 +53,11 @@
 // are dropped and counted; the inventory sent on reconnect restates the
 // state they described.
 //
+// helm's certificate is renewed while the link runs (server-provisioning
+// Requirement 2.3): reload() swaps the TLS configuration and reconnects at
+// once, and may_connect keeps the link closed while the certificate has
+// expired, so a helm that missed its renewals stops presenting it.
+//
 // The process must ignore SIGPIPE (helm's main does): writing to a socket
 // the controller closed would otherwise kill it.
 
@@ -270,6 +275,10 @@ struct LinkOptions {
     std::chrono::milliseconds min_backoff{std::chrono::seconds{1}};
     std::chrono::milliseconds max_backoff{std::chrono::seconds{60}};
     std::chrono::milliseconds io_timeout{std::chrono::seconds{30}};
+    // Asked before every connect: false keeps the link closed (an expired
+    // certificate, server-provisioning Requirement 2.3) and retries after
+    // the backoff. Called on the link's thread. Empty: always connect.
+    std::function<bool()> may_connect{};
 };
 
 struct ControllerLinkStats {
@@ -300,6 +309,12 @@ public:
 
     [[nodiscard]] auto stats() const -> ControllerLinkStats;
 
+    // Thread-safe: the next connection uses `config` (a renewed
+    // certificate); an open connection is closed so the next one comes
+    // at once. Fails, leaving the link as it was, if `config` does not
+    // load.
+    auto reload(tls::Config config) -> std::expected<void, tls::Error>;
+
 private:
     ControllerLink(LinkOptions options, ControllerSession& session, tls::Context ctx, int wake_fd);
 
@@ -317,6 +332,8 @@ private:
     // with it held, may queue a report through report().
     mutable std::recursive_mutex _mutex;
     ControllerLinkStats _stats;
+    std::optional<tls::Context> _next_ctx;  // from reload(), taken before the next connect
+    bool _reconnect{false};                 // reload() asked the open connection to close
 };
 
 }  // namespace ak::helm

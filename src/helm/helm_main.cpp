@@ -9,6 +9,9 @@
 //   ak-helm --config FILE      run (configuration: src/helm/helm_config.hpp)
 //   ak-helm --check FILE       parse the configuration and exit
 //
+// With `enroll`, helm first enrolls with kythira metal (helm/
+// enrollment_flow.hpp) and renews its certificate while it runs.
+//
 // Order: the slots boot and attach first (the host is released once they
 // are up), then the ControllerLink starts, so the controller's first
 // inventory already lists every function. SIGTERM or SIGINT stops the loop,
@@ -25,7 +28,9 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -33,7 +38,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <pthread.h>
@@ -46,11 +53,14 @@
 #include <utility>
 #include <vector>
 
+#include "helm/attestation.hpp"
 #include "helm/audit_log.hpp"
 #include "helm/boot_state.hpp"
 #include "helm/cold_start_reports.hpp"
 #include "helm/controller_link.hpp"
 #include "helm/enrollment.hpp"
+#include "helm/enrollment_client.hpp"
+#include "helm/enrollment_flow.hpp"
 #include "helm/flash.hpp"
 #include "helm/hardware_identity.hpp"
 #include "helm/helm_config.hpp"
@@ -132,6 +142,19 @@ auto fresh_boot_id() -> std::optional<std::uint64_t> {
     return id;
 }
 
+// Sleeps until `until` (wall clock: certificate times are) or a stop
+// request; true if stopped.
+auto stopped_before(const std::stop_token& stop, std::chrono::system_clock::time_point until)
+    -> bool {
+    std::mutex m;
+    std::condition_variable_any cv;
+    std::unique_lock lock{m};
+    return cv.wait_until(lock, stop, until, [] { return false; }) || stop.stop_requested();
+}
+
+// How long one enrollment request may take.
+constexpr auto enroll_timeout = std::chrono::seconds{30};
+
 // helm's RecordVerifier over hull's Ed25519 verifier and the configured
 // controller keys.
 class ControllerRecordVerifier final : public helm::RecordVerifier {
@@ -184,28 +207,27 @@ auto make_daemon_config(const helm::HelmConfig& cfg) -> helm::DaemonConfig {
 
 auto run(const helm::HelmConfig& cfg) -> int {
     const auto ca = read_file(cfg.ca);
-    const auto cert = read_file(cfg.cert);
-    const auto key = read_file(cfg.key);
-    if (!ca || !cert || !key) {
-        std::println(stderr, "{}: cannot read {}", log_name,
-                     (!ca     ? cfg.ca
-                      : !cert ? cfg.cert
-                              : cfg.key)
-                         .string());
+    if (!ca) {
+        std::println(stderr, "{}: cannot read {}", log_name, cfg.ca.string());
         return exit_usage;
     }
 
-    auto se = cfg.master_key ? helm::SoftwareSecureElement::open(*cfg.master_key)
-                             : helm::SoftwareSecureElement::ephemeral();
-    if (!se) {
-        std::println(stderr, "{}: secure element: {}", log_name, helm::to_string(se.error()));
-        return exit_failed;
-    }
-    if (!cfg.master_key) {
-        std::println(stderr, "{}: ephemeral master key: wrapped keys die with this process",
-                     log_name);
-    }
-    helm::KeyStore keys{*se};
+    // Signals go to one thread, which asks the loop (or an enrollment
+    // waiting to retry) to stop.
+    std::stop_source stop;  // SIGTERM, SIGINT, or a finished decommission
+    sigset_t stop_signals;
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGTERM);
+    sigaddset(&stop_signals, SIGINT);
+    std::jthread signal_waiter{[&stop, stop_signals](const std::stop_token& st) {
+        while (!st.stop_requested()) {
+            const timespec poll_interval{.tv_sec = 0, .tv_nsec = 200'000'000};
+            if (::sigtimedwait(&stop_signals, nullptr, &poll_interval) > 0) {
+                (void)stop.request_stop();
+                return;
+            }
+        }
+    }};
 
     auto audit = helm::AuditLog::open(cfg.audit_log.string(), {});
     if (!audit) {
@@ -345,34 +367,115 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // host_power records (server-provisioning Requirement 3) under the
     // same controller keys.
     daemon_config.controller_keys = verifier.get();
-    // helm's enrollment state (server-provisioning task 2). Enrollment by
-    // credential activation with the metal module is not built yet, so a
-    // helm configured with its server ID and certificate (as every ak-helm
-    // is today) adopts that enrollment the first time. Once enrolled, a
-    // configuration naming another server keeps the host in reset
-    // (Requirement 2.4).
+    // helm's enrollment state (server-provisioning task 2). With an
+    // enrollment endpoint, helm measures its own image into PCR 11 and
+    // enrolls by credential activation and a quote (Requirement 2.1),
+    // retrying until it is enrolled; the host stays in reset meanwhile
+    // because nothing has started. Without one, a helm configured with its
+    // server ID and certificate (as harbor's are) adopts that enrollment
+    // the first time. Once enrolled, a configuration naming another server
+    // keeps the host in reset (Requirement 2.4).
     helm::Enrollment enrollment{store ? &*store : nullptr};
     if (auto ok = enrollment.load(); !ok) {
         std::println(stderr, "{}: stored enrollment: {}", log_name, helm::to_string(ok.error()));
     }
-    if (enrollment.state() == helm::EnrollmentState::unenrolled) {
+    std::unique_ptr<helm::SoftwareAttestation> attestation;
+    std::optional<std::string> enroll_ca;
+    if (!cfg.enroll_host.empty()) {
+        enroll_ca = read_file(cfg.enroll_ca);
+        if (!enroll_ca) {
+            std::println(stderr, "{}: cannot read {}", log_name, cfg.enroll_ca.string());
+            return exit_usage;
+        }
+        auto a = helm::SoftwareAttestation::open(*cfg.attestation, cfg.key);
+        if (!a) {
+            std::println(stderr, "{}: attestation {}: {}", log_name, cfg.attestation->string(),
+                         helm::to_string(a.error()));
+            return exit_failed;
+        }
+        attestation = std::move(*a);
+        if (auto m = helm::measure_image(*attestation, "/proc/self/exe"); !m) {
+            std::println(stderr, "{}: measure helm's image: {}", log_name, m.error());
+            return exit_failed;
+        }
+        auto anonymous = ak::tls::Context::create({.role = ak::tls::Role::client,
+                                                   .ca_pem = *enroll_ca,
+                                                   .cert_pem = {},
+                                                   .key_pem = {},
+                                                   .peer_name = cfg.enroll_name});
+        if (!anonymous) {
+            std::println(stderr, "{}: enroll TLS configuration: {}", log_name,
+                         ak::tls::to_string(anonymous.error()));
+            return exit_usage;
+        }
+        helm::EnrollmentClient client{
+            *attestation, [&cfg, &anonymous](std::string_view path, std::string_view body) {
+                return helm::https_post(*anonymous, cfg.enroll_host, cfg.enroll_port, path, body,
+                                        enroll_timeout);
+            }};
+        auto delay = std::chrono::seconds{5};
+        while (true) {
+            const bool was_enrolled = enrollment.enrolled();
+            auto ok = helm::ensure_enrolled(enrollment, client, cfg.server_id, cfg.cert);
+            if (ok) {
+                if (!was_enrolled && enrollment.enrolled()) {
+                    std::println(stderr, "{}: enrolled as server {}", log_name, cfg.server_id);
+                }
+                break;
+            }
+            std::println(stderr, "{}: enrollment: {}: {}; retrying in {} s", log_name,
+                         helm::to_string(ok.error().failure), ok.error().detail, delay.count());
+            if (stopped_before(stop.get_token(), std::chrono::system_clock::now() + delay)) {
+                return 0;
+            }
+            delay = std::min(delay * 2, std::chrono::seconds{300});
+        }
+    } else if (enrollment.state() == helm::EnrollmentState::unenrolled) {
         if (!enrollment.apply(helm::EnrollmentEvent::begin) ||
             !enrollment.apply(helm::EnrollmentEvent::complete, cfg.server_id)) {
             std::println(stderr, "{}: cannot keep the configured enrollment", log_name);
             return exit_failed;
         }
-    } else if (enrollment.enrolled() && enrollment.server_id() != cfg.server_id) {
+    }
+    if (enrollment.enrolled() && enrollment.server_id() != cfg.server_id) {
         std::println(stderr, "{}: enrolled as server {} but configured as {}: host held", log_name,
                      enrollment.server_id(), cfg.server_id);
     }
+    // Only after enrollment does helm create its master key (Requirement
+    // 2.2).
+    auto se = cfg.master_key ? helm::SoftwareSecureElement::open(*cfg.master_key)
+                             : helm::SoftwareSecureElement::ephemeral();
+    if (!se) {
+        std::println(stderr, "{}: secure element: {}", log_name, helm::to_string(se.error()));
+        return exit_failed;
+    }
+    if (!cfg.master_key) {
+        std::println(stderr, "{}: ephemeral master key: wrapped keys die with this process",
+                     log_name);
+    }
+    helm::KeyStore keys{*se};
+
+    auto cert = read_file(cfg.cert);
+    const auto key = read_file(cfg.key);
+    if (!cert || !key) {
+        std::println(stderr, "{}: cannot read {}", log_name, (!cert ? cfg.cert : cfg.key).string());
+        return exit_usage;
+    }
     daemon_config.enrollment = &enrollment;
     // The hardware identity report (server-provisioning Requirement 6):
-    // the secure element's transport key stands for the EK until helm has
-    // a TPM-backed one (task 2), and each slot's board answers for itself.
+    // the EK hash the operator registered, or the secure element's
+    // transport key's when helm has no attestation element; each slot's
+    // board answers for itself.
     std::optional<helm::HardwareIdentityTracker> identity;
     if (!cfg.board_serial.empty()) {
-        const auto pk = se->transport_public_key();
-        const auto ek = pk ? helm::key_hash(*pk) : std::nullopt;
+        std::optional<ak::proto::ImageDigest> ek;
+        if (attestation) {
+            if (const auto e = attestation->endorsement_key(); e) {
+                ek = helm::endorsement_key_hash(*e);
+            }
+        } else if (const auto pk = se->transport_public_key(); pk) {
+            ek = helm::key_hash(*pk);
+        }
         if (!ek) {
             std::println(stderr, "{}: secure element key hash unavailable", log_name);
             return exit_failed;
@@ -499,7 +602,6 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // (Requirement 8.1), queued so it goes out on the first connection.
     std::unique_ptr<helm::ControllerLink> link;
     helm::HelmDaemon* daemon_ptr = nullptr;  // set once the daemon exists
-    std::stop_source stop;                   // SIGTERM, SIGINT, or a finished decommission
     // A decommission in progress resumes before anything else, and its
     // record lives in the sealed store (Requirement 5.5).
     daemon_config.store = store ? &*store : nullptr;
@@ -509,12 +611,25 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // decommission record with it) and stop. helm's server ID is in its
     // configuration file, which the operator replaces; without TLS keys
     // this helm cannot reach a controller again until it is re-enrolled.
-    daemon_config.on_decommissioned = [&link, &store, &stop, &cfg] {
+    // With an enrollment endpoint, helm renews its certificate on its own
+    // thread (Requirement 2.3), stopped before the keys go.
+    std::jthread renewer;
+    daemon_config.on_decommissioned = [&link, &store, &stop, &cfg, &renewer, &attestation] {
         constexpr auto drain_limit = std::chrono::seconds{30};
         const auto give_up = std::chrono::steady_clock::now() + drain_limit;
         while (link && link->stats().pending_reports > 0 &&
                std::chrono::steady_clock::now() < give_up) {
             std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        }
+        if (renewer.joinable()) {
+            renewer.request_stop();
+            renewer.join();
+        }
+        if (attestation) {
+            if (auto ok = attestation->forget_keys(); !ok) {
+                std::println(stderr, "{}: decommission: attestation keys: {}", log_name,
+                             helm::to_string(ok.error()));
+            }
         }
         std::error_code ec;
         for (const auto& path : {cfg.key, cfg.cert}) {
@@ -617,17 +732,38 @@ auto run(const helm::HelmConfig& cfg) -> int {
                      helm::to_string(pk.error()));
         return exit_failed;
     }
-    auto created = helm::ControllerLink::create(
-        {.host = cfg.controller_host,
-         .port = cfg.controller_port,
-         .tls = {.role = ak::tls::Role::client,
-                 .ca_pem = *ca,
-                 .cert_pem = *cert,
-                 .key_pem = *key,
-                 .peer_name = cfg.controller_name,
-                 .verification_time =
-                     [&time_floor] { return std::optional{time_floor.verification_time_now()}; }}},
-        session);
+    // An enrolled helm's certificate lifetime: the link stays closed once
+    // it has expired (Requirement 2.3), and the renewer renews a third of
+    // it before then.
+    std::optional<helm::CertificateLifetime> lifetime;
+    if (attestation) {
+        auto l = helm::certificate_lifetime(*cert);
+        if (!l) {
+            std::println(stderr, "{}: {}: {}", log_name, cfg.cert.string(), l.error());
+            return exit_failed;
+        }
+        lifetime = *l;
+    }
+    std::atomic<std::int64_t> cert_not_after{lifetime ? lifetime->not_after
+                                                      : std::numeric_limits<std::int64_t>::max()};
+    const auto link_tls = [&ca, &cfg, &time_floor](std::string cert_pem, std::string key_pem) {
+        return ak::tls::Config{.role = ak::tls::Role::client,
+                               .ca_pem = *ca,
+                               .cert_pem = std::move(cert_pem),
+                               .key_pem = std::move(key_pem),
+                               .peer_name = cfg.controller_name,
+                               .verification_time = [&time_floor] {
+                                   return std::optional{time_floor.verification_time_now()};
+                               }};
+    };
+    helm::LinkOptions link_options{
+        .host = cfg.controller_host, .port = cfg.controller_port, .tls = link_tls(*cert, *key)};
+    if (attestation) {
+        link_options.may_connect = [&cert_not_after] {
+            return helm::TimeFloor::rtc_now() < cert_not_after.load();
+        };
+    }
+    auto created = helm::ControllerLink::create(std::move(link_options), session);
     if (!created) {
         std::println(stderr, "{}: TLS configuration: {}", log_name,
                      ak::tls::to_string(created.error()));
@@ -635,20 +771,59 @@ auto run(const helm::HelmConfig& cfg) -> int {
     }
     link = std::move(*created);
 
-    // Signals go to one thread, which asks the loop to stop.
-    sigset_t stop_signals;
-    sigemptyset(&stop_signals);
-    sigaddset(&stop_signals, SIGTERM);
-    sigaddset(&stop_signals, SIGINT);
-    std::jthread signal_waiter{[&stop, stop_signals](const std::stop_token& st) {
-        while (!st.stop_requested()) {
-            const timespec poll_interval{.tv_sec = 0, .tv_nsec = 200'000'000};
-            if (::sigtimedwait(&stop_signals, nullptr, &poll_interval) > 0) {
-                (void)stop.request_stop();
-                return;
+    // Renewal over mTLS with the current certificate; the link reconnects
+    // with each new one. A failure retries from a minute, doubling to an
+    // hour, until the certificate expires and after.
+    if (attestation && enrollment.enrolled() && enrollment.server_id() == cfg.server_id) {
+        renewer = std::jthread{[&cfg, &enroll_ca, &attestation, &link, &link_tls, &cert_not_after,
+                                key = *key, due = helm::renewal_due(*lifetime)](
+                                   const std::stop_token& st) mutable {
+            constexpr auto min_retry = std::chrono::minutes{1};
+            constexpr auto max_retry = std::chrono::hours{1};
+            auto retry = std::chrono::duration_cast<std::chrono::seconds>(min_retry);
+            auto next = std::chrono::system_clock::from_time_t(static_cast<std::time_t>(due));
+            while (!stopped_before(st, next)) {
+                const auto current = read_file(cfg.cert);
+                auto mtls = current ? ak::tls::Context::create({.role = ak::tls::Role::client,
+                                                                .ca_pem = *enroll_ca,
+                                                                .cert_pem = *current,
+                                                                .key_pem = key,
+                                                                .peer_name = cfg.enroll_name})
+                                    : std::unexpected(ak::tls::Error::bad_config);
+                std::expected<helm::CertificateLifetime, helm::EnrollError> renewed =
+                    std::unexpected(helm::EnrollError{.failure = helm::EnrollFailure::transport,
+                                                      .detail = "certificate does not load"});
+                if (mtls) {
+                    helm::EnrollmentClient client{
+                        *attestation, [&cfg, &mtls](std::string_view path, std::string_view body) {
+                            return helm::https_post(*mtls, cfg.enroll_host, cfg.enroll_port, path,
+                                                    body, enroll_timeout);
+                        }};
+                    renewed = helm::renew_certificate(client, cfg.server_id, cfg.cert);
+                }
+                if (!renewed) {
+                    std::println(stderr, "{}: renewal: {}: {}; retrying in {} s", log_name,
+                                 helm::to_string(renewed.error().failure), renewed.error().detail,
+                                 retry.count());
+                    next = std::chrono::system_clock::now() + retry;
+                    retry = std::min(retry * 2,
+                                     std::chrono::duration_cast<std::chrono::seconds>(max_retry));
+                    continue;
+                }
+                cert_not_after.store(renewed->not_after);
+                const auto pem = read_file(cfg.cert);
+                if (!pem || !link->reload(link_tls(*pem, key))) {
+                    std::println(stderr, "{}: renewal: the link cannot load the new certificate",
+                                 log_name);
+                }
+                std::println(stderr, "{}: certificate renewed, valid until {}", log_name,
+                             renewed->not_after);
+                retry = std::chrono::duration_cast<std::chrono::seconds>(min_retry);
+                next = std::chrono::system_clock::from_time_t(
+                    static_cast<std::time_t>(helm::renewal_due(*renewed)));
             }
-        }
-    }};
+        }};
+    }
 
     // The host stays in reset for the policy's wait; the loop keeps the
     // controller link served meanwhile and boots when it has passed.
@@ -664,6 +839,10 @@ auto run(const helm::HelmConfig& cfg) -> int {
     daemon.run(stop.get_token());
 
     std::println(stderr, "{}: stopping", log_name);
+    if (renewer.joinable()) {
+        renewer.request_stop();
+        renewer.join();
+    }
     link_runner.request_stop();
     link_runner.join();
     daemon.shutdown();

@@ -26,7 +26,7 @@ task 13.
   quoted in ICMP and ICMPv6 errors; tests and `fuzz_packet` extended
   (quoted views stay inside the error's payload).
   _Requirements: 2.2, 2.5, 2.6_ (cloud)
-- [ ] 2. `SecurityPolicy` codec (`src/proto/security_policy.hpp`, every
+- [x] 2. `SecurityPolicy` codec (`src/proto/security_policy.hpp`, every
   rule in design "SecurityPolicy frame"), link record type 19, signing
   vectors, `fuzz_security_policy` with a re-encode round trip,
   `ControllerSink::on_security_policy` (default drop), and

@@ -181,6 +181,20 @@ auto Signer::group_members(const proto::GroupMembers& members) const
     return *frame;
 }
 
+auto Signer::security_policy(const proto::SecurityPolicy& policy) const
+    -> std::optional<std::vector<std::byte>> {
+    auto frame = proto::encode_security_policy(policy);
+    if (!frame) {
+        return std::nullopt;
+    }
+    const auto sig = sign(proto::security_policy_signed_bytes(*frame));
+    if (!sig) {
+        return std::nullopt;
+    }
+    proto::set_security_policy_signature(*frame, *sig);
+    return *frame;
+}
+
 auto Signer::tunnel_peers(const proto::TunnelPeers& peers) const
     -> std::optional<std::vector<std::byte>> {
     auto frame = proto::encode_tunnel_peers(peers);
@@ -690,6 +704,215 @@ auto group_members(std::span<const std::string_view> args)
     check.key_id = 1;
     if (auto ok = proto::encode_group_members(check); !ok) {
         return std::unexpected(std::string{"group-members: "} + proto::to_string(ok.error()));
+    }
+    return out;
+}
+
+// One security-policy rule: PROTO,PORTS|TYPE/CODE,PEER (the group and
+// direction are the option's). PROTO is tcp, udp, icmp, icmpv6, all or a
+// number; PORTS is N, N-M or any; ICMP takes TYPE/CODE with either any
+// (or a bare any); all and other protocols take any or -. PEER is a
+// prefix or sg:ID.
+auto security_rule(std::string_view text) -> std::expected<proto::SecurityRule, std::string> {
+    const auto f = split(text, ',');
+    if (f.size() != 3) {
+        return std::unexpected("security-policy: a rule wants GROUP,PROTO,PORTS|TYPE/CODE,PEER");
+    }
+    proto::SecurityRule r{};
+    const auto proto_name = f[0];
+    if (proto_name == "all") {
+        r.flags = proto::security_rule_all_protocols;
+    } else if (proto_name == "tcp") {
+        r.protocol = proto::security_protocol_tcp;
+    } else if (proto_name == "udp") {
+        r.protocol = proto::security_protocol_udp;
+    } else if (proto_name == "icmp") {
+        r.protocol = proto::security_protocol_icmp;
+    } else if (proto_name == "icmpv6") {
+        r.protocol = proto::security_protocol_icmpv6;
+    } else {
+        auto n = number<std::uint8_t>(proto_name, "protocol");
+        if (!n) {
+            return std::unexpected(n.error());
+        }
+        r.protocol = *n;
+    }
+    const auto sel = f[1];
+    const auto icmp_value = [](std::string_view v) -> std::expected<std::uint16_t, std::string> {
+        if (v == "any") {
+            return proto::security_icmp_any;
+        }
+        return number<std::uint16_t>(v, "ICMP type or code");
+    };
+    if (r.protocol == proto::security_protocol_tcp || r.protocol == proto::security_protocol_udp) {
+        constexpr std::uint16_t max_port = 0xFFFF;
+        if (sel == "any") {
+            r.to = max_port;
+        } else {
+            const auto dash = sel.find('-');
+            auto from = number<std::uint16_t>(sel.substr(0, dash), "port");
+            auto to = dash == std::string_view::npos
+                          ? from
+                          : number<std::uint16_t>(sel.substr(dash + 1), "port");
+            if (!from || !to) {
+                return std::unexpected(!from ? from.error() : to.error());
+            }
+            r.from = *from;
+            r.to = *to;
+        }
+    } else if (!r.all_protocols() && (r.protocol == proto::security_protocol_icmp ||
+                                      r.protocol == proto::security_protocol_icmpv6)) {
+        const auto slash = sel.find('/');
+        auto type = icmp_value(sel.substr(0, slash));
+        auto code = slash == std::string_view::npos
+                        ? std::expected<std::uint16_t, std::string>{proto::security_icmp_any}
+                        : icmp_value(sel.substr(slash + 1));
+        if (!type || !code) {
+            return std::unexpected(!type ? type.error() : code.error());
+        }
+        r.from = *type;
+        r.to = *code;
+    } else if (sel != "any" && sel != "-") {
+        return std::unexpected("security-policy: this protocol takes no ports (any or -)");
+    }
+    const auto peer = f[2];
+    if (peer.starts_with("sg:")) {
+        auto id = number<std::uint64_t>(peer.substr(3), "group id");
+        if (!id) {
+            return std::unexpected(id.error());
+        }
+        r.flags |= proto::security_rule_peer_group;
+        r.peer = proto::security_group_peer(*id);
+    } else {
+        auto p = prefix(peer);
+        if (!p) {
+            return std::unexpected(p.error());
+        }
+        r.family = p->ipv6 ? proto::security_family_ipv6 : proto::security_family_ipv4;
+        r.length = p->length;
+        std::ranges::copy(p->address, r.peer.begin());
+    }
+    return r;
+}
+
+// security-policy VNI VERSION then key=value options (vpc-security-groups
+// design "Test controller and harbor"):
+//   group=ID                                  a group, with no rules yet
+//   in=GROUP,PROTO,PORTS|TYPE/CODE,PEER       an inbound rule of GROUP
+//   out=GROUP,PROTO,PORTS|TYPE/CODE,PEER      an outbound rule
+//   member=NIC,GROUP[,GROUP ...]              a NIC's membership
+//   track=NIC,TCP,UDPSTREAM,UDP,MAX           a local NIC's tracking settings
+// A rule names its group as its first field; groups named by rules need no
+// group= option. Everything is sorted into the frame's order here.
+auto security_policy(std::span<const std::string_view> args)
+    -> std::expected<SendSecurityPolicy, std::string> {
+    if (args.size() < 2) {
+        return std::unexpected("security-policy: want VNI VERSION [option ...]");
+    }
+    auto vni = number<std::uint32_t>(args[0], "VNI");
+    auto version = number<std::uint64_t>(args[1], "policy version");
+    if (!vni) {
+        return std::unexpected(vni.error());
+    }
+    if (!version) {
+        return std::unexpected(version.error());
+    }
+    SendSecurityPolicy out{};
+    auto& p = out.policy;
+    p.vni = *vni;
+    p.policy_version = *version;
+    const auto group = [&p](std::uint64_t id) -> proto::SecurityGroup& {
+        const auto it = std::ranges::find(p.groups, id, &proto::SecurityGroup::group_id);
+        if (it != p.groups.end()) {
+            return *it;
+        }
+        return p.groups.emplace_back(proto::SecurityGroup{.group_id = id});
+    };
+    for (const auto opt : args.subspan(2)) {
+        const auto eq = opt.find('=');
+        if (eq == std::string_view::npos) {
+            return std::unexpected("security-policy: options are KEY=VALUE, not " +
+                                   std::string{opt});
+        }
+        const auto key = opt.substr(0, eq);
+        const auto value = opt.substr(eq + 1);
+        if (key == "group") {
+            auto id = number<std::uint64_t>(value, "group id");
+            if (!id) {
+                return std::unexpected(id.error());
+            }
+            group(*id);
+        } else if (key == "in" || key == "out") {
+            const auto comma = value.find(',');
+            auto id = number<std::uint64_t>(value.substr(0, comma), "group id");
+            if (!id) {
+                return std::unexpected(id.error());
+            }
+            if (comma == std::string_view::npos) {
+                return std::unexpected(
+                    "security-policy: a rule wants GROUP,PROTO,PORTS|TYPE/CODE,PEER");
+            }
+            auto r = security_rule(value.substr(comma + 1));
+            if (!r) {
+                return std::unexpected(r.error());
+            }
+            auto& g = group(*id);
+            (key == "in" ? g.inbound : g.outbound).push_back(*r);
+        } else if (key == "member") {
+            const auto f = split(value, ',');
+            auto nic = number<std::uint64_t>(f[0], "NIC id");
+            if (!nic) {
+                return std::unexpected(nic.error());
+            }
+            proto::SecurityMember m{.nic_id = *nic};
+            for (const auto g : std::span{f}.subspan(1)) {
+                auto id = number<std::uint64_t>(g, "group id");
+                if (!id) {
+                    return std::unexpected(id.error());
+                }
+                m.groups.push_back(*id);
+            }
+            std::ranges::sort(m.groups);
+            p.members.push_back(std::move(m));
+        } else if (key == "track") {
+            const auto f = split(value, ',');
+            constexpr std::size_t track_fields = 5;
+            if (f.size() != track_fields) {
+                return std::unexpected("security-policy: track wants NIC,TCP,UDPSTREAM,UDP,MAX");
+            }
+            auto nic = number<std::uint64_t>(f[0], "NIC id");
+            auto tcp = number<std::uint32_t>(f[1], "TCP timeout");
+            auto stream = number<std::uint16_t>(f[2], "UDP stream timeout");
+            auto udp = number<std::uint16_t>(f[3], "UDP timeout");
+            auto max = number<std::uint32_t>(f[4], "flow limit");
+            if (!nic || !tcp || !stream || !udp || !max) {
+                return std::unexpected("security-policy: bad track entry " + std::string{value});
+            }
+            p.tracking.push_back({.nic_id = *nic,
+                                  .tcp_established = *tcp,
+                                  .udp_stream = *stream,
+                                  .udp = *udp,
+                                  .max_flows = *max});
+        } else {
+            return std::unexpected("security-policy: unknown option " + std::string{opt});
+        }
+    }
+    const auto rule_less = [](const proto::SecurityRule& a, const proto::SecurityRule& b) {
+        return proto::detail::security_rule_bytes(a) < proto::detail::security_rule_bytes(b);
+    };
+    for (auto& g : p.groups) {
+        std::ranges::sort(g.inbound, rule_less);
+        std::ranges::sort(g.outbound, rule_less);
+    }
+    std::ranges::sort(p.groups, {}, &proto::SecurityGroup::group_id);
+    std::ranges::sort(p.members, {}, &proto::SecurityMember::nic_id);
+    std::ranges::sort(p.tracking, {}, &proto::SecurityTracking::nic_id);
+    // Check now with placeholder IDs, so a typo fails at parse time.
+    auto check = p;
+    check.server_id = 1;
+    check.key_id = 1;
+    if (auto ok = proto::encode_security_policy(check); !ok) {
+        return std::unexpected(std::string{"security-policy: "} + proto::to_string(ok.error()));
     }
     return out;
 }
@@ -1272,6 +1495,13 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
         }
         return std::optional<Action>{std::move(*m)};
     }
+    if (verb == "security-policy") {
+        auto m = security_policy(args);
+        if (!m) {
+            return std::unexpected(m.error());
+        }
+        return std::optional<Action>{std::move(*m)};
+    }
     if (verb == "instance-metadata") {
         auto m = instance_metadata(args);
         if (!m) {
@@ -1542,6 +1772,7 @@ auto TestController::handle(const proto::Record& rec)
         case proto::RecordType::instance_metadata:
         case proto::RecordType::volume_layout:
         case proto::RecordType::self_test:
+        case proto::RecordType::security_policy:
         case proto::RecordType::host_power:
         case proto::RecordType::decommission:
         case proto::RecordType::standing_set:
@@ -1689,6 +1920,15 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                     return std::unexpected("could not encode or sign the group members");
                 }
                 return send(proto::RecordType::group_members, *frame);
+            } else if constexpr (std::is_same_v<T, SendSecurityPolicy>) {
+                auto m = a.policy;
+                m.server_id = _options.server_id;
+                m.key_id = _options.key_id;
+                auto frame = _signer.security_policy(m);
+                if (!frame) {
+                    return std::unexpected("could not encode or sign the security policy");
+                }
+                return send(proto::RecordType::security_policy, *frame);
             } else if constexpr (std::is_same_v<T, SendInstanceMetadata>) {
                 auto m = a.metadata;
                 m.server_id = _options.server_id;

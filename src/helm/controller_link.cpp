@@ -201,6 +201,17 @@ auto ControllerSession::handle(const proto::Record& rec) -> std::expected<void, 
             _sink->on_instance_metadata(*metadata, rec.payload);
             return {};
         }
+        case proto::RecordType::security_policy: {
+            auto policy = proto::decode_security_policy(rec.payload);
+            if (!policy) {
+                return std::unexpected(SessionError::bad_record);
+            }
+            if (policy->server_id != _server_id) {
+                return std::unexpected(SessionError::wrong_server);
+            }
+            _sink->on_security_policy(*policy, rec.payload);
+            return {};
+        }
         case proto::RecordType::tunnel_peers: {
             auto peers = proto::decode_tunnel_peers(rec.payload);
             if (!peers) {

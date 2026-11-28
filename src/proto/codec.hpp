@@ -94,6 +94,8 @@ enum class DecodeError : std::uint8_t {
     bad_standing_entry,  // a standing instance's commands, volumes, NICs or secrets break the rules
     bad_power_policy,    // a power-on policy tier or delay outside its rules
     bad_text,            // a fixed text field that is not printable ASCII padded with zeros
+    bad_security_rule,   // a security group rule outside its rules
+    bad_security_policy,  // a security group, member or tracking entry outside its rules
 };
 
 [[nodiscard]] inline constexpr auto to_string(DecodeError e) noexcept -> const char* {
@@ -157,7 +159,7 @@ enum class DecodeError : std::uint8_t {
         case DecodeError::unknown_address_nic:
             return "guest address owned by a NIC not in the mapping";
         case DecodeError::bad_policy_version:
-            return "group policy version 0";
+            return "policy version 0";
         case DecodeError::bad_group_limits:
             return "group policy limits do not fit its mode";
         case DecodeError::bad_epoch:
@@ -224,6 +226,10 @@ enum class DecodeError : std::uint8_t {
             return "power-on policy field outside its rules";
         case DecodeError::bad_text:
             return "text field not printable ASCII padded with zeros";
+        case DecodeError::bad_security_rule:
+            return "security group rule outside its rules";
+        case DecodeError::bad_security_policy:
+            return "security group, member or tracking entry outside its rules";
     }
     return "unknown";
 }

@@ -345,8 +345,9 @@ block volume records `replica_config`, `volume_op`, `volume_key`, `lease_grant` 
 `image_key` (type 13, an encrypted image's key for the image volume a
 CREATE_VOLUME is about to create, `.kiro/specs/oar-blk-data-plane/` task 15),
 `vpc_config` (type 14, a VpcConfig frame), `group_members` (type 15,
-a GroupMembers frame) and `instance_metadata` (type 16, an
-InstanceMetadata frame). Helm to controller: `hello` (`server_id u64 |
+a GroupMembers frame), `instance_metadata` (type 16, an
+InstanceMetadata frame) and `security_policy` (type 19, a SecurityPolicy
+frame, `.kiro/specs/vpc-security-groups/`). Helm to controller: `hello` (`server_id u64 |
 boot_id u64`, the first record on every connection) and `report`. Report sequence
 numbers restart when helm reboots, so the controller keys them by the
 connection's boot ID and drops any `(boot_id, report_seq)` it has already

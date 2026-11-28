@@ -825,7 +825,7 @@ private:
     auto finish_decommission() -> void;
     // Applies an enrollment event, counting a failure; true if applied.
     auto enrollment_event(EnrollmentEvent event) -> bool;
-    [[nodiscard]] static auto is_storage(const SlotState& slot) -> bool;
+    [[nodiscard]] static auto enrolls(const SlotState& slot) -> bool;
     auto poll_identity(SlotState& slot) -> void;
     auto deliver_certificate(const proto::RoleCertificate& certificate) -> void;
     auto count_refusal(const std::expected<void, LinkError>& r) -> void;

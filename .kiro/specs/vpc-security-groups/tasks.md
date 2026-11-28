@@ -34,7 +34,7 @@ task 13.
 
 ### Phase B: the engine
 
-- [ ] 3. Rule compiler and evaluator (`security_rules`): buckets per
+- [x] 3. Rule compiler and evaluator (`security_rules`): buckets per
   protocol, group peers through the VNI's owner table and sorted
   memberships, exact `all`/`tcp_all`/`udp_all`, the 1,000-rule bound;
   `security_rules_naive` and the differential `fuzz_security_rules`.

@@ -274,6 +274,7 @@ enum class VendorType : std::uint8_t {
     // groups take 0x25 and 0x26; 0x21-0x24 are the internet gateways'
     // (vpc-internet-gateways design).
     security_policy = 0x25,
+    vpc_stream = 0x30,
     vtep_credential = 0x31,
     credential_revocations = 0x32,
     frame_notice = 0x33,

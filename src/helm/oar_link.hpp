@@ -211,6 +211,10 @@ public:
     // it). Pages that disagree on the total or epoch or break the order are
     // a bad_response.
     auto nat_usage() -> std::expected<proto::NatUsage, LinkError>;
+    // Sends one controller VpcStream frame (a snapshot part or delta) in
+    // chunks to a network role; fails without sending if it is shorter
+    // than oar::min_vpc_stream_frame or longer than oar::max_vpc_stream_frame.
+    auto vpc_stream(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
     // Block volumes, to a hold role: one controller ReplicaConfig or
     // VolumeOp frame unmodified, and a lease acknowledgement.
     auto replica_config(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
@@ -476,6 +480,12 @@ public:
     virtual auto nat_usage(std::uint32_t /*cursor*/)
         -> std::expected<oar::NatUsagePage, oar::Status> {
         return std::unexpected(oar::Status::unsupported);
+    }
+    // One VpcStream frame (fleet-scale-networking task 5), which only the
+    // network role applies (task 6). Not yet decoded or verified; valid
+    // only during the call.
+    virtual auto vpc_stream(std::span<const std::byte> /*frame*/) -> oar::Status {
+        return oar::Status::unsupported;
     }
     // Block volumes, which only the hold role keeps. The frames are not yet
     // decoded or verified and are valid only during the call; a role

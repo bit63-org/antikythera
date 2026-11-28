@@ -39,7 +39,7 @@ task 13.
   memberships, exact `all`/`tcp_all`/`udp_all`, the 1,000-rule bound;
   `security_rules_naive` and the differential `fuzz_security_rules`.
   _Requirements: 1.1-1.3, 2.7, 4.6, 8.1_ (cloud)
-- [ ] 4. Flow table (`flow_table`): SipHash-keyed open addressing, TCP,
+- [x] 4. Flow table (`flow_table`): SipHash-keyed open addressing, TCP,
   UDP, ICMP echo and other-protocol states with EC2's timeouts and the
   per-NIC settings, loose pickup, per-NIC limits and the role budget with
   embryonic eviction, the timer wheel with bounded expiry per poll, the

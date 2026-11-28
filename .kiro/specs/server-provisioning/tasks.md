@@ -26,9 +26,21 @@ and 16 there). Each task is one PR unless noted.
     resumes from the keys step even when the record was lost. ak-helm
     adopts its configured identity (begin, complete) while unenrolled,
     so today's hand-configured helms keep working.
-    Left (2b): credential activation and the quote, the AK and TLS key
-    in the secure element, certificate renewal, and the enrollment
-    protocol itself, which wait on kythira metal-host-lifecycle task 8.
+    Built (2b-1): the secure element's TPM half in kythira metal's
+    formats (kythira PR #1033): `src/helm/tpm2.hpp` (TPMT_PUBLIC,
+    names, KDFa/KDFe, ActivateCredential and MakeCredential for P-256
+    EKs, quote and certify TPMS_ATTEST, ECDSA TPMT_SIGNATURE) and
+    `src/helm/attestation.hpp` (`AttestationElement`;
+    `SoftwareAttestation` derives the EK from a 0600 endorsement seed,
+    keeps the AK scalar beside it and writes the TLS key where helm's
+    TLS configuration loads it). A credential kythira made activates,
+    and kythira's `finish_tpm_enrollment` accepted the quote, certify
+    and CSR (and a renewal, and refused a changed PCR 11) when this was
+    built; `fuzz_tpm2_credential` covers the untrusted blobs.
+    Left (2b-2): the HTTPS enrollment client, helm's flow through
+    enrolling (measuring its own image into PCR 11), the EK hash in the
+    hardware identity, renewal at a third of the lifetime left, and
+    forget_keys() at decommission.
 
 - [x] 3. Host power records
   - Verify, sequence and apply `host_power`; refusal with running VMs

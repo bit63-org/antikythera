@@ -335,6 +335,10 @@ struct DaemonStats {
     std::uint64_t vpc_configs{0};          // kept: newer than the last for the VNI
     std::uint64_t vpc_configs_stale{0};    // not newer: dropped
     std::uint64_t vpc_configs_refused{0};  // a net role refused or missed one
+    // Security policies (vpc-security-groups Requirement 5.4).
+    std::uint64_t security_policies{0};          // kept: newer than the last for the VNI
+    std::uint64_t security_policies_stale{0};    // not newer: dropped
+    std::uint64_t security_policies_refused{0};  // a net role refused or missed one
     // Instance metadata records (Requirement 12).
     std::uint64_t instance_metadata{0};          // kept: newer than the last for the NIC
     std::uint64_t instance_metadata_stale{0};    // not newer: dropped
@@ -516,6 +520,8 @@ public:
         -> void override;
     auto on_group_members(const proto::GroupMembers& members, std::span<const std::byte> frame)
         -> void override;
+    auto on_security_policy(const proto::SecurityPolicy& policy, std::span<const std::byte> frame)
+        -> void override;
     auto on_instance_metadata(const proto::InstanceMetadata& metadata,
                               std::span<const std::byte> frame) -> void override;
     auto on_volume_layout(const proto::VolumeLayout& layout, std::span<const std::byte> frame)
@@ -592,6 +598,11 @@ private:
         std::uint64_t config_version{0};
         std::vector<std::byte> frame;
     };
+    struct SecurityFrame {
+        std::uint32_t vni{0};
+        std::uint64_t policy_version{0};
+        std::vector<std::byte> frame;
+    };
     struct PolicyFrame {
         proto::GroupPolicy policy;
         std::vector<std::byte> frame;
@@ -653,12 +664,13 @@ private:
         std::optional<Clock::time_point> media_deadline;
         Clock::time_point next_media{};
     };
-    using Item = std::variant<proto::Envelope, MapFrame, mailbox::Slot, ConfigFrame, OpFrame,
-                              proto::LeaseGrant, KeyFrame, proto::RoleCertificate, PeersFrame,
-                              ImageKeyFrame, VpcFrame, PolicyFrame, MembersFrame, MetadataFrame,
-                              LayoutFrame, proto::SelfTest, PowerPolicyFrame, StandingSetFrame,
-                              BootImageFrame, HostPowerFrame, DecommissionFrame,
-                              proto::RotateVtepKey, CredentialFrame, RevocationsFrame>;
+    using Item =
+        std::variant<proto::Envelope, MapFrame, mailbox::Slot, ConfigFrame, OpFrame,
+                     proto::LeaseGrant, KeyFrame, proto::RoleCertificate, PeersFrame, ImageKeyFrame,
+                     VpcFrame, PolicyFrame, MembersFrame, MetadataFrame, LayoutFrame,
+                     proto::SelfTest, PowerPolicyFrame, StandingSetFrame, BootImageFrame,
+                     HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
+                     RevocationsFrame, SecurityFrame>;
     // Where a NIC with a kept record is plugged: its network role's slot
     // and function.
     struct MetadataHome {
@@ -741,6 +753,12 @@ private:
     auto forward_vpc_config(VpcFrame& config) -> void;
     auto replay_vpc_configs(SlotState& slot) -> void;
     auto count_vpc_refusal(const std::expected<void, LinkError>& r) -> void;
+    // Security policies likewise: the newest per VNI, to every net role,
+    // and again to a net role whose sideband reopens before any NIC is
+    // prepared there (vpc-security-groups Requirement 5.4).
+    auto forward_security_policy(SecurityFrame& policy) -> void;
+    auto replay_security_policies(SlotState& slot) -> void;
+    auto count_security_refusal(const std::expected<void, LinkError>& r) -> void;
     // Instance metadata: kept per NIC, sent to the NIC's net role before
     // the prepare that plugs it, dropped when its detach completes.
     auto keep_metadata(MetadataFrame& metadata) -> void;
@@ -858,11 +876,12 @@ private:
     std::map<std::uint64_t, ConfigFrame> _volume_configs;  // the newest, by volume
     std::map<std::uint64_t, LayoutFrame> _layouts;         // the newest khold layout, by volume
     TunnelKeyring _keyring;
-    std::map<std::uint32_t, VpcFrame> _vpc_configs;          // the newest, by VNI
-    std::map<oar::Vtep, CredentialFrame> _credentials;       // the newest, by VTEP
-    std::map<std::uint32_t, RevocationsFrame> _revocations;  // the newest, by cell
-    std::map<std::uint64_t, MetadataFrame> _metadata;        // the newest, by NIC ID
-    std::map<std::uint64_t, MetadataHome> _metadata_homes;   // by NIC ID
+    std::map<std::uint32_t, VpcFrame> _vpc_configs;             // the newest, by VNI
+    std::map<std::uint32_t, SecurityFrame> _security_policies;  // the newest, by VNI
+    std::map<oar::Vtep, CredentialFrame> _credentials;          // the newest, by VTEP
+    std::map<std::uint32_t, RevocationsFrame> _revocations;     // the newest, by cell
+    std::map<std::uint64_t, MetadataFrame> _metadata;           // the newest, by NIC ID
+    std::map<std::uint64_t, MetadataHome> _metadata_homes;      // by NIC ID
     GroupUsageReporter _groups;
 
     mutable std::mutex _inbox_mutex;

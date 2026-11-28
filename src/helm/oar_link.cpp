@@ -51,6 +51,8 @@ constexpr auto frame_limit(mctp::VendorType type) noexcept -> std::size_t {
             return oar::max_group_policy_frame;
         case mctp::VendorType::instance_secrets:
             return oar::max_instance_secrets_frame;
+        case mctp::VendorType::security_policy:
+            return oar::max_security_policy_frame;
         default:
             return oar::max_cert_chain;
     }
@@ -279,6 +281,13 @@ auto OarLink::group_members(std::span<const std::byte> frame) -> std::expected<v
         return std::unexpected(bad_request());
     }
     return send_chunked(mctp::VendorType::group_members, frame);
+}
+
+auto OarLink::security_policy(std::span<const std::byte> frame) -> std::expected<void, LinkError> {
+    if (frame.empty() || frame.size() > oar::max_security_policy_frame) {
+        return std::unexpected(bad_request());
+    }
+    return send_chunked(mctp::VendorType::security_policy, frame);
 }
 
 auto OarLink::volume_layout(std::span<const std::byte> frame) -> std::expected<void, LinkError> {
@@ -828,6 +837,7 @@ auto OarEndpoint::dispatch(OarHandler& handler, mctp::VendorType type,
         case mctp::VendorType::group_policy:
         case mctp::VendorType::role_certificate:
         case mctp::VendorType::instance_secrets:
+        case mctp::VendorType::security_policy:
             return status_only(frame_chunk(handler, type, body));
         case mctp::VendorType::group_membership: {
             auto req = oar::decode_membership_request(body);
@@ -1006,6 +1016,9 @@ auto OarEndpoint::frame_chunk(OarHandler& handler, mctp::VendorType type,
             break;
         case mctp::VendorType::group_policy:
             status = handler.group_policy(_frame);
+            break;
+        case mctp::VendorType::security_policy:
+            status = handler.security_policy(_frame);
             break;
         case mctp::VendorType::instance_secrets: {
             auto secrets = oar::decode_instance_secrets(_frame);

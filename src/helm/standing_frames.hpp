@@ -10,7 +10,8 @@
 // tunnels before any controller is up, so helm keeps, in the sealed
 // store, the newest verified copy of every frame those NICs need:
 //
-//   vpc_config, map_update   for each VNI a standing NIC is on
+//   vpc_config, map_update,  for each VNI a standing NIC is on
+//   security_policy
 //   instance_metadata        for each standing NIC (and its VNI)
 //   tunnel_peers             for each VTEP, while any standing NIC exists
 //
@@ -28,8 +29,7 @@
 // 1.5) and its frames are removed. retain() follows a new standing set:
 // frames for NICs and VNIs it no longer names are removed.
 //
-// SecurityPolicy frames join this list when the security-group build
-// adds the record. Tunnel keys are not kept: they come from the stable
+// Tunnel keys are not kept: they come from the stable
 // secure-element-derived keys of fleet-scale-networking (Requirement
 // 5.3), so the stored peer sets name keys that survive the power loss.
 
@@ -48,6 +48,7 @@
 #include "helm/sealed_store.hpp"
 #include "proto/link.hpp"
 #include "proto/map_update.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/standing_set.hpp"
 
 namespace ak::helm {
@@ -100,7 +101,8 @@ private:
         peers,
         vpc,
         map,
-        metadata
+        metadata,
+        security
     };
     struct Key {
         Kind kind{Kind::map};

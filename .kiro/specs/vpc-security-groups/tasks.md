@@ -54,8 +54,8 @@ task 13.
   the held policy; `SecurityMeter`s; unit tests per hook;
   `fuzz_vswitch` with enforced NICs.
   _Requirements: 1.4-1.6, 2.1, 2.8, 3, 4.5, 6, 8.1_ (cloud)
-- [ ] 6. `NetRole` and helm: OarLink `security_policy` (vendor type
-  0x1F, chunked), verified by the role (server, signature, version per
+- [x] 6. `NetRole` and helm: OarLink `security_policy` (vendor type
+  0x25, chunked), verified by the role (server, signature, version per
   VNI; the same version answers ok untouched, an older one fails),
   refused whole when a local NIC's group is missing or over the rule
   bound; helm keeps the newest per VNI and replays it on sideband reopen
@@ -81,7 +81,7 @@ task 13.
   (loose pickup); a SYN flood from one namespace while another keeps an
   established transfer going. _Requirements: 2, 4, 8.3_ (cloud)
 - [ ] 9. Security usage reporting: OarLink `security_usage` (vendor type
-  0x20, paged like `group_usage`), report kind 21 with its codec, tests
+  0x26, paged like `group_usage`), report kind 21 with its codec, tests
   and fuzz target, helm polling it and reporting on change and on
   detach. _Requirements: 4.5_ (cloud)
 - [ ] 10. Measure the engine: bytes per flow, packets per second for new

@@ -44,6 +44,9 @@
 //                       VTEP lists in the VSwitch (Requirement 10.5, task 14)
 //   group_membership    page through the VSwitch's snooped joins, or answer
 //                       unchanged when helm already has this generation
+//   security_policy     decode the controller's SecurityPolicy frame, check
+//                       it like a map_update, and set the VNI's security
+//                       groups in the VSwitch (vpc-security-groups task 6)
 //   instance_metadata   verify the controller's InstanceMetadata frame and
 //                       keep it for its NIC (MetadataStore, Requirement 13.4,
 //                       task 21); clean_function drops the NIC's record
@@ -114,6 +117,17 @@
 // untouched, an older one fails, and lists the VSwitch refuses leave the
 // previous ones in place). The GroupPolicy's max_groups_per_nic reaches
 // the VSwitch with the rest of the policy.
+//
+// security_policy is checked the same way: this server, a controller
+// signature, then the version per VNI (the version applied answers ok
+// untouched, an older one fails). The VSwitch refuses the whole frame when
+// a NIC attached here and mapped in the VNI is in a group whose rules the
+// frame does not carry, or holds more rules than a NIC may, and the
+// previous policy stays (vpc-security-groups Requirement 5.5). A member
+// entry for a NIC this VTEP has not mapped yet is kept and used once the
+// mapping names it, so mapping and policy may arrive in either order
+// (Requirement 5.6). Whether a NIC is filtered at all is its mapping
+// entry's enforcement bit (Requirement 6), never the policy's presence.
 //
 // group_membership serves helm::oar::MembershipPager pages over
 // VSwitch::memberships(). The generation is the low 32 bits of
@@ -220,6 +234,11 @@ struct NetRoleConfig {
         int listen_fd{-1};
     };
     std::optional<Metadata> metadata;
+    // The security groups' flow table: the role's flow budget and the
+    // flow limit of NICs whose tracking entry names none
+    // (vpc-security-groups Requirement 4.1; task 10 sizes the budget per
+    // board class).
+    security::FlowTableConfig flows{};
 };
 
 struct RoleCounters {
@@ -264,6 +283,14 @@ struct RoleCounters {
     std::uint64_t members_bad_signature{0};
     std::uint64_t members_stale{0};
     std::uint64_t members_rejected{0};  // the VSwitch refused the lists
+    // SecurityPolicy frames (vpc-security-groups task 6), counted alike.
+    std::uint64_t security_applied{0};
+    std::uint64_t security_redelivered{0};
+    std::uint64_t security_undecodable{0};
+    std::uint64_t security_wrong_server{0};
+    std::uint64_t security_bad_signature{0};
+    std::uint64_t security_stale{0};
+    std::uint64_t security_rejected{0};  // a local NIC's group missing or over the rule bound
 };
 
 // The identity a function carries between attachments: never in any
@@ -320,6 +347,7 @@ public:
     auto group_usage(std::uint16_t cursor)
         -> std::expected<helm::oar::UsagePage, helm::oar::Status> override;
     auto group_members(std::span<const std::byte> frame) -> helm::oar::Status override;
+    auto security_policy(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto instance_metadata(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto instance_secrets(const helm::oar::InstanceSecrets& secrets) -> helm::oar::Status override;
     auto group_membership(const helm::oar::MembershipRequest& request)
@@ -399,7 +427,8 @@ private:
     std::map<std::uint32_t, std::uint64_t> _group_versions;  // applied policy version, by VNI
     std::map<std::uint64_t, std::uint32_t> _nic_vnis;        // helm's VNI, by NIC ID
     helm::oar::UsagePager _usage;
-    std::map<std::uint32_t, std::uint64_t> _members_versions;  // applied members version, by VNI
+    std::map<std::uint32_t, std::uint64_t> _members_versions;   // applied members version, by VNI
+    std::map<std::uint32_t, std::uint64_t> _security_versions;  // applied policy version, by VNI
     helm::oar::MembershipPager _membership;
     std::unique_ptr<MetadataStore> _metadata;
     std::unique_ptr<AliasTable> _aliases;

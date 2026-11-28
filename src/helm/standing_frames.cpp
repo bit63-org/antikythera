@@ -37,11 +37,13 @@ auto to_string(FrameVerdict v) noexcept -> const char* {
 namespace {
 
 // The kind's part of an object name, and back.
-constexpr std::array<std::pair<std::string_view, proto::RecordType>, 4> kinds{{
+// Indexed by Kind.
+constexpr std::array<std::pair<std::string_view, proto::RecordType>, 5> kinds{{
     {"peers.", proto::RecordType::tunnel_peers},
     {"vpc.", proto::RecordType::vpc_config},
     {"map.", proto::RecordType::map_update},
     {"meta.", proto::RecordType::instance_metadata},
+    {"sec.", proto::RecordType::security_policy},
 }};
 
 auto type_of(std::string_view name) -> std::optional<proto::RecordType> {
@@ -119,6 +121,15 @@ auto StandingFrames::parse(proto::RecordType type, std::span<const std::byte> fr
             return check(*f, proto::map_update_signed_bytes(frame),
                          {.kind = Kind::map, .id = f->vni, .vtep = {}}, f->map_version, f->vni);
         }
+        case proto::RecordType::security_policy: {
+            auto f = proto::decode_security_policy(frame);
+            if (!f) {
+                return std::unexpected(FrameVerdict::corrupt);
+            }
+            return check(*f, proto::security_policy_signed_bytes(frame),
+                         {.kind = Kind::security, .id = f->vni, .vtep = {}}, f->policy_version,
+                         f->vni);
+        }
         case proto::RecordType::instance_metadata: {
             auto f = proto::decode_instance_metadata(frame);
             if (!f) {
@@ -139,6 +150,7 @@ auto StandingFrames::wanted(const Key& key, std::uint32_t vni) const -> bool {
             return !_nics.empty();
         case Kind::vpc:
         case Kind::map:
+        case Kind::security:
             return _vnis.contains(vni);
         case Kind::metadata: {
             const auto nic = _nics.find(key.id);

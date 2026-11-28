@@ -63,6 +63,7 @@
 #include "proto/map_update.hpp"
 #include "proto/standing_set.hpp"
 #include "proto/volume_layout.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/vpc_config.hpp"
 #include "test_support.hpp"
 #include "tls_test_support.hpp"
@@ -278,6 +279,23 @@ public:
         _vpc_prepares_before.push_back(_prepared.size());
         return vpc_status.load();
     }
+    // A network role's security policies, with the prepares seen before
+    // each arrived.
+    std::atomic<oar::Status> security_status{oar::Status::ok};
+    [[nodiscard]] auto security_policies() const -> std::vector<std::vector<std::byte>> {
+        const std::scoped_lock lock{_mutex};
+        return _security_policies;
+    }
+    [[nodiscard]] auto security_prepares_before() const -> std::vector<std::size_t> {
+        const std::scoped_lock lock{_mutex};
+        return _security_prepares_before;
+    }
+    auto security_policy(std::span<const std::byte> frame) -> oar::Status override {
+        const std::scoped_lock lock{_mutex};
+        _security_policies.emplace_back(frame.begin(), frame.end());
+        _security_prepares_before.push_back(_prepared.size());
+        return security_status.load();
+    }
 
     // A network role's instance metadata records, each with the number of
     // prepares the role had seen when it arrived.
@@ -488,6 +506,8 @@ private:
     std::vector<oar::PrepareFunction> _prepared;
     std::vector<std::vector<std::byte>> _frames;
     std::vector<std::vector<std::byte>> _vpc_configs;
+    std::vector<std::vector<std::byte>> _security_policies;
+    std::vector<std::size_t> _security_prepares_before;
     std::vector<std::size_t> _vpc_prepares_before;
     std::vector<Metadata> _metadata;
     std::vector<oar::InstanceSecrets> _secrets;
@@ -1051,6 +1071,93 @@ BOOST_AUTO_TEST_CASE(vpc_configs_reach_net_roles_and_follow_a_restart) {
     const auto before = r.net.role.vpc_prepares_before();
     BOOST_TEST(before[4] == prepares);
     BOOST_TEST(before[5] == prepares);
+}
+
+namespace {
+
+// A SecurityPolicy as the ControllerSession hands it over (helm never
+// checks the signature). `groups` groups with one rule each make it
+// longer than one sideband message.
+auto security_frame(std::uint32_t net, std::uint64_t version, std::size_t groups = 1)
+    -> std::pair<proto::SecurityPolicy, std::vector<std::byte>> {
+    proto::SecurityPolicy p{
+        .server_id = server, .key_id = 1, .vni = net, .policy_version = version};
+    for (std::size_t g = 1; g <= groups; ++g) {
+        p.groups.push_back({.group_id = g,
+                            .inbound = {{.protocol = proto::security_protocol_tcp,
+                                         .family = proto::security_family_ipv4,
+                                         .from = static_cast<std::uint16_t>(g),
+                                         .to = static_cast<std::uint16_t>(g)}}});
+    }
+    p.members = {{.nic_id = nic_id, .groups = {1}}};
+    auto b = proto::encode_security_policy(p);
+    BOOST_REQUIRE(b.has_value());
+    return {p, *b};
+}
+
+}  // namespace
+
+// vpc-security-groups Requirement 5.4: helm forwards the newest policy
+// per VNI to every network role, and replays each to a role whose
+// sideband reopens, ahead of any prepare there.
+BOOST_AUTO_TEST_CASE(security_policies_reach_net_roles_and_follow_a_restart) {
+    Rig r;
+    (void)r.daemon.boot();
+    const auto [p1, frame1] = security_frame(vni, 1);
+    std::thread{[&] { r.daemon.on_security_policy(p1, frame1); }}.join();
+    r.daemon.run_once(0ms);
+    BOOST_REQUIRE(r.net.role.security_policies().size() == 1U);
+    BOOST_TEST((r.net.role.security_policies()[0] == frame1));  // unmodified
+    BOOST_TEST(r.blk.role.security_policies().empty());
+
+    // Not newer: kept back. Newer, or another VNI: forwarded.
+    r.daemon.on_security_policy(p1, frame1);
+    const auto [p2, frame2] = security_frame(vni, 2, 300);
+    BOOST_REQUIRE(frame2.size() > 2 * oar::max_body_size);
+    r.daemon.on_security_policy(p2, frame2);
+    r.daemon.run_once(0ms);
+    // Only the next one is refused.
+    const auto [other, other_frame] = security_frame(vni + 1, 1);
+    r.net.role.security_status = oar::Status::failed;
+    r.daemon.on_security_policy(other, other_frame);
+    r.daemon.run_once(0ms);
+    r.net.role.security_status = oar::Status::ok;
+    const auto seen = r.net.role.security_policies();
+    BOOST_REQUIRE(seen.size() == 3U);
+    BOOST_TEST((seen[1] == frame2));  // several sideband messages, whole
+    BOOST_TEST((seen[2] == other_frame));
+    BOOST_TEST(r.daemon.stats().security_policies == 3U);
+    BOOST_TEST(r.daemon.stats().security_policies_stale == 1U);
+    BOOST_TEST(r.daemon.stats().security_policies_refused == 1U);
+
+    // Plug a NIC, so the restarted role has one to prepare again.
+    r.daemon.on_envelope(
+        envelope(1, mb::CreateVm{.vm_id = vm_one, .vcpus = vcpus, .memory_mib = memory_mib}));
+    r.daemon.run_once(0ms);
+    r.daemon.post_host_slot(response(1, mb::Type::create_vm));
+    const mb::DeviceRef device{.slot = net_slot, .type = mb::DeviceType::nic_vf, .function = 0};
+    mb::AttachDevice attach{
+        .vm_id = vm_one, .device = device, .vni = vni, .nic_id = nic_id, .mac = {}};
+    attach.mac[0] = std::byte{0x02};
+    r.daemon.on_envelope(envelope(2, attach));
+    r.daemon.run_once(0ms);
+    r.daemon.post_host_slot(response(2, mb::Type::attach_device));
+    r.daemon.run_once(0ms);
+    const auto prepares = r.net.role.prepared().size();
+    BOOST_REQUIRE(prepares >= 1U);
+
+    // The restarted role gets the newest of each VNI again, in VNI order
+    // (the refused one included), before the NIC is prepared again.
+    r.backplane.dropped.insert(net_slot);
+    r.daemon.run_once(0ms);
+    BOOST_REQUIRE(r.net.connects.load() == 2);
+    const auto got = r.net.role.security_policies();
+    BOOST_REQUIRE(got.size() == 5U);
+    BOOST_TEST((got[3] == frame2));
+    BOOST_TEST((got[4] == other_frame));
+    const auto before = r.net.role.security_prepares_before();
+    BOOST_TEST(before[3] == prepares);
+    BOOST_TEST(before[4] == prepares);
 }
 
 namespace {

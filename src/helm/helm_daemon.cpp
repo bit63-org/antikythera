@@ -935,6 +935,13 @@ auto HelmDaemon::on_group_members(const proto::GroupMembers& members,
     enqueue(MembersFrame{.members = members, .frame = {frame.begin(), frame.end()}});
 }
 
+auto HelmDaemon::on_security_policy(const proto::SecurityPolicy& policy,
+                                    std::span<const std::byte> frame) -> void {
+    enqueue(SecurityFrame{.vni = policy.vni,
+                          .policy_version = policy.policy_version,
+                          .frame = {frame.begin(), frame.end()}});
+}
+
 auto HelmDaemon::on_power_policy(const proto::PowerPolicy& policy, std::span<const std::byte> frame)
     -> void {
     enqueue(PowerPolicyFrame{.policy = policy, .frame = {frame.begin(), frame.end()}});
@@ -1103,6 +1110,9 @@ auto HelmDaemon::handle(Item& item) -> void {
     } else if (auto* vpc = std::get_if<VpcFrame>(&item)) {
         keep_standing_frame(proto::RecordType::vpc_config, vpc->frame);
         forward_vpc_config(*vpc);
+    } else if (auto* security = std::get_if<SecurityFrame>(&item)) {
+        keep_standing_frame(proto::RecordType::security_policy, security->frame);
+        forward_security_policy(*security);
     } else if (auto* layout = std::get_if<LayoutFrame>(&item)) {
         forward_layout(*layout);
     } else if (const auto* test = std::get_if<proto::SelfTest>(&item)) {
@@ -1227,6 +1237,13 @@ auto HelmDaemon::seed_standing(const proto::StandingSet& set) -> void {
                                      .frame = std::move(f.frame)});
                     }
                     break;
+                case proto::RecordType::security_policy:
+                    if (auto p = proto::decode_security_policy(f.frame); p) {
+                        run(SecurityFrame{.vni = p->vni,
+                                          .policy_version = p->policy_version,
+                                          .frame = std::move(f.frame)});
+                    }
+                    break;
                 case proto::RecordType::map_update:
                     if (auto m = proto::decode_map_update(f.frame); m) {
                         run(MapFrame{.vni = m->vni,
@@ -1311,6 +1328,43 @@ auto HelmDaemon::replay_vpc_configs(SlotState& slot) -> void {
     }
     for (const auto& [vni, config] : _vpc_configs) {
         count_vpc_refusal(slot.link->vpc_config(config.frame));
+    }
+}
+
+// ---- security policies ------------------------------------------------------------
+
+auto HelmDaemon::count_security_refusal(const std::expected<void, LinkError>& r) -> void {
+    if (!r) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.security_policies_refused;
+    }
+}
+
+auto HelmDaemon::forward_security_policy(SecurityFrame& policy) -> void {
+    const auto kept = _security_policies.find(policy.vni);
+    if (kept != _security_policies.end() && policy.policy_version <= kept->second.policy_version) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.security_policies_stale;
+        return;
+    }
+    {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.security_policies;
+    }
+    auto& frame = _security_policies.insert_or_assign(policy.vni, std::move(policy)).first->second;
+    for (auto& [n, slot] : _slots) {
+        if (is_net_role(*slot)) {
+            count_security_refusal(slot->link->security_policy(frame.frame));
+        }
+    }
+}
+
+auto HelmDaemon::replay_security_policies(SlotState& slot) -> void {
+    if (!is_net_role(slot)) {
+        return;
+    }
+    for (const auto& [vni, policy] : _security_policies) {
+        count_security_refusal(slot.link->security_policy(policy.frame));
     }
 }
 
@@ -2007,8 +2061,9 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
         replay_layouts(slot);  // nor has a khold role
         return true;
     }
-    replay_vpc_configs(slot);  // before the router can prepare a NIC here
-    replay_metadata(slot);     // the records of NICs plugged here, in NIC ID order
+    replay_vpc_configs(slot);        // before the router can prepare a NIC here
+    replay_security_policies(slot);  // likewise: an enforced NIC must find its rules
+    replay_metadata(slot);           // the records of NICs plugged here, in NIC ID order
     if (inv->role == oar::Role::net) {
         // Every kept group policy before the router can prepare a NIC here.
         _groups.add_slot(slot.number, slot.port);

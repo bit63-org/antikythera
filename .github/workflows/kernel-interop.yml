@@ -9,8 +9,7 @@
 # A workflow of its own, not a job in ci.yml: ci.yml's main-branch
 # concurrency group lets a run in progress finish, so while this job sat
 # in the saturated hosted queue every later main run of ci.yml waited
-# "pending" behind it. Not a required check. Superseded runs are
-# cancelled on main too, since only the newest result matters.
+# "pending" behind it. Not a required check.
 
 name: kernel-interop
 
@@ -23,9 +22,17 @@ on:
 permissions:
   contents: read
 
+# On main a run that has started is left to finish (cancel-in-progress is
+# false for pushes). Cancelling it in favour of each newer push looked
+# cheaper, but every run waits hours for a hosted runner and main merges
+# come faster than that, so each run was cancelled before it got one: no
+# main run of this workflow finished between November 27 and 29, 2026.
+# Newer pushes still collapse to a single pending run (GitHub keeps one
+# per group), so the newest commit is tested next. Pull requests still
+# cancel superseded runs.
 concurrency:
   group: kernel-interop-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   CMAKE_GENERATOR: Ninja

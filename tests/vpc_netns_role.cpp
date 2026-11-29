@@ -14,15 +14,19 @@
 // role's verification.
 //
 //   vpc_netns_role --role N --vtep1 ADDR --vtep2 ADDR [--vtep3 ADDR]
-//                  [--control FIFO] [--tap NAME=NIC_ID,MAC ...]
+//                  [--control FIFO] [--security on]
+//                  [--tap NAME=NIC_ID,MAC[@NETNS] ...]
 //
 // --role (1 or 2, or 3 with --vtep3) picks this role's VTEP and server ID;
 // the others are its WireGuard peers. Each --tap opens an existing TAP device NAME in this
 // network namespace, gives it MAC and the planned guest MTU, and attaches
 // it as NIC_ID, which must be one of this role's NICs below with that MAC.
+// With @NETNS the TAP is already in that named namespace, configured: the
+// role opens it there and leaves its MAC and MTU alone (a restarted role,
+// or a TAP the script set up in its guest's namespace).
 // Once everything is applied it prints "ready MTU" (the guest MTU) on
 // stdout, then runs until SIGTERM or SIGINT and prints the VSwitch's
-// non-zero counters on stderr as it exits.
+// non-zero counters on stderr as it exits, with each TAP's security meter.
 //
 // --control (fleet-scale-networking task 4, tests/certified_netns.sh)
 // reads commands, one per line, from FIFO, each with an ID the answer on
@@ -44,10 +48,28 @@
 //   fd10::/56, one main table with the two local routes.
 //   subnet A 0x5A01  10.0.1.0/24  fd10:0:0:1::/64
 //   subnet B 0x5A02  10.0.2.0/24  fd10:0:0:2::/64
+//   subnet M 0x5A03  10.0.3.0/24  fd10:0:0:3::/64
 //   NIC 0x11  02:00:00:00:00:11  role 1  A  10.0.1.17  fd10:0:0:1::11
 //   NIC 0x22  02:00:00:00:00:22  role 2  B  10.0.2.34  fd10:0:0:2::22
 //   NIC 0x33  02:00:00:00:00:33  role 1  B  10.0.2.51  fd10:0:0:2::33
 //   NIC 0x44  02:00:00:00:00:44  role 3  A  10.0.1.68  fd10:0:0:1::44 (with --vtep3)
+//   NIC 0x55  02:00:00:00:00:55  role 1  M  10.0.3.85  fd10:0:0:3::55
+//                                (an appliance: source/destination check off)
+//
+// --security on (vpc-security-groups task 8) makes every NIC enforce
+// security groups and applies this SecurityPolicy, version 1:
+//
+//   group 1 clients    out: everything, both families
+//   group 2 servers    in:  TCP 7000-7009, UDP 7001, ICMP echo from clients
+//   group 3 appliance  in:  TCP and UDP from 10.0.0.0/16
+//                      out: TCP and UDP to 10.0.0.0/16 (no ICMP rule)
+//   0x11 clients; 0x22 servers; 0x33 clients and servers; 0x55 appliance
+//   every NIC: UDP stream 60 s, unreplied 30 s (the shortest allowed);
+//   flow limits 0x22 256, 0x33 64 (the SYN flood's two ends)
+//
+// and steers IPv4 between subnets A and B through the appliance: A takes
+// table 2 (10.0.2.0/24 to 0x55) and B table 3 (10.0.1.0/24 to 0x55), both
+// with the local routes; M keeps the main table.
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -55,6 +77,7 @@
 #include <linux/if_arp.h>
 #include <linux/if_tun.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -85,6 +108,7 @@
 #include "oar/net/udp_endpoint.hpp"
 #include "oar/net/wireguard.hpp"
 #include "proto/map_update.hpp"
+#include "proto/security_policy.hpp"
 #include "proto/tunnel_peers.hpp"
 #include "proto/vpc_config.hpp"
 #include "proto/vtep_credential.hpp"
@@ -105,6 +129,22 @@ constexpr std::uint32_t underlay_mtu = 1500;
 constexpr std::uint16_t geneve_port = 6081;
 constexpr std::uint64_t subnet_a = 0x5A01;
 constexpr std::uint64_t subnet_b = 0x5A02;
+constexpr std::uint64_t subnet_m = 0x5A03;
+constexpr std::uint64_t appliance = 0x55;
+constexpr std::uint16_t main_table = 1;
+constexpr std::uint16_t table_a = 2;
+constexpr std::uint16_t table_b = 3;
+constexpr std::uint64_t sg_clients = 1;
+constexpr std::uint64_t sg_servers = 2;
+constexpr std::uint64_t sg_appliance = 3;
+constexpr std::uint16_t server_ports_from = 7000;
+constexpr std::uint16_t server_ports_to = 7009;
+constexpr std::uint16_t udp_server_port = 7001;
+constexpr std::uint8_t icmp_echo_request = 8;
+constexpr std::uint16_t udp_stream_seconds = 60;
+constexpr std::uint16_t udp_seconds = 30;
+constexpr std::uint32_t server_flow_limit = 256;
+constexpr std::uint32_t flooder_flow_limit = 64;
 constexpr std::uint8_t subnet_length = 24;
 constexpr std::uint8_t block_length = 16;
 constexpr std::uint8_t ula_length = 56;
@@ -124,11 +164,16 @@ constexpr std::size_t ram_size = 0x10000;
 struct Nic {
     std::uint64_t id;
     int role;
-    std::uint8_t subnet;  // 1 for A, 2 for B: the third octet and the /64
+    std::uint8_t subnet;  // 1 for A, 2 for B, 3 for M: the third octet and the /64
 };
-constexpr std::array<Nic, 4> nics{{{0x11, 1, 1}, {0x22, 2, 2}, {0x33, 1, 2}, {0x44, 3, 1}}};
+constexpr std::array<Nic, 5> nics{
+    {{0x11, 1, 1}, {0x22, 2, 2}, {0x33, 1, 2}, {0x44, 3, 1}, {appliance, 1, 3}}};
 constexpr std::uint64_t credential_life = 86'400;
 constexpr std::uint64_t credential_backdate = 60;
+
+auto subnet_id(std::uint8_t subnet) -> std::uint64_t {
+    return subnet == 1 ? subnet_a : subnet == 2 ? subnet_b : subnet_m;
+}
 
 auto mac_of(std::uint64_t nic) -> net::MacAddress {
     net::MacAddress m{};
@@ -170,7 +215,7 @@ auto private_key(int role) -> net::wg::Key {
 
 // `vteps` holds role N's VTEP at N - 1; NICs of roles not running are left
 // out.
-auto map_frame(std::uint64_t server, const std::vector<net::Ipv6Address>& vteps)
+auto map_frame(std::uint64_t server, const std::vector<net::Ipv6Address>& vteps, bool security)
     -> std::optional<std::vector<std::byte>> {
     proto::MapUpdate m{};
     m.server_id = server;
@@ -184,7 +229,9 @@ auto map_frame(std::uint64_t server, const std::vector<net::Ipv6Address>& vteps)
         m.entries.push_back({.nic_id = n.id,
                              .mac = mac_of(n.id),
                              .owner_vtep = vteps.at(static_cast<std::size_t>(n.role - 1)),
-                             .subnet_id = n.subnet == 1 ? subnet_a : subnet_b});
+                             .source_dest_check = n.id != appliance,
+                             .security_groups_enforced = security,
+                             .subnet_id = subnet_id(n.subnet)});
         m.ipv4.push_back({.nic_id = n.id, .address = ipv4_of(n)});
         m.ipv6.push_back({.nic_id = n.id, .address = ipv6_of(n)});
     }
@@ -200,7 +247,7 @@ auto map_frame(std::uint64_t server, const std::vector<net::Ipv6Address>& vteps)
     return *bytes;
 }
 
-auto vpc_frame(std::uint64_t server) -> std::optional<std::vector<std::byte>> {
+auto vpc_frame(std::uint64_t server, bool security) -> std::optional<std::vector<std::byte>> {
     proto::VpcConfigFrame c{};
     c.server_id = server;
     c.key_id = key_id;
@@ -210,10 +257,11 @@ auto vpc_frame(std::uint64_t server) -> std::optional<std::vector<std::byte>> {
     c.ipv4_blocks = {{.prefix = {std::byte{10}, std::byte{0}, std::byte{0}, std::byte{0}},
                       .length = block_length}};
     c.ipv6_block = ula(0);
-    for (const std::uint8_t s : {std::uint8_t{1}, std::uint8_t{2}}) {
+    for (const std::uint8_t s : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}}) {
+        const std::uint16_t table = !security || s == 3 ? main_table : s == 1 ? table_a : table_b;
         c.subnets.push_back(
-            {.subnet_id = s == 1 ? subnet_a : subnet_b,
-             .table = 1,
+            {.subnet_id = subnet_id(s),
+             .table = table,
              .ipv4_prefix = {std::byte{10}, std::byte{0}, std::byte{s}, std::byte{0}},
              .ipv4_length = subnet_length,
              .ipv6_prefix = ula(s)});
@@ -229,7 +277,25 @@ auto vpc_frame(std::uint64_t server) -> std::optional<std::vector<std::byte>> {
                                  .length = ula_length,
                                  .prefix = ula(0),
                                  .target_nic = 0};
-    c.tables = {{.table = 1, .main = true, .routes = {local4, local6}}};
+    c.tables = {{.table = main_table, .main = true, .routes = {local4, local6}}};
+    if (security) {
+        // Each of A and B reaches the other's IPv4 prefix through the
+        // appliance.
+        for (const auto& [table, other] :
+             {std::pair{table_a, std::uint8_t{2}}, std::pair{table_b, std::uint8_t{1}}}) {
+            proto::VpcRoute steer{.kind = proto::RouteKind::nic,
+                                  .family = proto::RouteFamily::ipv4,
+                                  .length = subnet_length,
+                                  .prefix = {},
+                                  .target_nic = appliance};
+            steer.prefix[0] = std::byte{10};
+            steer.prefix[2] = std::byte{other};
+            proto::VpcRouteTable t{
+                .table = table, .main = false, .routes = {local4, local6, steer}};
+            std::ranges::sort(t.routes, proto::detail::vpc_route_key_less);
+            c.tables.push_back(std::move(t));
+        }
+    }
     c.dns4 = {{std::byte{10}, std::byte{0}, std::byte{0}, std::byte{2}}};
     c.domain = "ec2.internal";
     c.lease_seconds = lease_seconds;
@@ -238,6 +304,86 @@ auto vpc_frame(std::uint64_t server) -> std::optional<std::vector<std::byte>> {
         return std::nullopt;
     }
     proto::set_vpc_config_signature(*bytes, signer().sign(proto::vpc_config_signed_bytes(*bytes)));
+    return *bytes;
+}
+
+auto rule(std::uint8_t protocol, std::uint16_t from, std::uint16_t to, std::uint8_t family,
+          std::uint8_t length) -> proto::SecurityRule {
+    proto::SecurityRule r{.protocol = protocol,
+                          .flags = 0,
+                          .family = family,
+                          .length = length,
+                          .from = from,
+                          .to = to,
+                          .peer = {}};
+    if (length != 0) {
+        r.peer[0] = std::byte{10};  // 10.0.0.0/16
+    }
+    return r;
+}
+
+auto from_clients(std::uint8_t protocol, std::uint16_t from, std::uint16_t to)
+    -> proto::SecurityRule {
+    return {.protocol = protocol,
+            .flags = proto::security_rule_peer_group,
+            .family = proto::security_family_group,
+            .length = 0,
+            .from = from,
+            .to = to,
+            .peer = proto::security_group_peer(sg_clients)};
+}
+
+auto everything(std::uint8_t family) -> proto::SecurityRule {
+    auto r = rule(0, 0, 0, family, 0);
+    r.flags = proto::security_rule_all_protocols;
+    return r;
+}
+
+auto security_frame(std::uint64_t server) -> std::optional<std::vector<std::byte>> {
+    constexpr std::uint16_t all_ports = 0xFFFF;
+    const auto v4 = proto::security_family_ipv4;
+    proto::SecurityPolicy p{.server_id = server, .key_id = key_id, .vni = vni, .policy_version = 1};
+    p.groups = {
+        {.group_id = sg_clients,
+         .inbound = {},
+         .outbound = {everything(v4), everything(proto::security_family_ipv6)}},
+        {.group_id = sg_servers,
+         .inbound = {from_clients(proto::security_protocol_icmp, icmp_echo_request,
+                                  proto::security_icmp_any),
+                     from_clients(proto::security_protocol_tcp, server_ports_from, server_ports_to),
+                     from_clients(proto::security_protocol_udp, udp_server_port, udp_server_port)},
+         .outbound = {}},
+        {.group_id = sg_appliance,
+         .inbound = {rule(proto::security_protocol_tcp, 0, all_ports, v4, block_length),
+                     rule(proto::security_protocol_udp, 0, all_ports, v4, block_length)},
+         .outbound = {rule(proto::security_protocol_tcp, 0, all_ports, v4, block_length),
+                      rule(proto::security_protocol_udp, 0, all_ports, v4, block_length)}}};
+    const auto rule_less = [](const proto::SecurityRule& a, const proto::SecurityRule& b) {
+        return proto::detail::security_rule_bytes(a) < proto::detail::security_rule_bytes(b);
+    };
+    for (auto& g : p.groups) {
+        std::ranges::sort(g.inbound, rule_less);
+        std::ranges::sort(g.outbound, rule_less);
+    }
+    p.members = {{.nic_id = 0x11, .groups = {sg_clients}},
+                 {.nic_id = 0x22, .groups = {sg_servers}},
+                 {.nic_id = 0x33, .groups = {sg_clients, sg_servers}},
+                 {.nic_id = appliance, .groups = {sg_appliance}}};
+    for (const Nic& n : nics) {
+        p.tracking.push_back({.nic_id = n.id,
+                              .tcp_established = proto::default_tcp_established_timeout,
+                              .udp_stream = udp_stream_seconds,
+                              .udp = udp_seconds,
+                              .max_flows = n.id == 0x22   ? server_flow_limit
+                                           : n.id == 0x33 ? flooder_flow_limit
+                                                          : 0});
+    }
+    auto bytes = proto::encode_security_policy(p);
+    if (!bytes) {
+        return std::nullopt;
+    }
+    proto::set_security_policy_signature(
+        *bytes, signer().sign(proto::security_policy_signed_bytes(*bytes)));
     return *bytes;
 }
 
@@ -369,6 +515,10 @@ auto open_tap(const std::string& name, const net::MacAddress& mac, std::uint32_t
     name.copy(ifr.ifr_name, IFNAMSIZ - 1);
     const int sock = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     bool ok = sock >= 0 && ::ioctl(fd, TUNSETIFF, &ifr) == 0;
+    if (ok && mtu == 0) {  // already configured
+        ::close(sock);
+        return fd;
+    }
     if (ok) {
         ifr.ifr_hwaddr.sa_family = ARPHRD_ETHER;
         std::memcpy(ifr.ifr_hwaddr.sa_data, mac.data(), mac.size());
@@ -390,6 +540,32 @@ auto open_tap(const std::string& name, const net::MacAddress& mac, std::uint32_t
     return fd;
 }
 
+// Opens the configured TAP `name` in the named network namespace `netns`
+// (it stays bound to the descriptor whatever namespace this process is
+// in), then returns to this process's own namespace.
+auto open_tap_in(const std::string& netns, const std::string& name) -> std::optional<int> {
+    const int self = ::open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
+    const int other = ::open(("/run/netns/" + netns).c_str(), O_RDONLY | O_CLOEXEC);
+    std::optional<int> fd;
+    if (self >= 0 && other >= 0 && ::setns(other, CLONE_NEWNET) == 0) {
+        fd = open_tap(name, {}, 0);
+        const int saved = errno;
+        if (::setns(self, CLONE_NEWNET) != 0) {
+            std::println(stderr, "{}: cannot return to this namespace", log_name);
+            std::abort();
+        }
+        errno = saved;
+    }
+    const int saved = errno;
+    for (const int f : {self, other}) {
+        if (f >= 0) {
+            ::close(f);
+        }
+    }
+    errno = saved;
+    return fd;
+}
+
 volatile std::sig_atomic_t stop = 0;
 
 auto on_signal(int /*sig*/) -> void {
@@ -399,14 +575,14 @@ auto on_signal(int /*sig*/) -> void {
 auto usage() -> int {
     std::println(stderr,
                  "usage: {} --role N --vtep1 ADDR --vtep2 ADDR [--vtep3 ADDR] [--control FIFO] "
-                 "[--tap NAME=NIC_ID,MAC ...]",
+                 "[--security on] [--tap NAME=NIC_ID,MAC[@NETNS] ...]",
                  log_name);
     return exit_usage;
 }
 
 auto print_counters(const net::SwitchCounters& c) -> void {
     // Enough to tell a routing failure from a delivery one.
-    const std::array<std::pair<std::string_view, std::uint64_t>, 19> named{{
+    const std::array<std::pair<std::string_view, std::uint64_t>, 21> named{{
         {"tx_frames", c.tx_frames},
         {"tx_local", c.tx_local},
         {"tx_remote", c.tx_remote},
@@ -418,12 +594,14 @@ auto print_counters(const net::SwitchCounters& c) -> void {
         {"tx_drop_arp_other_subnet", c.tx_drop_arp_other_subnet},
         {"tx_drop_ip_spoofed", c.tx_drop_ip_spoofed},
         {"tx_drop_ip_dst", c.tx_drop_ip_dst},
+        {"tx_drop_security", c.tx_drop_security},
         {"dhcp4_replies", c.dhcp4_replies},
         {"dhcp6_replies", c.dhcp6_replies},
         {"rx_frames", c.rx_frames},
         {"rx_drop_route_mismatch", c.rx_drop_route_mismatch},
         {"rx_drop_cross_subnet", c.rx_drop_cross_subnet},
         {"rx_drop_ip_dst", c.rx_drop_ip_dst},
+        {"rx_drop_security", c.rx_drop_security},
         {"rx_delivered", c.rx_delivered},
         {"deliver_failed", c.deliver_failed},
     }};
@@ -434,8 +612,30 @@ auto print_counters(const net::SwitchCounters& c) -> void {
     }
 }
 
+// A NIC's security meter, one line per non-zero field: "meter NIC NAME N".
+auto print_meter(std::uint64_t nic, const net::security::SecurityMeter& m) -> void {
+    const std::array<std::pair<std::string_view, std::uint64_t>, 10> named{{
+        {"allowed_out", m.allowed_out},
+        {"allowed_in", m.allowed_in},
+        {"drop_out_rule", m.drop_out_rule},
+        {"drop_in_rule", m.drop_in_rule},
+        {"drop_no_group", m.drop_no_group},
+        {"drop_fragment", m.drop_fragment},
+        {"drop_flow_limit", m.drop_flow_limit},
+        {"drop_flow_budget", m.drop_flow_budget},
+        {"flows_evicted", m.flows_evicted},
+        {"flows_in_use", m.flows_in_use},
+    }};
+    for (const auto& [name, value] : named) {
+        if (value != 0) {
+            std::println(stderr, "{}: meter {:#x} {} {}", log_name, nic, name, value);
+        }
+    }
+}
+
 struct Options {
     int role{0};
+    bool security{false};
     std::optional<net::Ipv6Address> vtep1;
     std::optional<net::Ipv6Address> vtep2;
     std::optional<net::Ipv6Address> vtep3;
@@ -444,6 +644,7 @@ struct Options {
         std::string name;
         std::uint64_t nic{0};
         net::MacAddress mac{};
+        std::string netns;  // empty: this process's namespace
     };
     std::vector<Tap> taps;
 };
@@ -466,17 +667,30 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             }
         } else if (arg == "--control") {
             o.control = value;
+        } else if (arg == "--security") {
+            if (value != "on") {
+                return std::nullopt;
+            }
+            o.security = true;
         } else if (arg == "--tap") {
             const auto eq = value.find('=');
             const auto comma = value.find(',');
             if (eq == std::string::npos || comma == std::string::npos || comma < eq) {
                 return std::nullopt;
             }
-            Options::Tap t{.name = value.substr(0, eq), .nic = 0, .mac = {}};
+            Options::Tap t{.name = value.substr(0, eq), .nic = 0, .mac = {}, .netns = {}};
             const std::string id = value.substr(eq + 1, comma - eq - 1);
             char* end = nullptr;
             t.nic = std::strtoull(id.c_str(), &end, 0);
-            const auto mac = parse_mac(std::string_view{value}.substr(comma + 1));
+            std::string_view mac_text = std::string_view{value}.substr(comma + 1);
+            if (const auto at = mac_text.find('@'); at != std::string_view::npos) {
+                t.netns = std::string{mac_text.substr(at + 1)};
+                mac_text = mac_text.substr(0, at);
+                if (t.netns.empty() || t.netns.find('/') != std::string::npos) {
+                    return std::nullopt;
+                }
+            }
+            const auto mac = parse_mac(mac_text);
             if (end == id.c_str() || *end != '\0' || !mac) {
                 return std::nullopt;
             }
@@ -540,7 +754,8 @@ auto main(int argc, char** argv) -> int {
          .tunnel = net::TunnelConfig{},
          .mtu_grace = {},
          .clock = {},
-         .metadata = std::nullopt},
+         .metadata = std::nullopt,
+         .flows = {}},
         transports,
         [shared](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
                  std::uint16_t id) { return shared->verify(msg, sig, id).has_value(); },
@@ -566,18 +781,20 @@ auto main(int argc, char** argv) -> int {
     const auto peers = peer_keys.size() + 1 == vteps.size()
                            ? peers_frame(server, self, peer_keys, peers_version)
                            : std::nullopt;
-    const auto map = map_frame(server, vteps);
-    const auto vpc = vpc_frame(server);
+    const auto map = map_frame(server, vteps, opts->security);
+    const auto vpc = vpc_frame(server, opts->security);
+    const auto security = opts->security ? security_frame(server) : std::nullopt;
     const auto own_public = net::wg::public_key(own_key);
     const auto credential =
         own_public ? credential_frame(server, self, *own_public, server) : std::nullopt;
-    if (!peers || !map || !vpc || !credential) {
+    if (!peers || !map || !vpc || !credential || (opts->security && !security)) {
         std::println(stderr, "{}: building the controller's frames failed", log_name);
         return EXIT_FAILURE;
     }
     if ((*role)->set_tunnel_key({.private_key = own_key}) != Status::ok ||
         (*role)->tunnel_peers(*peers) != Status::ok || (*role)->map_update(*map) != Status::ok ||
-        (*role)->vpc_config(*vpc) != Status::ok) {
+        (*role)->vpc_config(*vpc) != Status::ok ||
+        (security && (*role)->security_policy(*security) != Status::ok)) {
         std::println(stderr, "{}: the role refused a frame", log_name);
         return EXIT_FAILURE;
     }
@@ -590,7 +807,8 @@ auto main(int argc, char** argv) -> int {
                          t.name, opts->role);
             return exit_usage;
         }
-        const auto fd = open_tap(t.name, t.mac, plan->guest_mtu);
+        const auto fd = t.netns.empty() ? open_tap(t.name, t.mac, plan->guest_mtu)
+                                        : open_tap_in(t.netns, t.name);
         if (!fd) {
             std::println(stderr, "{}: TAP {}: {}", log_name, t.name, std::strerror(errno));
             return EXIT_FAILURE;
@@ -726,6 +944,11 @@ auto main(int argc, char** argv) -> int {
     }
     if (control >= 0) {
         ::close(control);
+    }
+    for (const auto& t : taps) {
+        if (const auto m = (*role)->vswitch().security_meter(net::geneve::NicId{t->nic})) {
+            print_meter(t->nic, *m);
+        }
     }
     for (const auto& t : taps) {
         ::close(t->fd);

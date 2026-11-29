@@ -326,6 +326,12 @@ public:
         return std::unexpected(
             LinkError{.code = LinkErrc::refused, .status = oar::Status::unsupported});
     }
+    // The role's security group meters (vpc-security-groups task 9).
+    virtual auto security_usage()
+        -> std::expected<std::vector<oar::SecurityUsageEntry>, LinkError> {
+        return std::unexpected(
+            LinkError{.code = LinkErrc::refused, .status = oar::Status::unsupported});
+    }
     // Snooping (oar-net task 14): a controller GroupMembers frame, and the
     // role's join list unless it is still generation `since`.
     virtual auto group_members(std::span<const std::byte> /*frame*/)

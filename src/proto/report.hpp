@@ -59,6 +59,19 @@
 //       replicas_remote u64 | replica_bytes_remote u64   (billable)
 //       replicas_local u64 | replica_bytes_local u64
 //       drop_policy u64 | drop_rate u64 | drop_fanout u64
+//   security_usage  -- kind 21, cumulative per-NIC security group meters
+//                      (.kiro/specs/vpc-security-groups/ Requirement 4.5,
+//                      design "Meters and reporting"); entries keyed and
+//                      ordered like group_usage
+//     count u16 | rsvd [6]
+//     entries  count x 104:
+//       nic_id u64 | vni u32 | flags u8 (bit 0: detached) | slot u8 | rsvd u16
+//       attachment u64
+//       allowed_out u64 | allowed_in u64 | drop_out_rule u64 | drop_in_rule u64
+//       drop_no_group u64 | drop_fragment u64
+//       drop_flow_limit u64 (EC2's conntrack_allowance_exceeded)
+//       drop_flow_budget u64 | flows_evicted u64
+//       flows_in_use u32 (a gauge, not cumulative) | rsvd u32
 //   group_membership  -- one network role's snooped multicast joins, whole
 //                        (controller-interface Requirement 7.9, oar-net
 //                        Requirement 10.5)
@@ -300,6 +313,11 @@ inline constexpr std::size_t max_group_usage_entries = 1024;
 inline constexpr std::size_t max_group_usage_size =
     group_usage_fixed_size + (max_group_usage_entries * group_usage_entry_size);
 inline constexpr std::uint8_t group_usage_detached = 0x01;
+inline constexpr std::size_t security_usage_fixed_size = 8;
+inline constexpr std::size_t security_usage_entry_size = 104;
+inline constexpr std::size_t max_security_usage_entries = 1024;
+inline constexpr std::size_t max_security_usage_size =
+    security_usage_fixed_size + (max_security_usage_entries * security_usage_entry_size);
 
 inline constexpr std::size_t replica_status_fixed_size = 8;
 inline constexpr std::size_t replica_status_entry_size = 128;
@@ -358,8 +376,8 @@ inline constexpr std::size_t credential_request_size = 8 + vtep_address_size + t
 
 inline constexpr std::size_t max_report_size =
     report_header_size +
-    std::max({max_inventory_size, max_group_usage_size, max_replica_status_size,
-              max_group_status_size, max_hardware_identity_size});
+    std::max({max_inventory_size, max_group_usage_size, max_security_usage_size,
+              max_replica_status_size, max_group_status_size, max_hardware_identity_size});
 
 // Values are part of the wire protocol: never renumber.
 enum class ReportKind : std::uint16_t {
@@ -383,6 +401,7 @@ enum class ReportKind : std::uint16_t {
     capacity = 18,
     group_fault = 19,
     conversion_progress = 20,
+    security_usage = 21,  // 22-24 are the internet gateways'
     hardware_identity = 25,
     decommission_progress = 26,
     cold_start = 27,
@@ -736,6 +755,33 @@ struct GroupUsage {
     friend auto operator==(const GroupUsage&, const GroupUsage&) -> bool = default;
 };
 
+// One NIC attachment's security group meter (oar-net SecurityMeter), with
+// the slot of the network role that keeps it. Every field but
+// flows_in_use is cumulative for the attachment.
+struct SecurityUsageEntry {
+    std::uint8_t slot{0};
+    std::uint64_t nic_id{0};
+    std::uint32_t vni{0};
+    bool detached{false};
+    std::uint64_t attachment{0};
+    std::uint64_t allowed_out{0};
+    std::uint64_t allowed_in{0};
+    std::uint64_t drop_out_rule{0};
+    std::uint64_t drop_in_rule{0};
+    std::uint64_t drop_no_group{0};
+    std::uint64_t drop_fragment{0};
+    std::uint64_t drop_flow_limit{0};
+    std::uint64_t drop_flow_budget{0};
+    std::uint64_t flows_evicted{0};
+    std::uint32_t flows_in_use{0};
+    friend auto operator==(const SecurityUsageEntry&, const SecurityUsageEntry&) -> bool = default;
+};
+
+struct SecurityUsage {
+    std::vector<SecurityUsageEntry> entries;
+    friend auto operator==(const SecurityUsage&, const SecurityUsage&) -> bool = default;
+};
+
 // One NIC's join of one group, as a network role snooped it.
 struct GroupMembershipEntry {
     std::uint64_t nic_id{0};
@@ -1010,7 +1056,8 @@ using ReportBody =
                  HostFaultReport, GroupUsage, ReplicaStatus, VolumeFault, AttachmentStatus,
                  DemotionConfirmed, OpOutcome, SnapshotProgress, Enrollment, CertRequest,
                  GroupMembership, GroupStatus, Capacity, GroupFault, ConversionProgress, ColdStart,
-                 BootCache, HardwareIdentity, DecommissionProgress, CredentialRequest>;
+                 BootCache, HardwareIdentity, DecommissionProgress, CredentialRequest,
+                 SecurityUsage>;
 
 struct Report {
     std::uint64_t server_id{0};
@@ -1023,8 +1070,9 @@ struct Report {
 // have the kinds in this table, in the variant's order (which is the order
 // they were added, not their kind numbers).
 inline constexpr std::array report_kinds_after_contiguous{
-    ReportKind::cold_start, ReportKind::boot_cache, ReportKind::hardware_identity,
-    ReportKind::decommission_progress, ReportKind::credential_request};
+    ReportKind::cold_start,         ReportKind::boot_cache,
+    ReportKind::hardware_identity,  ReportKind::decommission_progress,
+    ReportKind::credential_request, ReportKind::security_usage};
 [[nodiscard]] inline auto report_kind(const ReportBody& body) noexcept -> ReportKind {
     constexpr auto contiguous = static_cast<std::size_t>(ReportKind::conversion_progress);
     if (body.index() < contiguous) {
@@ -1265,6 +1313,30 @@ namespace detail {
         }
     }
     const auto key = [](const GroupUsageEntry& e) {
+        return std::tuple{e.slot, e.nic_id, e.attachment};
+    };
+    if (std::ranges::adjacent_find(u.entries, [&](const auto& a, const auto& b) {
+            return key(a) >= key(b);
+        }) != u.entries.end()) {
+        return std::unexpected(DecodeError::not_ascending);
+    }
+    return {};
+}
+
+[[nodiscard]] inline auto check_body(const SecurityUsage& u) noexcept
+    -> std::expected<void, DecodeError> {
+    if (u.entries.size() > max_security_usage_entries) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    for (const auto& e : u.entries) {
+        if (e.nic_id == 0 || e.attachment == 0) {
+            return std::unexpected(DecodeError::bad_id);
+        }
+        if (e.vni == 0 || e.vni > max_vni) {
+            return std::unexpected(DecodeError::bad_vni);
+        }
+    }
+    const auto key = [](const SecurityUsageEntry& e) {
         return std::tuple{e.slot, e.nic_id, e.attachment};
     };
     if (std::ranges::adjacent_find(u.entries, [&](const auto& a, const auto& b) {
@@ -1966,6 +2038,86 @@ template<typename T>
         return std::unexpected(ok.error());
     }
     return u;
+}
+
+[[nodiscard]] inline auto decode_security_usage(std::span<const std::byte> body)
+    -> std::expected<SecurityUsage, DecodeError> {
+    BodyReader in{.r = wire::Reader{body}};
+    const std::size_t count = in.le16();
+    bool zero = in.zeros(security_usage_fixed_size - 2);
+    if (!in.ok) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (count > max_security_usage_entries) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    const std::size_t want = security_usage_fixed_size + (count * security_usage_entry_size);
+    if (body.size() < want) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (body.size() > want) {
+        return std::unexpected(DecodeError::trailing_bytes);
+    }
+    SecurityUsage u;
+    u.entries.resize(count);
+    for (auto& e : u.entries) {
+        e.nic_id = in.le64();
+        e.vni = in.le32();
+        const std::uint8_t flags = in.u8();
+        e.slot = in.u8();
+        zero = in.zeros(2) && zero;
+        if ((flags & ~group_usage_detached) != 0) {
+            zero = false;
+        }
+        e.detached = (flags & group_usage_detached) != 0;
+        e.attachment = in.le64();
+        e.allowed_out = in.le64();
+        e.allowed_in = in.le64();
+        e.drop_out_rule = in.le64();
+        e.drop_in_rule = in.le64();
+        e.drop_no_group = in.le64();
+        e.drop_fragment = in.le64();
+        e.drop_flow_limit = in.le64();
+        e.drop_flow_budget = in.le64();
+        e.flows_evicted = in.le64();
+        e.flows_in_use = in.le32();
+        zero = in.zeros(4) && zero;
+    }
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = check_body(u); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return u;
+}
+
+inline auto write_security_usage(wire::Writer& w, const SecurityUsage& u) -> void {
+    w.le16(static_cast<std::uint16_t>(u.entries.size()));
+    w.le16(0);
+    w.le32(0);
+    for (const auto& e : u.entries) {
+        w.le64(e.nic_id);
+        w.le32(e.vni);
+        w.u8(e.detached ? group_usage_detached : std::uint8_t{0});
+        w.u8(e.slot);
+        w.le16(0);
+        w.le64(e.attachment);
+        w.le64(e.allowed_out);
+        w.le64(e.allowed_in);
+        w.le64(e.drop_out_rule);
+        w.le64(e.drop_in_rule);
+        w.le64(e.drop_no_group);
+        w.le64(e.drop_fragment);
+        w.le64(e.drop_flow_limit);
+        w.le64(e.drop_flow_budget);
+        w.le64(e.flows_evicted);
+        w.le32(e.flows_in_use);
+        w.le32(0);
+    }
 }
 
 inline auto write_group_usage(wire::Writer& w, const GroupUsage& u) -> void {
@@ -2772,6 +2924,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
                 w.le64(b.map_version);
             } else if constexpr (std::is_same_v<T, GroupUsage>) {
                 write_group_usage(w, b);
+            } else if constexpr (std::is_same_v<T, SecurityUsage>) {
+                write_security_usage(w, b);
             } else if constexpr (std::is_same_v<T, GroupMembership>) {
                 w.u8(b.slot);
                 w.u8(0);
@@ -2912,6 +3066,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
             return wrap(detail::decode_group_fault(body));
         case ReportKind::conversion_progress:
             return wrap(detail::decode_volume_event<ConversionProgress>(body));
+        case ReportKind::security_usage:
+            return wrap(detail::decode_security_usage(body));
         case ReportKind::cold_start:
             return wrap(detail::decode_cold_start(body));
         case ReportKind::boot_cache:

@@ -36,6 +36,7 @@
 //                          group_policy_frame_size bytes, version 2
 //                          min_group_policy_v2_frame to max_group_policy_frame)
 //   group_usage         0  cursor u16 | 2  reserved u16
+//   security_usage      0  cursor u16 | 2  reserved u16 (as group_usage)
 //   create_volume       0  volume_id u64 | 8  owner_vm u64 | 16 capacity_sectors u64
 //                       24 block_size u32 | 28 key_len u16 | 30 image_store u16
 //                       32 image_name [32], only when image_store != 0
@@ -259,6 +260,16 @@
 //                          drop_rate, drop_fanout: u64 each
 //                       entries [cursor, cursor + count) of the snapshot, which
 //                       is in strictly increasing (nic_id, attachment) order
+//   security_usage      2  total u16 | 4  count u16 | 6  reserved u32
+//                       10 count x 104 (the proto security_usage report entry,
+//                          slot 0): nic_id u64 | vni u32 | flags u8 |
+//                          reserved [3] | attachment u64 | allowed_out,
+//                          allowed_in, drop_out_rule, drop_in_rule,
+//                          drop_no_group, drop_fragment, drop_flow_limit,
+//                          drop_flow_budget, flows_evicted: u64 each |
+//                          flows_in_use u32 | reserved u32
+//                       paged like group_usage (vpc-security-groups
+//                       Requirement 4.5)
 //   group_membership    2  generation u32 | 6  total u16 | 8  count u16
 //                       10 flags u8 (bit 0: unchanged) | 11 reserved [3]
 //                       14 count x 32 (the proto group_membership report entry):
@@ -274,6 +285,7 @@
 // sideband is unauthenticated in the first release (Requirement 5.3), so
 // helm parses responses with the same suspicion as the oar parses requests.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -373,6 +385,8 @@ inline constexpr std::size_t max_usage_page = 40;  // 3848 bytes: one message
 // proto::max_group_usage_entries, mirrored: one role never meters more.
 inline constexpr std::size_t max_usage_entries = 1024;
 inline constexpr std::uint8_t usage_detached = 0x01;
+inline constexpr std::size_t security_usage_entry_size = 104;
+inline constexpr std::size_t max_security_usage_page = 39;  // 4066 bytes: one message
 // proto::ReplicaConfig frames, mirrored (one member and no attachment, five
 // members and sixteen attachments); tests/oar_protocol_test.cpp pins them.
 inline constexpr std::size_t min_replica_config_frame = 0x88 + 0x20 + 64;
@@ -863,23 +877,48 @@ struct UsageEntry {
     friend auto operator==(const UsageEntry&, const UsageEntry&) -> bool = default;
 };
 
-struct UsagePage {
-    std::uint16_t total{0};  // entries in the whole snapshot
-    std::vector<UsageEntry> entries;
+// One NIC attachment's cumulative security group meter, as a network role
+// keeps it (oar-net SecurityMeter; flows_in_use is a gauge).
+struct SecurityUsageEntry {
+    NicId nic_id{0};
+    std::uint32_t vni{0};
+    bool detached{false};
+    std::uint64_t attachment{0};
+    std::uint64_t allowed_out{0};
+    std::uint64_t allowed_in{0};
+    std::uint64_t drop_out_rule{0};
+    std::uint64_t drop_in_rule{0};
+    std::uint64_t drop_no_group{0};
+    std::uint64_t drop_fragment{0};
+    std::uint64_t drop_flow_limit{0};
+    std::uint64_t drop_flow_budget{0};
+    std::uint64_t flows_evicted{0};
+    std::uint32_t flows_in_use{0};
 
-    friend auto operator==(const UsagePage&, const UsagePage&) -> bool = default;
+    friend auto operator==(const SecurityUsageEntry&, const SecurityUsageEntry&) -> bool = default;
 };
 
-// The role's side of group_usage paging. `snapshot` is called on cursor 0
-// and returns every meter (attached NICs, then final readings of NICs
-// detached since its last call, which it forgets). Final readings of a
-// snapshot whose last page was never read are carried into the next one.
-class UsagePager {
+template<typename Entry> struct BasicUsagePage {
+    std::uint16_t total{0};  // entries in the whole snapshot
+    std::vector<Entry> entries;
+
+    friend auto operator==(const BasicUsagePage&, const BasicUsagePage&) -> bool = default;
+};
+using UsagePage = BasicUsagePage<UsageEntry>;
+using SecurityUsagePage = BasicUsagePage<SecurityUsageEntry>;
+
+// The role's side of group_usage and security_usage paging. `snapshot` is
+// called on cursor 0 and returns every meter (attached NICs, then final
+// readings of NICs detached since its last call, which it forgets). Final
+// readings of a snapshot whose last page was never read are carried into
+// the next one.
+template<typename Entry, std::size_t PageSize> class BasicUsagePager {
 public:
-    using Snapshot = std::vector<UsageEntry>;
+    using Snapshot = std::vector<Entry>;
+    using Page = BasicUsagePage<Entry>;
 
     template<typename F>
-    auto page(std::uint16_t cursor, F&& snapshot) -> std::expected<UsagePage, Status> {
+    auto page(std::uint16_t cursor, F&& snapshot) -> std::expected<Page, Status> {
         if (cursor == 0) {
             take(std::forward<F>(snapshot)());
         }
@@ -887,12 +926,53 @@ public:
     }
 
 private:
-    auto take(Snapshot fresh) -> void;
-    auto serve(std::uint16_t cursor) -> std::expected<UsagePage, Status>;
+    static auto key(const Entry& e) noexcept -> std::pair<NicId, std::uint64_t> {
+        return {e.nic_id, e.attachment};
+    }
+
+    auto take(Snapshot fresh) -> void {
+        if (_open) {
+            // The last read stopped part way: its final readings were
+            // taken from the switch already, so they must not be lost.
+            for (const auto& e : _snapshot) {
+                if (e.detached) {
+                    fresh.push_back(e);
+                }
+            }
+        }
+        std::ranges::sort(fresh, {}, key);
+        const auto dup = std::ranges::unique(fresh, {}, key);
+        fresh.erase(dup.begin(), dup.end());
+        if (fresh.size() > max_usage_entries) {
+            // Keep final readings first: they cannot be read again.
+            std::ranges::stable_partition(fresh, [](const Entry& e) { return e.detached; });
+            fresh.resize(max_usage_entries);
+            std::ranges::sort(fresh, {}, key);
+        }
+        _snapshot = std::move(fresh);
+        _open = true;
+    }
+
+    auto serve(std::uint16_t cursor) -> std::expected<Page, Status> {
+        const std::size_t total = _snapshot.size();
+        if (!_open || cursor > total || (cursor == total && cursor != 0)) {
+            return std::unexpected(Status::bad_request);
+        }
+        const std::size_t count = std::min(PageSize, total - cursor);
+        Page page{.total = static_cast<std::uint16_t>(total), .entries = {}};
+        const auto first = _snapshot.begin() + cursor;
+        page.entries.assign(first, first + static_cast<std::ptrdiff_t>(count));
+        if (cursor + count == total) {
+            _open = false;
+        }
+        return page;
+    }
 
     Snapshot _snapshot;
     bool _open{false};  // a snapshot whose last page has not been served
 };
+using UsagePager = BasicUsagePager<UsageEntry, max_usage_page>;
+using SecurityUsagePager = BasicUsagePager<SecurityUsageEntry, max_security_usage_page>;
 
 // One NIC's snooped join of one multicast group (oar-net VSwitch
 // Membership), as group_membership lists it.
@@ -1005,6 +1085,11 @@ struct ResponseView {
     -> std::expected<std::vector<std::byte>, BodyError>;
 [[nodiscard]] auto decode_usage_page(std::span<const std::byte> body, std::uint16_t cursor)
     -> std::expected<UsagePage, BodyError>;
+// security_usage page bodies (the request is group_usage's).
+[[nodiscard]] auto encode_security_usage_page(const SecurityUsagePage& page, std::uint16_t cursor)
+    -> std::expected<std::vector<std::byte>, BodyError>;
+[[nodiscard]] auto decode_security_usage_page(std::span<const std::byte> body, std::uint16_t cursor)
+    -> std::expected<SecurityUsagePage, BodyError>;
 // group_membership bodies. decode_membership_page checks the page against
 // the cursor that asked for it.
 [[nodiscard]] auto encode_membership_request(const MembershipRequest& request)

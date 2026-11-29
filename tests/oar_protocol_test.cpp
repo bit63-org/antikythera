@@ -678,6 +678,15 @@ BOOST_AUTO_TEST_CASE(group_mirrors_match_proto) {
     BOOST_TEST(oar::response_head_size + oar::usage_head_size +
                    (oar::max_usage_page * oar::usage_entry_size) <=
                oar::max_body_size);
+    // security_usage (vpc-security-groups task 9) likewise.
+    BOOST_TEST(oar::security_usage_entry_size == ak::proto::security_usage_entry_size);
+    BOOST_TEST(oar::max_usage_entries == ak::proto::max_security_usage_entries);
+    BOOST_TEST(oar::response_head_size + oar::usage_head_size +
+                   (oar::max_security_usage_page * oar::security_usage_entry_size) <=
+               oar::max_body_size);
+    BOOST_TEST(oar::response_head_size + oar::usage_head_size +
+                   ((oar::max_security_usage_page + 1) * oar::security_usage_entry_size) >
+               oar::max_body_size);
 }
 
 BOOST_AUTO_TEST_CASE(usage_request) {
@@ -1117,6 +1126,88 @@ BOOST_AUTO_TEST_CASE(pager_carries_unread_final_readings) {
     BOOST_TEST(again.entries.back().nic_id == 60U);
     // Read to the end: delivered, so the next snapshot drops it.
     source = {usage(1, 1)};
+    BOOST_TEST(pager.page(0, snap).value().total == 1);
+}
+
+namespace {
+
+auto security_usage(std::uint64_t nic, std::uint64_t attachment, bool detached = false)
+    -> oar::SecurityUsageEntry {
+    return {.nic_id = nic,
+            .vni = 5,
+            .detached = detached,
+            .attachment = attachment,
+            .allowed_out = 1,
+            .allowed_in = 2,
+            .drop_out_rule = 3,
+            .drop_in_rule = 4,
+            .drop_no_group = 5,
+            .drop_fragment = 6,
+            .drop_flow_limit = 7,
+            .drop_flow_budget = 8,
+            .flows_evicted = 9,
+            .flows_in_use = 10};
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(security_usage_page_round_trip_and_rules) {
+    const oar::SecurityUsagePage page{
+        .total = 5, .entries = {security_usage(1, 1), security_usage(2, 7, true)}};
+    auto body = oar::encode_security_usage_page(page, 3);
+    BOOST_REQUIRE(body.has_value());
+    BOOST_TEST(body->size() == oar::usage_head_size + (2 * oar::security_usage_entry_size));
+    BOOST_TEST((oar::decode_security_usage_page(*body, 3).value() == page));
+    // flows_in_use, the last field, then its reserved word.
+    const std::size_t second = oar::usage_head_size + oar::security_usage_entry_size;
+    BOOST_TEST(std::to_integer<int>((*body)[second + 96]) == 10);
+    BOOST_TEST((oar::decode_security_usage_page(*body, 4).error() == BodyError::bad_chunk));
+    BOOST_TEST((oar::encode_security_usage_page(page, 4).error() == BodyError::bad_chunk));
+    BOOST_TEST(oar::encode_security_usage_page({.total = 0, .entries = {}}, 0).has_value());
+
+    auto bad = page;
+    bad.entries[1].attachment = 0;
+    BOOST_TEST((oar::encode_security_usage_page(bad, 0).error() == BodyError::zero_id));
+    bad = page;
+    std::swap(bad.entries[0], bad.entries[1]);
+    BOOST_TEST((oar::encode_security_usage_page(bad, 0).error() == BodyError::not_increasing));
+    bad = {.total = 100,
+           .entries = std::vector<oar::SecurityUsageEntry>(oar::max_security_usage_page + 1,
+                                                           security_usage(1, 1))};
+    BOOST_TEST((oar::encode_security_usage_page(bad, 0).error() == BodyError::too_many_entries));
+
+    for (const std::size_t at : {second + 12, second + 13, second + 100}) {
+        auto b = *body;
+        b[at] = std::byte{0x02};
+        BOOST_TEST((oar::decode_security_usage_page(b, 3).error() == BodyError::reserved_not_zero));
+    }
+    auto b = *body;
+    b.pop_back();
+    BOOST_TEST((oar::decode_security_usage_page(b, 3).error() == BodyError::truncated));
+    b = *body;
+    b[2] = std::byte{0xFF};  // count past a page
+    BOOST_TEST((oar::decode_security_usage_page(b, 3).error() == BodyError::too_many_entries));
+}
+
+BOOST_AUTO_TEST_CASE(security_pager_pages_and_carries_final_readings) {
+    oar::SecurityUsagePager pager;
+    std::vector<oar::SecurityUsageEntry> meters;
+    for (std::uint64_t n = 50; n >= 1; --n) {
+        meters.push_back(security_usage(n, 1));
+    }
+    meters.push_back(security_usage(60, 2, true));
+    auto source = meters;
+    const auto snap = [&] { return std::exchange(source, {}); };
+    auto p0 = pager.page(0, snap).value();
+    BOOST_TEST(p0.total == 51);
+    BOOST_TEST(p0.entries.size() == oar::max_security_usage_page);
+    BOOST_TEST(p0.entries.front().nic_id == 1U);  // sorted
+    // The read stops after one page; the final reading survives it.
+    source = {security_usage(1, 1)};
+    auto again = pager.page(0, snap).value();
+    BOOST_TEST(again.total == 2);
+    BOOST_TEST(again.entries.back().detached);
+    source = {security_usage(1, 1)};
     BOOST_TEST(pager.page(0, snap).value().total == 1);
 }
 

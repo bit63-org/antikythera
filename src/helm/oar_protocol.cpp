@@ -1275,11 +1275,13 @@ auto decode_usage_request(std::span<const std::byte> body) noexcept
 
 namespace {
 
-auto usage_key(const UsageEntry& e) noexcept -> std::pair<NicId, std::uint64_t> {
+template<typename Entry>
+auto usage_key(const Entry& e) noexcept -> std::pair<NicId, std::uint64_t> {
     return {e.nic_id, e.attachment};
 }
 
-auto check_usage_entries(std::span<const UsageEntry> entries) noexcept
+template<typename Entry>
+auto check_usage_entries(std::span<const Entry> entries) noexcept
     -> std::expected<void, BodyError> {
     for (const auto& e : entries) {
         if (e.nic_id == 0 || e.attachment == 0) {
@@ -1299,44 +1301,6 @@ auto check_usage_entries(std::span<const UsageEntry> entries) noexcept
 
 }  // namespace
 
-auto UsagePager::take(Snapshot fresh) -> void {
-    if (_open) {
-        // The last read stopped part way: its final readings were taken
-        // from the switch already, so they must not be lost.
-        for (const auto& e : _snapshot) {
-            if (e.detached) {
-                fresh.push_back(e);
-            }
-        }
-    }
-    std::ranges::sort(fresh, {}, usage_key);
-    const auto dup = std::ranges::unique(fresh, {}, usage_key);
-    fresh.erase(dup.begin(), dup.end());
-    if (fresh.size() > max_usage_entries) {
-        // Keep final readings first: they cannot be read again.
-        std::ranges::stable_partition(fresh, [](const UsageEntry& e) { return e.detached; });
-        fresh.resize(max_usage_entries);
-        std::ranges::sort(fresh, {}, usage_key);
-    }
-    _snapshot = std::move(fresh);
-    _open = true;
-}
-
-auto UsagePager::serve(std::uint16_t cursor) -> std::expected<UsagePage, Status> {
-    const std::size_t total = _snapshot.size();
-    if (!_open || cursor > total || (cursor == total && cursor != 0)) {
-        return std::unexpected(Status::bad_request);
-    }
-    const std::size_t count = std::min(max_usage_page, total - cursor);
-    UsagePage page{.total = static_cast<std::uint16_t>(total), .entries = {}};
-    const auto first = _snapshot.begin() + cursor;
-    page.entries.assign(first, first + static_cast<std::ptrdiff_t>(count));
-    if (cursor + count == total) {
-        _open = false;
-    }
-    return page;
-}
-
 auto encode_usage_page(const UsagePage& page, std::uint16_t cursor)
     -> std::expected<std::vector<std::byte>, BodyError> {
     if (page.total > max_usage_entries || page.entries.size() > max_usage_page) {
@@ -1346,7 +1310,7 @@ auto encode_usage_page(const UsagePage& page, std::uint16_t cursor)
         (page.entries.empty() && page.total != 0)) {
         return std::unexpected(BodyError::bad_chunk);
     }
-    if (auto ok = check_usage_entries(page.entries); !ok) {
+    if (auto ok = check_usage_entries(std::span<const UsageEntry>{page.entries}); !ok) {
         return std::unexpected(ok.error());
     }
     std::vector<std::byte> out;
@@ -1410,7 +1374,109 @@ auto decode_usage_page(std::span<const std::byte> body, std::uint16_t cursor)
             *v = r.le64().value_or(0);
         }
     }
-    if (auto ok = check_usage_entries(page.entries); !ok) {
+    if (auto ok = check_usage_entries(std::span<const UsageEntry>{page.entries}); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return page;
+}
+
+namespace {
+
+// The security usage page's head, its bounds and the cursor check.
+// Returns the entry count.
+auto usage_head(std::span<const std::byte> body, wire::Reader& r, std::uint16_t cursor,
+                std::size_t entry_size, std::size_t page_size, std::uint16_t& total)
+    -> std::expected<std::size_t, BodyError> {
+    if (body.size() < usage_head_size) {
+        return std::unexpected(BodyError::truncated);
+    }
+    total = r.le16().value_or(0);
+    const std::size_t count = r.le16().value_or(0);
+    if (r.le32().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    if (total > max_usage_entries || count > page_size) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    if (auto ok = check_size(body, usage_head_size + (count * entry_size)); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (std::size_t{cursor} + count > total || (count == 0 && total != 0)) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    return count;
+}
+
+}  // namespace
+
+auto encode_security_usage_page(const SecurityUsagePage& page, std::uint16_t cursor)
+    -> std::expected<std::vector<std::byte>, BodyError> {
+    if (page.total > max_usage_entries || page.entries.size() > max_security_usage_page) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    if (std::size_t{cursor} + page.entries.size() > page.total ||
+        (page.entries.empty() && page.total != 0)) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    if (auto ok = check_usage_entries(std::span<const SecurityUsageEntry>{page.entries}); !ok) {
+        return std::unexpected(ok.error());
+    }
+    std::vector<std::byte> out;
+    out.reserve(usage_head_size + (page.entries.size() * security_usage_entry_size));
+    wire::Writer w{out};
+    w.le16(page.total);
+    w.le16(static_cast<std::uint16_t>(page.entries.size()));
+    w.le32(0);
+    for (const auto& e : page.entries) {
+        w.le64(e.nic_id);
+        w.le32(e.vni);
+        w.u8(e.detached ? usage_detached : zero8);
+        w.u8(zero8);
+        w.le16(0);
+        w.le64(e.attachment);
+        for (const std::uint64_t v :
+             {e.allowed_out, e.allowed_in, e.drop_out_rule, e.drop_in_rule, e.drop_no_group,
+              e.drop_fragment, e.drop_flow_limit, e.drop_flow_budget, e.flows_evicted}) {
+            w.le64(v);
+        }
+        w.le32(e.flows_in_use);
+        w.le32(0);
+    }
+    return out;
+}
+
+auto decode_security_usage_page(std::span<const std::byte> body, std::uint16_t cursor)
+    -> std::expected<SecurityUsagePage, BodyError> {
+    wire::Reader r{body};
+    SecurityUsagePage page;
+    const auto count =
+        usage_head(body, r, cursor, security_usage_entry_size, max_security_usage_page, page.total);
+    if (!count) {
+        return std::unexpected(count.error());
+    }
+    page.entries.resize(*count);
+    for (auto& e : page.entries) {
+        e.nic_id = r.le64().value_or(0);
+        e.vni = r.le32().value_or(0);
+        const auto flags = r.u8().value_or(0);
+        const auto pad8 = r.u8().value_or(0);
+        const auto pad16 = r.le16().value_or(0);
+        if ((flags & ~usage_detached) != 0 || pad8 != 0 || pad16 != 0) {
+            return std::unexpected(BodyError::reserved_not_zero);
+        }
+        e.detached = (flags & usage_detached) != 0;
+        e.attachment = r.le64().value_or(0);
+        for (std::uint64_t* v :
+             {&e.allowed_out, &e.allowed_in, &e.drop_out_rule, &e.drop_in_rule, &e.drop_no_group,
+              &e.drop_fragment, &e.drop_flow_limit, &e.drop_flow_budget, &e.flows_evicted}) {
+            *v = r.le64().value_or(0);
+        }
+        e.flows_in_use = r.le32().value_or(0);
+        if (r.le32().value_or(1) != 0) {
+            return std::unexpected(BodyError::reserved_not_zero);
+        }
+    }
+    if (auto ok = check_usage_entries(std::span<const SecurityUsageEntry>{page.entries}); !ok) {
         return std::unexpected(ok.error());
     }
     return page;

@@ -321,6 +321,7 @@ auto NetRole::prepare_function(const oar::PrepareFunction& request) -> oar::Stat
     }
     s->nic = nic;
     _nic_vnis.insert_or_assign(cfg->nic_id, cfg->vni);
+    _security_nic_vnis.insert_or_assign(cfg->nic_id, cfg->vni);
     return oar::Status::ok;
 }
 
@@ -628,6 +629,40 @@ auto NetRole::usage_snapshot() -> oar::UsagePager::Snapshot {
 
 auto NetRole::group_usage(std::uint16_t cursor) -> std::expected<oar::UsagePage, oar::Status> {
     return _usage.page(cursor, [this] { return usage_snapshot(); });
+}
+
+auto NetRole::security_snapshot() -> oar::SecurityUsagePager::Snapshot {
+    oar::SecurityUsagePager::Snapshot out;
+    for (const auto& u : _vswitch->security_usage()) {
+        const auto vni = _security_nic_vnis.find(u.nic.value);
+        if (vni == _security_nic_vnis.end()) {
+            ++_counters.usage_unknown_vni;  // unreachable: every attach goes through prepare
+            continue;
+        }
+        const auto& m = u.meter;
+        out.push_back({.nic_id = u.nic.value,
+                       .vni = vni->second,
+                       .detached = u.detached,
+                       .attachment = u.attachment,
+                       .allowed_out = m.allowed_out,
+                       .allowed_in = m.allowed_in,
+                       .drop_out_rule = m.drop_out_rule,
+                       .drop_in_rule = m.drop_in_rule,
+                       .drop_no_group = m.drop_no_group,
+                       .drop_fragment = m.drop_fragment,
+                       .drop_flow_limit = m.drop_flow_limit,
+                       .drop_flow_budget = m.drop_flow_budget,
+                       .flows_evicted = m.flows_evicted,
+                       .flows_in_use = m.flows_in_use});
+    }
+    std::erase_if(_security_nic_vnis,
+                  [this](const auto& kv) { return !_vswitch->attached(geneve::NicId{kv.first}); });
+    return out;
+}
+
+auto NetRole::security_usage(std::uint16_t cursor)
+    -> std::expected<oar::SecurityUsagePage, oar::Status> {
+    return _security_usage.page(cursor, [this] { return security_snapshot(); });
 }
 
 auto NetRole::group_members(std::span<const std::byte> frame) -> oar::Status {

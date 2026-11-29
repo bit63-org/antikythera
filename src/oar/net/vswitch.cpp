@@ -1260,10 +1260,17 @@ auto VSwitch::detach(geneve::NicId nic) -> bool {
     _mtus.erase(nic);
     _last_ra.erase(nic);
     _metadata_buckets.erase(nic);
+    const auto it = _group.find(nic);
     if (_security) {
+        const auto meter = _security->meter(nic.value);
+        if (meter && *meter != security::SecurityMeter{} && it != _group.end()) {
+            _security_retired.push_back({.nic = nic,
+                                         .attachment = it->second.attachment,
+                                         .detached = true,
+                                         .meter = *meter});
+        }
         _security->detach(nic.value);
     }
-    const auto it = _group.find(nic);
     if (it != _group.end()) {
         if (!it->second.groups.empty()) {
             _membership_count -= it->second.groups.size();
@@ -1377,6 +1384,22 @@ auto VSwitch::group_usage() -> std::vector<GroupUsage> {
     std::ranges::sort(out, {}, [](const GroupUsage& u) { return u.nic.value; });
     out.insert(out.end(), _retired.begin(), _retired.end());
     _retired.clear();
+    return out;
+}
+
+auto VSwitch::security_usage() -> std::vector<SecurityUsage> {
+    std::vector<SecurityUsage> out;
+    if (_security) {
+        for (const auto& [nic, state] : _group) {
+            const auto meter = _security->meter(nic.value);
+            if (meter && *meter != security::SecurityMeter{}) {
+                out.push_back({.nic = nic, .attachment = state.attachment, .meter = *meter});
+            }
+        }
+        std::ranges::sort(out, {}, [](const SecurityUsage& u) { return u.nic.value; });
+    }
+    out.insert(out.end(), _security_retired.begin(), _security_retired.end());
+    _security_retired.clear();
     return out;
 }
 

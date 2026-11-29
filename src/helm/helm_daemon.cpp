@@ -107,6 +107,7 @@ auto HelmDaemon::SlotPort::clean_function(const oar::CleanFunction& request)
         // A detached NIC's final group meter waits in the role: read it on
         // the next pass, not at the next interval (Requirement 11.2).
         _daemon->_groups.nic_detached();
+        _daemon->_security_usage.nic_detached();
     }
     return cleaned;
 }
@@ -174,6 +175,14 @@ auto HelmDaemon::SlotPort::group_usage() -> std::expected<std::vector<oar::Usage
     return _slot->link->group_usage();
 }
 
+auto HelmDaemon::SlotPort::security_usage()
+    -> std::expected<std::vector<oar::SecurityUsageEntry>, LinkError> {
+    if (!_slot->link) {
+        return disconnected();
+    }
+    return _slot->link->security_usage();
+}
+
 auto HelmDaemon::SlotPort::group_members(std::span<const std::byte> frame)
     -> std::expected<void, LinkError> {
     if (!_slot->link) {
@@ -227,7 +236,8 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
       _groups{{.interval = _config.group_usage_interval,
                .membership_interval = _config.membership_interval,
                .clock = _config.clock},
-              *this} {
+              *this},
+      _security_usage{{.interval = _config.group_usage_interval, .clock = _config.clock}, *this} {
     for (const auto& s : _config.slots) {
         _slots.try_emplace(s.slot, std::make_unique<SlotState>(s.slot, s.link, *this));
     }
@@ -897,6 +907,7 @@ auto HelmDaemon::run_once(std::chrono::milliseconds wait) -> void {
         _next_identity = now() + _config.identity_interval;
     }
     _groups.poll();
+    _security_usage.poll();
     publish();
 }
 
@@ -2140,6 +2151,7 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
     if (inv->role == oar::Role::net) {
         // Every kept group policy before the router can prepare a NIC here.
         _groups.add_slot(slot.number, slot.port);
+        _security_usage.add_slot(slot.number, slot.port);
     }
     replay_layouts(slot);  // blk roles: before an attach can need one
     _router.add_slot(slot.number, slot.port, *inv);
@@ -2153,6 +2165,7 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
 
 auto HelmDaemon::detach(SlotState& slot) noexcept -> void {
     _groups.remove_slot(slot.number);
+    _security_usage.remove_slot(slot.number);
     slot.link.reset();
     slot.binding.reset();
     slot.keys_pending = false;

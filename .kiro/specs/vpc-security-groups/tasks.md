@@ -80,7 +80,7 @@ task 13.
   idle longer than the UDP timeouts; a reconnect after the role restarts
   (loose pickup); a SYN flood from one namespace while another keeps an
   established transfer going. _Requirements: 2, 4, 8.3_ (cloud)
-- [ ] 9. Security usage reporting: OarLink `security_usage` (vendor type
+- [x] 9. Security usage reporting: OarLink `security_usage` (vendor type
   0x26, paged like `group_usage`), report kind 21 with its codec, tests
   and fuzz target, helm polling it and reporting on change and on
   detach. _Requirements: 4.5_ (cloud)

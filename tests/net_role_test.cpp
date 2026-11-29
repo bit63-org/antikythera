@@ -2376,6 +2376,76 @@ BOOST_AUTO_TEST_CASE(security_groups_track_replies_across_roles,
     BOOST_TEST(c.flows_in_use == 4U);  // UDP, two TCP, echo
 }
 
+// security_usage pages the role's security meters: one entry per live
+// attachment, and a detached NIC's final reading exactly once
+// (Requirement 4.5, task 9).
+BOOST_AUTO_TEST_CASE(security_usage_reads_each_attachment_and_its_final_reading,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Fabric f;
+    const std::vector<std::uint64_t> enforced{nic_a, nic_c};
+    const Policy policy{.groups = web_groups(),
+                        .members = {{.nic_id = nic_a, .groups = {sg_clients}},
+                                    {.nic_id = nic_c, .groups = {sg_servers}}},
+                        .tracking = {}};
+    for (const std::size_t b : {one, two, three}) {
+        apply_security(f, b, 1, policy);
+        BOOST_REQUIRE(f.board(b).role->map_update(subnet_map(Fabric::servers[b], 1, all_members(),
+                                                             enforced)) == Status::ok);
+        BOOST_REQUIRE(f.board(b).role->vpc_config(subnet_vpc(Fabric::servers[b], 1, false)) ==
+                      Status::ok);
+    }
+    BOOST_REQUIRE(f.board(one).prepare(fn0, nic_a) == Status::ok);
+    BOOST_REQUIRE(f.board(two).prepare(fn1, nic_c) == Status::ok);
+    f.board(one).driver(fn0);
+    f.board(two).driver(fn1);
+    f.connect();
+    const auto gw = gateway_mac();
+    BOOST_REQUIRE(crosses(f, one, fn0, udp4(gw, mac_of(nic_a), nic_a, nic_c), two, fn1));
+    BOOST_REQUIRE(!crosses(
+        f, two, fn1, tcp4(gw, mac_of(nic_c), nic_c, nic_a, client_port, ssh, net::packet::tcp_syn),
+        one, fn0));
+    auto& role = *f.board(two).role;
+
+    BOOST_TEST((role.security_usage(1).error() == Status::bad_request));
+    auto page = role.security_usage(0);
+    BOOST_REQUIRE(page.has_value());
+    BOOST_REQUIRE(page->total == 1U);
+    BOOST_REQUIRE(page->entries.size() == 1U);
+    const auto live = page->entries[0];
+    BOOST_TEST(live.nic_id == nic_c);
+    BOOST_TEST(live.vni == vpc);
+    BOOST_TEST(!live.detached);
+    BOOST_TEST(live.attachment != 0U);
+    BOOST_TEST(live.allowed_in == 1U);
+    BOOST_TEST(live.drop_out_rule == 1U);
+    BOOST_TEST(live.flows_in_use == 1U);
+    BOOST_TEST(live.allowed_in == meter(f, two, nic_c).allowed_in);
+
+    // Detach: the final reading comes once, then the NIC is gone.
+    BOOST_REQUIRE(f.board(two).role->clean_function(
+                      {.fn = fn1, .action = ak::helm::CleaningAction::reset_nic_vf}) == Status::ok);
+    page = role.security_usage(0);
+    BOOST_REQUIRE(page.has_value());
+    BOOST_REQUIRE(page->entries.size() == 1U);
+    BOOST_TEST(page->entries[0].detached);
+    BOOST_TEST(page->entries[0].nic_id == nic_c);
+    BOOST_TEST(page->entries[0].vni == vpc);
+    BOOST_TEST(page->entries[0].attachment == live.attachment);
+    BOOST_TEST(page->entries[0].allowed_in == 1U);
+    BOOST_TEST(page->entries[0].drop_out_rule == 1U);
+    page = role.security_usage(0);
+    BOOST_REQUIRE(page.has_value());
+    BOOST_TEST(page->entries.empty());
+
+    // A re-attach starts a new series from zero, and an all-zero meter is
+    // left out until the NIC sees traffic.
+    BOOST_REQUIRE(f.board(two).prepare(fn1, nic_c) == Status::ok);
+    page = role.security_usage(0);
+    BOOST_REQUIRE(page.has_value());
+    BOOST_TEST(page->entries.empty());
+    BOOST_TEST(role.counters().usage_unknown_vni == 0U);
+}
+
 // A sending role that ignores its NIC's outbound rules still meets the
 // receiver's inbound ones, applied by the receiver's own role
 // (Requirements 3.2 and 3.3).

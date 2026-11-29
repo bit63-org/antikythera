@@ -108,7 +108,9 @@
 // function (a detach, whose final meter the role now holds), it reads every
 // network role's meters and reports what moved as group_usage reports,
 // which the ControllerSession resends until acknowledged (Requirement
-// 11.3).
+// 11.3). A SecurityUsageReporter reads the security group meters on the
+// same interval and detaches and reports them as security_usage reports
+// (vpc-security-groups task 9).
 //
 // Instance metadata (Requirement 12, oar-net task 21). helm keeps the
 // newest InstanceMetadata frame per NIC (by version) and never reads it.
@@ -193,6 +195,7 @@
 #include "helm/device_pool.hpp"
 #include "helm/enrollment.hpp"
 #include "helm/group_usage.hpp"
+#include "helm/security_usage.hpp"
 #include "helm/key_store.hpp"
 #include "helm/mailbox.hpp"
 #include "helm/oar_link.hpp"
@@ -535,6 +538,9 @@ public:
     [[nodiscard]] auto group_usage() const noexcept -> const GroupUsageStats& {
         return _groups.stats();
     }
+    [[nodiscard]] auto security_usage() const noexcept -> const SecurityUsageStats& {
+        return _security_usage.stats();
+    }
 
     // ---- any thread ---------------------------------------------------------
 
@@ -743,6 +749,8 @@ private:
         auto group_policy(std::span<const std::byte> frame)
             -> std::expected<void, LinkError> override;
         auto group_usage() -> std::expected<std::vector<oar::UsageEntry>, LinkError> override;
+        auto security_usage()
+            -> std::expected<std::vector<oar::SecurityUsageEntry>, LinkError> override;
         auto group_members(std::span<const std::byte> frame)
             -> std::expected<void, LinkError> override;
         auto group_membership(std::optional<std::uint32_t> since)
@@ -934,6 +942,7 @@ private:
     std::map<std::uint64_t, MetadataFrame> _metadata;           // the newest, by NIC ID
     std::map<std::uint64_t, MetadataHome> _metadata_homes;      // by NIC ID
     GroupUsageReporter _groups;
+    SecurityUsageReporter _security_usage;
 
     mutable std::mutex _inbox_mutex;
     std::condition_variable _inbox_ready;

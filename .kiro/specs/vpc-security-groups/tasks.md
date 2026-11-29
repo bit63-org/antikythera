@@ -64,7 +64,7 @@ task 13.
 
 ### Phase C: end to end
 
-- [ ] 7. Multi-role tests in process (`net_role_test`), two and three
+- [x] 7. Multi-role tests in process (`net_role_test`), two and three
   roles over the WireGuard tunnel: stateful TCP, UDP and ICMP replies
   across roles; group references across subnets and roles, following a
   NIC that attaches with no policy change; a hostile sending role that

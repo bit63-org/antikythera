@@ -12,6 +12,8 @@
 // read back with group_usage. vpc-subnets-routing task 6: three roles
 // route between subnets over the WireGuard tunnel, through a middlebox
 // appliance and around it, and refuse forged routed and cross-subnet frames.
+// vpc-security-groups tasks 6 and 7: signed SecurityPolicy frames, and
+// security groups across the same three roles.
 
 #define BOOST_TEST_MODULE net_role_test
 #include <boost/test/unit_test.hpp>
@@ -422,7 +424,7 @@ enum class Encryption : std::uint8_t {
 // driver per function.
 struct Board {
     explicit Board(std::uint64_t server, std::uint8_t tail, Encryption enc = Encryption::none,
-                   bool metadata = false) {
+                   bool metadata = false, net::security::FlowTableConfig flows = {}) {
         std::optional<net::NetRoleConfig::Metadata> plumbing;
         if (metadata) {
             // The role's TUN is one end of a datagram pair; the test is the kernel.
@@ -452,7 +454,8 @@ struct Board {
                            : std::nullopt,
              .mtu_grace = {},
              .clock = {},
-             .metadata = plumbing},
+             .metadata = plumbing,
+             .flows = flows},
             raw, verifier(), wire, nullptr);
         BOOST_REQUIRE_MESSAGE(r.has_value(), r.error());
         role = std::move(*r);
@@ -1650,9 +1653,10 @@ struct Member {
     std::uint8_t tail{0};
 };
 
-// Every NIC of the VPC, both families addressed, m with its check off.
-auto subnet_map(std::uint64_t server, std::uint64_t version, const std::vector<Member>& members)
-    -> std::vector<std::byte> {
+// Every NIC of the VPC, both families addressed, m with its check off,
+// the `enforced` ones enforcing security groups.
+auto subnet_map(std::uint64_t server, std::uint64_t version, const std::vector<Member>& members,
+                const std::vector<std::uint64_t>& enforced = {}) -> std::vector<std::byte> {
     proto::MapUpdate m{};
     m.server_id = server;
     m.key_id = key_id;
@@ -1663,6 +1667,7 @@ auto subnet_map(std::uint64_t server, std::uint64_t version, const std::vector<M
                              .mac = mac_of(nic),
                              .owner_vtep = vtep(tail),
                              .source_dest_check = nic != nic_m,
+                             .security_groups_enforced = std::ranges::contains(enforced, nic),
                              .subnet_id = subnet_of(nic)});
         m.ipv4.push_back({.nic_id = nic, .address = guest_ip(nic)});
         m.ipv6.push_back({.nic_id = nic, .address = guest_ip6(nic)});
@@ -1807,8 +1812,10 @@ auto routed_copy(const std::vector<std::byte>& got, const std::vector<std::byte>
 
 // Three WireGuard-keyed roles and the underlay between them.
 struct Fabric {
-    Fabric() {
-        boards[0] = std::make_unique<Board>(server_one, self_tail, Encryption::wireguard);
+    // `one_flows` sizes role one's flow table.
+    explicit Fabric(net::security::FlowTableConfig one_flows = {}) {
+        boards[0] =
+            std::make_unique<Board>(server_one, self_tail, Encryption::wireguard, false, one_flows);
         boards[1] = std::make_unique<Board>(server_two, peer_tail, Encryption::wireguard);
         boards[2] = std::make_unique<Board>(server_three, third_tail, Encryption::wireguard);
         std::vector<std::pair<std::uint8_t, net::wg::Key>> publics;
@@ -2026,4 +2033,526 @@ BOOST_AUTO_TEST_CASE(roles_route_between_subnets_through_a_middlebox,
     BOOST_TEST(!f.take(one, fn0).has_value());
     BOOST_TEST(f.vswitch(one).rx_drop_route_mismatch == 1U);
     BOOST_TEST(f.vswitch(one).rx_drop_cross_subnet == 1U);
+}
+
+// vpc-security-groups task 7: security groups across the three roles of
+// the routing fabric above, over the WireGuard tunnel. Each role gets the
+// same policy, signed for its own server.
+namespace {
+
+constexpr std::uint64_t sg_clients = 10;  // may send anything
+constexpr std::uint64_t sg_servers = 20;  // takes HTTP, UDP and echo from clients
+constexpr std::uint64_t sg_quiet = 30;    // no rules
+constexpr std::uint64_t sg_relay = 40;    // the appliance's
+constexpr std::uint8_t ipproto_tcp = 6;
+constexpr std::uint8_t ipproto_icmp = 1;
+constexpr std::uint16_t http = 80;
+constexpr std::uint16_t ssh = 22;
+constexpr std::uint16_t client_port = 40'000;
+constexpr std::uint8_t icmp_echo_request = 8;
+constexpr std::uint8_t icmp_echo_reply = 0;
+constexpr std::uint16_t echo_id = 0x0777;
+constexpr std::uint16_t any_port_to = 0xFFFF;
+
+// A rule for `protocol` with `from`..`to` (ports, or ICMP type and code)
+// and every IPv4 address as its peer.
+auto rule4(std::uint8_t protocol, std::uint16_t from, std::uint16_t to) -> proto::SecurityRule {
+    return {.protocol = protocol,
+            .flags = 0,
+            .family = proto::security_family_ipv4,
+            .length = 0,
+            .from = from,
+            .to = to,
+            .peer = {}};
+}
+
+// The same, with the VPC's block 10.0.0.0/16 as its peer.
+auto vpc_rule(std::uint8_t protocol, std::uint16_t from, std::uint16_t to) -> proto::SecurityRule {
+    auto r = rule4(protocol, from, to);
+    r.length = 16;
+    r.peer[0] = std::byte{10};
+    return r;
+}
+
+// The same, with the members of group `id` as its peer.
+auto group_rule(std::uint8_t protocol, std::uint16_t from, std::uint16_t to, std::uint64_t id)
+    -> proto::SecurityRule {
+    return {.protocol = protocol,
+            .flags = proto::security_rule_peer_group,
+            .family = proto::security_family_group,
+            .length = 0,
+            .from = from,
+            .to = to,
+            .peer = proto::security_group_peer(id)};
+}
+
+// Every protocol, every IPv4 address.
+auto all_traffic() -> proto::SecurityRule {
+    auto r = rule4(0, 0, 0);
+    r.flags = proto::security_rule_all_protocols;
+    return r;
+}
+
+struct Policy {
+    std::vector<proto::SecurityGroup> groups;
+    std::vector<proto::SecurityMember> members;
+    std::vector<proto::SecurityTracking> tracking;
+};
+
+// The clients and servers groups, and the quiet one.
+auto web_groups() -> std::vector<proto::SecurityGroup> {
+    return {{.group_id = sg_clients, .inbound = {}, .outbound = {all_traffic()}},
+            {.group_id = sg_servers,
+             .inbound = {group_rule(ipproto_tcp, http, http, sg_clients),
+                         group_rule(ipproto_udp, udp_port, udp_port, sg_clients),
+                         group_rule(ipproto_icmp, icmp_echo_request, proto::security_icmp_any,
+                                    sg_clients)},
+             .outbound = {}},
+            {.group_id = sg_quiet, .inbound = {}, .outbound = {}}};
+}
+
+auto signed_fabric_security(std::uint64_t server, std::uint64_t version, Policy p)
+    -> std::vector<std::byte> {
+    const auto rule_less = [](const proto::SecurityRule& a, const proto::SecurityRule& b) {
+        return proto::detail::security_rule_bytes(a) < proto::detail::security_rule_bytes(b);
+    };
+    for (auto& g : p.groups) {
+        std::ranges::sort(g.inbound, rule_less);
+        std::ranges::sort(g.outbound, rule_less);
+    }
+    std::ranges::sort(p.groups, {}, &proto::SecurityGroup::group_id);
+    std::ranges::sort(p.members, {}, &proto::SecurityMember::nic_id);
+    std::ranges::sort(p.tracking, {}, &proto::SecurityTracking::nic_id);
+    proto::SecurityPolicy s{.server_id = server,
+                            .key_id = key_id,
+                            .vni = vpc,
+                            .policy_version = version,
+                            .groups = std::move(p.groups),
+                            .members = std::move(p.members),
+                            .tracking = std::move(p.tracking)};
+    auto bytes = proto::encode_security_policy(s);
+    BOOST_REQUIRE(bytes.has_value());
+    proto::set_security_policy_signature(
+        *bytes, signer().sign(proto::security_policy_signed_bytes(*bytes)));
+    return *bytes;
+}
+
+auto apply_security(Fabric& f, std::size_t b, std::uint64_t version, const Policy& p) -> void {
+    BOOST_REQUIRE(f.board(b).role->security_policy(
+                      signed_fabric_security(Fabric::servers[b], version, p)) == Status::ok);
+}
+
+auto apply_security(Fabric& f, std::uint64_t version, const Policy& p) -> void {
+    for (const std::size_t b : {one, two, three}) {
+        apply_security(f, b, version, p);
+    }
+}
+
+auto tcp4(const net::MacAddress& dst_mac, const net::MacAddress& src_mac, std::uint64_t from,
+          std::uint64_t to, std::uint16_t src_port, std::uint16_t dst_port, std::uint8_t flags)
+    -> std::vector<std::byte> {
+    return ak::test::frames::ipv4(dst_mac, src_mac, guest_ip(from), guest_ip(to), ipproto_tcp,
+                                  ak::test::frames::tcp(src_port, dst_port, {}, flags));
+}
+
+auto udp4_ports(const net::MacAddress& dst_mac, const net::MacAddress& src_mac, std::uint64_t from,
+                std::uint64_t to, std::uint16_t src_port, std::uint16_t dst_port)
+    -> std::vector<std::byte> {
+    const std::vector<std::byte> payload(payload_size, std::byte{payload_fill});
+    return ak::test::frames::ipv4(dst_mac, src_mac, guest_ip(from), guest_ip(to), ipproto_udp,
+                                  ak::test::frames::udp(src_port, dst_port, payload));
+}
+
+// An ICMP echo request or reply (`type`) with identifier echo_id.
+auto echo4(const net::MacAddress& dst_mac, const net::MacAddress& src_mac, std::uint64_t from,
+           std::uint64_t to, std::uint8_t type) -> std::vector<std::byte> {
+    std::vector<std::byte> m{std::byte{type},
+                             std::byte{0},
+                             std::byte{0},
+                             std::byte{0},
+                             static_cast<std::byte>(echo_id >> 8U),
+                             static_cast<std::byte>(echo_id & 0xFFU),
+                             std::byte{0},
+                             std::byte{1}};
+    m.resize(m.size() + payload_size, std::byte{payload_fill});
+    std::uint32_t sum = 0;
+    for (std::size_t i = 0; i + 1 < m.size(); i += 2) {
+        sum +=
+            (std::to_integer<std::uint32_t>(m[i]) << 8U) | std::to_integer<std::uint32_t>(m[i + 1]);
+    }
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+    const auto c = static_cast<std::uint16_t>(~sum & 0xFFFFU);
+    m[2] = static_cast<std::byte>(c >> 8U);
+    m[3] = static_cast<std::byte>(c & 0xFFU);
+    return ak::test::frames::ipv4(dst_mac, src_mac, guest_ip(from), guest_ip(to), ipproto_icmp, m);
+}
+
+// An ICMP destination unreachable, fragmentation needed (next-hop MTU
+// 1200), quoting the IP header and first eight bytes of `quoted` (a frame).
+auto frag_needed4(const net::MacAddress& dst_mac, const net::MacAddress& src_mac,
+                  std::uint64_t from, std::uint64_t to, const std::vector<std::byte>& quoted)
+    -> std::vector<std::byte> {
+    constexpr std::uint8_t unreachable = 3;
+    constexpr std::uint8_t fragmentation_needed = 4;
+    constexpr std::uint16_t next_hop_mtu = 1200;
+    std::vector<std::byte> m{std::byte{unreachable},
+                             std::byte{fragmentation_needed},
+                             std::byte{0},
+                             std::byte{0},
+                             std::byte{0},
+                             std::byte{0},
+                             static_cast<std::byte>(next_hop_mtu >> 8U),
+                             static_cast<std::byte>(next_hop_mtu & 0xFFU)};
+    m.insert(m.end(), quoted.begin() + eth_size, quoted.begin() + eth_size + ipv4_udp_headers);
+    std::uint32_t sum = 0;
+    for (std::size_t i = 0; i + 1 < m.size(); i += 2) {
+        sum +=
+            (std::to_integer<std::uint32_t>(m[i]) << 8U) | std::to_integer<std::uint32_t>(m[i + 1]);
+    }
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+    const auto c = static_cast<std::uint16_t>(~sum & 0xFFFFU);
+    m[2] = static_cast<std::byte>(c >> 8U);
+    m[3] = static_cast<std::byte>(c & 0xFFU);
+    return ak::test::frames::ipv4(dst_mac, src_mac, guest_ip(from), guest_ip(to), ipproto_icmp, m);
+}
+
+// Board `from` sends `f` on `fn`; true if board `to` delivers a frame on
+// `to_fn` (a receive buffer is posted first).
+auto crosses(Fabric& f, std::size_t from, oar::FunctionNumber fn,
+             const std::vector<std::byte>& frame, std::size_t to, oar::FunctionNumber to_fn)
+    -> bool {
+    f.post(to, to_fn);
+    f.board(from).send(fn, frame);
+    f.pump();
+    return f.take(to, to_fn).has_value();
+}
+
+// Every NIC mapped on every role (the `enforced` ones enforcing), the
+// routing config (`middlebox` or not), a and b on role one, c on role
+// two, m on role three, and the tunnels up.
+auto secure_fabric(Fabric& f, const std::vector<std::uint64_t>& enforced, bool middlebox = false)
+    -> void {
+    for (const std::size_t b : {one, two, three}) {
+        BOOST_REQUIRE(f.board(b).role->map_update(subnet_map(Fabric::servers[b], 1, all_members(),
+                                                             enforced)) == Status::ok);
+        BOOST_REQUIRE(f.board(b).role->vpc_config(subnet_vpc(Fabric::servers[b], 1, middlebox)) ==
+                      Status::ok);
+    }
+    BOOST_REQUIRE(f.board(one).prepare(fn0, nic_a) == Status::ok);
+    BOOST_REQUIRE(f.board(one).prepare(fn1, nic_b) == Status::ok);
+    BOOST_REQUIRE(f.board(two).prepare(fn1, nic_c) == Status::ok);
+    BOOST_REQUIRE(f.board(three).prepare(fn0, nic_m) == Status::ok);
+    f.board(one).driver(fn0);
+    f.board(one).driver(fn1);
+    f.board(two).driver(fn1);
+    f.board(three).driver(fn0);
+    f.connect();
+}
+
+auto meter(Fabric& f, std::size_t b, std::uint64_t nic) -> net::security::SecurityMeter {
+    const auto m = f.board(b).role->vswitch().security_meter(NicId{nic});
+    BOOST_REQUIRE(m.has_value());
+    return *m;
+}
+
+}  // namespace
+
+// Stateful replies across roles and subnets, group peers resolved by each
+// role's own mapping, and the orders a role can learn things in
+// (Requirements 1.1-1.4, 2.1-2.3, 3.1-3.3, 5.6, 6.2).
+BOOST_AUTO_TEST_CASE(security_groups_track_replies_across_roles,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Fabric f;
+    const std::vector<std::uint64_t> enforced{nic_a, nic_b, nic_c};
+    // b is in the clients group from the start, but in no mapping yet.
+    const Policy policy{.groups = web_groups(),
+                        .members = {{.nic_id = nic_a, .groups = {sg_clients}},
+                                    {.nic_id = nic_b, .groups = {sg_clients}},
+                                    {.nic_id = nic_c, .groups = {sg_servers}}},
+                        .tracking = {}};
+    const std::vector<Member> without_b{
+        {nic_a, self_tail}, {nic_c, peer_tail}, {nic_m, third_tail}};
+    // Role one learns the policy before its mapping, role three after;
+    // role two has none yet.
+    apply_security(f, one, 1, policy);
+    for (const std::size_t b : {one, two, three}) {
+        BOOST_REQUIRE(f.board(b).role->map_update(
+                          subnet_map(Fabric::servers[b], 1, without_b, enforced)) == Status::ok);
+        BOOST_REQUIRE(f.board(b).role->vpc_config(subnet_vpc(Fabric::servers[b], 1, false)) ==
+                      Status::ok);
+    }
+    apply_security(f, three, 1, policy);
+    BOOST_REQUIRE(f.board(one).prepare(fn0, nic_a) == Status::ok);
+    BOOST_REQUIRE(f.board(two).prepare(fn1, nic_c) == Status::ok);
+    f.board(one).driver(fn0);
+    f.board(two).driver(fn1);
+    f.connect();
+    const auto gw = gateway_mac();
+
+    // c enforces security groups and its role holds no policy: nothing
+    // reaches it, though a's own role let the packet out.
+    BOOST_TEST(!crosses(f, one, fn0, udp4(gw, mac_of(nic_a), nic_a, nic_c), two, fn1));
+    BOOST_TEST(f.vswitch(two).rx_drop_security == 1U);
+    BOOST_TEST(f.vswitch(one).tx_drop_security == 0U);
+    BOOST_TEST(meter(f, two, nic_c).drop_no_group == 1U);
+
+    apply_security(f, two, 1, policy);
+    // UDP: a's request opens a flow at both ends; c's reply, which c's
+    // rules would not let out on their own, comes back.
+    BOOST_TEST(crosses(f, one, fn0, udp4(gw, mac_of(nic_a), nic_a, nic_c), two, fn1));
+    BOOST_TEST(crosses(f, two, fn1, udp4(gw, mac_of(nic_c), nic_c, nic_a), one, fn0));
+    // TCP: the handshake both ways.
+    BOOST_TEST(crosses(
+        f, one, fn0, tcp4(gw, mac_of(nic_a), nic_a, nic_c, client_port, http, net::packet::tcp_syn),
+        two, fn1));
+    BOOST_TEST(crosses(f, two, fn1,
+                       tcp4(gw, mac_of(nic_c), nic_c, nic_a, http, client_port,
+                            net::packet::tcp_syn | net::packet::tcp_ack),
+                       one, fn0));
+    BOOST_TEST(crosses(
+        f, one, fn0, tcp4(gw, mac_of(nic_a), nic_a, nic_c, client_port, http, net::packet::tcp_ack),
+        two, fn1));
+    // ICMP echo, tracked by its identifier.
+    BOOST_TEST(
+        crosses(f, one, fn0, echo4(gw, mac_of(nic_a), nic_a, nic_c, icmp_echo_request), two, fn1));
+    BOOST_TEST(
+        crosses(f, two, fn1, echo4(gw, mac_of(nic_c), nic_c, nic_a, icmp_echo_reply), one, fn0));
+    // c may not start anything: its own role stops it.
+    BOOST_TEST(!crosses(f, two, fn1,
+                        udp4_ports(gw, mac_of(nic_c), nic_c, nic_a, udp_port + 1, udp_port), one,
+                        fn0));
+    BOOST_TEST(!crosses(
+        f, two, fn1, tcp4(gw, mac_of(nic_c), nic_c, nic_a, client_port, ssh, net::packet::tcp_syn),
+        one, fn0));
+    BOOST_TEST(f.vswitch(two).tx_drop_security == 2U);
+    BOOST_TEST(f.vswitch(one).rx_drop_security == 0U);
+
+    // b attaches with no policy change: once each role maps it, its
+    // address resolves to a clients member and c answers it.
+    for (const std::size_t b : {one, two, three}) {
+        BOOST_REQUIRE(f.board(b).role->map_update(subnet_map(Fabric::servers[b], 2, all_members(),
+                                                             enforced)) == Status::ok);
+    }
+    BOOST_REQUIRE(f.board(one).prepare(fn1, nic_b) == Status::ok);
+    f.board(one).driver(fn1);
+    BOOST_TEST(crosses(
+        f, one, fn1, tcp4(gw, mac_of(nic_b), nic_b, nic_c, client_port, http, net::packet::tcp_syn),
+        two, fn1));
+    BOOST_TEST(crosses(f, two, fn1,
+                       tcp4(gw, mac_of(nic_c), nic_c, nic_b, http, client_port,
+                            net::packet::tcp_syn | net::packet::tcp_ack),
+                       one, fn1));
+
+    const auto c = meter(f, two, nic_c);
+    BOOST_TEST(c.allowed_in == 5U);   // UDP, SYN, ACK, echo, b's SYN
+    BOOST_TEST(c.allowed_out == 4U);  // UDP, SYN-ACK, echo reply, SYN-ACK to b
+    BOOST_TEST(c.drop_out_rule == 2U);
+    BOOST_TEST(c.drop_no_group == 1U);
+    BOOST_TEST(c.flows_in_use == 4U);  // UDP, two TCP, echo
+}
+
+// A sending role that ignores its NIC's outbound rules still meets the
+// receiver's inbound ones, applied by the receiver's own role
+// (Requirements 3.2 and 3.3).
+BOOST_AUTO_TEST_CASE(a_hostile_role_meets_the_receivers_inbound_rules,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Fabric f;
+    secure_fabric(f, {nic_a, nic_c});
+    // a serves; c is in the quiet group, so its own role would let it
+    // send nothing.
+    Policy policy{.groups = web_groups(),
+                  .members = {{.nic_id = nic_a, .groups = {sg_servers}},
+                              {.nic_id = nic_c, .groups = {sg_quiet}}},
+                  .tracking = {}};
+    apply_security(f, 1, policy);
+    const auto gw = gateway_mac();
+    const auto forge = [&](const std::vector<std::byte>& frame) {
+        f.post(one, fn0);
+        f.board(two).role->vtep().send({.vtep = vtep(self_tail),
+                                        .vni = vpc,
+                                        .nics = {.src = NicId{nic_c}, .dst = NicId{nic_a}},
+                                        .frame = frame});
+        f.pump();
+        return f.take(one, fn0).has_value();
+    };
+    // Routed frames from c to a, as role two's router would send them.
+    const auto syn_http =
+        tcp4(mac_of(nic_a), gw, nic_c, nic_a, client_port, http, net::packet::tcp_syn);
+    const auto syn_ssh =
+        tcp4(mac_of(nic_a), gw, nic_c, nic_a, client_port, ssh, net::packet::tcp_syn);
+    const auto ack_ssh =
+        tcp4(mac_of(nic_a), gw, nic_c, nic_a, client_port + 1, ssh, net::packet::tcp_ack);
+    BOOST_TEST(!forge(syn_http));  // c is no client
+    BOOST_TEST(!forge(syn_ssh));
+    BOOST_TEST(!forge(ack_ssh));  // no loose pickup past the rules
+    BOOST_TEST(f.vswitch(one).rx_drop_security == 3U);
+    BOOST_TEST(meter(f, one, nic_a).drop_in_rule == 3U);
+
+    // Once c is a client, a takes HTTP from it whatever role two checks;
+    // still nothing else.
+    policy.members[1].groups = {sg_clients};
+    apply_security(f, 2, policy);
+    BOOST_TEST(forge(syn_http));
+    BOOST_TEST(!forge(syn_ssh));
+    BOOST_TEST(f.vswitch(one).rx_drop_security == 4U);
+}
+
+// Taking a rule away keeps the flows it admitted and stops untracked
+// traffic at once; changing a NIC's groups flushes its flows
+// (Requirements 2.7 and 2.8).
+BOOST_AUTO_TEST_CASE(revoking_rules_keeps_tracked_flows_and_stops_untracked_ones,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Fabric f;
+    secure_fabric(f, {nic_a, nic_c});
+    // c serves HTTP to clients and takes UDP on every port from anyone,
+    // in both directions: its UDP is untracked.
+    auto groups = web_groups();
+    groups.push_back({.group_id = sg_relay,
+                      .inbound = {rule4(ipproto_udp, 0, any_port_to)},
+                      .outbound = {rule4(ipproto_udp, 0, any_port_to)}});
+    Policy policy{.groups = groups,
+                  .members = {{.nic_id = nic_a, .groups = {sg_clients}},
+                              {.nic_id = nic_c, .groups = {sg_servers, sg_relay}}},
+                  .tracking = {}};
+    apply_security(f, 1, policy);
+    const auto gw = gateway_mac();
+    const auto syn = tcp4(gw, mac_of(nic_a), nic_a, nic_c, client_port, http, net::packet::tcp_syn);
+    const auto ack = tcp4(gw, mac_of(nic_a), nic_a, nic_c, client_port, http, net::packet::tcp_ack);
+    const auto udp = udp4_ports(gw, mac_of(nic_a), nic_a, nic_c, udp_port + 7, udp_port + 9);
+    BOOST_TEST(crosses(f, one, fn0, syn, two, fn1));
+    BOOST_TEST(crosses(f, two, fn1,
+                       tcp4(gw, mac_of(nic_c), nic_c, nic_a, http, client_port,
+                            net::packet::tcp_syn | net::packet::tcp_ack),
+                       one, fn0));
+    BOOST_TEST(crosses(f, one, fn0, ack, two, fn1));
+    BOOST_TEST(crosses(f, one, fn0, udp, two, fn1));
+    BOOST_TEST(f.board(two).role->vswitch().security()->flows().size() == 1U);  // TCP alone
+
+    // HTTP and the inbound UDP rule go; c's groups stay.
+    policy.groups[1].inbound.clear();
+    policy.groups[3].inbound.clear();
+    apply_security(f, 2, policy);
+    BOOST_TEST(crosses(f, one, fn0, ack, two, fn1));  // the tracked connection goes on
+    BOOST_TEST(
+        !crosses(f, one, fn0,
+                 tcp4(gw, mac_of(nic_a), nic_a, nic_c, client_port + 1, http, net::packet::tcp_syn),
+                 two, fn1));
+    BOOST_TEST(!crosses(f, one, fn0, udp, two, fn1));  // untracked: no flow to keep it
+    BOOST_TEST(f.vswitch(two).rx_drop_security == 2U);
+
+    // c leaves the servers group: a membership change, so its flows go.
+    policy.members[1].groups = {sg_relay};
+    apply_security(f, 3, policy);
+    BOOST_TEST(f.board(two).role->vswitch().security()->flows().size() == 0U);
+    BOOST_TEST(!crosses(f, one, fn0, ack, two, fn1));
+    BOOST_TEST(f.vswitch(two).rx_drop_security == 3U);
+}
+
+// A NIC's flow limit and the role's budget: embryonic flows give way,
+// established ones do not, and existing flows are unaffected
+// (Requirements 4.1 and 4.2).
+BOOST_AUTO_TEST_CASE(flow_limits_and_the_budget_evict_embryonic_flows,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Fabric f{{.budget = 4}};
+    secure_fabric(f, {nic_a, nic_b});  // c answers freely
+    apply_security(f, 1,
+                   {.groups = web_groups(),
+                    .members = {{.nic_id = nic_a, .groups = {sg_clients}},
+                                {.nic_id = nic_b, .groups = {sg_clients}}},
+                    .tracking = {{.nic_id = nic_a,
+                                  .tcp_established = proto::default_tcp_established_timeout,
+                                  .udp_stream = proto::default_udp_stream_timeout,
+                                  .udp = proto::default_udp_timeout,
+                                  .max_flows = 2}}});
+    const auto gw = gateway_mac();
+    const auto out = [&](oar::FunctionNumber fn, std::uint64_t nic, std::uint16_t port) {
+        return crosses(f, one, fn, udp4_ports(gw, mac_of(nic), nic, nic_c, port, udp_port), two,
+                       fn1);
+    };
+    const auto reply = [&](oar::FunctionNumber fn, std::uint64_t nic, std::uint16_t port) {
+        return crosses(f, two, fn1, udp4_ports(gw, mac_of(nic_c), nic_c, nic, udp_port, port), one,
+                       fn);
+    };
+    const auto& table = f.board(one).role->vswitch().security()->flows();
+
+    // a's limit of two: an unreplied flow makes way for a new one, and
+    // its late reply finds nothing.
+    BOOST_TEST(out(fn0, nic_a, 1001));
+    BOOST_TEST(reply(fn0, nic_a, 1001));
+    BOOST_TEST(out(fn0, nic_a, 1002));
+    BOOST_TEST(out(fn0, nic_a, 1003));
+    BOOST_TEST(meter(f, one, nic_a).flows_evicted == 1U);
+    BOOST_TEST(!reply(fn0, nic_a, 1002));
+    BOOST_TEST(f.vswitch(one).rx_drop_security == 1U);
+    BOOST_TEST(reply(fn0, nic_a, 1003));
+    // Both established: the next is refused.
+    BOOST_TEST(!out(fn0, nic_a, 1004));
+    BOOST_TEST(meter(f, one, nic_a).drop_flow_limit == 1U);
+
+    // The role's budget of four: b's two unreplied flows fill it, the
+    // oldest makes way for a third, and once all four are established
+    // a new one is refused.
+    BOOST_TEST(out(fn1, nic_b, 2001));
+    BOOST_TEST(out(fn1, nic_b, 2002));
+    BOOST_TEST(table.size() == 4U);
+    BOOST_TEST(out(fn1, nic_b, 2003));
+    BOOST_TEST(meter(f, one, nic_b).flows_evicted == 1U);
+    BOOST_TEST(reply(fn1, nic_b, 2002));
+    BOOST_TEST(reply(fn1, nic_b, 2003));
+    BOOST_TEST(!out(fn1, nic_b, 2004));
+    BOOST_TEST(meter(f, one, nic_b).drop_flow_budget == 1U);
+    BOOST_TEST(f.vswitch(one).tx_drop_security == 2U);
+    BOOST_TEST(table.size() == 4U);
+    // Existing flows carry on.
+    BOOST_TEST(out(fn0, nic_a, 1001));
+    BOOST_TEST(reply(fn1, nic_b, 2002));
+}
+
+// An appliance's own rules apply to the traffic it forwards, on the way in
+// and on the way out (Requirement 3.4), and the errors it sends about that
+// traffic pass as related though no rule allows ICMP (Requirement 2.5).
+BOOST_AUTO_TEST_CASE(an_appliance_applies_its_own_rules_to_routed_traffic,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Fabric f;
+    secure_fabric(f, {nic_a, nic_m}, true);  // A's traffic to B goes through m
+    auto groups = web_groups();
+    groups.push_back({.group_id = sg_relay,
+                      .inbound = {vpc_rule(ipproto_udp, udp_port, udp_port)},
+                      .outbound = {}});
+    Policy policy{.groups = groups,
+                  .members = {{.nic_id = nic_a, .groups = {sg_clients}},
+                              {.nic_id = nic_m, .groups = {sg_relay}}},
+                  .tracking = {}};
+    apply_security(f, 1, policy);
+    const auto gw = gateway_mac();
+    const auto to_b = udp4(gw, mac_of(nic_a), nic_a, nic_b);
+    const auto forwarded = udp4(gw, mac_of(nic_m), nic_a, nic_b);
+
+    // In: allowed. On: m's outbound rules allow nothing.
+    BOOST_TEST(crosses(f, one, fn0, to_b, three, fn0));
+    BOOST_TEST(!crosses(f, three, fn0, forwarded, one, fn1));
+    BOOST_TEST(f.vswitch(three).tx_drop_security == 1U);
+    // m tells a the packet is too big for its onward link: related to the
+    // flow at both ends, so it passes m's outbound rules and a's inbound
+    // ones, neither of which allows ICMP. An error quoting a packet no
+    // flow knows is refused.
+    BOOST_TEST(
+        crosses(f, three, fn0, frag_needed4(gw, mac_of(nic_m), nic_m, nic_a, to_b), one, fn0));
+    const auto unknown = udp4_ports(gw, mac_of(nic_a), nic_a, nic_b, udp_port + 5, udp_port);
+    BOOST_TEST(
+        !crosses(f, three, fn0, frag_needed4(gw, mac_of(nic_m), nic_m, nic_a, unknown), one, fn0));
+    BOOST_TEST(f.vswitch(three).tx_drop_security == 2U);
+    // Another port is refused on the way in.
+    BOOST_TEST(!crosses(f, one, fn0,
+                        udp4_ports(gw, mac_of(nic_a), nic_a, nic_b, udp_port, udp_port + 1), three,
+                        fn0));
+    BOOST_TEST(f.vswitch(three).rx_drop_security == 1U);
+
+    // m may send UDP to the VPC: the forwarded copy reaches b.
+    policy.groups.back().outbound = {vpc_rule(ipproto_udp, udp_port, udp_port)};
+    apply_security(f, 2, policy);
+    BOOST_TEST(crosses(f, one, fn0, to_b, three, fn0));
+    BOOST_TEST(crosses(f, three, fn0, forwarded, one, fn1));
 }

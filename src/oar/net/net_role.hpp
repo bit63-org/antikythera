@@ -47,6 +47,8 @@
 //   security_policy     decode the controller's SecurityPolicy frame, check
 //                       it like a map_update, and set the VNI's security
 //                       groups in the VSwitch (vpc-security-groups task 6)
+//   security_usage      page through the VSwitch's per-NIC security meters
+//                       like group_usage (vpc-security-groups task 9)
 //   instance_metadata   verify the controller's InstanceMetadata frame and
 //                       keep it for its NIC (MetadataStore, Requirement 13.4,
 //                       task 21); clean_function drops the NIC's record
@@ -138,7 +140,8 @@
 // Each entry carries the VNI helm named in prepare_function for that NIC:
 // the meter is billed to the attachment helm made, and a detached NIC's
 // mapping may already be gone. The VNI is kept until a snapshot has taken
-// the NIC's final reading.
+// the NIC's final reading. security_usage does the same over
+// VSwitch::security_usage(), with its own pager and VNI map.
 //
 // Not thread-safe: the sideband, the transports and the underlay share one
 // thread, as the VSwitch and Vtep require.
@@ -348,6 +351,8 @@ public:
         -> std::expected<helm::oar::UsagePage, helm::oar::Status> override;
     auto group_members(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto security_policy(std::span<const std::byte> frame) -> helm::oar::Status override;
+    auto security_usage(std::uint16_t cursor)
+        -> std::expected<helm::oar::SecurityUsagePage, helm::oar::Status> override;
     auto instance_metadata(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto instance_secrets(const helm::oar::InstanceSecrets& secrets) -> helm::oar::Status override;
     auto group_membership(const helm::oar::MembershipRequest& request)
@@ -408,6 +413,8 @@ private:
     auto refresh_neighbors(std::uint32_t vni) -> bool;
     // The VSwitch's meters as group_usage entries (UsagePager's snapshot).
     auto usage_snapshot() -> helm::oar::UsagePager::Snapshot;
+    // The VSwitch's security meters (SecurityUsagePager's snapshot).
+    auto security_snapshot() -> helm::oar::SecurityUsagePager::Snapshot;
 
     NetRoleConfig _config;
     MapVerifier _verifier;
@@ -430,6 +437,11 @@ private:
     helm::oar::UsagePager _usage;
     std::map<std::uint32_t, std::uint64_t> _members_versions;   // applied members version, by VNI
     std::map<std::uint32_t, std::uint64_t> _security_versions;  // applied policy version, by VNI
+    // helm's VNI by NIC ID, kept for the security snapshot as _nic_vnis is
+    // for the group one: each forgets a detached NIC once its final reading
+    // has been taken.
+    std::map<std::uint64_t, std::uint32_t> _security_nic_vnis;
+    helm::oar::SecurityUsagePager _security_usage;
     helm::oar::MembershipPager _membership;
     std::unique_ptr<MetadataStore> _metadata;
     std::unique_ptr<AliasTable> _aliases;

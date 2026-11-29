@@ -509,6 +509,16 @@ struct GroupUsage {
     GroupMeter meter{};
 };
 
+// One NIC attachment's security meter, as security_usage() returns it
+// (vpc-security-groups Requirement 4.5). The attachment number is the
+// group meter's.
+struct SecurityUsage {
+    geneve::NicId nic{};
+    std::uint64_t attachment{0};
+    bool detached{false};  // final reading: the NIC is gone
+    security::SecurityMeter meter{};
+};
+
 inline constexpr std::size_t policy_error_count =
     static_cast<std::size_t>(PolicyError::broadcast_not_group) + 1;
 
@@ -673,6 +683,11 @@ public:
     // An attached NIC's security meter, once the engine exists.
     [[nodiscard]] auto security_meter(geneve::NicId nic) const
         -> std::optional<security::SecurityMeter>;
+    // Like group_usage(), for the security meters: every attached NIC's,
+    // in NIC ID order, then the final meters of NICs detached since the
+    // last call. A meter still all zero (a NIC that never enforced, or has
+    // seen nothing yet) is left out.
+    auto security_usage() -> std::vector<SecurityUsage>;
     // The engine, or null until a policy or an enforced NIC needed it.
     [[nodiscard]] auto security() const noexcept -> const security::SecurityEngine* {
         return _security.get();
@@ -848,6 +863,7 @@ private:
     std::size_t _membership_count{0};
     std::uint64_t _membership_changes{0};
     std::vector<GroupUsage> _retired;
+    std::vector<SecurityUsage> _security_retired;
     std::uint64_t _attachments{0};
     Now _now;
     security::FlowTableConfig _flow_config;

@@ -1161,6 +1161,7 @@ constexpr std::array kind_names{
     std::pair{"capacity", proto::ReportKind::capacity},
     std::pair{"group_fault", proto::ReportKind::group_fault},
     std::pair{"conversion_progress", proto::ReportKind::conversion_progress},
+    std::pair{"security_usage", proto::ReportKind::security_usage},
     std::pair{"cold_start", proto::ReportKind::cold_start},
     std::pair{"boot_cache", proto::ReportKind::boot_cache},
     std::pair{"hardware_identity", proto::ReportKind::hardware_identity},
@@ -1667,6 +1668,19 @@ auto to_string(const proto::Report& report) -> std::string {
                        << " attachment=" << e.attachment << (e.detached ? " detached" : "")
                        << " frames=" << e.frames << " replicas_remote=" << e.replicas_remote
                        << " replica_bytes_remote=" << e.replica_bytes_remote << "]";
+                }
+            } else if constexpr (std::is_same_v<T, proto::SecurityUsage>) {
+                os << " entries=" << b.entries.size();
+                for (const auto& e : b.entries) {
+                    os << " [slot=" << int{e.slot} << " nic=0x" << std::hex << e.nic_id << std::dec
+                       << " attachment=" << e.attachment << (e.detached ? " detached" : "")
+                       << " allowed_out=" << e.allowed_out << " allowed_in=" << e.allowed_in
+                       << " drop_out_rule=" << e.drop_out_rule << " drop_in_rule=" << e.drop_in_rule
+                       << " drop_no_group=" << e.drop_no_group
+                       << " drop_flow_limit=" << e.drop_flow_limit
+                       << " drop_flow_budget=" << e.drop_flow_budget
+                       << " flows_evicted=" << e.flows_evicted << " flows_in_use=" << e.flows_in_use
+                       << "]";
                 }
             } else if constexpr (std::is_same_v<T, proto::HostFaultReport>) {
                 os << " code=" << static_cast<int>(b.code) << " slot=" << int{b.slot}

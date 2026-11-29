@@ -732,6 +732,19 @@ public:
             return all;
         });
     }
+    std::vector<oar::SecurityUsageEntry> security_attached;
+    std::vector<oar::SecurityUsageEntry> security_retired;
+    int security_snapshots{0};
+    auto security_usage(std::uint16_t cursor)
+        -> std::expected<oar::SecurityUsagePage, oar::Status> override {
+        return _security_pager.page(cursor, [this] {
+            ++security_snapshots;
+            auto all = security_attached;
+            all.insert(all.end(), security_retired.begin(), security_retired.end());
+            security_retired.clear();
+            return all;
+        });
+    }
     std::vector<std::vector<std::byte>> records;
     auto instance_metadata(std::span<const std::byte> frame) -> oar::Status override {
         records.emplace_back(frame.begin(), frame.end());
@@ -770,6 +783,7 @@ public:
 
 private:
     oar::UsagePager _pager;
+    oar::SecurityUsagePager _security_pager;
     oar::MembershipPager _memberships;
 };
 
@@ -811,6 +825,54 @@ BOOST_AUTO_TEST_CASE(group_usage_reads_every_page) {
     BOOST_TEST((first[41] == meter(42, 42)));
     BOOST_TEST(second.size() == nics);  // the final reading was delivered once
     BOOST_TEST(role.snapshots == 2);
+}
+
+auto security_meter(std::uint64_t nic, std::uint64_t attachment, bool detached = false)
+    -> oar::SecurityUsageEntry {
+    return {.nic_id = nic,
+            .vni = 5,
+            .detached = detached,
+            .attachment = attachment,
+            .allowed_out = nic,
+            .allowed_in = nic * 2,
+            .drop_out_rule = nic * 3,
+            .drop_in_rule = nic * 4,
+            .drop_no_group = nic * 5,
+            .drop_fragment = nic * 6,
+            .drop_flow_limit = nic * 7,
+            .drop_flow_budget = nic * 8,
+            .flows_evicted = nic * 9,
+            .flows_in_use = static_cast<std::uint32_t>(nic)};
+}
+
+BOOST_AUTO_TEST_CASE(security_usage_reads_every_page) {
+    constexpr std::uint64_t nics = 100;  // three pages of 39
+    auto [helm_b, oar_b] = InProcessBinding::make_pair();
+    MeterRole role;
+    for (std::uint64_t n = nics; n >= 1; --n) {
+        role.security_attached.push_back(security_meter(n, n));
+    }
+    role.security_retired.push_back(security_meter(nics + 1, 1, true));
+    OarEndpoint endpoint{*oar_b, oar_config()};
+    OarLink link{*helm_b, config()};
+    std::vector<oar::SecurityUsageEntry> first;
+    std::vector<oar::SecurityUsageEntry> second;
+    {
+        const Server server{endpoint, role};
+        auto got = link.security_usage();
+        BOOST_REQUIRE(got.has_value());
+        first = *got;
+        got = link.security_usage();
+        BOOST_REQUIRE(got.has_value());
+        second = *got;
+    }
+    BOOST_REQUIRE(first.size() == nics + 1);
+    BOOST_TEST(first.front().nic_id == 1U);
+    BOOST_TEST(first.back().detached);
+    BOOST_TEST((first[41] == security_meter(42, 42)));
+    BOOST_TEST(second.size() == nics);
+    BOOST_TEST(role.security_snapshots == 2);
+    BOOST_TEST(role.snapshots == 0);  // the group meters were not touched
 }
 
 BOOST_AUTO_TEST_CASE(group_policy_is_forwarded_whole) {
@@ -891,6 +953,9 @@ BOOST_AUTO_TEST_CASE(security_policies_are_forwarded_in_chunks) {
     const auto refused = other_link.security_policy(small);
     BOOST_REQUIRE(!refused.has_value());
     BOOST_TEST((refused.error().status == oar::Status::unsupported));
+    const auto unmetered = other_link.security_usage();
+    BOOST_REQUIRE(!unmetered.has_value());
+    BOOST_TEST((unmetered.error().status == oar::Status::unsupported));
 }
 
 // kythira khold-block-service Requirement 11.5: helm relays a khold

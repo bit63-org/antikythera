@@ -157,6 +157,9 @@ public:
     // tunnel_peers; fails without sending if it is empty or larger than
     // oar::max_security_policy_frame.
     auto security_policy(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
+    // Reads every page of the role's security group meters, like
+    // group_usage (vpc-security-groups Requirement 4.5).
+    auto security_usage() -> std::expected<std::vector<oar::SecurityUsageEntry>, LinkError>;
     // The role's snooped joins: nullopt when they are still the list of
     // generation `since`, otherwise every page of one snapshot. Pages that
     // disagree on the generation or total, or break the order, are a
@@ -351,6 +354,11 @@ public:
     // SecurityPolicy frame, not yet decoded or verified.
     virtual auto security_policy(std::span<const std::byte> /*frame*/) -> oar::Status {
         return oar::Status::unsupported;
+    }
+    // One page of the security meter snapshot (oar::SecurityUsagePager).
+    virtual auto security_usage(std::uint16_t /*cursor*/)
+        -> std::expected<oar::SecurityUsagePage, oar::Status> {
+        return std::unexpected(oar::Status::unsupported);
     }
     // A NIC's instance metadata record, which only the network role keeps
     // (oar-net Requirement 13.4): whole and reassembled, not yet decoded

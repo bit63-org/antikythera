@@ -459,25 +459,25 @@ auto OarLink::group_policy(std::span<const std::byte> frame) -> std::expected<vo
     return send_chunked(mctp::VendorType::group_policy, frame);
 }
 
-auto OarLink::group_usage() -> std::expected<std::vector<oar::UsageEntry>, LinkError> {
-    std::vector<oar::UsageEntry> out;
+namespace {
+
+// Reads every page of one usage snapshot with `read` (one page per
+// cursor): pages must agree on the total and continue each other's
+// (nic_id, attachment) order.
+template<typename Entry, typename Read>
+auto read_usage(Read read) -> std::expected<std::vector<Entry>, LinkError> {
+    std::vector<Entry> out;
     std::uint16_t total = 0;
     std::uint16_t cursor = 0;
     do {
-        auto body = oar::encode_usage_request(cursor);
-        if (!body) {
-            return std::unexpected(bad_request());
+        auto page = read(cursor);
+        if (!page) {
+            return std::unexpected(page.error());
         }
-        auto response = transact(mctp::VendorType::group_usage, *body);
-        if (!response) {
-            return std::unexpected(response.error());
-        }
-        auto page = oar::decode_usage_page(*response, cursor);
-        if (!page || (cursor != 0 && page->total != total)) {
+        if (cursor != 0 && page->total != total) {
             return std::unexpected(bad_response());
         }
         total = page->total;
-        // Each page continues the order of the last.
         if (!out.empty() && !page->entries.empty() &&
             std::pair{page->entries.front().nic_id, page->entries.front().attachment} <=
                 std::pair{out.back().nic_id, out.back().attachment}) {
@@ -487,6 +487,46 @@ auto OarLink::group_usage() -> std::expected<std::vector<oar::UsageEntry>, LinkE
         cursor = static_cast<std::uint16_t>(out.size());
     } while (cursor < total);
     return out;
+}
+
+}  // namespace
+
+auto OarLink::group_usage() -> std::expected<std::vector<oar::UsageEntry>, LinkError> {
+    return read_usage<oar::UsageEntry>(
+        [this](std::uint16_t cursor) -> std::expected<oar::UsagePage, LinkError> {
+            auto body = oar::encode_usage_request(cursor);
+            if (!body) {
+                return std::unexpected(bad_request());
+            }
+            auto response = transact(mctp::VendorType::group_usage, *body);
+            if (!response) {
+                return std::unexpected(response.error());
+            }
+            auto page = oar::decode_usage_page(*response, cursor);
+            if (!page) {
+                return std::unexpected(bad_response());
+            }
+            return *page;
+        });
+}
+
+auto OarLink::security_usage() -> std::expected<std::vector<oar::SecurityUsageEntry>, LinkError> {
+    return read_usage<oar::SecurityUsageEntry>(
+        [this](std::uint16_t cursor) -> std::expected<oar::SecurityUsagePage, LinkError> {
+            auto body = oar::encode_usage_request(cursor);
+            if (!body) {
+                return std::unexpected(bad_request());
+            }
+            auto response = transact(mctp::VendorType::security_usage, *body);
+            if (!response) {
+                return std::unexpected(response.error());
+            }
+            auto page = oar::decode_security_usage_page(*response, cursor);
+            if (!page) {
+                return std::unexpected(bad_response());
+            }
+            return *page;
+        });
 }
 
 auto OarLink::vpc_config(std::span<const std::byte> frame) -> std::expected<void, LinkError> {
@@ -923,6 +963,18 @@ auto OarEndpoint::dispatch(OarHandler& handler, mctp::VendorType type,
                                                                    : page.error());
             }
             return with_body(oar::encode_usage_page(*page, *cursor));
+        }
+        case mctp::VendorType::security_usage: {
+            auto cursor = oar::decode_usage_request(body);
+            if (!cursor) {
+                return status_only(oar::Status::bad_request);
+            }
+            auto page = handler.security_usage(*cursor);
+            if (!page) {
+                return status_only(page.error() == oar::Status::ok ? oar::Status::failed
+                                                                   : page.error());
+            }
+            return with_body(oar::encode_security_usage_page(*page, *cursor));
         }
         case mctp::VendorType::replica_config: {
             auto frame = oar::decode_replica_config_frame(body);

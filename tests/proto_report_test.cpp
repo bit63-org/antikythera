@@ -165,6 +165,31 @@ auto sample_usage() -> proto::GroupUsage {
     return {.entries = {usage_entry(1, 0x11, 3), detached, usage_entry(2, 0x11, 1)}};
 }
 
+auto security_entry(std::uint8_t slot, std::uint64_t nic, std::uint64_t attachment)
+    -> proto::SecurityUsageEntry {
+    return {.slot = slot,
+            .nic_id = nic,
+            .vni = 5,
+            .detached = false,
+            .attachment = attachment,
+            .allowed_out = 1,
+            .allowed_in = 2,
+            .drop_out_rule = 3,
+            .drop_in_rule = 4,
+            .drop_no_group = 5,
+            .drop_fragment = 6,
+            .drop_flow_limit = 7,
+            .drop_flow_budget = 8,
+            .flows_evicted = 9,
+            .flows_in_use = 10};
+}
+
+auto sample_security_usage() -> proto::SecurityUsage {
+    auto detached = security_entry(1, 0x22, 4);
+    detached.detached = true;
+    return {.entries = {security_entry(1, 0x11, 3), detached, security_entry(2, 0x11, 1)}};
+}
+
 auto replica_entry(std::uint8_t slot, std::uint64_t volume, std::uint32_t gen)
     -> proto::ReplicaStatusEntry {
     return {.volume_id = volume,
@@ -573,7 +598,7 @@ BOOST_AUTO_TEST_CASE(header_rules) {
     b = good;
     set_le16(b, off_kind, 0);
     BOOST_TEST((decode_error(b) == DecodeError::unknown_value));
-    set_le16(b, off_kind, 21);
+    set_le16(b, off_kind, 22);  // the internet gateways', not built yet
     BOOST_TEST((decode_error(b) == DecodeError::unknown_value));
     b = good;
     b[off_reserved + 3] = std::byte{1};
@@ -837,6 +862,81 @@ BOOST_AUTO_TEST_CASE(group_usage_rules_are_enforced_both_ways) {
     BOOST_TEST((decode_error(b) == DecodeError::reserved_not_zero));
     b = good;
     b[body + 2] = std::byte{1};
+    BOOST_TEST((decode_error(b) == DecodeError::reserved_not_zero));
+    b = good;
+    set_le16(b, body, 0xFFFF);  // hostile count, checked before allocating
+    BOOST_TEST((decode_error(b) == DecodeError::too_many_entries));
+    b = good;
+    set_le16(b, body, 4);
+    BOOST_TEST((decode_error(b) == DecodeError::truncated));
+    b = good;
+    set_le16(b, body, 2);
+    BOOST_TEST((decode_error(b) == DecodeError::trailing_bytes));
+}
+
+// vpc-security-groups task 9: report kind 21.
+BOOST_AUTO_TEST_CASE(security_usage_round_trips_with_its_layout) {
+    for (const auto& u : {sample_security_usage(), proto::SecurityUsage{}}) {
+        const auto r = make_report(u);
+        BOOST_TEST(static_cast<int>(proto::report_kind(r.body)) == 21);
+        const auto back = proto::decode_report(encoded(r));
+        BOOST_REQUIRE(back.has_value());
+        BOOST_TEST((*back == r));
+    }
+    const auto b = encoded(make_report(sample_security_usage()));
+    constexpr std::size_t body = proto::report_header_size;
+    BOOST_TEST(b.size() ==
+               body + proto::security_usage_fixed_size + (3 * proto::security_usage_entry_size));
+    BOOST_TEST(std::to_integer<int>(b[body]) == 3);  // count
+    const std::size_t second =
+        body + proto::security_usage_fixed_size + proto::security_usage_entry_size;
+    BOOST_TEST(le64_at(b, second) == 0x22U);                 // nic_id
+    BOOST_TEST(std::to_integer<int>(b[second + 12]) == 1);   // flags: detached
+    BOOST_TEST(std::to_integer<int>(b[second + 13]) == 1);   // slot
+    BOOST_TEST(le64_at(b, second + 16) == 4U);               // attachment
+    BOOST_TEST(le64_at(b, second + 24) == 1U);               // allowed_out
+    BOOST_TEST(le64_at(b, second + 24 + (6 * 8)) == 7U);     // drop_flow_limit
+    BOOST_TEST(le64_at(b, second + 24 + (8 * 8)) == 9U);     // flows_evicted
+    BOOST_TEST(std::to_integer<int>(b[second + 96]) == 10);  // flows_in_use
+    static_assert(proto::max_security_usage_size < proto::max_report_size);
+}
+
+BOOST_AUTO_TEST_CASE(security_usage_rules_are_enforced_both_ways) {
+    const auto refused = [](proto::SecurityUsage u, DecodeError want) {
+        BOOST_TEST((encode_error(make_report(u)) == want));
+    };
+    auto u = sample_security_usage();
+    u.entries[0].nic_id = 0;
+    refused(u, DecodeError::bad_id);
+    u = sample_security_usage();
+    u.entries[0].attachment = 0;
+    refused(u, DecodeError::bad_id);
+    u = sample_security_usage();
+    u.entries[0].vni = 0;
+    refused(u, DecodeError::bad_vni);
+    u = sample_security_usage();
+    std::swap(u.entries[0], u.entries[1]);
+    refused(u, DecodeError::not_ascending);
+    u = sample_security_usage();
+    u.entries.push_back(u.entries.back());  // duplicate key
+    refused(u, DecodeError::not_ascending);
+    u = {};
+    for (std::uint64_t i = 1; i <= proto::max_security_usage_entries + 1; ++i) {
+        u.entries.push_back(security_entry(0, i, 1));
+    }
+    refused(u, DecodeError::too_many_entries);
+
+    // Decode: unknown flag bits and reserved bytes, counts and lengths.
+    constexpr std::size_t body = proto::report_header_size;
+    constexpr std::size_t first = body + proto::security_usage_fixed_size;
+    const auto good = encoded(make_report(sample_security_usage()));
+    for (const std::size_t at : {body + 2, first + 14, first + 100}) {
+        auto b = good;
+        b[at] = std::byte{1};
+        BOOST_TEST((decode_error(b) == DecodeError::reserved_not_zero));
+    }
+    auto b = good;
+    b[first + 12] = std::byte{0x02};
     BOOST_TEST((decode_error(b) == DecodeError::reserved_not_zero));
     b = good;
     set_le16(b, body, 0xFFFF);  // hostile count, checked before allocating

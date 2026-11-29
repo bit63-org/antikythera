@@ -281,7 +281,14 @@ against the budget. helm reads them with a paged OarLink read
 as report kind 21 `security_usage`, keyed like `group_usage` by
 `(server_id, boot_id, slot, nic_id, attachment)`. The controller exposes
 `drop_flow_limit` as EC2's `conntrack_allowance_exceeded` and the rest as
-metrics. Flow logs later add per-flow accept and reject records from the
+metrics. helm reads every interval (the group usage interval, a minute by
+default) and at once after a detach, and reports only the attachments
+whose counters moved plus each detached NIC's final reading; an
+attachment whose meter is still all zero is left out. A page holds 39
+entries (104 bytes each) and a report up to 1,024. The role-wide flows
+in use is not reported separately: every flow belongs to one NIC, so it
+is the sum of the role's `flows_in_use` gauges, which the controller
+adds up per slot when it needs the figure. Flow logs later add per-flow accept and reject records from the
 same engine.
 
 ## Test controller and harbor

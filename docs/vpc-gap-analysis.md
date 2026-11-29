@@ -210,8 +210,11 @@ and guest:
   the same boards and code, each in every zone
   (`vpc-internet-gateways`).
 - Which kythira services get gateway endpoints first?
-- Is security-group state per NIC on the oar-net board small enough for
-  the target hardware, and what is the per-NIC connection limit? The spec
-  plans about 96 bytes per flow, a 262,144-flow role budget and 65,536
-  flows per NIC by default, to be set by `vpc-security-groups` task 10's
-  measurement.
+- ~~Is security-group state per NIC on the oar-net board small enough for
+  the target hardware, and what is the per-NIC connection limit?~~
+  Measured 2026-11-29 in the cloud (`vpc-security-groups` task 10, design
+  "Measurements"): 112 bytes per flow, so the 262,144-flow role budget
+  costs 28 MiB; the per-NIC limit is 65,536 by default and the
+  controller's per-instance-type `max_flows` otherwise. A tracked packet
+  adds about 70 ns, a new flow at EC2's 1,000-rule quota about 1.1 us.
+  The board-class run repeats it when hardware is available.

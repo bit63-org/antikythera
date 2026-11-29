@@ -182,10 +182,9 @@ struct Flow {
 
 - **Hashing.** Open addressing over a power-of-two array sized from the
   role's budget, keyed by SipHash-2-4 under a 128-bit key from the
-  OpenSSL RNG at start (Requirement 4.3). About 96 bytes per flow with
-  IPv6 keys; the budget's default (`NetRoleConfig::flow_budget`,
-  262,144 flows, about 24 MiB) is set by task 10's measurement on the
-  board class.
+  OpenSSL RNG at start (Requirement 4.3). 112 resident bytes per flow
+  with IPv6 keys, measured (see "Measurements"); the budget's default
+  (`NetRoleConfig::flow_budget`, 262,144 flows) costs a role 28 MiB.
 - **Limits.** Per-NIC `max_flows` from the policy's tracking entry (or
   `NetRoleConfig::default_nic_flows`, 65,536) and the role budget. A new
   flow over the NIC's limit first evicts that NIC's oldest embryonic
@@ -290,6 +289,55 @@ in use is not reported separately: every flow belongs to one NIC, so it
 is the sum of the role's `flows_in_use` gauges, which the controller
 adds up per slot when it needs the figure. Flow logs later add per-flow accept and reject records from the
 same engine.
+
+## Measurements
+
+`tests/security_bench` (task 10) sends 60-byte frames (64 on the wire)
+from a local NIC to a NIC on another VTEP through one VSwitch, so only
+the sender's VTEP judges them and a new flow is one table entry. Each
+case checks what arrived; ctest runs it with a 4,096-flow table.
+
+Cloud figures, the median of three runs: Release build (GCC 14, `-O3`),
+one core of a 2.3 GHz Xeon cloud sandbox, 2026-11-29, the default
+262,144-flow budget, the NIC's limit raised to the budget.
+
+| Case | What the engine does | Frames/s | ns/frame | over `plain` |
+|---|---|---:|---:|---:|
+| `plain` | NIC not enforced: no engine call | 10.49 M | 95 | |
+| `tracked` | one flow, every frame a table hit | 5.97 M | 168 | +72 |
+| `untracked` | one all-UDP rule both ways: no flow | 8.17 M | 123 | +27 |
+| `new-1` | a new flow per frame, one rule | 3.04 M | 328 | +233 |
+| `new-1000` | a new flow per frame, 1,000 rules, the match last | 0.85 M | 1,177 | +1,082 |
+| `refused-1000` | 1,000 rules scanned, none match, dropped | 0.92 M | 1,088 | +993 |
+| `full-table` | a new flow per frame, each evicting the oldest embryonic | 1.56 M | 639 | +544 |
+| `syn-flood` | a 64-flow NIC's SYN from a new port, then one packet of another NIC's established flow, alternating | 4.65 M | 215 | +120 |
+
+In `syn-flood` every packet of the established flow arrived (1,000,000 of
+1,000,000) while the flooding NIC held its 64 flows and evicted 999,936.
+
+Memory: 112 resident bytes per flow once the table is full (the flow
+record with its IPv6-sized key and three sets of links, plus two hash
+slots of 4 bytes), so the default budget costs a role 28 MiB, not the 24
+MiB first estimated.
+
+`plain` is cheaper here than `vpc-subnets-routing`'s `switched-vtep`
+(267 ns, 3.74 M frames/s, and 296 ns on this machine) because this VNI
+holds four NICs and that one 204: switching's MAC lookup is a linear scan
+of the VNI's entries. The engine's own cost is the difference from
+`plain`, which carries over: a tracked packet costs about 70 ns, an
+untracked one about 30 ns, and only a new flow pays for the rules, about
+a nanosecond per rule scanned. A tenant at EC2's 1,000-rule quota gets
+about 0.85 M new flows per second per core; an index over the rules is
+left until a measurement on the board class shows it is needed.
+
+The defaults stand. 28 MiB per role is small next to a network role's
+other tables, and 65,536 flows per NIC lets four NICs fill the budget
+before the budget, rather than their own limits, refuses anyone. EC2
+sizes a NIC's allowance by instance type, which the controller sends as
+`max_flows` (kythira ec2-compatible-api Requirement 20.6), so the role
+default only applies to NICs whose type names none. The run on the board
+class repeats this table when a board is available, and sets the budget
+from the board's memory if it is smaller than the cloud's.
 
 ## Test controller and harbor
 

@@ -98,6 +98,8 @@ inline constexpr Seconds tcp_closed_timeout = 10;
 inline constexpr Seconds fragment_timeout = 30;
 inline constexpr std::size_t wheel_slots = 4096;
 inline constexpr std::size_t max_expired_per_poll = 4096;
+// Measured by tests/security_bench (vpc-security-groups task 10): 112
+// resident bytes per flow, so the default budget costs a role 28 MiB.
 inline constexpr std::uint32_t default_flow_budget = 262'144;
 inline constexpr std::uint32_t default_nic_flows = 65'536;
 inline constexpr std::uint32_t default_nic_fragments = 256;

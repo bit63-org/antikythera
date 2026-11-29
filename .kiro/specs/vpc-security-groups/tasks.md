@@ -91,6 +91,9 @@ task 13.
   and answer the gap analysis's open question on per-NIC state. Cloud
   first, then on the board class when one is available.
   _Requirements: 4_ (cloud, then tikhov)
+  *Cloud half done:* `tests/security_bench`, design "Measurements"; the
+  defaults stand and the gap analysis question is answered. The board
+  run waits for a board.
 - [ ] 11. harbor multi-server scenarios (design "Test controller and
   harbor"): the `web`/`app`/`db` groups and the default group across
   three servers and two subnets, stock cloud images, allowed and refused

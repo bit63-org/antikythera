@@ -325,3 +325,9 @@ if(AK_HAS_LIBVFIO_USER)
     set_tests_properties(mailbox_vfu_smoke PROPERTIES TIMEOUT 60)
   endif()
 endif()
+
+# vpc-security-groups task 10: the SecurityEngine's cost in one VSwitch.
+add_executable(security_bench security_bench.cpp)
+target_link_libraries(security_bench PRIVATE ak::oar_net ak::warnings)
+add_test(NAME security_bench COMMAND security_bench --flows 4096 --frames 20000)
+set_tests_properties(security_bench PROPERTIES TIMEOUT 120)

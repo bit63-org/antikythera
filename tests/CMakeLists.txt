@@ -254,14 +254,15 @@ add_test(NAME vswitch_bench COMMAND vswitch_bench --frames 20000)
 set_tests_properties(vswitch_bench PROPERTIES TIMEOUT 120)
 
 # vpc-subnets-routing task 7: two network roles with TAP-backed NICs in
-# network namespaces, real guest stacks routed between subnets. Root
-# only, so an ordinary ctest run skips it; CI runs tests/vpc_netns.sh
-# under sudo.
+# network namespaces, real guest stacks routed between subnets, then
+# through security groups (vpc-security-groups task 8, which holds a
+# connection idle for 65 seconds). Root only, so an ordinary ctest run
+# skips it; CI runs tests/vpc_netns.sh under sudo.
 add_executable(vpc_netns_role vpc_netns_role.cpp)
 target_link_libraries(vpc_netns_role PRIVATE ak::oar_net_role ak::hull ak::warnings)
 add_test(NAME vpc_netns
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/vpc_netns.sh $<TARGET_FILE:vpc_netns_role>)
-set_tests_properties(vpc_netns PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+set_tests_properties(vpc_netns PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 # Certified-VTEP coexistence (fleet-scale-networking task 4): three roles
 # move from peer lists to credentials and back under traffic. Root only,
 # like vpc_netns; CI runs tests/certified_netns.sh under sudo.

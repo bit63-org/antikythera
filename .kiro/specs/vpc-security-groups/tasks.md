@@ -74,7 +74,7 @@ task 13.
   an appliance's own rules on routed traffic; policy before mapping and
   mapping before policy; an enforced NIC with no policy denied.
   _Requirements: 1-6, 8.2_ (cloud)
-- [ ] 8. Network-namespace cases in `tests/vpc_netns.sh`: real TCP, UDP
+- [x] 8. Network-namespace cases in `tests/vpc_netns.sh`: real TCP, UDP
   and ICMP through security groups; PMTU discovery through an appliance
   namespace with a smaller onward MTU and no ICMP rule; a TCP connection
   idle longer than the UDP timeouts; a reconnect after the role restarts

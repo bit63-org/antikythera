@@ -27,6 +27,31 @@
 #   5. Full-size packets at the planned guest MTU cross with DF set, and
 #      a bulk TCP transfer arrives intact.
 #
+# Then security groups (vpc-security-groups task 8, Requirements 2, 4 and
+# 8.3): the roles restart with --security (vpc_netns_role.cpp holds the
+# policy), every NIC enforcing, and IPv4 between subnets A and B steered
+# through an appliance, NIC 0x55 (10.0.3.85) on role 1 in namespace gm,
+# which forwards out of its one interface and whose route onward to
+# subnet B has a 1200 byte MTU:
+#
+#   ga  clients               gc  clients and servers
+#   gb  servers               gm  the appliance (TCP and UDP, no ICMP)
+#
+#   6. ping from c to b, not from b to c; TCP and UDP from a through the
+#      appliance to b and c, and their replies; nothing unsolicited from
+#      b, and nothing to a port no rule opens.
+#   7. PMTU discovery through the appliance: its fragmentation-needed
+#      errors pass as related though no rule allows ICMP, and a bulk TCP
+#      transfer from a to b arrives intact over a path MTU of 1200.
+#   8. A SYN flood from c to b while a streams to b: the stream arrives
+#      intact, and b's and c's embryonic flows make way (flow limits 256
+#      and 64).
+#   9. A connection from c to b survives role 2's restart: the new role
+#      picks its next segments up as established.
+#  10. A TCP connection from a to c idle for 65 seconds, past every UDP
+#      timeout (60 s at most), carries on, and a's UDP flow of the same
+#      age has expired: c's late datagram back is refused.
+#
 # Needs root, iproute2, dhclient (isc-dhcp-client), busybox (arping,
 # traceroute), ping and python3. Exits 77 (ctest SKIP_RETURN_CODE) when
 # any of those is missing, so an unprivileged ctest run skips it; CI runs
@@ -48,6 +73,7 @@ readonly gw_a=10.0.1.1 gw_b=10.0.2.1
 readonly tcp_port=7000
 readonly bulk_bytes=2097152
 readonly timeout_s=15
+readonly closed_s=11  # tcp_closed_timeout (10 s) and a second of slack
 
 skip_test() {
     echo "SKIP: $*"
@@ -71,6 +97,7 @@ r2=akvpc-r2-$suffix
 ga=akvpc-ga-$suffix
 gb=akvpc-gb-$suffix
 gc=akvpc-gc-$suffix
+gm=akvpc-gm-$suffix
 workdir=$(mktemp -d)
 role_pids=()
 
@@ -87,12 +114,15 @@ cleanup() {
         for log in "$workdir"/*.err "$workdir"/*.dhcp*; do
             [[ -f $log ]] && { echo "--- $(basename "$log")"; cat "$log"; }
         done
-        for ns in "$ga" "$gb" "$gc"; do
+        for ns in "$ga" "$gb" "$gc" "$gm"; do
             echo "--- $ns"
             ip -n "$ns" addr show 2>&1
         done
+        for log in "$workdir"/*.log "$workdir"/r*.out; do
+            [[ -f $log ]] && { echo "--- $(basename "$log")"; cat "$log"; }
+        done
     fi
-    for ns in "$r1" "$r2" "$ga" "$gb" "$gc"; do
+    for ns in "$r1" "$r2" "$ga" "$gb" "$gc" "$gm"; do
         ip netns del "$ns" 2>/dev/null
     done
     rm -rf "$workdir"
@@ -122,7 +152,7 @@ retry() {
     return 1
 }
 
-for ns in "$r1" "$r2" "$ga" "$gb" "$gc"; do
+for ns in "$r1" "$r2" "$ga" "$gb" "$gc" "$gm"; do
     ip netns add "$ns"
     ip -n "$ns" link set lo up
 done
@@ -329,4 +359,296 @@ done
 role_pids=()
 cat "$workdir/r1.err" "$workdir/r2.err"
 grep -q 'tx_routed' "$workdir/r1.err" || fail "role 1 routed nothing"
+echo "ok: the roles routed between subnets"
+
+# ---- Security groups -------------------------------------------------------
+
+readonly ip_m=10.0.3.85 gw_m=10.0.3.1 mac_m=02:00:00:00:00:55
+readonly onward_mtu=1200 idle_s=65 udp_expired_s=62
+readonly echo_port=7003 udp_port=7001 closed_port=7020
+
+# The appliance's guest: forwards between A and B out of tapm, sends no
+# redirects for it, and reaches subnet B over a route with a smaller MTU.
+ip -n "$gm" tuntap add dev tapm mode tap
+ip -n "$gm" link set tapm address "$mac_m" mtu "$mtu" up
+ip -n "$gm" addr add "$ip_m/24" dev tapm
+ip -n "$gm" route add default via "$gw_m" dev tapm
+ip -n "$gm" route add 10.0.2.0/24 via "$gw_m" dev tapm mtu lock "$onward_mtu"
+for conf in all tapm; do
+    in_ns "$gm" sysctl -qw "net.ipv4.conf.$conf.send_redirects=0"
+    in_ns "$gm" sysctl -qw "net.ipv4.conf.$conf.rp_filter=0"
+done
+in_ns "$gm" sysctl -qw net.ipv4.ip_forward=1
+
+# Every TAP is now in its guest's namespace, configured, where a role
+# (restarted or not) opens it. Output goes to r$N.$tag.{out,err}.
+start_role() {  # N tag tap...
+    local n=$1 tag=$2 ns=$r1
+    shift 2
+    [[ $n == 2 ]] && ns=$r2
+    local taps=()
+    for t in "$@"; do
+        taps+=(--tap "$t")
+    done
+    local out="$workdir/r$n.$tag.out"
+    ip netns exec "$ns" "$role_bin" --role "$n" --vtep1 "$vtep1" --vtep2 "$vtep2" \
+        --security on "${taps[@]}" >"$out" 2>"$workdir/r$n.$tag.err" &
+    role_pids[n]=$!
+    retry "$timeout_s" grep -q '^ready' "$out" || fail "role $n ($tag) did not start"
+}
+stop_role() {  # N
+    kill -TERM "${role_pids[$1]}"
+    wait "${role_pids[$1]}" || fail "role $1 exited with an error"
+    unset "role_pids[$1]"
+}
+start_role 1 sec "tapa=0x11,${nic_mac[tapa]}@$ga" "tapc=0x33,${nic_mac[tapc]}@$gc" \
+    "tapm=0x55,$mac_m@$gm"
+start_role 2 sec "tapb=0x22,${nic_mac[tapb]}@$gb"
+echo "roles restarted with security groups"
+
+cat >"$workdir/sg.py" <<'PYTHON'
+import hashlib, os, random, socket, struct, sys, threading, time
+mode, args = sys.argv[1], sys.argv[2:]
+
+def echo(c):
+    while True:
+        b = c.recv(65536)
+        if not b:
+            return
+        c.sendall(b)
+
+def udp(src):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("0.0.0.0", src))
+    return s
+
+def exchange(c, tag):
+    c.sendall(tag)
+    got = b""
+    while len(got) < len(tag):
+        b = c.recv(64)
+        if not b:
+            raise SystemExit("closed")
+        got += b
+    if got != tag:
+        raise SystemExit("echo mismatch")
+
+def wait_for(path):
+    while not os.path.exists(path):
+        time.sleep(0.2)
+
+def checksum(b):
+    if len(b) % 2:
+        b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    s = (s & 0xFFFF) + (s >> 16)
+    s = (s & 0xFFFF) + (s >> 16)
+    return ~s & 0xFFFF
+
+if mode == "echo-tcp":  # addr port: echoes every connection until killed
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((args[0], int(args[1])))
+    s.listen(16)
+    print("listening", flush=True)
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=echo, args=(c,), daemon=True).start()
+elif mode == "echo-udp":  # addr port count: echoes count datagrams
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((args[0], int(args[1])))
+    print("listening", flush=True)
+    for _ in range(int(args[2])):
+        b, peer = s.recvfrom(65536)
+        s.sendto(b, peer)
+elif mode == "udp-ask":  # host port src: one datagram, and its echo
+    s = udp(int(args[2]))
+    s.settimeout(5)
+    s.sendto(b"ask", (args[0], int(args[1])))
+    try:
+        s.recvfrom(64)
+        print("reply")
+    except socket.timeout:
+        print("none")
+elif mode == "udp-send":  # host port src
+    udp(int(args[2])).sendto(b"late", (args[0], int(args[1])))
+elif mode == "udp-listen":  # port seconds
+    s = udp(int(args[0]))
+    s.settimeout(float(args[1]))
+    print("listening", flush=True)
+    try:
+        s.recvfrom(64)
+        print("got")
+    except socket.timeout:
+        print("none")
+elif mode == "udp-late":  # host port src file: ask, then listen once file appears
+    s = udp(int(args[2]))
+    s.settimeout(5)
+    s.sendto(b"ask", (args[0], int(args[1])))
+    s.recvfrom(64)
+    print("reply", flush=True)
+    wait_for(args[3])
+    s.settimeout(4)
+    try:
+        s.recvfrom(64)
+        print("received")
+    except socket.timeout:
+        print("expired")
+elif mode == "tcp-try":  # host port
+    try:
+        socket.create_connection((args[0], int(args[1])), timeout=3).close()
+        print("open")
+    except OSError:
+        print("closed")
+elif mode == "hold":  # host port seconds|file: exchange, idle, exchange
+    c = socket.create_connection((args[0], int(args[1])), timeout=45)
+    exchange(c, b"one\n")
+    print("connected", flush=True)
+    if args[2].isdigit():
+        time.sleep(int(args[2]))
+    else:
+        wait_for(args[2])
+    exchange(c, b"two\n")
+    print("ok")
+elif mode == "stream":  # host port seconds: paced random data, then its digest
+    c = socket.create_connection((args[0], int(args[1])), timeout=30)
+    h, n, end = hashlib.sha256(), 0, time.time() + float(args[2])
+    while time.time() < end:
+        b = os.urandom(16384)
+        c.sendall(b)
+        h.update(b)
+        n += len(b)
+        time.sleep(0.01)
+    c.close()
+    print(n, h.hexdigest(), flush=True)
+elif mode == "flood":  # host port seconds: SYNs from random ports
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.connect((args[0], int(args[1])))
+    src, dst = socket.inet_aton(probe.getsockname()[0]), socket.inet_aton(args[0])
+    raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+    n, end = 0, time.time() + float(args[2])
+    while time.time() < end:
+        sport = random.randint(20000, 60000)
+        hdr = struct.pack("!HHIIBBHHH", sport, int(args[1]), random.getrandbits(32), 0,
+                          0x50, 0x02, 0xFFFF, 0, 0)
+        pseudo = src + dst + struct.pack("!BBH", 0, socket.IPPROTO_TCP, len(hdr))
+        hdr = hdr[:16] + struct.pack("!H", checksum(pseudo + hdr)) + hdr[18:]
+        raw.sendto(hdr, (args[0], 0))
+        n += 1
+    print("syns", n)
+else:
+    raise SystemExit("unknown mode " + mode)
+PYTHON
+
+sg() {  # ns mode args...
+    local ns=$1
+    shift
+    in_ns "$ns" python3 "$workdir/sg.py" "$@"
+}
+# In the background with ip netns exec itself (see the roles above), its
+# output in $name.log and its PID where cleanup finds it.
+bg() {  # name ns command...
+    local name=$1 ns=$2
+    shift 2
+    ip netns exec "$ns" "$@" >"$workdir/$name.log" 2>&1 &
+    echo $! >"$workdir/$name.pid"
+}
+bg_wait() {  # name
+    local status=0
+    wait "$(cat "$workdir/$1.pid")" || status=$?
+    rm -f "$workdir/$1.pid"
+    return "$status"
+}
+started() {  # name word
+    retry "$timeout_s" grep -q "$2" "$workdir/$1.log"
+}
+
+bg echo_c "$gc" python3 "$workdir/sg.py" echo-tcp 0.0.0.0 "$echo_port"
+bg echo_b "$gb" python3 "$workdir/sg.py" echo-tcp 0.0.0.0 "$echo_port"
+bg echo_udp_c "$gc" python3 "$workdir/sg.py" echo-udp 0.0.0.0 "$udp_port" 1
+bg echo_udp_b "$gb" python3 "$workdir/sg.py" echo-udp 0.0.0.0 "$udp_port" 1
+for server in echo_c echo_b echo_udp_c echo_udp_b; do
+    started "$server" listening || fail "$server did not start"
+done
+
+# 6. ICMP: c (a client) pings b (a server) on the same subnet across roles,
+# once the tunnel is up again; b may start nothing.
+retry "$timeout_s" in_ns "$gc" ping -c 1 -W 1 "$ip_b" || fail "c cannot ping b"
+in_ns "$gb" ping -c 2 -W 1 "$ip_c" >/dev/null 2>&1 && fail "b, a server only, pinged c"
+
+# 10 (started now, checked last). TCP from a through the appliance to c,
+# then idle; UDP from a to c the same way, its echo, and later its flow's
+# expiry.
+bg hold_idle "$ga" python3 "$workdir/sg.py" hold "$ip_c" "$echo_port" "$idle_s"
+started hold_idle connected || fail "a could not connect to c through the appliance"
+bg udp_late "$ga" python3 "$workdir/sg.py" udp-late "$ip_c" "$udp_port" 7101 "$workdir/udp_late.go"
+started udp_late reply || fail "a's UDP to c through the appliance got no reply"
+udp_at=$SECONDS
+
+# 6, continued. UDP from a to b across roles and its reply; nothing from b
+# to a unasked, nor from a to a port no rule opens.
+[[ $(sg "$ga" udp-ask "$ip_b" "$udp_port" 7103) == reply ]] || fail "a's UDP to b got no reply"
+bg udp_listen "$ga" python3 "$workdir/sg.py" udp-listen 7102 3
+started udp_listen listening || fail "a's UDP listener did not start"
+sg "$gb" udp-send "$ip_a" 7102 7005
+bg_wait udp_listen || fail "a's UDP listener failed"
+grep -q none "$workdir/udp_listen.log" || fail "b's unsolicited UDP reached a"
+[[ $(sg "$ga" tcp-try "$ip_b" "$closed_port") == closed ]] ||
+    fail "a reached b on a port no rule opens"
+echo "ok: ICMP, TCP and UDP follow the groups, replies come back, nothing unasked does"
+
+# 7. PMTU discovery through the appliance, which has no ICMP rule.
+tcp 4 "$ip_b"
+in_ns "$ga" ip route get "$ip_b" | grep -q "mtu $onward_mtu" ||
+    fail "a learned no path MTU of $onward_mtu from the appliance"
+echo "ok: the appliance's fragmentation-needed errors pass as related; PMTU $onward_mtu"
+
+# 8. A SYN flood from c to b while a streams to b.
+bg stream_server "$gb" python3 "$workdir/tcp.py" serve 4 0.0.0.0 "$tcp_port"
+started stream_server listening || fail "the stream's server did not start"
+bg stream "$ga" python3 "$workdir/sg.py" stream "$ip_b" "$tcp_port" 6
+sleep 1
+sg "$gc" flood "$ip_b" "$tcp_port" 4 >"$workdir/flood.log" || fail "the flood did not run"
+bg_wait stream || fail "a's stream to b broke during the flood"
+bg_wait stream_server || fail "b's stream server failed"
+[[ $(tail -n 1 "$workdir/stream.log") == "$(tail -n 1 "$workdir/stream_server.log")" ]] ||
+    fail "a's stream arrived damaged: sent $(tail -n 1 "$workdir/stream.log")"
+echo "ok: $(cat "$workdir/flood.log") from c, and a's stream to b arrived intact"
+
+# c's flood leaves its NIC at its flow limit with flows that b or c's own
+# kernel reset. A closed flow is not embryonic, so nothing can evict it until
+# its 10 s timeout (tcp_closed_timeout) and c's next SYN is refused
+# (drop_flow_limit). That is the design: a flood only starves its own NIC.
+# Wait those flows out so step 9 does not race them.
+sleep "$closed_s"
+
+# 9. Role 2 restarts under a connection from c to b.
+bg hold_restart "$gc" python3 "$workdir/sg.py" hold "$ip_b" "$echo_port" "$workdir/restart.go"
+started hold_restart connected || fail "c could not connect to b"
+stop_role 2
+start_role 2 restart "tapb=0x22,${nic_mac[tapb]}@$gb"
+touch "$workdir/restart.go"
+bg_wait hold_restart || fail "c's connection to b did not survive role 2's restart"
+echo "ok: a connection survived role 2's restart (loose pickup)"
+
+# 10. The idle connection carries on; the UDP flow of the same age is gone.
+bg_wait hold_idle || fail "a's connection to c did not survive $idle_s idle seconds"
+while ((SECONDS < udp_at + udp_expired_s)); do
+    sleep 1
+done
+touch "$workdir/udp_late.go"
+sleep 0.5
+sg "$gc" udp-send "$ip_a" 7101 "$udp_port"
+bg_wait udp_late || fail "a's late UDP listener failed"
+grep -q expired "$workdir/udp_late.log" || fail "c's datagram reached a after its flow expired"
+echo "ok: TCP idle for $idle_s s carries on; UDP of that age has expired"
+
+stop_role 1
+stop_role 2
+cat "$workdir"/r*.sec.err "$workdir/r2.restart.err"
+grep -q 'meter 0x22 flows_evicted' "$workdir/r2.sec.err" ||
+    fail "b's embryonic flows never made way during the flood"
+grep -q 'meter 0x33 flows_evicted' "$workdir/r1.sec.err" ||
+    fail "c's embryonic flows never made way during the flood"
+grep -q 'rx_drop_security' "$workdir/r1.sec.err" || fail "role 1 refused nothing"
 echo "PASS"

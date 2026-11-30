@@ -479,6 +479,26 @@ inline constexpr std::string_view edge32_signature =
     "cb359ff64fa078c11c1c8c0039a25b6e54a255e190c49a6e8ea01844e88650d0c2dd210c1c3128f4b2fa7671"
     "e9a3a0bc2d5f1418d3bd471d72a20e5ce4e49903";
 
+// Vector 33: an InstanceMetadata (format v2) for server 7, NIC 0x11,
+// metadata_version 3, VNI 0xABCD, signed with key 1 (key_id 1): endpoint
+// enabled, tokens required, hop limit 2, device 0, launch 0, pending
+// 1700000000; i-0123456789abcdef0, ami-0123456789abcdef0, m5.large,
+// 123456789012, ip-10-0-1-5.ec2.internal, harbor-1a, harbor-1,
+// eni-0123456789abcdef0, vpc-0123456789abcdef0; associations
+// 10.0.1.5 -> 203.0.113.9 and 10.0.1.6 -> 203.0.113.20; user data
+// "#!/bin/sh\necho hi\n".
+inline constexpr std::string_view metadata33 =
+    "414b494d02000100070000000000000011000000000000000300000000000000cdab00000101020000000000"
+    "1200000000f153650000000013692d303132333435363738396162636465663015616d692d30313233343536"
+    "37383961626364656630086d352e6c617267650c3132333435363738393031321869702d31302d302d312d35"
+    "2e6563322e696e7465726e616c09686172626f722d316108686172626f722d3115656e692d30313233343536"
+    "37383961626364656630157670632d3031323334353637383961626364656630020a000105cb0071090a0001"
+    "06cb00711423212f62696e2f73680a6563686f2068690ae9c90fea5144b4d47259ed6fc3c018fddbc03e816f"
+    "75cde9990abe19886c3abc054c16fd76bd913f752f5ec88e5d5f18f188d94f24ca61617bfb1f4a1bfe1c02";
+inline constexpr std::string_view metadata33_signature =
+    "e9c90fea5144b4d47259ed6fc3c018fddbc03e816f75cde9990abe19886c3abc054c16fd76bd913f752f5ec8"
+    "8e5d5f18f188d94f24ca61617bfb1f4a1bfe1c02";
+
 // Vectors 90-99 belong to fleet-scale-networking, so the specs being built
 // side by side stop colliding on the next free number.
 //

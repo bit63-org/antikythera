@@ -25,6 +25,7 @@
 #include "proto/boot_image.hpp"
 #include "proto/cell_key.hpp"
 #include "proto/edge_mapping.hpp"
+#include "proto/instance_metadata.hpp"
 #include "proto/envelope.hpp"
 #include "proto/map_update.hpp"
 #include "proto/host_image.hpp"
@@ -787,6 +788,45 @@ BOOST_AUTO_TEST_CASE(edge32_reproduces_and_verifies) {
         [](std::span<const std::byte> b) { return proto::decode_edge_mapping(b); },
         [](std::span<const std::byte> b) { return proto::edge_mapping_signed_bytes(b); },
         [](std::span<std::byte> b, const auto& sig) { proto::set_edge_mapping_signature(b, sig); });
+}
+
+BOOST_AUTO_TEST_CASE(metadata33_reproduces_and_verifies) {
+    proto::InstanceMetadata fields{};
+    fields.server_id = 7;
+    fields.key_id = 1;
+    fields.nic_id = 0x11;
+    fields.metadata_version = 3;
+    fields.vni = 0xABCD;
+    fields.http_endpoint = proto::MetadataEndpoint::enabled;
+    fields.http_tokens = proto::MetadataTokens::required;
+    fields.put_hop_limit = 2;
+    fields.pending_time = 1'700'000'000;
+    fields.instance_id = "i-0123456789abcdef0";
+    fields.image_id = "ami-0123456789abcdef0";
+    fields.instance_type = "m5.large";
+    fields.account_id = "123456789012";
+    fields.local_hostname = "ip-10-0-1-5.ec2.internal";
+    fields.availability_zone = "harbor-1a";
+    fields.region = "harbor-1";
+    fields.interface_id = "eni-0123456789abcdef0";
+    fields.vpc_id = "vpc-0123456789abcdef0";
+    const auto a4 = [](std::uint8_t a, std::uint8_t b, std::uint8_t c, std::uint8_t d) {
+        return proto::Ipv4Address{std::byte{a}, std::byte{b}, std::byte{c}, std::byte{d}};
+    };
+    fields.associations = {
+        {.private_address = a4(10, 0, 1, 5), .public_address = a4(203, 0, 113, 9)},
+        {.private_address = a4(10, 0, 1, 6), .public_address = a4(203, 0, 113, 20)}};
+    for (const char c : std::string_view{"#!/bin/sh\necho hi\n"}) {
+        fields.user_data.push_back(static_cast<std::byte>(c));
+    }
+    check_signed_vector(
+        vec::metadata33, vec::metadata33_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::InstanceMetadata& m) { return proto::encode_instance_metadata(m); },
+        [](std::span<const std::byte> b) { return proto::decode_instance_metadata(b); },
+        [](std::span<const std::byte> b) { return proto::instance_metadata_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) {
+            proto::set_instance_metadata_signature(b, sig);
+        });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -420,9 +420,11 @@ static_assert(max_group_members_frame <= max_map_frame);
 inline constexpr std::size_t max_security_policy_frame = 368'744;
 static_assert(max_security_policy_frame <= max_map_frame);
 // Largest InstanceMetadata frame (proto::max_instance_metadata_size: a
-// 56-byte header, nine strings of up to 255 bytes with their sizes, 16 KiB
-// of user data, a 64-byte signature), pinned the same way.
-inline constexpr std::size_t max_instance_metadata_frame = 0x38 + (9 * 256) + 16384 + 64;
+// 56-byte header, nine strings of up to 255 bytes with their sizes, 64
+// public IPv4 associations behind their count, 16 KiB of user data, a
+// 64-byte signature), pinned the same way.
+inline constexpr std::size_t max_instance_metadata_frame =
+    0x38 + (9 * 256) + 1 + (64 * 8) + 16384 + 64;
 // Largest VolumeLayout frame (proto::max_volume_layout_size: the header, 64
 // stripe groups of five members, 16 gateways, 16 attachments and the
 // signature).

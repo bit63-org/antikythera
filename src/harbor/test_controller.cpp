@@ -1116,7 +1116,8 @@ auto subnet_group_limits(std::span<const std::string_view> args)
 }
 
 // instance-metadata NIC VNI VERSION INSTANCE_ID then KEY=VALUE overrides
-// of a sample record.
+// of a sample record; assoc=PRIVATE,PUBLIC (repeatable) adds a public IPv4
+// association.
 auto instance_metadata(std::span<const std::string_view> args)
     -> std::expected<SendInstanceMetadata, std::string> {
     if (args.size() < 4) {
@@ -1172,6 +1173,18 @@ auto instance_metadata(std::span<const std::string_view> args)
             m.user_data.resize(value.size());
             std::ranges::transform(value, m.user_data.begin(),
                                    [](char c) { return static_cast<std::byte>(c); });
+        } else if (key == "assoc") {
+            const auto comma = value.find(',');
+            const std::string priv{value.substr(0, comma)};
+            const std::string pub{comma == std::string_view::npos ? std::string_view{}
+                                                                  : value.substr(comma + 1)};
+            proto::MetadataAssociation a{};
+            if (comma == std::string_view::npos ||
+                inet_pton(AF_INET, priv.c_str(), a.private_address.data()) != 1 ||
+                inet_pton(AF_INET, pub.c_str(), a.public_address.data()) != 1) {
+                return std::unexpected("instance-metadata: assoc wants PRIVATE,PUBLIC");
+            }
+            m.associations.push_back(a);
         } else if (key == "endpoint" && (value == "enabled" || value == "disabled")) {
             m.http_endpoint = value == "enabled" ? proto::MetadataEndpoint::enabled
                                                  : proto::MetadataEndpoint::disabled;
@@ -1200,6 +1213,9 @@ auto instance_metadata(std::span<const std::string_view> args)
             return std::unexpected("instance-metadata: unknown option " + std::string{arg});
         }
     }
+    // Associations go out ascending by private address whatever order the
+    // command named them in.
+    std::ranges::sort(m.associations, {}, &proto::MetadataAssociation::private_address);
     auto check = m;
     check.server_id = 1;
     check.key_id = 1;

@@ -276,6 +276,7 @@ enum class VendorType : std::uint8_t {
     security_policy = 0x25,
     vtep_credential = 0x31,
     credential_revocations = 0x32,
+    frame_notice = 0x33,
 };
 
 struct VendorHeader {

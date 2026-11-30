@@ -34,6 +34,7 @@ add_library(ak_oar_net
   oar/net/route_trie.cpp
   oar/net/edge/edge_table.cpp
   oar/net/edge/edge_rewrite.cpp
+  oar/net/edge/edge_forwarder.cpp
   oar/net/security_rules.cpp
   oar/net/flow_table.cpp
   oar/net/security_engine.cpp

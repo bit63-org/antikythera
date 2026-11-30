@@ -73,6 +73,23 @@ struct EdgeAddress {
     friend auto operator<=>(const EdgeAddress&, const EdgeAddress&) = default;
 };
 
+// An unkeyed hash of an EdgeAddress (FNV-1a), for maps whose keys come
+// from the signed table rather than from packets: per-address meters.
+struct EdgeAddressHash {
+    auto operator()(const EdgeAddress& a) const noexcept -> std::size_t {
+        std::uint64_t h = 0xcbf29ce484222325ULL;
+        const auto mix = [&h](std::byte b) {
+            h ^= std::to_integer<std::uint64_t>(b);
+            h *= 0x100000001b3ULL;
+        };
+        mix(std::byte{a.family});
+        for (const auto b : a.address) {
+            mix(b);
+        }
+        return static_cast<std::size_t>(h);
+    }
+};
+
 // The indexed table at one sequence number. Built and changed through
 // apply(); immutable to readers between polls.
 class EdgeState {

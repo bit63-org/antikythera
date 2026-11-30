@@ -1,6 +1,6 @@
 # Implementation Plan — VPC internet gateways, public addresses and NAT
 
-## Status: 4/16 tasks complete
+## Status: 5/16 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -43,7 +43,7 @@ task 13.
   the side and pointer swap; deltas strictly in sequence with a bounded
   hold and gap flag; bounded apply per poll; tests against a naive map
   and `fuzz_edge_table`. _Requirements: 7.2, 11.1_ (cloud)
-- [ ] 5. Edge forwarding (`src/oar/net/edge/`): outbound owner checks,
+- [x] 5. Edge forwarding (`src/oar/net/edge/`): outbound owner checks,
   1:1 IPv4 translation with incremental checksums and ICMP quoted-packet
   rewriting, IPv6 checks without translation, NAT block owner checks,
   hairpin, inbound lookup and Geneve to the owner, TTL, MTU with IPv4
@@ -56,7 +56,9 @@ task 13.
     `edge_rewrite_test`, `fuzz_edge_rewrite`): translation with RFC 1624
     checksum updates and ICMP quoted-packet rewriting, hop limits, IPv4
     fragmentation (never splitting the L4 header, RFC 1858), ICMP and
-    ICMPv6 error and echo builders. The forwarder follows.
+    ICMPv6 error and echo builders. Then `EdgeForwarder`
+    (`edge_forwarder_test`, `fuzz_edge`); notes in design "Forwarder
+    notes (task 5)".
 - [ ] 6. Edge mode in `NetRole` and `ak-oar-net --edge CONFIG`:
   `PacketSocketPort` (TPACKET_V3 rings, PACKET_FANOUT over the
   data-plane threads), `EdgeConfig`, routed-mode next-hop resolution,

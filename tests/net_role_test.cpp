@@ -557,7 +557,7 @@ auto exchange(Board& one, Board& two, net::VtepClock::time_point now) -> void {
 // The controller's TunnelPeers frame for `server`'s VTEP at `tail`, naming
 // one WireGuard peer, signed with the key the roles trust.
 auto signed_peers(std::uint64_t server, std::uint8_t tail, std::uint64_t version,
-                  std::uint8_t peer_tail_addr, const net::wg::Key& peer_key)
+                  std::uint8_t peer_tail_addr, const net::wg::Key& peer_key, bool edge = false)
     -> std::vector<std::byte> {
     proto::TunnelPeers t{};
     t.server_id = server;
@@ -567,7 +567,8 @@ auto signed_peers(std::uint64_t server, std::uint8_t tail, std::uint64_t version
     t.peers.push_back({.vtep = vtep(peer_tail_addr),
                        .mode = proto::TunnelMode::wireguard,
                        .spi = 0,
-                       .key = peer_key});
+                       .key = peer_key,
+                       .edge = edge});
     auto bytes = proto::encode_tunnel_peers(t);
     BOOST_REQUIRE(bytes.has_value());
     proto::set_tunnel_peers_signature(*bytes,
@@ -858,23 +859,65 @@ BOOST_FIXTURE_TEST_CASE(vpc_configs_are_checked, One,
     BOOST_TEST(std::ranges::any_of(
         routes, [](const net::VpcRoute& r) { return !r.local && r.target.value == nic_b; }));
 
-    // A route to a gateway waits for the edge set and the NAT engine
-    // (vpc-internet-gateways tasks 7 and 8): refused whole, the old
-    // config kept.
-    proto::VpcConfigFrame gw = *proto::decode_vpc_config(signed_vpc(server_one, 5, 600, true));
+    // Internet and egress-only gateway routes reach the VSwitch with their
+    // gateways (vpc-internet-gateways task 7).
+    proto::VpcConfigFrame gw = *proto::decode_vpc_config(signed_vpc(server_one, 5, 900, true));
     gw.gateways = {{.gateway_id = 0x7001,
                     .kind = proto::GatewayKind::igw,
+                    .subnet_id = 0,
+                    .addresses = {},
+                    .blocks = {}},
+                   {.gateway_id = 0x7002,
+                    .kind = proto::GatewayKind::eigw,
                     .subnet_id = 0,
                     .addresses = {},
                     .blocks = {}}};
     gw.tables.front().routes.front().kind = proto::RouteKind::igw;
     gw.tables.front().routes.front().target_nic = 0x7001;
-    auto gw_frame = *proto::encode_vpc_config(gw);
-    proto::set_vpc_config_signature(gw_frame,
-                                    signer().sign(proto::vpc_config_signed_bytes(gw_frame)));
-    BOOST_TEST((role->vpc_config(gw_frame) == Status::unsupported));
+    // Ascending (family, prefix, length): ::/0 before the IPv6 local route.
+    auto& gw_routes = gw.tables.front().routes;
+    gw_routes.insert(
+        std::ranges::find(gw_routes, proto::RouteFamily::ipv6, &proto::VpcRoute::family),
+        {.kind = proto::RouteKind::eigw,
+         .family = proto::RouteFamily::ipv6,
+         .length = 0,
+         .prefix = {},
+         .target_nic = 0x7002});
+    const auto sign = [](const proto::VpcConfigFrame& f) {
+        auto encoded = proto::encode_vpc_config(f);
+        BOOST_REQUIRE_MESSAGE(encoded.has_value(), static_cast<int>(encoded.error()));
+        auto frame = *encoded;
+        proto::set_vpc_config_signature(frame,
+                                        signer().sign(proto::vpc_config_signed_bytes(frame)));
+        return frame;
+    };
+    BOOST_TEST((role->vpc_config(sign(gw)) == Status::ok));
+    const auto* gateways = role->vswitch().vpc_config(vpc);
+    BOOST_TEST(gateways->lease_seconds == 900U);
+    BOOST_TEST((gateways->gateways ==
+                std::vector<net::VpcGateway>{{.id = 0x7001, .kind = net::GatewayKind::igw},
+                                             {.id = 0x7002, .kind = net::GatewayKind::eigw}}));
+    BOOST_TEST(std::ranges::count_if(gateways->tables.front().routes, [](const net::VpcRoute& r) {
+                   return r.gateway == net::GatewayKind::igw && r.target.value == 0x7001;
+               }) == 1);
+    BOOST_TEST(std::ranges::count_if(gateways->tables.front().routes, [](const net::VpcRoute& r) {
+                   return r.gateway == net::GatewayKind::eigw && r.ipv6 && r.target.value == 0x7002;
+               }) == 1);
+
+    // A NAT gateway route waits for the NAT engine (task 8): refused
+    // whole, the old config kept.
+    gw.config_version = 6;
+    gw.lease_seconds = 600;
+    gw.gateways.push_back({.gateway_id = 0x7003,
+                           .kind = proto::GatewayKind::nat,
+                           .subnet_id = vpc_subnet,
+                           .addresses = {{std::byte{10}, std::byte{0}, std::byte{0}, std::byte{9}}},
+                           .blocks = {{.address_index = 0, .block = 0}}});
+    gw.tables.front().routes.front().kind = proto::RouteKind::nat;
+    gw.tables.front().routes.front().target_nic = 0x7003;
+    BOOST_TEST((role->vpc_config(sign(gw)) == Status::unsupported));
     BOOST_TEST(role->counters().vpc_unsupported == 1U);
-    BOOST_TEST(role->vswitch().vpc_config(vpc)->lease_seconds == 600U);
+    BOOST_TEST(role->vswitch().vpc_config(vpc)->lease_seconds == 900U);
 }
 
 auto arp_request(std::uint64_t nic, const proto::Ipv4Address& target) -> std::vector<std::byte> {
@@ -1058,6 +1101,38 @@ BOOST_AUTO_TEST_CASE(health_reports_a_path_too_small_for_full_size_frames,
     h = one.role->health();
     BOOST_TEST((h->state == oar::HealthState::ok));
     BOOST_TEST(h->fault_code == 0U);
+}
+
+// vpc-internet-gateways Requirement 1.3 (task 7): the peers flagged edge
+// become the VSwitch's edge set, healthy until the Vtep finds one silent.
+BOOST_AUTO_TEST_CASE(edge_peers_feed_the_edge_set,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Board one{server_one, self_tail, Encryption::wireguard};
+    const auto k1 = net::wg::generate_private_key();
+    const auto k2 = net::wg::generate_private_key();
+    BOOST_REQUIRE(k1.has_value());
+    BOOST_REQUIRE(k2.has_value());
+    const auto p2 = net::wg::public_key(k2->span());
+    BOOST_REQUIRE(p2.has_value());
+    BOOST_REQUIRE(one.role->set_tunnel_key({.private_key = k1->span()}) == Status::ok);
+    BOOST_REQUIRE(one.role->tunnel_peers(
+                      signed_peers(server_one, self_tail, 1, peer_tail, *p2, true)) == Status::ok);
+    const std::vector<net::Ipv6Address> edge{vtep(peer_tail)};
+    BOOST_TEST((one.role->vswitch().edges() == edge));
+    BOOST_TEST((one.role->vswitch().healthy_edges() == edge));
+    // The Vtep keeps it alive like a mapped peer; nothing answers, so it
+    // goes down and leaves the healthy set.
+    const auto t0 = net::VtepClock::now();
+    static_cast<void>(one.role->tick(t0));
+    BOOST_TEST(one.role->vtep().peers().size() == 1U);
+    static_cast<void>(one.role->tick(
+        t0 + (net::VtepConfig{}.keepalive_interval * net::VtepConfig{}.keepalive_misses)));
+    BOOST_TEST((one.role->vswitch().edges() == edge));
+    BOOST_TEST(one.role->vswitch().healthy_edges().empty());
+    // A new set without the flag: no edges.
+    BOOST_REQUIRE(one.role->tunnel_peers(signed_peers(server_one, self_tail, 2, peer_tail, *p2)) ==
+                  Status::ok);
+    BOOST_TEST(one.role->vswitch().edges().empty());
 }
 
 BOOST_AUTO_TEST_CASE(guests_talk_through_the_wireguard_tunnel,

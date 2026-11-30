@@ -105,6 +105,16 @@ inline constexpr std::uint32_t default_nic_flows = 65'536;
 inline constexpr std::uint32_t default_nic_fragments = 256;
 inline constexpr std::uint32_t default_role_fragments = 65'536;
 
+// What a flow records. A security-group flow is the connection tracking
+// of Requirement 2; an egress-only gateway flow (vpc-internet-gateways
+// Requirement 6.3) remembers that a NIC sent through an `eigw` route, so
+// replies may come back, whether or not the NIC's groups are enforced.
+// The two never answer for each other.
+enum class FlowKind : std::uint8_t {
+    security,
+    eigw,
+};
+
 // A flow from its NIC's point of view. ICMP echo keeps its identifier in
 // local_port and zero in remote_port.
 struct FlowKey {
@@ -115,6 +125,7 @@ struct FlowKey {
     Ipv6Address remote{};  // likewise
     std::uint16_t local_port{0};
     std::uint16_t remote_port{0};
+    FlowKind kind{FlowKind::security};
 
     friend auto operator==(const FlowKey&, const FlowKey&) -> bool = default;
 };

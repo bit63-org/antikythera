@@ -663,6 +663,26 @@ BOOST_AUTO_TEST_CASE(keepalive_from_stranger_dropped,
     BOOST_TEST(recorder.changes.empty());
 }
 
+// Edge VTEPs (vpc-internet-gateways Requirement 1.3) are peers outside the
+// mappings: keepalives and liveness like any other.
+BOOST_AUTO_TEST_CASE(extra_peers_get_keepalives, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    vtep_->set_extra_peers({vtep(stranger_tail), vtep(peer_tail), vtep(stranger_tail)});
+    static_cast<void>(vtep_->tick(t0));
+    BOOST_TEST(sender.keepalives_to(vtep(stranger_tail)) == 1);
+    BOOST_TEST(sender.keepalives_to(vtep(peer_tail)) == 1);  // a mapped peer too: once
+    BOOST_TEST(vtep_->peers().size() == 3U);
+    BOOST_TEST(!vtep_->receive(keepalive(), vtep(stranger_tail), t0 + half_interval));
+    BOOST_TEST((state_of(*vtep_, vtep(stranger_tail)) == PeerState::up));
+    // Silent past the grace: down, as for a mapped peer.
+    static_cast<void>(vtep_->tick(t0 + half_interval + (misses * interval)));
+    BOOST_TEST((state_of(*vtep_, vtep(stranger_tail)) == PeerState::down));
+    // Dropped from the set at the next tick, with no mapping change.
+    vtep_->set_extra_peers({});
+    static_cast<void>(vtep_->tick(t0 + (8 * interval)));
+    BOOST_TEST(!state_of(*vtep_, vtep(stranger_tail)).has_value());
+    BOOST_TEST(vtep_->peers().size() == 2U);
+}
+
 BOOST_AUTO_TEST_CASE(keepalive_before_first_tick,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     BOOST_TEST(!vtep_->receive(keepalive(), vtep(peer_tail), t0));

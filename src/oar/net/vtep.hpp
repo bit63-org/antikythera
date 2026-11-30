@@ -190,6 +190,12 @@ public:
     // declares silent peers down. Returns when it next needs to run.
     auto tick(VtepClock::time_point now) -> VtepClock::time_point;
 
+    // Peers outside the mappings that get keepalives, probes and liveness
+    // like any other: the edge VTEPs (vpc-internet-gateways Requirement
+    // 1.3), whose down state takes them out of the VSwitch's edge set.
+    // Takes effect at the next tick().
+    auto set_extra_peers(std::vector<Ipv6Address> vteps) -> void;
+
     // Every current peer, sorted by address.
     [[nodiscard]] auto peers() const -> std::vector<PeerStatus>;
     [[nodiscard]] auto counters() const noexcept -> const VtepCounters& { return _counters; }
@@ -218,6 +224,8 @@ private:
     VtepConfig _config;
     // The snapshot the peer set was last synced with, to skip unchanged ones.
     std::shared_ptr<const MappingSnapshot> _synced;
+    std::vector<Ipv6Address> _extra;  // ascending, unique
+    bool _extra_changed{false};
     std::map<Ipv6Address, Peer> _peers;
     std::uint64_t _keepalive_sequence{0};
     std::uint64_t _probe_sequence{0};

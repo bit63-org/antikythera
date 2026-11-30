@@ -72,7 +72,7 @@ task 13.
 
 ### Phase C: the host side
 
-- [ ] 7. Host route targets `igw` and `eigw`: the edge set from
+- [x] 7. Host route targets `igw` and `eigw`: the edge set from
   `TunnelPeers` version 2, rendezvous choice per flow, `Vtep::send_to`,
   security groups before sending, receive checks of Requirement 3.5 in
   order with the reverse route lookup, `eigw` gateway flows in the flow

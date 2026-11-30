@@ -150,6 +150,20 @@ public:
     auto check_stateless(std::uint64_t nic, std::uint32_t vni, Direction d,
                          const packet::ParsedPacket& p, std::uint64_t remote_owner) -> Verdict;
 
+    // Egress-only gateway flows (vpc-internet-gateways Requirement 6.3) of
+    // attached NIC `nic`, whether or not its groups are enforced, in the
+    // same table under the same limits (FlowKind::eigw keys). They go with
+    // the NIC's other flows when it detaches, its groups change or it
+    // leaves the enforced set; its next packet out opens them again.
+    // gateway_outbound() records or refreshes the flow of `p`, which the
+    // NIC sends through an `eigw` route: false if the limits leave no
+    // room, or the NIC is not attached.
+    auto gateway_outbound(std::uint64_t nic, const packet::ParsedPacket& p, Seconds now) -> bool;
+    // Whether `p`, arriving through an `eigw` route, answers one: an
+    // ICMPv6 error through its quoted packet, a non-first fragment when
+    // its first fragment did.
+    auto gateway_inbound(std::uint64_t nic, const packet::ParsedPacket& p, Seconds now) -> bool;
+
     // Frees expired flows (bounded per call); returns how many.
     auto poll(Seconds now) -> std::size_t { return _flows.expire(now); }
 

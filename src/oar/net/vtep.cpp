@@ -4,6 +4,7 @@
 #include "oar/net/vtep.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <utility>
 
 #include "common/wire.hpp"
@@ -282,12 +283,28 @@ auto Vtep::set_state(Peer& peer, PeerState state) -> void {
     }
 }
 
+auto Vtep::set_extra_peers(std::vector<Ipv6Address> vteps) -> void {
+    std::ranges::sort(vteps);
+    vteps.erase(std::ranges::unique(vteps).begin(), vteps.end());
+    if (vteps != _extra) {
+        _extra = std::move(vteps);
+        _extra_changed = true;
+    }
+}
+
 auto Vtep::sync_peers(VtepClock::time_point now) -> void {
     auto snap = _mappings->snapshot();
-    if (snap == _synced) {
+    if (snap == _synced && !_extra_changed) {
         return;
     }
-    const std::vector<Ipv6Address> wanted = snap->peer_vteps();
+    std::vector<Ipv6Address> wanted = snap->peer_vteps();
+    if (!_extra.empty()) {
+        std::vector<Ipv6Address> merged;
+        merged.reserve(wanted.size() + _extra.size());
+        std::ranges::set_union(wanted, _extra, std::back_inserter(merged));
+        wanted = std::move(merged);
+    }
+    _extra_changed = false;
     std::erase_if(_peers, [&wanted](const auto& kv) {
         return !std::ranges::binary_search(wanted, kv.first);
     });

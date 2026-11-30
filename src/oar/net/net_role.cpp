@@ -74,7 +74,19 @@ auto to_vpc_config(const proto::VpcConfigFrame& f) -> VpcConfig {
                  .prefix = r.prefix,
                  .length = r.length,
                  .target = local ? geneve::nic_invalid : geneve::NicId{r.target_nic},
-                 .local = local});
+                 .local = local,
+                 .gateway = r.kind == proto::RouteKind::igw    ? GatewayKind::igw
+                            : r.kind == proto::RouteKind::eigw ? GatewayKind::eigw
+                                                               : GatewayKind::none});
+        }
+    }
+    // NAT gateways wait for the NAT engine (task 8); vpc_config() refuses
+    // routes to them, so leaving them out changes no route.
+    for (const auto& g : f.gateways) {
+        if (g.kind == proto::GatewayKind::igw) {
+            c.gateways.push_back({.id = g.gateway_id, .kind = GatewayKind::igw});
+        } else if (g.kind == proto::GatewayKind::eigw) {
+            c.gateways.push_back({.id = g.gateway_id, .kind = GatewayKind::eigw});
         }
     }
     return c;
@@ -473,13 +485,12 @@ auto NetRole::vpc_config(std::span<const std::byte> frame) -> oar::Status {
             return oar::Status::failed;
         }
     }
-    // Routes to gateways need the edge set and the NAT engine
-    // (vpc-internet-gateways tasks 7 and 8); until then a frame with one is
-    // refused whole rather than routed as if the gateway were a NIC.
+    // Routes to NAT gateways need the NAT engine (vpc-internet-gateways
+    // task 8); until then a frame with one is refused whole rather than
+    // routed as if the gateway were something else.
     if (std::ranges::any_of(config->tables, [](const proto::VpcRouteTable& t) {
-            return std::ranges::any_of(t.routes, [](const proto::VpcRoute& r) {
-                return r.kind != proto::RouteKind::local && r.kind != proto::RouteKind::nic;
-            });
+            return std::ranges::any_of(
+                t.routes, [](const proto::VpcRoute& r) { return r.kind == proto::RouteKind::nat; });
         })) {
         ++_counters.vpc_unsupported;
         return oar::Status::unsupported;
@@ -857,6 +868,11 @@ auto NetRole::tunnel_peers(std::span<const std::byte> frame) -> oar::Status {
     }
     const auto r = _peer_set->apply(frame);
     if (accepted(r)) {
+        // Edges get keepalives like mapped peers, so a lost one leaves the
+        // edge set within the liveness timeout.
+        const auto edges = _peer_set->edges();
+        _vtep->set_extra_peers({edges.begin(), edges.end()});
+        refresh_edges();
         return oar::Status::ok;
     }
     return r == PeersResult::unsupported ? oar::Status::unsupported : oar::Status::failed;
@@ -939,7 +955,29 @@ auto NetRole::tick(VtepClock::time_point now) -> VtepClock::time_point {
     _vswitch->poll();
     next = std::min(next, now + vswitch_poll_interval);
     track_mtu(now);
+    refresh_edges();
     return next;
+}
+
+auto NetRole::refresh_edges() -> void {
+    if (!_peer_set) {
+        return;
+    }
+    const auto edges = _peer_set->edges();
+    std::vector<Ipv6Address> healthy;
+    healthy.reserve(edges.size());
+    const auto peers = _vtep->peers();  // sorted by address
+    for (const Ipv6Address& e : edges) {
+        const auto it = std::ranges::lower_bound(peers, e, {}, &PeerStatus::vtep);
+        // Not yet a Vtep peer (before the next tick) or pending: healthy
+        // until the tunnel says otherwise.
+        if (it == peers.end() || it->vtep != e || it->state != PeerState::down) {
+            healthy.push_back(e);
+        }
+    }
+    if (!std::ranges::equal(edges, _vswitch->edges()) || healthy != _vswitch->healthy_edges()) {
+        _vswitch->set_edges({edges.begin(), edges.end()}, std::move(healthy));
+    }
 }
 
 auto NetRole::track_mtu(VtepClock::time_point now) -> void {

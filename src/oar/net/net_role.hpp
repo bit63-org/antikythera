@@ -259,7 +259,7 @@ struct RoleCounters {
     std::uint64_t vpc_bad_signature{0};
     std::uint64_t vpc_stale{0};        // older than the version applied for the VNI
     std::uint64_t vpc_rejected{0};     // the VSwitch refused it
-    std::uint64_t vpc_unsupported{0};  // routes to gateways, which this role does not route yet
+    std::uint64_t vpc_unsupported{0};  // routes to NAT gateways, which this role does not route yet
 
     std::uint64_t map_applied{0};       // frames that changed the table
     std::uint64_t map_redelivered{0};   // the version already applied: ok, unchanged
@@ -414,6 +414,10 @@ private:
     auto start_metadata() -> std::expected<void, std::string>;
     // Notes which up peers still lack mtu_ok, and since when.
     auto track_mtu(VtepClock::time_point now) -> void;
+    // Hands the VSwitch the edge peers and the healthy ones (those the
+    // Vtep does not report down), when they changed
+    // (vpc-internet-gateways Requirement 1.3).
+    auto refresh_edges() -> void;
     // Hands the VSwitch the VNI's guest addresses from its last map_update,
     // filtered to each NIC's subnet once the VNI has a config, so the
     // mapping and the config give the same table in either order. False if

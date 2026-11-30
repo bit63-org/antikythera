@@ -280,6 +280,42 @@ Decisions made while building it:
 - Meters are keyed by public address and created only for table
   entries, at most the table's capacity.
 
+### Host notes (task 7)
+
+Built in `VSwitch` (`route_gateway`, `receive_gateway`, `set_edges`,
+`pick_edge`), `SecurityEngine::gateway_outbound`/`gateway_inbound`,
+`Vtep::set_extra_peers` and `NetRole::refresh_edges`. Decisions made
+while building it:
+
+- `Vtep::send_to` is the existing `Underlay::send`: a `RemoteFrame`
+  already names its VTEP, so a frame for an edge needs no new path.
+- Edge health comes from the Vtep's OAM keepalives: the edges are extra
+  keepalive peers, and an edge counts as healthy unless the Vtep reports
+  it down (a new edge starts pending, which counts). `NetRole` pushes the
+  flagged and healthy edges to the VSwitch when a `TunnelPeers` frame
+  applies and on every tick.
+- The rendezvous hash is SipHash-2-4 of (VNI, protocol, addresses,
+  ports, edge) under a fixed, public key: it only spreads load. Fragments
+  hash without ports so one datagram's fragments stay together.
+- Any frame from an edge takes the gateway path, as does any frame whose
+  source is one of the VNI's gateway IDs; neither meets `check_ingress`.
+  The edge writes both inner MACs; the host replaces them with the NIC's
+  and the VPC's gateway MAC. A bogus inner source (unspecified,
+  multicast, link-local, loopback, limited broadcast) is
+  `rx_drop_ip_spoofed`, after the inside-the-VPC check.
+- The reverse lookup decides, not the gateway the edge names: an `igw`
+  route accepts, an `eigw` route needs a gateway flow, whichever of the
+  VPC's two gateways the frame's source ID is.
+- Gateway flows are `FlowKind::eigw` keys in the security-group flow
+  table, so they share its budget, per-NIC limits, timeouts (the NIC's
+  UDP and TCP timeouts) and fragment cache. They go with the NIC's other
+  flows on detach, a group change or leaving the enforced set; the next
+  packet out opens them again. An ICMPv6 error matches through its
+  quoted packet; a later fragment through the fragment cache once its
+  first fragment matched.
+- NAT gateways are not passed to the VSwitch yet; `NetRole` still refuses
+  a `VpcConfig` with a `nat` route (`vpc_unsupported`) until task 8.
+
 ## Packet I/O
 
 Compared on 2026-11-27, with rough per-core figures from published

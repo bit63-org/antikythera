@@ -14,6 +14,7 @@
 #include <chrono>
 #include <climits>
 #include <initializer_list>
+#include <map>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -2734,6 +2735,314 @@ BOOST_FIXTURE_TEST_CASE(multicast_opts_in_per_subnet, SubnetFixture,
     BOOST_REQUIRE(sw.set_subnet_group_policies(vpc, {}));
     BOOST_TEST((sw.group_policy(vpc, subnet_a).mode == net::GroupMode::drop));
     BOOST_TEST(sw.memberships().empty());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// vpc-internet-gateways Requirements 1.3, 3.2-3.6 and 6.3 (task 7): igw
+// and eigw route targets, the edge set, and the checks on frames from
+// edges.
+namespace {
+
+using routing::hop_limit_at;
+using routing::ttl_at;
+using routing::valid_ipv4_checksum;
+
+constexpr std::uint64_t igw_id = 0x6001;
+constexpr std::uint64_t eigw_id = 0x6002;
+constexpr std::uint8_t edge_one = 9;
+constexpr std::uint8_t edge_two = 10;
+constexpr std::uint8_t edge_three = 12;
+constexpr std::uint8_t icmpv6_dst_unreachable = 1;
+constexpr std::uint8_t icmpv6_port_unreachable = 4;
+constexpr std::uint16_t remote_port = 443;
+
+auto internet4() -> nb::Ipv4Address {
+    return {std::byte{8}, std::byte{8}, std::byte{8}, std::byte{8}};
+}
+
+// 2001:db8::1, outside the VPC's fd10::/56.
+auto internet6() -> net::Ipv6Address {
+    net::Ipv6Address a{};
+    a[0] = std::byte{0x20};
+    a[1] = std::byte{0x01};
+    a[2] = std::byte{0x0d};
+    a[3] = std::byte{0xb8};
+    a[ipv6_last] = std::byte{1};
+    return a;
+}
+
+// gateway::config() with both gateways, 0.0.0.0/0 to the igw and ::/0 to
+// the eigw.
+auto igw_config() -> net::VpcConfig {
+    auto c = gateway::config();
+    c.gateways = {{.id = igw_id, .kind = net::GatewayKind::igw},
+                  {.id = eigw_id, .kind = net::GatewayKind::eigw}};
+    c.tables[0].routes = {{.ipv6 = false,
+                           .prefix = {},
+                           .length = 0,
+                           .target = NicId{igw_id},
+                           .gateway = net::GatewayKind::igw},
+                          {.ipv6 = true,
+                           .prefix = {},
+                           .length = 0,
+                           .target = NicId{eigw_id},
+                           .gateway = net::GatewayKind::eigw}};
+    return c;
+}
+
+struct Gateways : Fixture {
+    Gateways() {
+        BOOST_REQUIRE(sw.set_vpc_config(vpc, igw_config()));
+        sw.set_edges({vtep(edge_one), vtep(edge_two)}, {vtep(edge_one), vtep(edge_two)});
+    }
+
+    // A frame an edge sends: `src` is the gateway ID, `outer` the edge.
+    auto from_edge(std::uint64_t src, NicId dst, const std::vector<std::byte>& inner,
+                   std::uint8_t outer = edge_one) -> void {
+        const Inbound in{NicId{src}, dst, vpc, inner};
+        static_cast<void>(sw.receive(in.packet, vtep(outer)));
+    }
+
+    // An internet reply to nic_a as the edge delivers it: both MACs the
+    // edge's own, which the host replaces.
+    static auto reply4(const nb::Ipv4Address& src, const nb::Ipv4Address& dst)
+        -> std::vector<std::byte> {
+        return udp4(gateway::gw_mac(), gateway::gw_mac(), src, dst, remote_port, test_port);
+    }
+    static auto reply6(const net::Ipv6Address& src, const net::Ipv6Address& dst,
+                       std::uint16_t sport = remote_port) -> std::vector<std::byte> {
+        return udp6(gateway::gw_mac(), gateway::gw_mac(), src, dst, sport, test_port);
+    }
+};
+
+}  // namespace
+
+BOOST_FIXTURE_TEST_SUITE(internet_gateways, Fixture)
+
+BOOST_AUTO_TEST_CASE(gateway_validation, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    using net::VpcConfigError;
+    BOOST_REQUIRE(sw.set_vpc_config(vpc, igw_config()));
+    BOOST_TEST((*sw.vpc_config(vpc) == igw_config()));
+    // A route to a gateway the config does not list, or of another kind.
+    auto c = igw_config();
+    c.gateways.pop_back();
+    BOOST_TEST((sw.set_vpc_config(vpc, c).error() == VpcConfigError::bad_route));
+    c = igw_config();
+    c.tables[0].routes[0].gateway = net::GatewayKind::eigw;
+    BOOST_TEST((sw.set_vpc_config(vpc, c).error() == VpcConfigError::bad_route));
+    // eigw carries IPv6 only (here: an IPv4 route to the listed eigw).
+    c = igw_config();
+    c.tables[0].routes[0].target = NicId{eigw_id};
+    c.tables[0].routes[0].gateway = net::GatewayKind::eigw;
+    BOOST_TEST((sw.set_vpc_config(vpc, c).error() == VpcConfigError::bad_route));
+    // A gateway route is not local.
+    c = igw_config();
+    c.tables[0].routes[0].local = true;
+    BOOST_TEST((sw.set_vpc_config(vpc, c).error() == VpcConfigError::bad_route));
+    // Gateways: valid IDs, ascending, one of each kind.
+    c = igw_config();
+    c.gateways[0].id = 0;
+    BOOST_TEST((sw.set_vpc_config(vpc, c).error() == VpcConfigError::bad_gateway));
+    c = igw_config();
+    std::ranges::reverse(c.gateways);
+    BOOST_TEST((sw.set_vpc_config(vpc, c).error() == VpcConfigError::bad_gateway));
+    c = igw_config();
+    c.gateways[1].kind = net::GatewayKind::igw;
+    BOOST_TEST((sw.set_vpc_config(vpc, c).error() == VpcConfigError::bad_gateway));
+    c = igw_config();
+    c.gateways[1].kind = net::GatewayKind::none;
+    BOOST_TEST((sw.set_vpc_config(vpc, c).error() == VpcConfigError::bad_gateway));
+    // The refused configs left the first in place.
+    BOOST_TEST((*sw.vpc_config(vpc) == igw_config()));
+}
+
+BOOST_FIXTURE_TEST_CASE(igw_route_sends_to_an_edge, Gateways,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto f =
+        udp4(gateway::gw_mac(), mac_of(nic_a), ip4(11), internet4(), test_port, remote_port);
+    send(nic_a, f);
+    BOOST_REQUIRE(underlay.sent.size() == 1);
+    const Sent& s = underlay.sent[0];
+    BOOST_TEST((s.vtep == vtep(edge_one) || s.vtep == vtep(edge_two)));
+    BOOST_TEST(s.vni == vpc);
+    BOOST_TEST((s.nics == geneve::NicPair{.src = nic_a, .dst = NicId{igw_id}}));
+    // Unchanged (no translation, Requirement 3.4) but for the TTL.
+    BOOST_TEST(std::to_integer<int>(s.frame[ttl_at]) == fr::default_ttl - 1);
+    BOOST_TEST(valid_ipv4_checksum(s.frame));
+    auto expected = f;
+    expected[ttl_at] = s.frame[ttl_at];
+    expected[ttl_at + 2] = s.frame[ttl_at + 2];
+    expected[ttl_at + 3] = s.frame[ttl_at + 3];
+    BOOST_TEST(s.frame == expected);
+    BOOST_TEST((*sw.pick_edge(vpc, *pk::parse(f)) == s.vtep));
+    BOOST_TEST(sw.counters().tx_gateway == 1);
+    BOOST_TEST(sw.counters().tx_routed == 0);
+
+    // Without a healthy edge: dropped and counted.
+    sw.set_edges({vtep(edge_one), vtep(edge_two)}, {});
+    send(nic_a, f);
+    BOOST_TEST(underlay.sent.size() == 1);
+    BOOST_TEST(sw.counters().tx_drop_no_edge == 1);
+    BOOST_TEST(!sw.pick_edge(vpc, *pk::parse(f)));
+}
+
+BOOST_FIXTURE_TEST_CASE(gateway_route_meets_ttl_and_rules, Gateways,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // The TTL runs out here, not at the edge.
+    send(nic_a, fr::ipv6(gateway::gw_mac(), mac_of(nic_a), ip6(11), internet6(), pk::ipproto_udp,
+                         fr::udp(test_port, remote_port, {}), 1));
+    BOOST_TEST(sw.counters().tx_drop_ttl == 1);
+    // An enforced NIC in no group sends nothing out (Requirement 3.3).
+    auto a = entry(nic_a, self_tail);
+    a.security_groups_enforced = true;
+    BOOST_REQUIRE(table.apply({.vni = vpc,
+                               .version = 2,
+                               .entries = {a, entry(nic_b, self_tail), entry(nic_c, peer_tail),
+                                           entry(nic_d, third_tail), entry(nic_e, peer_tail)}}));
+    send(nic_a, udp4(gateway::gw_mac(), mac_of(nic_a), ip4(11), internet4()));
+    BOOST_TEST(sw.counters().tx_drop_security == 1);
+    BOOST_TEST(underlay.sent.empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(rendezvous_moves_only_a_lost_edges_flows, Gateways,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const std::vector<net::Ipv6Address> three{vtep(edge_one), vtep(edge_two), vtep(edge_three)};
+    sw.set_edges(three, three);
+    constexpr std::uint16_t flows = 200;
+    std::vector<net::Ipv6Address> before;
+    std::map<net::Ipv6Address, int> load;
+    for (std::uint16_t i = 0; i < flows; ++i) {
+        const auto f = udp4(gateway::gw_mac(), mac_of(nic_a), ip4(11), internet4(),
+                            static_cast<std::uint16_t>(1024 + i), remote_port);
+        const auto e = sw.pick_edge(vpc, *pk::parse(f));
+        BOOST_REQUIRE(e.has_value());
+        BOOST_TEST((sw.pick_edge(vpc, *pk::parse(f)) == e));  // stable
+        before.push_back(*e);
+        ++load[*e];
+    }
+    // Every edge takes a share.
+    BOOST_TEST(load.size() == 3U);
+    // edge_two goes down: its flows move, nobody else's do.
+    sw.set_edges(three, {vtep(edge_one), vtep(edge_three)});
+    for (std::uint16_t i = 0; i < flows; ++i) {
+        const auto f = udp4(gateway::gw_mac(), mac_of(nic_a), ip4(11), internet4(),
+                            static_cast<std::uint16_t>(1024 + i), remote_port);
+        const auto e = *sw.pick_edge(vpc, *pk::parse(f));
+        BOOST_TEST((e != vtep(edge_two)));
+        if (before[i] != vtep(edge_two)) {
+            BOOST_TEST((e == before[i]));
+        }
+    }
+    // A healthy address that is not an edge is ignored.
+    sw.set_edges({vtep(edge_one)}, {vtep(edge_one), vtep(edge_two)});
+    BOOST_TEST((sw.healthy_edges() == std::vector<net::Ipv6Address>{vtep(edge_one)}));
+}
+
+BOOST_FIXTURE_TEST_CASE(frames_from_edges_are_checked_in_order, Gateways,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto good = reply4(internet4(), ip4(11));
+    // A gateway source from a peer not flagged edge.
+    from_edge(igw_id, nic_a, good, peer_tail);
+    BOOST_TEST(sw.counters().rx_drop_not_edge == 1);
+    // From an edge, but not one of the VPC's gateways.
+    from_edge(0x7777, nic_a, good);
+    BOOST_TEST(sw.counters().rx_drop_edge_gateway == 1);
+    // A source inside the VPC: the edge posing as a NIC.
+    from_edge(igw_id, nic_a, reply4(ip4(33), ip4(11)));
+    BOOST_TEST(sw.counters().rx_drop_edge_src_inside == 1);
+    // Not a local NIC of the VPC.
+    from_edge(igw_id, nic_c, reply4(internet4(), ip4(33)));
+    from_edge(igw_id, nic_x, reply4(internet4(), ip4(66)));
+    BOOST_TEST(sw.counters().rx_drop_edge_dst == 2);
+    // The destination address is not the NIC's.
+    from_edge(igw_id, nic_a, reply4(internet4(), ip4(22)));
+    BOOST_TEST(sw.counters().rx_drop_ip_dst == 1);
+    BOOST_TEST(port_a.frames.empty());
+    BOOST_TEST(port_b.frames.empty());
+
+    // Through: delivered as from the VPC's router.
+    from_edge(igw_id, nic_a, good, edge_two);
+    BOOST_REQUIRE(port_a.frames.size() == 1);
+    const auto& got = port_a.frames[0];
+    BOOST_TEST(std::ranges::equal(std::span{got}.first(mac_size), mac_of(nic_a)));
+    BOOST_TEST(std::ranges::equal(std::span{got}.subspan(mac_size, mac_size), gateway::gw_mac()));
+    BOOST_TEST(std::ranges::equal(std::span{got}.subspan(ethernet_header_size),
+                                  std::span{good}.subspan(ethernet_header_size)));
+    BOOST_TEST(sw.counters().rx_gateway == 1);
+    BOOST_TEST(sw.counters().rx_delivered == 1);
+    // Edge frames never meet the NIC-to-NIC ingress policy.
+    BOOST_TEST(std::ranges::all_of(sw.counters().rx_drop_policy, [](auto n) { return n == 0; }));
+
+    // A subnet whose table has no route to the gateway for the source is
+    // unreachable from outside.
+    auto c = igw_config();
+    c.tables[0].routes.erase(c.tables[0].routes.begin());
+    BOOST_REQUIRE(sw.set_vpc_config(vpc, c));
+    from_edge(igw_id, nic_a, good);
+    BOOST_TEST(sw.counters().rx_drop_edge_no_route == 1);
+    BOOST_TEST(port_a.frames.size() == 1U);
+}
+
+BOOST_FIXTURE_TEST_CASE(eigw_admits_only_replies, Gateways,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // Unsolicited: no flow yet.
+    from_edge(eigw_id, nic_a, reply6(internet6(), ip6(11)));
+    BOOST_TEST(sw.counters().rx_drop_eigw_unsolicited == 1);
+
+    // nic_a (not enforced) sends out through the eigw route.
+    const auto out =
+        udp6(gateway::gw_mac(), mac_of(nic_a), ip6(11), internet6(), test_port, remote_port);
+    send(nic_a, out);
+    send(nic_a, out);  // every packet runs the unenforced flush: the flow stays
+    BOOST_REQUIRE(underlay.sent.size() == 2);
+    BOOST_TEST((underlay.sent[0].nics == geneve::NicPair{.src = nic_a, .dst = NicId{eigw_id}}));
+    BOOST_TEST(std::to_integer<int>(underlay.sent[0].frame[hop_limit_at]) == fr::default_ttl - 1);
+
+    // The reply comes back, whichever edge carries it and whichever of the
+    // VPC's gateways the edge names.
+    from_edge(eigw_id, nic_a, reply6(internet6(), ip6(11)), edge_two);
+    from_edge(igw_id, nic_a, reply6(internet6(), ip6(11)), edge_one);
+    BOOST_TEST(port_a.frames.size() == 2U);
+    // Another remote port is no reply.
+    from_edge(eigw_id, nic_a, reply6(internet6(), ip6(11), remote_port + 1));
+    BOOST_TEST(sw.counters().rx_drop_eigw_unsolicited == 2);
+
+    // An ICMPv6 error about the packet sent matches through its quote.
+    auto router = internet6();
+    router[ipv6_last] = std::byte{0xfe};
+    std::vector<std::byte> body(4, std::byte{0});
+    body.insert(body.end(), out.begin() + static_cast<std::ptrdiff_t>(ethernet_header_size),
+                out.end());
+    const auto error = fr::ipv6(
+        gateway::gw_mac(), gateway::gw_mac(), router, ip6(11), nb::ipproto_icmpv6,
+        fr::icmpv6(router, ip6(11), icmpv6_dst_unreachable, icmpv6_port_unreachable, body));
+    from_edge(eigw_id, nic_a, error);
+    BOOST_TEST(port_a.frames.size() == 3U);
+    BOOST_TEST(sw.counters().rx_gateway == 3);
+
+    // nic_b never sent: nothing comes in for it.
+    from_edge(eigw_id, nic_b, reply6(internet6(), ip6(22)));
+    BOOST_TEST(sw.counters().rx_drop_eigw_unsolicited == 3);
+    BOOST_TEST(port_b.frames.empty());
+
+    // Detaching the NIC forgets its flows.
+    BOOST_REQUIRE(sw.detach(nic_a));
+    BOOST_REQUIRE(sw.attach(nic_a, port_a));
+    from_edge(eigw_id, nic_a, reply6(internet6(), ip6(11)));
+    BOOST_TEST(sw.counters().rx_drop_eigw_unsolicited == 4);
+}
+
+BOOST_FIXTURE_TEST_CASE(eigw_flows_expire, Gateways,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    send(nic_a,
+         udp6(gateway::gw_mac(), mac_of(nic_a), ip6(11), internet6(), test_port, remote_port));
+    BOOST_REQUIRE(underlay.sent.size() == 1);
+    // The UDP timeout passes with nothing on the flow.
+    now += std::chrono::seconds{ak::proto::default_udp_timeout + 1};
+    from_edge(eigw_id, nic_a, reply6(internet6(), ip6(11)));
+    BOOST_TEST(sw.counters().rx_drop_eigw_unsolicited == 1);
+    BOOST_TEST(port_a.frames.empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

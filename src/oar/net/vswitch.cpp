@@ -13,6 +13,7 @@
 
 #include "oar/net/dhcp4.hpp"
 #include "oar/net/dhcp6.hpp"
+#include "oar/net/siphash.hpp"
 #include "proto/group_members.hpp"
 
 namespace ak::oar::net {
@@ -326,6 +327,33 @@ auto validate_subnets(const VpcConfig& c) -> std::expected<void, VpcConfigError>
     return {};
 }
 
+// Gateways (vpc-internet-gateways Requirement 3.1): valid IDs, strictly
+// ascending, at most one of each kind.
+auto validate_gateways(const VpcConfig& c) -> std::expected<void, VpcConfigError> {
+    for (auto it = c.gateways.begin(); it != c.gateways.end(); ++it) {
+        const geneve::NicId id{it->id};
+        const bool ordered = it == c.gateways.begin() || std::prev(it)->id < it->id;
+        const bool unique = std::none_of(c.gateways.begin(), it,
+                                         [&](const VpcGateway& g) { return g.kind == it->kind; });
+        if (id == geneve::nic_invalid || id == geneve::nic_broadcast || !ordered || !unique ||
+            it->kind == GatewayKind::none) {
+            return std::unexpected(VpcConfigError::bad_gateway);
+        }
+    }
+    return {};
+}
+
+// A gateway route names a gateway the config lists, of the route's kind;
+// eigw carries IPv6 only (Requirement 3.2). Other routes pass.
+auto gateway_route_ok(const VpcConfig& c, const VpcRoute& r) -> bool {
+    if (r.gateway == GatewayKind::none) {
+        return true;
+    }
+    const VpcGateway* const g = c.gateway(r.target.value);
+    return !r.local && g != nullptr && g->kind == r.gateway &&
+           (r.gateway != GatewayKind::eigw || r.ipv6);
+}
+
 auto validate_tables(const VpcConfig& c) -> std::expected<void, VpcConfigError> {
     if (c.tables.empty() || c.tables.size() > max_vpc_tables ||
         std::ranges::count_if(c.tables, &VpcRouteTable::main) != 1 ||
@@ -345,7 +373,7 @@ auto validate_tables(const VpcConfig& c) -> std::expected<void, VpcConfigError> 
             const bool twice = std::any_of(t.routes.begin(), it, [&](const VpcRoute& r) {
                 return r.ipv6 == it->ipv6 && r.length == it->length && r.prefix == it->prefix;
             });
-            if (!valid_route(*it) || twice) {
+            if (!valid_route(*it) || twice || !gateway_route_ok(c, *it)) {
                 return std::unexpected(VpcConfigError::bad_route);
             }
         }
@@ -381,6 +409,9 @@ auto validate(const VpcConfig& c) -> std::expected<void, VpcConfigError> {
     if (c.lease_seconds < min_lease_seconds || c.lease_seconds > max_lease_seconds) {
         return std::unexpected(VpcConfigError::bad_lease);
     }
+    if (auto ok = validate_gateways(c); !ok) {
+        return ok;
+    }
     return validate_tables(c);
 }
 
@@ -414,6 +445,60 @@ auto dhcp6_client_message(const packet::ParsedPacket& p, const VpcConfig* cfg) -
 auto metadata_destination(const packet::ParsedPacket& p) noexcept -> bool {
     return is_ipv6(p) ? p.dst6 == metadata_ipv6 : p.dst4 == metadata_ipv4;
 }
+
+// Lowers a routed packet's TTL or hop limit by one in `out`, a copy of the
+// frame `p` was parsed from (RFC 1624 incremental checksum update).
+auto lower_ttl(std::span<std::byte> out, std::span<const std::byte> frame,
+               const packet::ParsedPacket& p) -> void {
+    constexpr std::size_t ipv4_ttl_offset = 8;
+    constexpr std::size_t ipv4_checksum_offset = 10;
+    constexpr std::size_t ipv6_hop_limit_offset = 7;
+    const auto ip_at = static_cast<std::size_t>(p.ip.data() - frame.data());
+    if (is_ipv6(p)) {
+        out[ip_at + ipv6_hop_limit_offset] = std::byte(p.hop_limit - 1);
+        return;
+    }
+    // TTL is the high byte of its 16-bit word.
+    out[ip_at + ipv4_ttl_offset] = std::byte(p.hop_limit - 1);
+    const std::size_t c = ip_at + ipv4_checksum_offset;
+    std::uint32_t sum =
+        (std::to_integer<std::uint32_t>(out[c]) << 8U) | std::to_integer<std::uint32_t>(out[c + 1]);
+    sum = (~sum & 0xFFFFU) + (~0x0100U & 0xFFFFU);  // HC' = ~(~HC + ~m + m'), m - m' = 0x0100
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+    const auto updated = static_cast<std::uint16_t>(~sum);
+    out[c] = std::byte(updated >> 8U);
+    out[c + 1] = std::byte(updated & 0xFFU);
+}
+
+// Whether a packet's source lies inside one of the VPC's blocks: an edge
+// must never pose as a NIC of the VPC (vpc-internet-gateways Requirement
+// 3.5).
+auto source_inside(const VpcConfig& c, const packet::ParsedPacket& p) -> bool {
+    if (is_ipv6(p)) {
+        return c.ipv6_block && matches(p.src6, *c.ipv6_block, ipv6_block_length);
+    }
+    return std::ranges::any_of(c.ipv4_blocks,
+                               [&](const Ipv4Prefix& b) { return in_prefix(b, p.src4); });
+}
+
+// A source no internet host can have: unspecified, multicast, link-local,
+// loopback or limited broadcast. The edge drops these too.
+auto bogus_source(const packet::ParsedPacket& p) -> bool {
+    constexpr std::byte loopback4{127};
+    if (is_ipv6(p)) {
+        Ipv6Address loopback6{};
+        loopback6.back() = std::byte{1};
+        return packet::is_unspecified(p.src6) || packet::is_ipv6_multicast(p.src6) ||
+               packet::is_ipv6_link_local(p.src6) || p.src6 == loopback6;
+    }
+    return p.src4[0] == std::byte{0} || p.src4[0] == loopback4 ||
+           packet::is_ipv4_multicast(p.src4) || p.src4 == ipv4_broadcast;
+}
+
+// Not secret: the rendezvous choice only spreads load, and every edge
+// takes any flow (vpc-internet-gateways Requirement 1.1).
+constexpr SipKey edge_hash_key{0x6564'6765'2d72'656eULL, 0x6465'7a76'6f75'7321ULL};
 
 // The mapping as check_ingress sees it on receive: the snapshot, plus the
 // VNI's gateway MAC when this VTEP holds a config for it, so a routed
@@ -491,6 +576,11 @@ auto in_prefix64(const Ipv6Address& prefix, const Ipv6Address& address) noexcept
 auto find_subnet(const VpcConfig& config, std::uint64_t id) noexcept -> const VpcSubnet* {
     const auto it = std::ranges::lower_bound(config.subnets, id, {}, &VpcSubnet::id);
     return it != config.subnets.end() && it->id == id && id != 0 ? &*it : nullptr;
+}
+
+auto VpcConfig::gateway(std::uint64_t id) const noexcept -> const VpcGateway* {
+    const auto it = std::ranges::find(gateways, id, &VpcGateway::id);
+    return it != gateways.end() ? &*it : nullptr;
 }
 
 auto to_string(NeighborError e) noexcept -> const char* {
@@ -573,6 +663,8 @@ auto to_string(VpcConfigError e) noexcept -> const char* {
             return "too_many_routes";
         case VpcConfigError::bad_route:
             return "bad_route";
+        case VpcConfigError::bad_gateway:
+            return "bad_gateway";
         case VpcConfigError::bad_subnet:
             return "bad_subnet";
         case VpcConfigError::bad_table:
@@ -611,7 +703,7 @@ auto VSwitch::set_vpc_config(std::uint32_t vni, const VpcConfig& config)
         CompiledTable& compiled = state.tables.emplace_back();
         compiled.table = t.table;
         for (const VpcRoute& r : t.routes) {
-            const RouteTrie::Target target{.local = r.local, .nic = r.target};
+            const RouteTrie::Target target{.local = r.local, .nic = r.target, .gateway = r.gateway};
             static_cast<void>(r.ipv6 ? compiled.ipv6.insert(r.prefix, r.length, target)
                                      : compiled.ipv4.insert(r.prefix, r.length, target));
         }
@@ -1697,12 +1789,12 @@ auto VSwitch::route_target(const MappingSnapshot& snap, std::uint32_t vni, const
     if (ip_multicast_destination(p) || (!v6 && p.dst4 == broadcast)) {
         return std::unexpected(RouteDrop::no_route);  // never routed
     }
-    // validate() made every subnet's table exist.
-    const auto table =
-        std::ranges::lower_bound(state.tables, subnet.table, {}, &CompiledTable::table);
-    const auto target = v6 ? table->ipv6.lookup(p.dst6) : table->ipv4.lookup(p.dst4);
+    const auto target = lookup_route(state, subnet, p, false);
     if (!target) {
         return std::unexpected(RouteDrop::no_route);
+    }
+    if (target->gateway != GatewayKind::none) {
+        return std::unexpected(RouteDrop::gateway);  // out of the VPC, not to a NIC
     }
     if (target->local) {
         // The NIC owning the destination, in any subnet of the VPC.
@@ -1725,12 +1817,12 @@ auto VSwitch::route_target(const MappingSnapshot& snap, std::uint32_t vni, const
 auto VSwitch::route(const MappingSnapshot& snap, geneve::NicId src, const NicBinding& binding,
                     const VpcState& state, const VpcSubnet& subnet,
                     std::span<const std::byte> frame, const packet::ParsedPacket& p) -> void {
-    constexpr std::size_t ipv4_ttl_offset = 8;
-    constexpr std::size_t ipv4_checksum_offset = 10;
-    constexpr std::size_t ipv6_hop_limit_offset = 7;
     const auto target = route_target(snap, binding.vni, state, subnet, p);
     if (!target) {
         switch (target.error()) {
+            case RouteDrop::gateway:
+                route_gateway(src, binding, *lookup_route(state, subnet, p, false), frame, p);
+                break;
             case RouteDrop::no_route:
                 ++_counters.tx_drop_no_route;
                 break;
@@ -1776,24 +1868,187 @@ auto VSwitch::route(const MappingSnapshot& snap, geneve::NicId src, const NicBin
     std::copy(dst_binding.mac.begin(), dst_binding.mac.end(), out.begin());
     std::copy(state.config.gateway_mac.begin(), state.config.gateway_mac.end(),
               out.begin() + static_cast<std::ptrdiff_t>(src_mac_offset));
-    const auto ip_at = static_cast<std::size_t>(p.ip.data() - frame.data());
-    if (is_ipv6(p)) {
-        out[ip_at + ipv6_hop_limit_offset] = std::byte(p.hop_limit - 1);
-    } else {
-        // RFC 1624 incremental update: TTL is the high byte of its 16-bit word.
-        out[ip_at + ipv4_ttl_offset] = std::byte(p.hop_limit - 1);
-        const std::size_t c = ip_at + ipv4_checksum_offset;
-        std::uint32_t sum = (std::to_integer<std::uint32_t>(out[c]) << 8U) |
-                            std::to_integer<std::uint32_t>(out[c + 1]);
-        sum = (~sum & 0xFFFFU) + (~0x0100U & 0xFFFFU);  // HC' = ~(~HC + ~m + m'), m - m' = 0x0100
-        sum = (sum & 0xFFFFU) + (sum >> 16U);
-        sum = (sum & 0xFFFFU) + (sum >> 16U);
-        const auto updated = static_cast<std::uint16_t>(~sum);
-        out[c] = std::byte(updated >> 8U);
-        out[c + 1] = std::byte(updated & 0xFFU);
-    }
+    lower_ttl(out, frame, p);
     if (send_unicast(snap, src, binding.vni, dst, out)) {
         ++_counters.tx_routed;
+    }
+}
+
+auto VSwitch::lookup_route(const VpcState& state, const VpcSubnet& subnet,
+                           const packet::ParsedPacket& p, bool source)
+    -> std::optional<RouteTrie::Target> {
+    // validate() made every subnet's table exist.
+    const auto table =
+        std::ranges::lower_bound(state.tables, subnet.table, {}, &CompiledTable::table);
+    if (is_ipv6(p)) {
+        return table->ipv6.lookup(source ? p.src6 : p.dst6);
+    }
+    return table->ipv4.lookup(source ? p.src4 : p.dst4);
+}
+
+auto VSwitch::set_edges(std::vector<Ipv6Address> edges, std::vector<Ipv6Address> healthy) -> void {
+    std::ranges::sort(edges);
+    edges.erase(std::ranges::unique(edges).begin(), edges.end());
+    std::ranges::sort(healthy);
+    healthy.erase(std::ranges::unique(healthy).begin(), healthy.end());
+    std::erase_if(healthy,
+                  [&](const Ipv6Address& a) { return !std::ranges::binary_search(edges, a); });
+    _edges = std::move(edges);
+    _healthy_edges = std::move(healthy);
+}
+
+auto VSwitch::pick_edge(std::uint32_t vni, const packet::ParsedPacket& p) const
+    -> std::optional<Ipv6Address> {
+    constexpr std::size_t flow_bytes = 4 + 1 + 16 + 16 + 2 + 2;
+    std::array<std::byte, flow_bytes + 16> b{};
+    std::size_t at = 0;
+    const auto put = [&](std::span<const std::byte> bytes) {
+        std::ranges::copy(bytes, b.begin() + static_cast<std::ptrdiff_t>(at));
+        at += bytes.size();
+    };
+    const auto put16 = [&](std::uint16_t v) {
+        b.at(at++) = std::byte(v >> 8U);
+        b.at(at++) = std::byte(v & 0xFFU);
+    };
+    put16(static_cast<std::uint16_t>(vni >> 16U));
+    put16(static_cast<std::uint16_t>(vni & 0xFFFFU));
+    b.at(at++) = std::byte{p.protocol};
+    if (is_ipv6(p)) {
+        put(p.src6);
+        put(p.dst6);
+    } else {
+        put(p.src4);
+        at += 12;
+        put(p.dst4);
+        at += 12;
+    }
+    const bool ports = p.l4 && !p.fragment;
+    put16(ports ? p.l4->src_port : 0);
+    put16(ports ? p.l4->dst_port : 0);
+    std::optional<Ipv6Address> best;
+    std::uint64_t best_score = 0;
+    for (const Ipv6Address& edge : _healthy_edges) {
+        std::ranges::copy(edge, b.begin() + static_cast<std::ptrdiff_t>(flow_bytes));
+        const std::uint64_t score = siphash24(edge_hash_key, b);
+        if (!best || score > best_score) {
+            best = edge;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+auto VSwitch::route_gateway(geneve::NicId src, const NicBinding& binding, RouteTrie::Target target,
+                            std::span<const std::byte> frame, const packet::ParsedPacket& p)
+    -> void {
+    if (p.hop_limit <= 1) {
+        ++_counters.tx_drop_ttl;
+        return;
+    }
+    // The sender's outbound rules (Requirement 3.3); no receiver here.
+    if (!secure(src, binding, security::Direction::outbound, p, false,
+                _counters.tx_drop_security)) {
+        return;
+    }
+    const auto edge = pick_edge(binding.vni, p);
+    if (!edge) {
+        ++_counters.tx_drop_no_edge;
+        return;
+    }
+    // Replies through an eigw route need this flow (Requirement 6.3),
+    // enforced NIC or not.
+    if (target.gateway == GatewayKind::eigw &&
+        !engine().gateway_outbound(src.value, p, seconds_since(_now()))) {
+        ++_counters.tx_drop_eigw_flow;
+        return;
+    }
+    // Unchanged but for the TTL: the edge decides about the source
+    // address (Requirement 3.4) and writes its own MACs.
+    std::vector<std::byte> out{frame.begin(), frame.end()};
+    lower_ttl(out, frame, p);
+    _underlay->send(
+        {.vtep = *edge, .vni = binding.vni, .nics = {.src = src, .dst = target.nic}, .frame = out});
+    ++_counters.tx_gateway;
+}
+
+auto VSwitch::receive_gateway(const MappingSnapshot& snap, const geneve::Packet& packet,
+                              const Ipv6Address& outer_src, const VpcState* state) -> void {
+    if (!std::ranges::binary_search(_edges, outer_src)) {
+        ++_counters.rx_drop_not_edge;
+        return;
+    }
+    const VpcGateway* const gateway =
+        state == nullptr ? nullptr : state->config.gateway(packet.nics->src.value);
+    if (gateway == nullptr) {
+        ++_counters.rx_drop_edge_gateway;  // igw and eigw are the only kinds listed
+        return;
+    }
+    const std::uint16_t type = packet::ethertype(packet.inner);
+    if (type != neighbor::ethertype_ipv4 && type != neighbor::ethertype_ipv6) {
+        ++_counters.rx_drop_ethertype;
+        return;
+    }
+    const auto p = packet::parse(packet.inner);
+    if (!p) {
+        ++_counters.rx_drop_malformed;
+        return;
+    }
+    if (source_inside(state->config, *p)) {
+        ++_counters.rx_drop_edge_src_inside;
+        return;
+    }
+    if (bogus_source(*p)) {
+        ++_counters.rx_drop_ip_spoofed;
+        return;
+    }
+    const geneve::NicId dst = packet.nics->dst;
+    const auto binding = valid_nic(dst) ? snap.lookup(dst) : std::nullopt;
+    if (!binding || binding->vni != packet.vni || !snap.is_local(dst)) {
+        ++_counters.rx_drop_edge_dst;
+        return;
+    }
+    const VpcSubnet* const subnet = subnet_of(*binding);
+    if (subnet == nullptr) {
+        ++_counters.rx_drop_no_subnet;
+        return;
+    }
+    // An address of the NIC, in its subnet: never a broadcast or a group.
+    const bool in_subnet = is_ipv6(*p)
+                               ? subnet->ipv6_prefix && in_prefix64(*subnet->ipv6_prefix, p->dst6)
+                               : in_prefix(subnet->ipv4, p->dst4);
+    if (!in_subnet || owner(packet.vni, *p, false) != dst) {
+        ++_counters.rx_drop_ip_dst;
+        return;
+    }
+    // The reverse lookup: the NIC's subnet must route the source to a
+    // gateway, and through an egress-only one only as a reply.
+    const auto route = lookup_route(*state, *subnet, *p, true);
+    if (!route || route->gateway == GatewayKind::none) {
+        ++_counters.rx_drop_edge_no_route;
+        return;
+    }
+    if (route->gateway == GatewayKind::eigw &&
+        (!_security || !_security->gateway_inbound(dst.value, *p, seconds_since(_now())))) {
+        ++_counters.rx_drop_eigw_unsolicited;
+        return;
+    }
+    RxPort* const rx = port(dst);
+    if (rx == nullptr) {
+        ++_counters.rx_drop_unattached;
+        return;
+    }
+    if (!secure(dst, *binding, security::Direction::inbound, *p, false,
+                _counters.rx_drop_security)) {
+        return;
+    }
+    // Delivered as from the VPC's router: the edge knows neither MAC.
+    std::vector<std::byte> out{packet.inner.begin(), packet.inner.end()};
+    std::ranges::copy(binding->mac, out.begin());
+    std::ranges::copy(state->config.gateway_mac,
+                      out.begin() + static_cast<std::ptrdiff_t>(src_mac_offset));
+    if (deliver_to(*rx, out)) {
+        ++_counters.rx_delivered;
+        ++_counters.rx_gateway;
     }
 }
 
@@ -1981,6 +2236,14 @@ auto VSwitch::receive(const geneve::Packet& packet, const Ipv6Address& outer_src
     ++_counters.rx_frames;
     const auto snap = _mappings->snapshot();
     const VpcConfig* const cfg = vpc_config(packet.vni);
+    // Edges send only gateway-sourced frames, and only edges may
+    // (vpc-internet-gateways Requirement 3.5): neither meets check_ingress,
+    // whose source is a mapped NIC.
+    if (packet.nics && (std::ranges::binary_search(_edges, outer_src) ||
+                        (cfg != nullptr && cfg->gateway(packet.nics->src.value) != nullptr))) {
+        receive_gateway(*snap, packet, outer_src, vpc_state(packet.vni));
+        return packet.nics->dst;
+    }
     const GatewayView view{*snap, packet.vni, cfg};
     const auto dst = check_ingress(packet, outer_src, view);
     if (!dst) {

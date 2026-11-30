@@ -25,13 +25,23 @@
 
 namespace ak::oar::net {
 
+// What kind of gateway a route leads to (vpc-internet-gateways
+// Requirement 3). NAT gateways arrive with the NAT engine (task 8); until
+// then NetRole refuses routes to them.
+enum class GatewayKind : std::uint8_t {
+    none,  // the local route or a NIC
+    igw,   // the VPC's internet gateway
+    eigw,  // the VPC's egress-only internet gateway; IPv6 routes only
+};
+
 class RouteTrie {
 public:
     // What a route leads to: the VPC's `local` route (the NIC owning the
-    // destination) or one NIC.
+    // destination), one NIC, or a gateway (its ID in `nic`).
     struct Target {
         bool local{false};
         geneve::NicId nic{};  // nic_invalid for a local route
+        GatewayKind gateway{GatewayKind::none};
 
         friend auto operator==(const Target&, const Target&) -> bool = default;
     };

@@ -1738,11 +1738,24 @@ auto HelmDaemon::keep_cell_key(CellKeyFrame& frame) -> void {
     if (_config.on_cell_key) {
         _config.on_cell_key(kept->frame);
     }
+    _router.set_cell_keys(cell_key_frames());
     for (auto& [n, slot] : _slots) {
         if (slot->link) {
             count_cell_key_refusal(slot->link->cell_key(kept->frame));
         }
     }
+}
+
+auto HelmDaemon::cell_key_frames() const -> std::vector<std::vector<std::byte>> {
+    std::vector<std::vector<std::byte>> out;
+    out.reserve(_cell_certificates.size() + 1);
+    if (_cell_revocations) {
+        out.push_back(_cell_revocations->frame);
+    }
+    for (const auto& [id, certificate] : _cell_certificates) {
+        out.push_back(certificate.frame);
+    }
+    return out;
 }
 
 auto HelmDaemon::send_cell_keys(SlotState& slot) -> void {

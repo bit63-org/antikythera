@@ -85,7 +85,8 @@
 // is kept per certified key ID (the highest serial) and a
 // cell_key_revocations list once (the highest list_version); each kept
 // frame goes unmodified to every attached role, to helm's own verifier
-// and to hull (DaemonConfig::on_cell_key), and a role whose sideband
+// (DaemonConfig::on_cell_key) and to hull (CommandRouter::set_cell_keys,
+// which sends hull everything again after it restarts), and a role whose sideband
 // (re)opens gets them all before anything else, since a frame signed by a
 // cell key verifies only once the certificate is in. Each receiver checks
 // the root signature, its cell and the window itself; a role started
@@ -285,7 +286,7 @@ struct DaemonConfig {
     KeyEpochs key_epochs;
     std::chrono::seconds tunnel_key_grace{std::chrono::minutes{10}};
     // Each cell key certificate or revocation list helm keeps, for helm's
-    // own verifier and for hull. Empty: roles only.
+    // own verifier (the roles and hull get them regardless).
     std::function<void(std::span<const std::byte>)> on_cell_key;
     // Credential validity is in Unix seconds. Empty: system_clock::now.
     std::function<std::chrono::system_clock::time_point()> wall_clock;
@@ -925,6 +926,8 @@ private:
     auto send_credentials(SlotState& slot) -> void;
     auto keep_cell_key(CellKeyFrame& frame) -> void;
     auto send_cell_keys(SlotState& slot) -> void;
+    // Every kept frame: the list, then each certificate.
+    [[nodiscard]] auto cell_key_frames() const -> std::vector<std::vector<std::byte>>;
     auto count_cell_key_refusal(const std::expected<void, LinkError>& r) -> void;
     auto poll_health(SlotState& slot) -> void;
     // Opens the sideband, reads the inventory, registers with the router.

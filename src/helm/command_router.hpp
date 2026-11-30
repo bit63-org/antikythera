@@ -242,6 +242,17 @@
 // starts what is left. None of this reports a command outcome or uses a
 // controller sequence number.
 //
+// Cell keys (kythira fleet-cells Requirement 5). set_cell_keys() hands the
+// router every cell key frame helm keeps (the revocation list first, then
+// each certificate), and each one hull has not installed yet goes to it in
+// CELL_KEY_CHUNK commands (helm's own; hull checks the root signature)
+// ahead of anything else waiting, since an envelope signed by a cell key
+// verifies only once its certificate is in. hull keeps them in memory
+// only, so after HOST_FAULT agent_restarted every frame is sent again. A
+// frame hull refuses, or that times out, is dropped until the set changes
+// or hull restarts: it is the controller's to fix, and retrying it would
+// hold the mailbox.
+//
 // Not thread-safe: the router, the pool, the key store and the ports
 // belong to helm's event-loop thread.
 
@@ -496,11 +507,13 @@ struct RouterStats {
     std::uint64_t conversions_completed{0};
     std::uint64_t conversions_failed{0};  // did not start, failed, or lost
     std::uint64_t standing_started{0};
-    std::uint64_t standing_failed{0};     // attempts that failed (each may be retried)
-    std::uint64_t standing_abandoned{0};  // never started: the controller took over
-    std::uint64_t agent_restarts{0};      // HOST_FAULT agent_restarted: hull's agent came up
-    std::uint64_t boot_releases{0};       // BOOT_RELEASED: hull is done with the boot function
-    std::uint64_t last_boot_release{0};   // the boot epoch the newest BOOT_RELEASED named
+    std::uint64_t standing_failed{0};      // attempts that failed (each may be retried)
+    std::uint64_t standing_abandoned{0};   // never started: the controller took over
+    std::uint64_t agent_restarts{0};       // HOST_FAULT agent_restarted: hull's agent came up
+    std::uint64_t boot_releases{0};        // BOOT_RELEASED: hull is done with the boot function
+    std::uint64_t last_boot_release{0};    // the boot epoch the newest BOOT_RELEASED named
+    std::uint64_t cell_keys_installed{0};  // cell key frames hull took (ok on the last chunk)
+    std::uint64_t cell_keys_refused{0};    // refused, timed out or not posted: dropped
 };
 
 class CommandRouter {
@@ -539,6 +552,9 @@ public:
     // no instances.
     auto expect_standing(std::span<const std::byte> frame, const proto::StandingSet& set,
                          StandingRoundDone done) -> void;
+    // Cell keys (see above): every frame helm keeps, in the order hull
+    // should install them.
+    auto set_cell_keys(std::vector<std::vector<std::byte>> frames) -> void;
     // Standing starts are held, running or may still retry.
     [[nodiscard]] auto standing() const noexcept -> bool { return _standing.has_value(); }
     // oar-net applied a mapping version (reported and kept for inventory).
@@ -768,6 +784,11 @@ private:
     auto end_standing_round(mailbox::Status status) -> void;
     auto finish_standing_round() -> void;
     auto on_standing_response(InFlight done, mailbox::Status status) -> void;
+    // Cell keys: one chunk of the next frame (true if it did something),
+    // the answer to one, and queueing every frame hull lacks.
+    auto cell_key_step() -> bool;
+    auto on_cell_key_response(const InFlight& done, mailbox::Status status) -> void;
+    auto queue_cell_keys() -> void;
     // The first envelope is dispatched: whatever has not started is left
     // to the controller.
     auto abandon_standing() -> void;
@@ -813,6 +834,16 @@ private:
     std::map<std::uint32_t, std::uint64_t> _networks;  // vni -> applied map version
     std::optional<Standing> _standing;
     std::uint64_t _helm_seq{0};  // header seq of helm's own commands
+    // Cell keys: every kept frame, those hull holds, those still to send,
+    // and the transfer in progress.
+    struct CellKeyTransfer {
+        std::vector<std::byte> frame;
+        std::size_t sent{0};
+    };
+    std::vector<std::vector<std::byte>> _cell_keys;
+    std::set<std::vector<std::byte>> _cell_keys_held;
+    std::deque<std::vector<std::byte>> _cell_keys_pending;
+    std::optional<CellKeyTransfer> _cell_key_transfer;
 
     RouterStats _stats;
 };

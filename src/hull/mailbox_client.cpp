@@ -9,6 +9,7 @@
 #include <variant>
 
 #include "common/wire.hpp"
+#include "hull/cell_keys.hpp"
 #include "hull/standing_starts.hpp"
 
 namespace ak::hull {
@@ -38,7 +39,7 @@ auto known_command(std::uint16_t raw) -> std::optional<mb::Type> {
         create_vm,     destroy_vm,      list_vms,       vm_status,      attach_device,
         detach_device, create_volume,   delete_volume,  attach_volume,  detach_volume,
         rewrap_volume, withdraw_detach, convert_volume, create_network, delete_network,
-        gpu_vf_config, standing_chunk,  standing_start};
+        gpu_vf_config, standing_chunk,  standing_start, cell_key_chunk};
     const auto* const it = std::ranges::find(commands, static_cast<mb::Type>(raw));
     if (it == commands.end()) {
         return std::nullopt;
@@ -165,6 +166,16 @@ auto MailboxClient::service_helm_command(const mb::Message& msg) -> void {
     if (!body) {
         ++_stats.malformed;
         reply(mb::Status::malformed);
+        return;
+    }
+    if (const auto* key_chunk = std::get_if<mb::CellKeyChunk>(&*body)) {
+        if (_cell_keys == nullptr) {
+            ++_stats.unsupported;
+            reply(mb::Status::unsupported);
+            return;
+        }
+        ++_stats.commands;
+        reply(_cell_keys->chunk(*key_chunk));
         return;
     }
     if (_standing == nullptr) {

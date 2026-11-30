@@ -286,6 +286,9 @@ auto CommandRouter::on_envelope(const proto::Envelope& envelope) -> void {
 
 auto CommandRouter::pump() -> void {
     while (!_in_flight && !_waiting) {
+        if (cell_key_step()) {
+            continue;
+        }
         if (_standing) {
             if (!_standing->round_done) {
                 // Envelopes wait for the first round (cold-start 4.4).
@@ -308,6 +311,77 @@ auto CommandRouter::pump() -> void {
         const auto envelope = _queue.front();
         _queue.pop_front();
         dispatch(envelope);
+    }
+}
+
+// ---- cell keys -------------------------------------------------------------
+
+auto CommandRouter::set_cell_keys(std::vector<std::vector<std::byte>> frames) -> void {
+    _cell_keys = std::move(frames);
+    // Forget superseded frames, so the set stays as small as the kept one.
+    std::erase_if(_cell_keys_held, [this](const std::vector<std::byte>& held) {
+        return std::ranges::find(_cell_keys, held) == _cell_keys.end();
+    });
+    queue_cell_keys();
+    pump();
+}
+
+auto CommandRouter::queue_cell_keys() -> void {
+    _cell_keys_pending.clear();
+    for (const auto& frame : _cell_keys) {
+        if (!_cell_keys_held.contains(frame) &&
+            (!_cell_key_transfer || _cell_key_transfer->frame != frame)) {
+            _cell_keys_pending.push_back(frame);
+        }
+    }
+}
+
+auto CommandRouter::cell_key_step() -> bool {
+    if (!_cell_key_transfer) {
+        if (_cell_keys_pending.empty()) {
+            return false;
+        }
+        _cell_key_transfer =
+            CellKeyTransfer{.frame = std::move(_cell_keys_pending.front()), .sent = 0};
+        _cell_keys_pending.pop_front();
+    }
+    auto& t = *_cell_key_transfer;
+    const auto n = std::min(t.frame.size() - t.sent, mailbox::max_standing_chunk);
+    mailbox::CellKeyChunk chunk{.total = static_cast<std::uint32_t>(t.frame.size()),
+                                .offset = static_cast<std::uint32_t>(t.sent),
+                                .len = static_cast<std::uint16_t>(n),
+                                .bytes = {}};
+    std::copy_n(t.frame.begin() + static_cast<std::ptrdiff_t>(t.sent), n, chunk.bytes.begin());
+    const auto seq = post_helm_command(chunk);
+    if (!seq) {
+        ++_stats.cell_keys_refused;
+        _cell_key_transfer.reset();
+        return true;
+    }
+    _in_flight = InFlight{.seq = *seq,
+                          .body = chunk,
+                          .undo = {},
+                          .deadline = now() + _config.command_timeout,
+                          .standing_entry = std::nullopt,
+                          .steps = {}};
+    return true;
+}
+
+auto CommandRouter::on_cell_key_response(const InFlight& done, mailbox::Status status) -> void {
+    const auto& chunk = std::get<mailbox::CellKeyChunk>(done.body);
+    if (!_cell_key_transfer) {
+        return;  // hull restarted mid-transfer: the frame is queued again
+    }
+    if (!succeeded(status)) {
+        ++_stats.cell_keys_refused;
+        _cell_key_transfer.reset();
+        return;
+    }
+    _cell_key_transfer->sent = chunk.offset + chunk.len;
+    if (_cell_key_transfer->sent == _cell_key_transfer->frame.size()) {
+        ++_stats.cell_keys_installed;
+        _cell_keys_held.insert(std::move(_cell_key_transfer->frame));
+        _cell_key_transfer.reset();
     }
 }
 
@@ -1690,6 +1764,11 @@ auto CommandRouter::on_response(const mailbox::Message& msg) -> void {
         rsp.command == mailbox::type_of(_in_flight->body)) {
         auto done = std::move(*_in_flight);
         _in_flight.reset();
+        if (rsp.command == mailbox::Type::cell_key_chunk) {
+            on_cell_key_response(done, rsp.status);
+            pump();
+            return;
+        }
         if (mailbox::is_helm_command(rsp.command)) {
             on_standing_response(std::move(done), rsp.status);
             pump();
@@ -1762,11 +1841,19 @@ auto CommandRouter::on_event(const mailbox::Body& body) -> void {
             .code = static_cast<proto::FaultCode>(f->code), .slot = f->slot, .detail = f->detail});
         if (f->code == mailbox::FaultCode::agent_restarted) {
             ++_stats.agent_restarts;
+            // A new agent holds no cell keys: send them all again, from the
+            // start of any frame that was part way across.
+            _cell_keys_held.clear();
+            _cell_key_transfer.reset();
+            queue_cell_keys();
         }
         // hull's first message of a boot: it is up, so standing starts may go.
         if (f->code == mailbox::FaultCode::agent_restarted && _standing && !_standing->ready) {
             _standing->ready = true;
             pump();
+        }
+        if (f->code == mailbox::FaultCode::agent_restarted) {
+            pump();  // the cell keys first
         }
     }
 }
@@ -1832,7 +1919,12 @@ auto CommandRouter::poll() -> void {
         auto done = std::move(*_in_flight);
         _in_flight.reset();
         ++_stats.timed_out;
-        on_standing_response(std::move(done), mailbox::Status::timed_out);
+        if (std::holds_alternative<mailbox::CellKeyChunk>(done.body)) {
+            on_cell_key_response(done, mailbox::Status::timed_out);
+            pump();
+        } else {
+            on_standing_response(std::move(done), mailbox::Status::timed_out);
+        }
     }
     if (_standing && !_standing->ready && t >= _standing->ready_deadline) {
         // hull never came up: the controller takes over (cold-start 4.4).

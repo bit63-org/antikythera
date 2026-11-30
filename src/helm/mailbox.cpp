@@ -67,6 +67,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::gpu_vf_config:
         case Type::standing_chunk:
         case Type::standing_start:
+        case Type::cell_key_chunk:
         case Type::response:
         case Type::vm_exited:
         case Type::device_released:
@@ -505,15 +506,19 @@ auto decode_boot_released(const Message& msg) noexcept -> std::expected<BootRele
     return out;
 }
 
-auto decode_standing_chunk(const Message& msg) noexcept -> std::expected<StandingChunk, BodyError> {
-    if (msg.header.type != Type::standing_chunk) {
+// STANDING_CHUNK and CELL_KEY_CHUNK share a layout; `max_total` is the
+// largest transfer of each.
+template<typename Chunk>
+auto decode_chunk(const Message& msg, Type type, std::uint32_t max_total) noexcept
+    -> std::expected<Chunk, BodyError> {
+    if (msg.header.type != type) {
         return std::unexpected(BodyError::wrong_type);
     }
     if (msg.header.body_len <= standing_chunk_fixed_size) {
         return std::unexpected(BodyError::wrong_length);
     }
     wire::Reader r{msg.body_bytes()};
-    StandingChunk out;
+    Chunk out;
     out.total = *r.le32();
     out.offset = *r.le32();
     out.len = *r.le16();
@@ -523,12 +528,20 @@ auto decode_standing_chunk(const Message& msg) noexcept -> std::expected<Standin
         return std::unexpected(BodyError::wrong_length);
     }
     // len <= max_standing_chunk follows from body_len <= max_body.
-    if (rsvd != 0 || out.total == 0 || out.total > max_standing_transfer ||
-        out.offset > out.total || out.len > out.total - out.offset) {
+    if (rsvd != 0 || out.total == 0 || out.total > max_total || out.offset > out.total ||
+        out.len > out.total - out.offset) {
         return invalid();
     }
     std::ranges::copy(bytes, out.bytes.begin());
     return out;
+}
+
+auto decode_standing_chunk(const Message& msg) noexcept -> std::expected<StandingChunk, BodyError> {
+    return decode_chunk<StandingChunk>(msg, Type::standing_chunk, max_standing_transfer);
+}
+
+auto decode_cell_key_chunk(const Message& msg) noexcept -> std::expected<CellKeyChunk, BodyError> {
+    return decode_chunk<CellKeyChunk>(msg, Type::cell_key_chunk, max_cell_key_transfer);
 }
 
 auto decode_standing_start(const Message& msg) noexcept -> std::expected<StandingStart, BodyError> {
@@ -566,7 +579,7 @@ auto is_command(Type t) noexcept -> bool {
 }
 
 auto is_helm_command(Type t) noexcept -> bool {
-    return t == Type::standing_chunk || t == Type::standing_start;
+    return t == Type::standing_chunk || t == Type::standing_start || t == Type::cell_key_chunk;
 }
 
 auto to_string(DecodeError e) noexcept -> const char* {
@@ -768,6 +781,8 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
             return to_body(decode_standing_chunk(msg));
         case Type::standing_start:
             return to_body(decode_standing_start(msg));
+        case Type::cell_key_chunk:
+            return to_body(decode_cell_key_chunk(msg));
         case Type::response:
             return to_body(decode_response(msg));
         case Type::vm_exited:
@@ -810,6 +825,7 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const BootReleased&) { return Type::boot_released; },
                           [](const StandingChunk&) { return Type::standing_chunk; },
                           [](const StandingStart&) { return Type::standing_start; },
+                          [](const CellKeyChunk&) { return Type::cell_key_chunk; },
                       },
                       body);
 }
@@ -923,6 +939,13 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                    },
                    [&](const BootReleased& b) { w.le64(b.boot_epoch); },
                    [&](const StandingChunk& b) {
+                       w.le32(b.total);
+                       w.le32(b.offset);
+                       w.le16(b.len);
+                       w.le16(0);
+                       w.bytes(b.chunk_bytes());
+                   },
+                   [&](const CellKeyChunk& b) {
                        w.le32(b.total);
                        w.le32(b.offset);
                        w.le16(b.len);

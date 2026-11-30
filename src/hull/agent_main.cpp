@@ -32,7 +32,12 @@
 //              [--cloud-hypervisor <path>] (--firmware <path> |
 //              --kernel <path> [--cmdline <text>] [--initramfs <path>])
 //              [--run-dir <dir>] [--cgroup <dir>] [--uid-base <n>]
-//              [--uid-count <n>] [--sysfs <dir>] [--vmm-stderr]
+//              [--uid-count <n>] [--sysfs <dir>] [--vmm-stderr] [--cell-id <n>]
+//
+// --cell-id (kythira fleet-cells Requirement 5; hull-init passes the one in
+// helm's provisioning file) also trusts the keys the compiled-in root keys
+// certify for that cell, which helm sends with CELL_KEY_CHUNK. Without it
+// only the root keys verify, and CELL_KEY_CHUNK is answered unsupported.
 
 #include <fcntl.h>
 #include <poll.h>
@@ -56,6 +61,7 @@
 #include "helm/mailbox_frame.hpp"
 #include "hull/agent_handler.hpp"
 #include "hull/capabilities.hpp"
+#include "hull/cell_keys.hpp"
 #include "hull/controller_keys.hpp"
 #include "hull/cpu_topology.hpp"
 #include "hull/ethernet_transport.hpp"
@@ -102,6 +108,7 @@ struct Options {
     std::uint32_t uid_count{4096};
     fs::path sysfs{"/sys"};
     bool vmm_stderr{false};
+    std::optional<std::uint32_t> cell_id;
 };
 
 [[noreturn]] auto die(const std::string& what) -> void {
@@ -172,6 +179,10 @@ auto parse_args(int argc, char** argv) -> Options {
             o.sysfs = value();
         } else if (a == "--vmm-stderr") {
             o.vmm_stderr = true;
+        } else if (a == cell_id_option) {
+            if (!parse_cell_option(a, value(), o.cell_id).value_or(false)) {
+                die("bad --cell-id");
+            }
         } else {
             die("unknown argument " + std::string{a});
         }
@@ -230,7 +241,7 @@ auto main(int argc, char** argv) -> int {
     if (!keys || keys->empty()) {
         die("no valid controller keys compiled in (AK_HULL_CONTROLLER_KEYS)");
     }
-    auto verifier = SignatureVerifier::create(*keys);
+    auto verifier = make_controller_verifier(*keys, opt.cell_id);
     if (!verifier) {
         die(std::string{"controller keys: "} + to_string(verifier.error()));
     }
@@ -316,6 +327,13 @@ auto main(int argc, char** argv) -> int {
         standing.close();
     }
     client.set_standing_starts(&standing);
+    // Certified cell keys, which helm sends again after every restart of
+    // this agent (they are held in memory only).
+    std::optional<CellKeyReceiver> cell_keys;
+    if (opt.cell_id) {
+        cell_keys.emplace(*verifier);
+        client.set_cell_keys(&*cell_keys);
+    }
     if (auto a = client.attach(); !a) {
         die(std::string{"mailbox attach: "} + to_string(a.error()));
     }

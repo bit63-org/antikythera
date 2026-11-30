@@ -124,6 +124,18 @@ auto OarLinkPort::group_policy(std::span<const std::byte> frame) -> std::expecte
     return _link->group_policy(frame);
 }
 
+auto OarLinkPort::edge_mapping(std::span<const std::byte> frame) -> std::expected<void, LinkError> {
+    return _link->edge_mapping(frame);
+}
+
+auto OarLinkPort::edge_status() -> std::expected<oar::EdgeStatus, LinkError> {
+    return _link->edge_status();
+}
+
+auto OarLinkPort::edge_usage() -> std::expected<std::vector<proto::EdgeUsageEntry>, LinkError> {
+    return _link->edge_usage();
+}
+
 auto OarLinkPort::group_usage() -> std::expected<std::vector<oar::UsageEntry>, LinkError> {
     return _link->group_usage();
 }

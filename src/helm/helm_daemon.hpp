@@ -107,6 +107,16 @@
 // which the ControllerSession resends until acknowledged (Requirement
 // 11.3).
 //
+// Edge roles (vpc-internet-gateways task 6). An edge role is keyed,
+// peered and credentialed like a network role, but has no functions, so
+// the router never sees it. The daemon owns an EdgeFeed: controller
+// EdgeMapping frames are queued for the loop and forwarded unmodified to
+// every attached edge role; the feed keeps the newest complete snapshot
+// and the deltas after it for a role whose sideband (re)opens. Every pass
+// polls the feed, which reports each role's edge_applied status when it
+// changes and its meters as edge_usage reports every
+// edge_usage_interval.
+//
 // Instance metadata (Requirement 12, oar-net task 21). helm keeps the
 // newest InstanceMetadata frame per NIC (by version) and never reads it.
 // The record goes to the network role about to host the NIC, just before
@@ -189,6 +199,7 @@
 #include "helm/decommission.hpp"
 #include "helm/device_pool.hpp"
 #include "helm/enrollment.hpp"
+#include "helm/edge_feed.hpp"
 #include "helm/group_usage.hpp"
 #include "helm/key_store.hpp"
 #include "helm/mailbox.hpp"
@@ -237,6 +248,14 @@ struct DaemonConfig {
     // How often network roles' group meters are read and reported
     // (Requirement 11.2: at least every minute).
     std::chrono::milliseconds group_usage_interval{std::chrono::minutes{1}};
+    // Edge roles (vpc-internet-gateways task 6): how often their status is
+    // read (and reported when it changed), how often their meters are
+    // read and reported (Requirement 10.1: at least every minute), and how
+    // many bytes of mapping deltas helm keeps after the newest snapshot to
+    // catch a restarted role up.
+    std::chrono::milliseconds edge_status_interval{std::chrono::seconds{1}};
+    std::chrono::milliseconds edge_usage_interval{std::chrono::minutes{1}};
+    std::size_t edge_delta_bytes{std::size_t{64} << 20U};
     // Each slot's tunnel key epoch (helm's state file; empty: all 1, kept
     // in memory), and how long a network role keeps its old key after a
     // rotation (Requirement 1.3: 10 minutes).
@@ -497,6 +516,7 @@ public:
     [[nodiscard]] auto group_usage() const noexcept -> const GroupUsageStats& {
         return _groups.stats();
     }
+    [[nodiscard]] auto edge_feed() const noexcept -> const EdgeFeed& { return _edges; }
 
     // ---- any thread ---------------------------------------------------------
 
@@ -521,6 +541,8 @@ public:
     auto on_group_members(const proto::GroupMembers& members, std::span<const std::byte> frame)
         -> void override;
     auto on_security_policy(const proto::SecurityPolicy& policy, std::span<const std::byte> frame)
+        -> void override;
+    auto on_edge_mapping(const proto::EdgeMapping& mapping, std::span<const std::byte> frame)
         -> void override;
     auto on_instance_metadata(const proto::InstanceMetadata& metadata,
                               std::span<const std::byte> frame) -> void override;
@@ -603,6 +625,10 @@ private:
         std::uint64_t policy_version{0};
         std::vector<std::byte> frame;
     };
+    struct EdgeFrame {
+        proto::EdgeMapping mapping;  // without its entries: the feed needs the header
+        std::vector<std::byte> frame;
+    };
     struct PolicyFrame {
         proto::GroupPolicy policy;
         std::vector<std::byte> frame;
@@ -670,7 +696,7 @@ private:
                      VpcFrame, PolicyFrame, MembersFrame, MetadataFrame, LayoutFrame,
                      proto::SelfTest, PowerPolicyFrame, StandingSetFrame, BootImageFrame,
                      HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
-                     RevocationsFrame, SecurityFrame>;
+                     RevocationsFrame, SecurityFrame, EdgeFrame>;
     // Where a NIC with a kept record is plugged: its network role's slot
     // and function.
     struct MetadataHome {
@@ -705,6 +731,10 @@ private:
         auto group_policy(std::span<const std::byte> frame)
             -> std::expected<void, LinkError> override;
         auto group_usage() -> std::expected<std::vector<oar::UsageEntry>, LinkError> override;
+        auto edge_mapping(std::span<const std::byte> frame)
+            -> std::expected<void, LinkError> override;
+        auto edge_status() -> std::expected<oar::EdgeStatus, LinkError> override;
+        auto edge_usage() -> std::expected<std::vector<proto::EdgeUsageEntry>, LinkError> override;
         auto group_members(std::span<const std::byte> frame)
             -> std::expected<void, LinkError> override;
         auto group_membership(std::optional<std::uint32_t> since)
@@ -883,6 +913,7 @@ private:
     std::map<std::uint64_t, MetadataFrame> _metadata;           // the newest, by NIC ID
     std::map<std::uint64_t, MetadataHome> _metadata_homes;      // by NIC ID
     GroupUsageReporter _groups;
+    EdgeFeed _edges;
 
     mutable std::mutex _inbox_mutex;
     std::condition_variable _inbox_ready;

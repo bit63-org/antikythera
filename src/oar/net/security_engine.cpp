@@ -397,6 +397,53 @@ auto SecurityEngine::rules(std::uint64_t nic) const -> const CompiledRules* {
     return it == _nics.end() || !it->second.rules ? nullptr : &*it->second.rules;
 }
 
+auto SecurityEngine::gateway_outbound(std::uint64_t nic, const pk::ParsedPacket& p, Seconds now)
+    -> bool {
+    const auto it = _nics.find(nic);
+    if (it == _nics.end()) {
+        return false;
+    }
+    if (p.fragment && !p.first_fragment) {
+        return true;  // no ports to key; replies match the first fragment's flow
+    }
+    FlowKey key = flow_key(it->second.index, Direction::outbound, p);
+    key.kind = FlowKind::eigw;
+    const std::uint8_t flags = p.l4 ? p.l4->tcp_flags : 0;
+    // Not may_hold_flows: an unenforced NIC's gateway flows must survive
+    // unenforced(), which runs on its every packet.
+    return _flows.track(key, Direction::outbound, flags, now) ||
+           _flows.open(key, Direction::outbound, flags, now).has_value();
+}
+
+auto SecurityEngine::gateway_inbound(std::uint64_t nic, const pk::ParsedPacket& p, Seconds now)
+    -> bool {
+    const auto it = _nics.find(nic);
+    if (it == _nics.end()) {
+        return false;
+    }
+    const std::uint16_t index = it->second.index;
+    if (p.fragment && !p.first_fragment) {
+        return _flows.fragment_known(fragment_key(index, Direction::inbound, p), now);
+    }
+    bool matched = false;
+    if (pk::is_icmp_error(p)) {
+        // An error about a packet the NIC sent out through the gateway.
+        if (const auto quoted = pk::parse_quoted(p); quoted) {
+            FlowKey key = flow_key(index, Direction::outbound, *quoted);
+            key.kind = FlowKind::eigw;
+            matched = _flows.contains(key, now);
+        }
+    } else {
+        FlowKey key = flow_key(index, Direction::inbound, p);
+        key.kind = FlowKind::eigw;
+        matched = _flows.track(key, Direction::inbound, p.l4 ? p.l4->tcp_flags : 0, now);
+    }
+    if (matched && p.fragment) {
+        _flows.note_fragment(fragment_key(index, Direction::inbound, p), now);
+    }
+    return matched;
+}
+
 auto SecurityEngine::local_index(std::uint64_t nic) const -> std::optional<std::uint16_t> {
     const auto it = _nics.find(nic);
     return it == _nics.end() ? std::nullopt : std::optional{it->second.index};

@@ -188,6 +188,29 @@
 // groups pay nothing. Drops count tx_drop_security / rx_drop_security and
 // the NIC's SecurityMeter.
 //
+// Internet gateways (.kiro/specs/vpc-internet-gateways/ Requirements 1.3,
+// 3 and 6, task 7): a VpcConfig may list the VPC's internet gateway and
+// egress-only gateway, and routes may target them. A routed packet whose
+// lookup ends at one meets the sender's outbound rules, loses one hop,
+// and goes unchanged to an edge peer with the gateway's ID as NIC-pair
+// destination (tx_gateway; tx_drop_no_edge without a healthy edge). The
+// edge is chosen by rendezvous hashing over set_edges()'s healthy list,
+// so a flow keeps its edge and only a lost edge's flows move. An `eigw`
+// route first records a FlowKind::eigw flow in the security engine's flow
+// table, whether or not the sender enforces security groups. On receive,
+// a frame from an edge, or with one of the VNI's gateway IDs as source,
+// skips check_ingress (its source is no NIC) and is delivered only if, in
+// order: the peer is an edge (rx_drop_not_edge); the source is the VPC's
+// igw or eigw (rx_drop_edge_gateway); it is IPv4 or IPv6 from outside
+// every block of the VPC (rx_drop_edge_src_inside) and from no bogus
+// address (rx_drop_ip_spoofed); the destination is a local NIC of the VNI
+// (rx_drop_edge_dst, rx_drop_no_subnet) owning the inner destination in
+// its subnet (rx_drop_ip_dst); the NIC's subnet table routes the inner
+// source to a gateway (rx_drop_edge_no_route), and for `eigw` a gateway
+// flow matches (rx_drop_eigw_unsolicited); then the NIC's inbound rules.
+// It arrives with the NIC's MAC as destination and the gateway MAC as
+// source; the edge lowered the TTL already.
+//
 // Threading: a VSwitch belongs to one data-plane thread. transmit(),
 // receive(), attach(), detach(), set_neighbors() and set_vpc_config() must
 // all be called from it. The MappingTable is the only structure shared with
@@ -290,15 +313,25 @@ struct Ipv4Prefix {
     friend auto operator==(const Ipv4Prefix&, const Ipv4Prefix&) -> bool = default;
 };
 
+// One of the VPC's gateways (VpcConfig version 3).
+struct VpcGateway {
+    std::uint64_t id{0};  // non-zero, not the broadcast ID
+    GatewayKind kind{GatewayKind::igw};
+
+    friend auto operator==(const VpcGateway&, const VpcGateway&) -> bool = default;
+};
+
 // One route of a VPC route table (Requirement 11.10, vpc-subnets-routing
 // Requirement 4): a prefix and what takes what it matches, the VPC's
-// `local` route (the NIC owning the destination) or one NIC.
+// `local` route (the NIC owning the destination), one NIC, or one of the
+// VPC's gateways (vpc-internet-gateways Requirement 3.2).
 struct VpcRoute {
     bool ipv6{false};
     Ipv6Address prefix{};  // IPv4 in the first four bytes, the rest zero
     std::uint8_t length{0};
-    geneve::NicId target{};  // nic_invalid for a local route
+    geneve::NicId target{};  // nic_invalid for a local route; the gateway ID for a gateway
     bool local{false};
+    GatewayKind gateway{GatewayKind::none};  // the target is a listed gateway of this kind
 
     friend auto operator==(const VpcRoute&, const VpcRoute&) -> bool = default;
 };
@@ -340,6 +373,10 @@ struct VpcConfig {
     std::string domain{};                       // DNS name, at most max_domain_size bytes
     std::uint32_t lease_seconds{0};             // min_lease_seconds .. max_lease_seconds
     std::vector<VpcRouteTable> tables{};        // 1..max_vpc_tables, max_vpc_routes routes in all
+    std::vector<VpcGateway> gateways{};         // IDs strictly ascending; one igw, one eigw at most
+
+    // The listed gateway with this ID, or null.
+    [[nodiscard]] auto gateway(std::uint64_t id) const noexcept -> const VpcGateway*;
 
     friend auto operator==(const VpcConfig&, const VpcConfig&) -> bool = default;
 };
@@ -369,7 +406,9 @@ enum class VpcConfigError : std::uint8_t {
     bad_domain,        // too long, or not a DNS name
     bad_lease,         // outside min_lease_seconds .. max_lease_seconds
     too_many_routes,   // more than max_vpc_routes, or max_vpc_nic_routes in one table
-    bad_route,         // host bits, a bad length, a bad target, or one prefix twice
+    bad_route,         // host bits, a bad length, a bad target, or one prefix twice;
+                       // a gateway the config does not list, or eigw for IPv4
+    bad_gateway,       // an ID 0 or broadcast, out of order, or two of one kind
     bad_table,         // none, too many, numbers not ascending, or not exactly one main
     bad_subnet,        // none, too many, id 0 or out of order, outside every block,
                        // overlapping another subnet, or naming no table
@@ -543,6 +582,9 @@ struct SwitchCounters {
     std::uint64_t tx_drop_arp_other_subnet{0};  // ARP for another subnet's gateway address
     std::uint64_t tx_drop_no_neighbor{0};  // a local route's destination no NIC in the VPC owns
     std::uint64_t tx_drop_security{0};     // refused by the sender's or a local receiver's rules
+    std::uint64_t tx_gateway{0};           // sent to an edge through an igw or eigw route
+    std::uint64_t tx_drop_no_edge{0};      // a gateway route with no healthy edge peer
+    std::uint64_t tx_drop_eigw_flow{0};    // no room in the flow table for an eigw flow
     std::uint64_t snoop_reports{0};        // IGMP/MLD membership reports read
     std::uint64_t snoop_joins{0};          // new joins recorded
     std::uint64_t snoop_leaves{0};         // joins removed by a leave or done
@@ -585,7 +627,17 @@ struct SwitchCounters {
     std::uint64_t rx_drop_route_mismatch{0};
     std::array<std::uint64_t, policy_error_count> rx_drop_policy{};  // by PolicyError
     std::uint64_t rx_drop_security{0};  // refused by a destination NIC's rules
-    std::uint64_t deliver_failed{0};    // a port refused a frame (it counts why)
+    // Frames from edges (gateway source IDs, vpc-internet-gateways
+    // Requirement 3.5), drops in the order they are checked.
+    std::uint64_t rx_gateway{0};                // delivered to a local NIC
+    std::uint64_t rx_drop_not_edge{0};          // a gateway source from a peer not flagged edge
+    std::uint64_t rx_drop_edge_gateway{0};      // not the frame's VPC's igw or eigw
+    std::uint64_t rx_drop_edge_src_inside{0};   // inner source inside a block of the VPC
+    std::uint64_t rx_drop_edge_dst{0};          // destination not a local NIC of the VPC
+    std::uint64_t rx_drop_edge_no_route{0};     // the NIC's subnet does not route the source
+                                                // to the gateway
+    std::uint64_t rx_drop_eigw_unsolicited{0};  // an eigw route with no matching flow
+    std::uint64_t deliver_failed{0};            // a port refused a frame (it counts why)
 };
 
 class VSwitch final : public FrameSink {
@@ -678,6 +730,24 @@ public:
         return _security.get();
     }
 
+    // The edge peers (vpc-internet-gateways Requirements 1.3 and 3.5):
+    // every tunnel peer flagged edge, which alone may send frames with a
+    // gateway source, and the healthy ones (those the tunnel does not
+    // report down), over which gateway routes spread their flows. Kept
+    // sorted; a healthy address that is not an edge is ignored.
+    auto set_edges(std::vector<Ipv6Address> edges, std::vector<Ipv6Address> healthy) -> void;
+    [[nodiscard]] auto edges() const noexcept -> const std::vector<Ipv6Address>& { return _edges; }
+    [[nodiscard]] auto healthy_edges() const noexcept -> const std::vector<Ipv6Address>& {
+        return _healthy_edges;
+    }
+    // The healthy edge a packet of `vni` goes to: the highest rendezvous
+    // score of (vni, protocol, addresses, ports) and the edge, so a flow
+    // keeps its edge while it stays healthy and only a lost edge's flows
+    // move (Requirement 1.3). Fragments hash without ports, so a
+    // datagram's fragments go together. None without a healthy edge.
+    [[nodiscard]] auto pick_edge(std::uint32_t vni, const packet::ParsedPacket& p) const
+        -> std::optional<Ipv6Address>;
+
     // The metadata endpoint, or null to drop intercepted packets.
     auto set_metadata_endpoint(MetadataEndpoint* endpoint) -> void { _metadata = endpoint; }
     // Delivers a reply from the metadata endpoint to `nic`; false if the
@@ -729,6 +799,7 @@ private:
     };
     // Why the router found no target for a packet.
     enum class RouteDrop : std::uint8_t {
+        gateway,  // a gateway route: route_gateway(), not a NIC
         no_route,
         no_neighbor,
         route_target
@@ -802,6 +873,19 @@ private:
     auto route(const MappingSnapshot& snap, geneve::NicId src, const NicBinding& binding,
                const VpcState& state, const VpcSubnet& subnet, std::span<const std::byte> frame,
                const packet::ParsedPacket& p) -> void;
+    // Route step 2's gateway targets (vpc-internet-gateways design "The
+    // host role", Transmit): the sender's rules, the TTL, an eigw flow,
+    // then the frame to an edge with the gateway as NIC-pair destination.
+    auto route_gateway(geneve::NicId src, const NicBinding& binding, RouteTrie::Target target,
+                       std::span<const std::byte> frame, const packet::ParsedPacket& p) -> void;
+    // A frame with a gateway source, or from an edge (Requirement 3.5).
+    auto receive_gateway(const MappingSnapshot& snap, const geneve::Packet& packet,
+                         const Ipv6Address& outer_src, const VpcState* state) -> void;
+    // The route the table of `subnet` holds for `address` (a packet's
+    // source or destination).
+    [[nodiscard]] static auto lookup_route(const VpcState& state, const VpcSubnet& subnet,
+                                           const packet::ParsedPacket& p, bool source)
+        -> std::optional<RouteTrie::Target>;
     // The receive-side half (Requirement 6.5): true if this VTEP's own
     // lookup in the source NIC's subnet's table sends the routed packet
     // to `dst`.
@@ -852,6 +936,8 @@ private:
     Now _now;
     security::FlowTableConfig _flow_config;
     std::unique_ptr<security::SecurityEngine> _security;
+    std::vector<Ipv6Address> _edges;          // ascending
+    std::vector<Ipv6Address> _healthy_edges;  // ascending, a subset of _edges
     SwitchCounters _counters;
 };
 

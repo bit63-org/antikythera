@@ -37,6 +37,19 @@
 //         neighbor discovery (Requirement 1.4, 1.5); with bit 2 set b's
 //         group allows SSH in, DNS out and UDP in from e's group, and the
 //         flow table must stay within its budget and its meters agree.
+//         Bit 3 adds an internet gateway and an egress-only gateway
+//         (vpc-internet-gateways Requirements 3 and 6, task 7): table 1
+//         routes 0.0.0.0/0 to the igw and ::/0 to the eigw, table 2 only
+//         0.0.0.0/0 to the igw, and one VTEP is an edge. Every third
+//         received record comes from the edge. Then only gateway routes
+//         reach the edge, for destinations outside the VPC, from the
+//         sender's own address one hop fewer; and a frame from an edge
+//         reaches only a NIC owning its destination, from outside the
+//         VPC's blocks, as from the gateway MAC, through a subnet whose
+//         table routes the source to a gateway, over IPv6 only back to a
+//         remote address that NIC sent to through the eigw, and never to
+//         an enforced NIC in no group. Without the bit nothing goes to
+//         the edge and nothing from it is delivered.
 
 #include <algorithm>
 #include <array>
@@ -112,9 +125,10 @@ public:
 class Recorder final : public net::Underlay {
 public:
     auto send(const net::RemoteFrame& f) -> void override {
-        sent.push_back({f.vni, f.nics, {f.frame.begin(), f.frame.end()}});
+        sent.push_back({f.vtep, f.vni, f.nics, {f.frame.begin(), f.frame.end()}});
     }
     struct Sent {
+        net::Ipv6Address vtep;
         std::uint32_t vni;
         geneve::NicPair nics;
         std::vector<std::byte> frame;
@@ -314,7 +328,22 @@ auto from_guest(const pk::ParsedPacket& p) -> bool {
     return false;
 }
 
-auto fuzz_switch(std::span<const std::byte> in, Security security) -> void {
+constexpr std::uint64_t igw_id = 0x61;
+constexpr std::uint64_t eigw_id = 0x62;
+constexpr std::uint8_t edge_tail = 3;
+
+// Inside 10.0.0.0/16 or the VPC's IPv6 /56.
+auto inside_vpc(const pk::ParsedPacket& p, bool source) -> bool {
+    if (p.family == pk::IpFamily::ipv4) {
+        const auto& a = source ? p.src4 : p.dst4;
+        return a[0] == std::byte{10} && a[1] == std::byte{0};
+    }
+    const auto block = ip6_of(0);
+    const auto& a = source ? p.src6 : p.dst6;
+    return std::equal(block.begin(), block.begin() + ipv6_block_bytes, a.begin());
+}
+
+auto fuzz_switch(std::span<const std::byte> in, Security security, bool gateways) -> void {
     net::MappingTable table{vtep(self_tail)};
     const bool enforce = security != Security::off;
     const auto entry = [enforce](std::size_t i, std::uint8_t tail) {
@@ -408,6 +437,27 @@ auto fuzz_switch(std::span<const std::byte> in, Security security) -> void {
     config.tables = {
         {.table = 1, .main = true, .routes = {local4, local6, route4(2, 25, e_index)}},
         {.table = 2, .main = false, .routes = {local4, local6, route4(1, 24, b_index)}}};
+    if (gateways) {
+        config.gateways = {{.id = igw_id, .kind = net::GatewayKind::igw},
+                           {.id = eigw_id, .kind = net::GatewayKind::eigw}};
+        const net::VpcRoute igw{.ipv6 = false,
+                                .prefix = {},
+                                .length = 0,
+                                .target = geneve::NicId{igw_id},
+                                .gateway = net::GatewayKind::igw};
+        config.tables[0].routes.push_back(igw);
+        config.tables[0].routes.push_back({.ipv6 = true,
+                                           .prefix = {},
+                                           .length = 0,
+                                           .target = geneve::NicId{eigw_id},
+                                           .gateway = net::GatewayKind::eigw});
+        config.tables[1].routes.push_back(igw);
+    }
+    // The edge is always flagged, so without gateways its frames find no
+    // gateway of the VPC.
+    sw.set_edges({vtep(edge_tail)}, {vtep(edge_tail)});
+    // Remote IPv6 addresses b sent to through the eigw.
+    std::vector<net::Ipv6Address> eigw_remotes;
     for (std::uint8_t i = 0; i < subnet_count; ++i) {
         net::Ipv6Address prefix6 = block6;
         prefix6[7] = std::byte{i};
@@ -454,6 +504,25 @@ auto fuzz_switch(std::span<const std::byte> in, Security security) -> void {
                 if (src == dead_index || s.vni != vni || s.nics.src.value != nic_ids.at(src) ||
                     !forwarded_ok(s.frame, src)) {
                     std::abort();
+                }
+                // Gateway routes alone reach the edge: out of the VPC, one
+                // hop fewer, eigw for IPv6 from table 1 only.
+                const bool to_edge = s.vtep == vtep(edge_tail);
+                if (to_edge || s.nics.dst.value == igw_id || s.nics.dst.value == eigw_id) {
+                    const auto p = pk::parse(s.frame);
+                    const bool v6 = p && p->family == pk::IpFamily::ipv6;
+                    const bool kind_ok =
+                        v6 ? s.nics.dst.value == eigw_id && nic_subnets.at(src) != 2
+                           : s.nics.dst.value == igw_id;
+                    if (!gateways || !to_edge || !p || inside_vpc(*p, false) || !kind_ok ||
+                        sent_ip == nullptr || sent_ip->hop_limit != p->hop_limit + 1 ||
+                        from_gateway(s.frame)) {
+                        std::abort();
+                    }
+                    if (v6) {
+                        eigw_remotes.push_back(p->dst6);
+                    }
+                    continue;
                 }
                 // Unicast reaches only the sender's subnet; replicas go only
                 // to the peer VTEP, which hosts a NIC of B and of C.
@@ -506,13 +575,37 @@ auto fuzz_switch(std::span<const std::byte> in, Security security) -> void {
             const auto pkt = geneve::decode(bytes);
             if (pkt) {
                 vni = pkt->vni;
-                static_cast<void>(sw.receive(*pkt, vtep(src % 2 == 0 ? peer_tail : self_tail)));
+                const std::uint8_t outer = src % 3 == 2   ? edge_tail
+                                           : src % 2 == 0 ? peer_tail
+                                                          : self_tail;
+                static_cast<void>(sw.receive(*pkt, vtep(outer)));
                 const std::size_t sender = pkt->nics ? index_of(pkt->nics->src) : nic_count;
+                const bool gateway_src = pkt->nics && (pkt->nics->src.value == igw_id ||
+                                                       pkt->nics->src.value == eigw_id);
                 for (std::size_t i = 0; i < nic_count; ++i) {
-                    if (ports.at(i).frames != before.at(i) &&
-                        (!forwarded_ok(ports.at(i).last, sender) ||
-                         !reach_ok(sender, i, ports.at(i).last, nullptr))) {
+                    if (ports.at(i).frames == before.at(i)) {
+                        continue;
+                    }
+                    const auto& got = ports.at(i).last;
+                    if (outer != edge_tail && !gateway_src) {
+                        if (!forwarded_ok(got, sender) || !reach_ok(sender, i, got, nullptr)) {
+                            std::abort();
+                        }
+                        continue;
+                    }
+                    // From an edge (Requirement 3.5).
+                    const auto p = pk::parse(got);
+                    if (!gateways || outer != edge_tail || !gateway_src || !p ||
+                        !owns_addresses(i) || inside_vpc(*p, true) || !from_gateway(got) ||
+                        !std::equal(got.begin(), got.begin() + 6, mac(i).begin()) ||
+                        (p->family == pk::IpFamily::ipv4 ? p->dst4 != ip4_of(i)
+                                                         : p->dst6 != ip6_of(i)) ||
+                        (security == Security::no_group && i == b_index)) {
                         std::abort();
+                    }
+                    if (p->family == pk::IpFamily::ipv6 && !pk::is_icmp_error(*p) &&
+                        std::ranges::find(eigw_remotes, p->src6) == eigw_remotes.end()) {
+                        std::abort();  // eigw: replies only
                     }
                 }
             }
@@ -542,8 +635,8 @@ auto fuzz_switch(std::span<const std::byte> in, Security security) -> void {
                 }
             }
             if (flows.size() > fuzz_flow_budget || counted != flows.size() ||
-                (security == Security::off)) {
-                std::abort();  // only enforced NICs build the engine
+                (security == Security::off && !gateways)) {
+                std::abort();  // only enforced NICs and eigw routes build the engine
             }
         }
         if (!transmit && !endpoint.calls.empty()) {
@@ -588,7 +681,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         const auto security = (data[0] & 2U) == 0   ? Security::off
                               : (data[0] & 4U) == 0 ? Security::no_group
                                                     : Security::rules;
-        fuzz_switch(in.subspan(1), security);
+        fuzz_switch(in.subspan(1), security, (data[0] & 8U) != 0);
     }
     return 0;
 }

@@ -13,7 +13,7 @@ namespace {
 
 namespace pk = packet;
 
-constexpr std::size_t flow_key_bytes = 40;
+constexpr std::size_t flow_key_bytes = 41;
 constexpr std::size_t fragment_key_bytes = 41;
 // Wheel entries visited per expire() call, expired or not: a slot full of
 // flows waiting for later rounds costs at most this much per call too.
@@ -134,6 +134,7 @@ auto FlowTable::hash(const FlowKey& k) const noexcept -> std::uint64_t {
     w.bytes(k.remote);
     w.u16(k.local_port);
     w.u16(k.remote_port);
+    w.u8(static_cast<std::uint8_t>(k.kind));
     return siphash24(_key, b);
 }
 

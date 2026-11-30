@@ -48,7 +48,7 @@ auto known_status(std::uint8_t v) noexcept -> bool {
 }
 
 auto known_role(std::uint8_t v) noexcept -> bool {
-    return v >= std::to_underlying(Role::net) && v <= std::to_underlying(Role::khold);
+    return v >= std::to_underlying(Role::net) && v <= std::to_underlying(Role::edge);
 }
 
 auto known_health(std::uint8_t v) noexcept -> bool {
@@ -140,7 +140,8 @@ auto check_inventory(const Inventory& inv) noexcept -> std::expected<void, BodyE
     if (inv.functions.size() > max_inventory_entries) {
         return std::unexpected(BodyError::too_many_entries);
     }
-    if (all_zero(inv.vtep) == (inv.role == Role::net)) {
+    // The network role and an edge role run a VTEP; no other role has one.
+    if (all_zero(inv.vtep) == (inv.role == Role::net || inv.role == Role::edge)) {
         return std::unexpected(BodyError::bad_vtep);
     }
     for (std::size_t i = 0; i < inv.functions.size(); ++i) {
@@ -250,6 +251,7 @@ auto role_serves(Role role, FunctionType type) noexcept -> bool {
             return is_gpu(type);
         case Role::hold:
         case Role::khold:
+        case Role::edge:
             return false;
     }
     return false;
@@ -1545,6 +1547,209 @@ auto MembershipPager::serve(std::uint16_t cursor) -> std::expected<MembershipPag
     return page;
 }
 
+// ---- edge_status and edge_usage --------------------------------------------
+
+namespace {
+
+auto check_edge_status(const EdgeStatus& st) noexcept -> std::expected<void, BodyError> {
+    if (st.epoch == 0) {
+        return std::unexpected(BodyError::zero_id);
+    }
+    if (st.capacity == 0 || st.entries > st.capacity) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    return {};
+}
+
+// The proto edge_usage rules (family, unicast address, strictly increasing
+// order) applied to a page.
+auto check_edge_entries(std::span<const proto::EdgeUsageEntry> entries)
+    -> std::expected<void, BodyError> {
+    const proto::EdgeUsage probe{
+        .slot = 0, .epoch = 1, .entries = {entries.begin(), entries.end()}};
+    auto ok = proto::detail::check_body(probe);
+    if (ok) {
+        return {};
+    }
+    return std::unexpected(ok.error() == proto::DecodeError::not_ascending
+                               ? BodyError::not_increasing
+                               : BodyError::bad_address);
+}
+
+auto edge_key(const proto::EdgeUsageEntry& e) noexcept {
+    return std::pair{e.family, e.address};
+}
+
+}  // namespace
+
+auto EdgeUsagePager::take(Snapshot fresh) -> void {
+    std::ranges::sort(fresh, {}, edge_key);
+    const auto dup = std::ranges::unique(fresh, {}, edge_key);
+    fresh.erase(dup.begin(), dup.end());
+    if (fresh.size() > max_edge_usage_total) {
+        fresh.resize(max_edge_usage_total);
+    }
+    _snapshot = std::move(fresh);
+    _open = true;
+}
+
+auto EdgeUsagePager::serve(std::uint32_t cursor) -> std::expected<EdgeUsagePage, Status> {
+    const std::size_t total = _snapshot.size();
+    if (!_open || cursor > total || (cursor == total && cursor != 0)) {
+        return std::unexpected(Status::bad_request);
+    }
+    const std::size_t count = std::min(max_edge_usage_page, total - cursor);
+    EdgeUsagePage page{.total = static_cast<std::uint32_t>(total), .entries = {}};
+    const auto first = _snapshot.begin() + static_cast<std::ptrdiff_t>(cursor);
+    page.entries.assign(first, first + static_cast<std::ptrdiff_t>(count));
+    if (cursor + count == total) {
+        _open = false;
+    }
+    return page;
+}
+
+auto encode_edge_status(const EdgeStatus& status)
+    -> std::expected<std::vector<std::byte>, BodyError> {
+    if (auto ok = check_edge_status(status); !ok) {
+        return std::unexpected(ok.error());
+    }
+    std::vector<std::byte> out;
+    out.reserve(edge_status_body_size);
+    wire::Writer w{out};
+    w.le64(status.snapshot_id);
+    w.le64(status.applied_sequence);
+    w.le32(status.entries);
+    w.le32(status.capacity);
+    w.u8(static_cast<std::uint8_t>((status.gap ? edge_status_gap : 0U) |
+                                   (status.overflow ? edge_status_overflow : 0U)));
+    w.bytes(std::array<std::byte, 7>{});
+    w.le64(status.epoch);
+    return out;
+}
+
+auto decode_edge_status(std::span<const std::byte> body) -> std::expected<EdgeStatus, BodyError> {
+    if (auto ok = check_size(body, edge_status_body_size); !ok) {
+        return std::unexpected(ok.error());
+    }
+    wire::Reader r{body};
+    EdgeStatus st;
+    st.snapshot_id = r.le64().value_or(0);
+    st.applied_sequence = r.le64().value_or(0);
+    st.entries = r.le32().value_or(0);
+    st.capacity = r.le32().value_or(0);
+    const auto flags = r.u8().value_or(0);
+    const auto pad = r.bytes(7).value_or(std::span<const std::byte>{});
+    st.epoch = r.le64().value_or(0);
+    if ((flags & ~(edge_status_gap | edge_status_overflow)) != 0 ||
+        std::ranges::any_of(pad, [](std::byte b) { return b != std::byte{0}; })) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    st.gap = (flags & edge_status_gap) != 0;
+    st.overflow = (flags & edge_status_overflow) != 0;
+    if (auto ok = check_edge_status(st); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return st;
+}
+
+auto encode_edge_usage_request(std::uint32_t cursor) -> std::vector<std::byte> {
+    std::vector<std::byte> out;
+    out.reserve(edge_usage_request_size);
+    wire::Writer w{out};
+    w.le32(cursor);
+    w.le32(0);
+    return out;
+}
+
+auto decode_edge_usage_request(std::span<const std::byte> body) noexcept
+    -> std::expected<std::uint32_t, BodyError> {
+    if (auto ok = check_size(body, edge_usage_request_size); !ok) {
+        return std::unexpected(ok.error());
+    }
+    wire::Reader r{body};
+    const std::uint32_t cursor = r.le32().value_or(0);
+    if (r.le32().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    if (cursor > max_edge_usage_total) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    return cursor;
+}
+
+auto encode_edge_usage_page(const EdgeUsagePage& page, std::uint32_t cursor)
+    -> std::expected<std::vector<std::byte>, BodyError> {
+    if (page.total > max_edge_usage_total || page.entries.size() > max_edge_usage_page) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    if (std::size_t{cursor} + page.entries.size() > page.total ||
+        (page.entries.empty() && page.total != 0)) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    if (auto ok = check_edge_entries(page.entries); !ok) {
+        return std::unexpected(ok.error());
+    }
+    std::vector<std::byte> out;
+    out.reserve(edge_usage_head_size + (page.entries.size() * edge_usage_entry_size));
+    wire::Writer w{out};
+    w.le32(page.total);
+    w.le16(static_cast<std::uint16_t>(page.entries.size()));
+    w.le16(0);
+    for (const auto& e : page.entries) {
+        w.u8(e.family);
+        w.bytes(std::array<std::byte, 7>{});
+        w.bytes(e.address);
+        for (const std::uint64_t v :
+             {e.packets_out, e.bytes_out, e.packets_in, e.bytes_in, e.drops_rate, e.drops_ttl,
+              e.drops_too_big, e.drops_no_block}) {
+            w.le64(v);
+        }
+    }
+    return out;
+}
+
+auto decode_edge_usage_page(std::span<const std::byte> body, std::uint32_t cursor)
+    -> std::expected<EdgeUsagePage, BodyError> {
+    if (body.size() < edge_usage_head_size) {
+        return std::unexpected(BodyError::truncated);
+    }
+    wire::Reader r{body};
+    EdgeUsagePage page;
+    page.total = r.le32().value_or(0);
+    const std::size_t count = r.le16().value_or(0);
+    if (r.le16().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    if (page.total > max_edge_usage_total || count > max_edge_usage_page) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    if (auto ok = check_size(body, edge_usage_head_size + (count * edge_usage_entry_size)); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (std::size_t{cursor} + count > page.total || (count == 0 && page.total != 0)) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    page.entries.resize(count);
+    for (auto& e : page.entries) {
+        e.family = r.u8().value_or(0);
+        const auto pad = r.bytes(7).value_or(std::span<const std::byte>{});
+        if (std::ranges::any_of(pad, [](std::byte b) { return b != std::byte{0}; })) {
+            return std::unexpected(BodyError::reserved_not_zero);
+        }
+        std::ranges::copy(r.bytes(e.address.size()).value_or(std::span<const std::byte>{}),
+                          e.address.begin());
+        for (std::uint64_t* v :
+             {&e.packets_out, &e.bytes_out, &e.packets_in, &e.bytes_in, &e.drops_rate, &e.drops_ttl,
+              &e.drops_too_big, &e.drops_no_block}) {
+            *v = r.le64().value_or(0);
+        }
+    }
+    if (auto ok = check_edge_entries(page.entries); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return page;
+}
+
 auto encode_membership_request(const MembershipRequest& request)
     -> std::expected<std::vector<std::byte>, BodyError> {
     std::vector<std::byte> out;
@@ -1729,6 +1934,8 @@ auto to_string(Role r) noexcept -> const char* {
             return "hold";
         case Role::khold:
             return "khold";
+        case Role::edge:
+            return "edge";
     }
     return "unknown";
 }
@@ -1787,6 +1994,8 @@ auto to_string(BodyError e) noexcept -> const char* {
             return "bad_secret";
         case BodyError::bad_text:
             return "bad_text";
+        case BodyError::bad_address:
+            return "bad_address";
         case BodyError::status_with_body:
             return "status_with_body";
     }

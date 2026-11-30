@@ -1584,12 +1584,159 @@ BOOST_AUTO_TEST_CASE(identity_options_build_a_role_identity) {
     BOOST_TEST(!oar::valid_role_identity(drives_only));
 }
 
+// vpc-internet-gateways task 6: the edge role's status and meters.
+BOOST_AUTO_TEST_CASE(edge_mirrors_match_proto) {
+    BOOST_TEST(oar::max_edge_mapping_frame == ak::proto::max_edge_mapping_size);
+    BOOST_TEST(oar::edge_usage_entry_size == ak::proto::edge_usage_entry_size);
+    BOOST_TEST(oar::edge_status_gap == ak::proto::edge_applied_gap);
+    BOOST_TEST(oar::edge_status_overflow == ak::proto::edge_applied_overflow);
+    BOOST_TEST(oar::response_head_size + oar::edge_usage_head_size +
+                   (oar::max_edge_usage_page * oar::edge_usage_entry_size) <=
+               oar::max_body_size);
+    BOOST_TEST(oar::response_head_size + oar::edge_usage_head_size +
+                   ((oar::max_edge_usage_page + 1) * oar::edge_usage_entry_size) >
+               oar::max_body_size);
+}
+
+BOOST_AUTO_TEST_CASE(edge_status_round_trip_and_rules) {
+    const oar::EdgeStatus st{.epoch = 9,
+                             .snapshot_id = 0x1111,
+                             .applied_sequence = 0x2222,
+                             .entries = 3,
+                             .capacity = 10,
+                             .gap = true,
+                             .overflow = false};
+    auto body = oar::encode_edge_status(st);
+    BOOST_REQUIRE(body.has_value());
+    BOOST_TEST(body->size() == oar::edge_status_body_size);
+    BOOST_TEST(std::to_integer<int>((*body)[24]) == 1);  // flags: gap
+    BOOST_TEST(std::to_integer<int>((*body)[32]) == 9);  // epoch
+    BOOST_TEST((oar::decode_edge_status(*body).value() == st));
+
+    auto bad = st;
+    bad.epoch = 0;
+    BOOST_TEST((oar::encode_edge_status(bad).error() == BodyError::zero_id));
+    bad = st;
+    bad.capacity = 0;
+    bad.entries = 0;
+    BOOST_TEST((oar::encode_edge_status(bad).error() == BodyError::too_many_entries));
+    bad = st;
+    bad.entries = 11;
+    BOOST_TEST((oar::encode_edge_status(bad).error() == BodyError::too_many_entries));
+
+    auto b = *body;
+    b[24] = std::byte{0x04};
+    BOOST_TEST((oar::decode_edge_status(b).error() == BodyError::reserved_not_zero));
+    for (std::size_t off = 25; off < 32; ++off) {
+        b = *body;
+        b[off] = std::byte{1};
+        BOOST_TEST((oar::decode_edge_status(b).error() == BodyError::reserved_not_zero));
+    }
+    b = *body;
+    b[32] = std::byte{0};
+    BOOST_TEST((oar::decode_edge_status(b).error() == BodyError::zero_id));
+    b = *body;
+    b.pop_back();
+    BOOST_TEST((oar::decode_edge_status(b).error() == BodyError::truncated));
+    b = *body;
+    b.push_back(std::byte{0});
+    BOOST_TEST((oar::decode_edge_status(b).error() == BodyError::trailing_bytes));
+}
+
+namespace {
+
+auto edge_meter(std::uint8_t family, std::uint8_t tail) -> ak::proto::EdgeUsageEntry {
+    ak::proto::EdgeUsageEntry e{.family = family};
+    e.address[0] = family == 4 ? std::byte{198} : std::byte{0x20};
+    e.address[family == 4 ? 3 : 15] = std::byte{tail};
+    e.packets_out = tail;
+    e.bytes_in = tail * 100ULL;
+    return e;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(edge_usage_request_and_page) {
+    const auto req = oar::encode_edge_usage_request(70000);
+    BOOST_TEST(req.size() == oar::edge_usage_request_size);
+    BOOST_TEST(oar::decode_edge_usage_request(req).value() == 70000U);
+    auto r = req;
+    r[4] = std::byte{1};
+    BOOST_TEST((oar::decode_edge_usage_request(r).error() == BodyError::reserved_not_zero));
+    BOOST_TEST(
+        (oar::decode_edge_usage_request(std::span{req}.first(4)).error() == BodyError::truncated));
+
+    const oar::EdgeUsagePage page{.total = 70002, .entries = {edge_meter(4, 1), edge_meter(6, 1)}};
+    auto body = oar::encode_edge_usage_page(page, 70000);
+    BOOST_REQUIRE(body.has_value());
+    BOOST_TEST(body->size() == oar::edge_usage_head_size + (2 * oar::edge_usage_entry_size));
+    BOOST_TEST((oar::decode_edge_usage_page(*body, 70000).value() == page));
+    BOOST_TEST((oar::decode_edge_usage_page(*body, 70001).error() == BodyError::bad_chunk));
+    BOOST_TEST((oar::encode_edge_usage_page({.total = 2, .entries = {}}, 0).error() ==
+                BodyError::bad_chunk));
+    BOOST_TEST(oar::encode_edge_usage_page({.total = 0, .entries = {}}, 0).has_value());
+
+    auto bad = page;
+    std::swap(bad.entries[0], bad.entries[1]);
+    BOOST_TEST((oar::encode_edge_usage_page(bad, 70000).error() == BodyError::not_increasing));
+    bad = page;
+    bad.entries[0].family = 5;
+    BOOST_TEST((oar::encode_edge_usage_page(bad, 70000).error() == BodyError::bad_address));
+    bad = page;
+    bad.entries[0].address[5] = std::byte{1};  // IPv4 with a tail
+    BOOST_TEST((oar::encode_edge_usage_page(bad, 70000).error() == BodyError::bad_address));
+    bad = {.total = 100,
+           .entries = std::vector<ak::proto::EdgeUsageEntry>(oar::max_edge_usage_page + 1)};
+    BOOST_TEST((oar::encode_edge_usage_page(bad, 0).error() == BodyError::too_many_entries));
+
+    auto b = *body;
+    b[6] = std::byte{1};  // reserved head
+    BOOST_TEST((oar::decode_edge_usage_page(b, 70000).error() == BodyError::reserved_not_zero));
+    b = *body;
+    b[oar::edge_usage_head_size + 1] = std::byte{1};  // entry reserved
+    BOOST_TEST((oar::decode_edge_usage_page(b, 70000).error() == BodyError::reserved_not_zero));
+    b = *body;
+    // The IPv6 entry turned into 32.0.0.0 now sorts before 198.0.0.1.
+    b[oar::edge_usage_head_size + oar::edge_usage_entry_size] = std::byte{4};
+    b[oar::edge_usage_head_size + oar::edge_usage_entry_size + 8 + 15] = std::byte{0};
+    BOOST_TEST((oar::decode_edge_usage_page(b, 70000).error() == BodyError::not_increasing));
+    b[oar::edge_usage_head_size + oar::edge_usage_entry_size + 8 + 15] = std::byte{1};
+    BOOST_TEST((oar::decode_edge_usage_page(b, 70000).error() == BodyError::bad_address));
+    b = *body;
+    b.pop_back();
+    BOOST_TEST((oar::decode_edge_usage_page(b, 70000).error() == BodyError::truncated));
+}
+
+BOOST_AUTO_TEST_CASE(edge_usage_pager_pages_one_snapshot) {
+    oar::EdgeUsagePager pager;
+    int calls = 0;
+    std::vector<ak::proto::EdgeUsageEntry> meters;
+    for (int n = 100; n >= 1; --n) {
+        meters.push_back(edge_meter(4, static_cast<std::uint8_t>(n)));
+    }
+    meters.push_back(edge_meter(4, 7));  // a duplicate is dropped
+    const auto snap = [&] {
+        ++calls;
+        return meters;
+    };
+    BOOST_TEST((pager.page(1, snap).error() == Status::bad_request));
+    auto p0 = pager.page(0, snap).value();
+    BOOST_TEST(p0.total == 100U);
+    BOOST_TEST(p0.entries.size() == oar::max_edge_usage_page);
+    BOOST_TEST(std::to_integer<int>(p0.entries.front().address[3]) == 1);
+    auto p2 = pager.page(92, snap).value();
+    BOOST_TEST(p2.entries.size() == 8U);
+    BOOST_TEST(calls == 1);
+    BOOST_TEST((pager.page(92, snap).error() == Status::bad_request));
+}
+
 BOOST_AUTO_TEST_CASE(names) {
     BOOST_TEST(std::string_view{oar::to_string(Status::busy)} == "busy");
     BOOST_TEST(std::string_view{oar::to_string(BodyError::bad_group)} == "bad_group");
     BOOST_TEST(std::string_view{oar::to_string(oar::Role::gpu)} == "gpu");
     BOOST_TEST(std::string_view{oar::to_string(oar::HealthState::faulted)} == "faulted");
     BOOST_TEST(std::string_view{oar::to_string(BodyError::bad_chunk)} == "bad_chunk");
+    BOOST_TEST(std::string_view{oar::to_string(BodyError::bad_address)} == "bad_address");
     BOOST_TEST(std::string_view{oar::to_string(BodyError::bad_geometry)} == "bad_geometry");
     BOOST_TEST(std::string_view{oar::to_string(BodyError::bad_key_length)} == "bad_key_length");
     BOOST_TEST(oar::role_serves(oar::Role::gpu, FunctionType::gpu_vf));

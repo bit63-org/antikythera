@@ -352,6 +352,41 @@ auto der_seq(std::size_t n, std::uint8_t fill = 0x02) -> std::vector<std::byte> 
     return out;
 }
 
+auto sample_edge_applied() -> proto::EdgeApplied {
+    return {.slot = 1,
+            .gap = false,
+            .overflow = true,
+            .epoch = 0x1122,
+            .snapshot_id = 7,
+            .applied_sequence = 42,
+            .entries = 100,
+            .capacity = 100};
+}
+
+auto edge_entry(std::uint8_t family, std::uint8_t lead, std::uint8_t tail)
+    -> proto::EdgeUsageEntry {
+    proto::EdgeUsageEntry e{.family = family};
+    e.address[0] = std::byte{lead};
+    e.address[family == proto::edge_usage_ipv4 ? 3 : 15] = std::byte{tail};
+    e.packets_out = 1;
+    e.bytes_out = 2;
+    e.packets_in = 3;
+    e.bytes_in = 4;
+    e.drops_rate = 5;
+    e.drops_ttl = 6;
+    e.drops_too_big = 7;
+    e.drops_no_block = 8;
+    return e;
+}
+
+auto sample_edge_usage() -> proto::EdgeUsage {
+    return {.slot = 2,
+            .epoch = 0x3344,
+            .entries = {edge_entry(proto::edge_usage_ipv4, 198, 1),
+                        edge_entry(proto::edge_usage_ipv4, 198, 2),
+                        edge_entry(proto::edge_usage_ipv6, 0x20, 1)}};
+}
+
 auto sample_credential_request() -> proto::CredentialRequest {
     return {.slot = 2, .key_epoch = 0x1234, .vtep = vtep(1), .public_key = tunnel_key(0x33)};
 }
@@ -481,6 +516,10 @@ auto every_body() -> std::vector<proto::ReportBody> {
                                                .failure = proto::ConversionFailure::lost,
                                                .slot = 0});
     all.emplace_back(sample_credential_request());
+    all.emplace_back(sample_edge_applied());
+    all.emplace_back(proto::EdgeApplied{.slot = 0, .epoch = 1, .capacity = 1});
+    all.emplace_back(sample_edge_usage());
+    all.emplace_back(proto::EdgeUsage{.slot = 0, .epoch = 1, .entries = {}});
     return all;
 }
 
@@ -598,7 +637,7 @@ BOOST_AUTO_TEST_CASE(header_rules) {
     b = good;
     set_le16(b, off_kind, 0);
     BOOST_TEST((decode_error(b) == DecodeError::unknown_value));
-    set_le16(b, off_kind, 22);  // the internet gateways', not built yet
+    set_le16(b, off_kind, 24);  // nat_usage: the NAT engine's, not built yet
     BOOST_TEST((decode_error(b) == DecodeError::unknown_value));
     b = good;
     b[off_reserved + 3] = std::byte{1};
@@ -1501,6 +1540,117 @@ BOOST_AUTO_TEST_CASE(khold_rules_are_enforced_both_ways) {
     b[body + 2] = std::byte{0xFF};
     b[body + 3] = std::byte{0xFF};
     BOOST_TEST((proto::decode_report(b).error() == DecodeError::too_many_entries));
+}
+
+// vpc-internet-gateways task 6.
+BOOST_AUTO_TEST_CASE(edge_applied_layout_and_rules) {
+    BOOST_TEST(static_cast<std::uint16_t>(proto::report_kind(sample_edge_applied())) == 22U);
+    auto b = encoded(make_report(sample_edge_applied()));
+    BOOST_TEST(std::to_integer<int>(b[off_kind]) == 22);
+    BOOST_TEST(b.size() == body + proto::edge_applied_size);
+    BOOST_TEST(std::to_integer<int>(b[body]) == 1);      // slot
+    BOOST_TEST(std::to_integer<int>(b[body + 1]) == 2);  // overflow
+    BOOST_TEST(le64_at(b, body + 8) == 0x1122U);         // epoch
+    BOOST_TEST(le64_at(b, body + 16) == 7U);             // snapshot_id
+    BOOST_TEST(le64_at(b, body + 24) == 42U);            // applied_sequence
+    BOOST_TEST(le64_at(b, body + 32) == ((100ULL << 32U) | 100U));
+
+    using A = proto::EdgeApplied;
+    struct Case {
+        void (*mutate)(A&);
+        DecodeError want;
+    };
+    const Case cases[] = {
+        {[](A& a) { a.epoch = 0; }, DecodeError::bad_id},
+        {[](A& a) { a.capacity = 0; }, DecodeError::bad_capacity},
+        {[](A& a) { a.entries = a.capacity + 1; }, DecodeError::bad_capacity},
+    };
+    for (const auto& [mutate, want] : cases) {
+        auto a = sample_edge_applied();
+        mutate(a);
+        BOOST_TEST((encode_error(make_report(a)) == want));
+    }
+    auto bad = encoded(make_report(sample_edge_applied()));
+    bad[body + 1] = std::byte{4};  // unknown flag
+    BOOST_TEST((decode_error(bad) == DecodeError::reserved_not_zero));
+    for (std::size_t off = 2; off < 8; ++off) {
+        auto r = encoded(make_report(sample_edge_applied()));
+        r[body + off] = std::byte{1};
+        BOOST_TEST((decode_error(r) == DecodeError::reserved_not_zero), "offset " << off);
+    }
+    auto zero_epoch = encoded(make_report(sample_edge_applied()));
+    for (std::size_t i = 8; i < 16; ++i) {
+        zero_epoch[body + i] = std::byte{0};
+    }
+    BOOST_TEST((decode_error(zero_epoch) == DecodeError::bad_id));
+    auto over = encoded(make_report(sample_edge_applied()));
+    over[body + 32] = std::byte{101};  // entries > capacity
+    BOOST_TEST((decode_error(over) == DecodeError::bad_capacity));
+}
+
+BOOST_AUTO_TEST_CASE(edge_usage_layout_and_rules) {
+    BOOST_TEST(static_cast<std::uint16_t>(proto::report_kind(sample_edge_usage())) == 23U);
+    auto b = encoded(make_report(sample_edge_usage()));
+    BOOST_TEST(std::to_integer<int>(b[off_kind]) == 23);
+    BOOST_TEST(b.size() == body + proto::edge_usage_fixed_size + 3 * proto::edge_usage_entry_size);
+    BOOST_TEST(std::to_integer<int>(b[body]) == 2);      // slot
+    BOOST_TEST(std::to_integer<int>(b[body + 2]) == 3);  // count
+    BOOST_TEST(le64_at(b, body + 8) == 0x3344U);         // epoch
+    const std::size_t e0 = body + proto::edge_usage_fixed_size;
+    BOOST_TEST(std::to_integer<int>(b[e0]) == 4);        // family
+    BOOST_TEST(std::to_integer<int>(b[e0 + 8]) == 198);  // address
+    BOOST_TEST(std::to_integer<int>(b[e0 + 11]) == 1);
+    for (std::size_t i = 0; i < 8; ++i) {
+        BOOST_TEST(le64_at(b, e0 + 24 + (8 * i)) == i + 1);
+    }
+
+    using U = proto::EdgeUsage;
+    struct Case {
+        void (*mutate)(U&);
+        DecodeError want;
+    };
+    const Case cases[] = {
+        {[](U& u) { u.epoch = 0; }, DecodeError::bad_id},
+        {[](U& u) { u.entries[0].family = 5; }, DecodeError::unknown_value},
+        {[](U& u) { u.entries[0].address[4] = std::byte{1}; }, DecodeError::bad_guest_address},
+        {[](U& u) { u.entries[0].address = {}; }, DecodeError::bad_guest_address},
+        {[](U& u) { u.entries[2].address[0] = std::byte{0xFF}; }, DecodeError::bad_guest_address},
+        {[](U& u) { std::swap(u.entries[0], u.entries[1]); }, DecodeError::not_ascending},
+        {[](U& u) { u.entries[1] = u.entries[0]; }, DecodeError::not_ascending},
+        {[](U& u) { u.entries.resize(proto::max_edge_usage_entries + 1); },
+         DecodeError::too_many_entries},
+    };
+    for (const auto& [mutate, want] : cases) {
+        auto u = sample_edge_usage();
+        mutate(u);
+        BOOST_TEST((encode_error(make_report(u)) == want));
+    }
+    // A full report still fits a role report.
+    U full{.slot = 0, .epoch = 1, .entries = {}};
+    for (std::size_t i = 0; i < proto::max_edge_usage_entries; ++i) {
+        auto e = edge_entry(proto::edge_usage_ipv4, 10, 0);
+        e.address[2] = std::byte{static_cast<std::uint8_t>(i >> 8U)};
+        e.address[3] = std::byte{static_cast<std::uint8_t>(i & 0xFFU)};
+        full.entries.push_back(e);
+    }
+    auto fb = encoded(make_report(full));
+    BOOST_TEST(fb.size() <= proto::max_report_size);
+    // Decoder refusals.
+    auto res = encoded(make_report(sample_edge_usage()));
+    res[body + 1] = std::byte{1};
+    BOOST_TEST((decode_error(res) == DecodeError::reserved_not_zero));
+    res = encoded(make_report(sample_edge_usage()));
+    res[e0 + 3] = std::byte{1};
+    BOOST_TEST((decode_error(res) == DecodeError::reserved_not_zero));
+    auto trunc = encoded(make_report(sample_edge_usage()));
+    trunc.pop_back();
+    BOOST_TEST((proto::decode_report(trunc).has_value() == false));
+    auto many = encoded(make_report(sample_edge_usage()));
+    set_le16(many, body + 2, static_cast<std::uint16_t>(proto::max_edge_usage_entries + 1));
+    BOOST_TEST((decode_error(many) == DecodeError::too_many_entries));
+    auto fam = encoded(make_report(sample_edge_usage()));
+    fam[e0] = std::byte{6};  // an IPv6 entry ahead of the IPv4 ones
+    BOOST_TEST((decode_error(fam) == DecodeError::not_ascending));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

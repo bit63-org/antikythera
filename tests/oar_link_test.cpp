@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "helm/oar_link.hpp"
+#include "proto/edge_mapping.hpp"
 #include "proto/volume_layout.hpp"
 #include "test_support.hpp"
 
@@ -956,6 +957,104 @@ BOOST_AUTO_TEST_CASE(security_policies_are_forwarded_in_chunks) {
     const auto unmetered = other_link.security_usage();
     BOOST_REQUIRE(!unmetered.has_value());
     BOOST_TEST((unmetered.error().status == oar::Status::unsupported));
+}
+
+// vpc-internet-gateways task 6: an edge role's mapping frames, status and
+// meters cross OarLink.
+class EdgeFake final : public OarHandler {
+public:
+    std::vector<std::vector<std::byte>> mappings;
+    std::vector<ak::proto::EdgeUsageEntry> meters;
+    oar::EdgeStatus status{.epoch = 3, .capacity = 16};
+    int snapshots{0};
+
+    auto function_inventory() -> std::expected<oar::Inventory, oar::Status> override {
+        return std::unexpected(oar::Status::failed);
+    }
+    auto prepare_function(const oar::PrepareFunction&) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto clean_function(const oar::CleanFunction&) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto deliver_key(const oar::DeliverKey&) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto drop_key(const oar::DropKey&) -> oar::Status override { return oar::Status::unsupported; }
+    auto map_update(std::span<const std::byte>) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto health() -> std::expected<oar::Health, oar::Status> override { return oar::Health{}; }
+    auto edge_mapping(std::span<const std::byte> frame) -> oar::Status override {
+        mappings.emplace_back(frame.begin(), frame.end());
+        return oar::Status::ok;
+    }
+    auto edge_status() -> std::expected<oar::EdgeStatus, oar::Status> override { return status; }
+    auto edge_usage(std::uint32_t cursor)
+        -> std::expected<oar::EdgeUsagePage, oar::Status> override {
+        return _pager.page(cursor, [this] {
+            ++snapshots;
+            return meters;
+        });
+    }
+
+private:
+    oar::EdgeUsagePager _pager;
+};
+
+BOOST_AUTO_TEST_CASE(edge_operations_cross) {
+    auto [helm_b, oar_b] = InProcessBinding::make_pair();
+    EdgeFake role;
+    for (std::uint16_t n = 120; n >= 1; --n) {  // three pages
+        ak::proto::EdgeUsageEntry e{.family = ak::proto::edge_usage_ipv4};
+        e.address[0] = std::byte{203};
+        e.address[2] = std::byte{static_cast<std::uint8_t>(n >> 8U)};
+        e.address[3] = std::byte{static_cast<std::uint8_t>(n & 0xFFU)};
+        e.bytes_out = n;
+        role.meters.push_back(e);
+    }
+    role.status.snapshot_id = 77;
+    role.status.applied_sequence = 1000;
+    role.status.entries = 12;
+    role.status.overflow = true;
+    OarEndpoint endpoint{*oar_b, oar_config()};
+    OarLink link{*helm_b, config()};
+    const auto small = pattern(ak::proto::min_edge_mapping_size);
+    const auto largest = pattern(oar::max_edge_mapping_frame);  // about 73 chunks
+    {
+        const Server server{endpoint, role};
+        BOOST_TEST(link.edge_mapping(small).has_value());
+        BOOST_TEST(link.edge_mapping(largest).has_value());
+        BOOST_TEST((link.edge_mapping({}).error().code == LinkErrc::bad_request));
+        BOOST_TEST((link.edge_mapping(pattern(oar::max_edge_mapping_frame + 1)).error().code ==
+                    LinkErrc::bad_request));
+        auto st = link.edge_status();
+        BOOST_REQUIRE(st.has_value());
+        BOOST_TEST((*st == role.status));
+        auto usage = link.edge_usage();
+        BOOST_REQUIRE(usage.has_value());
+        BOOST_REQUIRE(usage->size() == 120U);
+        BOOST_TEST(usage->front().bytes_out == 1U);
+        BOOST_TEST(usage->back().bytes_out == 120U);
+        // A role whose status does not encode answers failed, never a
+        // body helm would refuse.
+        role.status.epoch = 0;
+        BOOST_TEST((link.edge_status().error().status == oar::Status::failed));
+    }
+    BOOST_REQUIRE(role.mappings.size() == 2U);
+    BOOST_TEST(role.mappings[0] == small);
+    BOOST_TEST(role.mappings[1] == largest);
+    BOOST_TEST(role.snapshots == 1);
+
+    // Roles other than an edge role answer unsupported.
+    auto [helm_c, oar_c] = InProcessBinding::make_pair();
+    FakeOar fake;
+    OarEndpoint other{*oar_c, oar_config()};
+    OarLink other_link{*helm_c, config()};
+    const Server server{other, fake};
+    BOOST_TEST((other_link.edge_mapping(small).error().status == oar::Status::unsupported));
+    BOOST_TEST((other_link.edge_status().error().status == oar::Status::unsupported));
+    BOOST_TEST((other_link.edge_usage().error().status == oar::Status::unsupported));
 }
 
 // kythira khold-block-service Requirement 11.5: helm relays a khold

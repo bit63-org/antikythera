@@ -101,6 +101,7 @@ add_library(ak_helm
   helm/security_usage.cpp
   helm/controller_link.cpp
   helm/device_pool.cpp
+  helm/edge_feed.cpp
   helm/flash.cpp
   helm/helm_config.cpp
   helm/helm_daemon.cpp

@@ -183,6 +183,29 @@ auto HelmDaemon::SlotPort::security_usage()
     return _slot->link->security_usage();
 }
 
+auto HelmDaemon::SlotPort::edge_mapping(std::span<const std::byte> frame)
+    -> std::expected<void, LinkError> {
+    if (!_slot->link) {
+        return disconnected();
+    }
+    return _slot->link->edge_mapping(frame);
+}
+
+auto HelmDaemon::SlotPort::edge_status() -> std::expected<oar::EdgeStatus, LinkError> {
+    if (!_slot->link) {
+        return disconnected();
+    }
+    return _slot->link->edge_status();
+}
+
+auto HelmDaemon::SlotPort::edge_usage()
+    -> std::expected<std::vector<proto::EdgeUsageEntry>, LinkError> {
+    if (!_slot->link) {
+        return disconnected();
+    }
+    return _slot->link->edge_usage();
+}
+
 auto HelmDaemon::SlotPort::group_members(std::span<const std::byte> frame)
     -> std::expected<void, LinkError> {
     if (!_slot->link) {
@@ -237,7 +260,12 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
                .membership_interval = _config.membership_interval,
                .clock = _config.clock},
               *this},
-      _security_usage{{.interval = _config.group_usage_interval, .clock = _config.clock}, *this} {
+      _security_usage{{.interval = _config.group_usage_interval, .clock = _config.clock}, *this},
+      _edges{{.status_interval = _config.edge_status_interval,
+              .usage_interval = _config.edge_usage_interval,
+              .max_delta_bytes = _config.edge_delta_bytes,
+              .clock = _config.clock},
+             *this} {
     for (const auto& s : _config.slots) {
         _slots.try_emplace(s.slot, std::make_unique<SlotState>(s.slot, s.link, *this));
     }
@@ -908,6 +936,7 @@ auto HelmDaemon::run_once(std::chrono::milliseconds wait) -> void {
     }
     _groups.poll();
     _security_usage.poll();
+    _edges.poll();
     publish();
 }
 
@@ -1015,6 +1044,13 @@ auto HelmDaemon::on_security_policy(const proto::SecurityPolicy& policy,
     enqueue(SecurityFrame{.vni = policy.vni,
                           .policy_version = policy.policy_version,
                           .frame = {frame.begin(), frame.end()}});
+}
+
+auto HelmDaemon::on_edge_mapping(const proto::EdgeMapping& mapping,
+                                 std::span<const std::byte> frame) -> void {
+    EdgeFrame item{.mapping = mapping, .frame = {frame.begin(), frame.end()}};
+    item.mapping.entries.clear();
+    enqueue(std::move(item));
 }
 
 auto HelmDaemon::on_power_policy(const proto::PowerPolicy& policy, std::span<const std::byte> frame)
@@ -1204,6 +1240,8 @@ auto HelmDaemon::handle(Item& item) -> void {
     } else if (auto* security = std::get_if<SecurityFrame>(&item)) {
         keep_standing_frame(proto::RecordType::security_policy, security->frame);
         forward_security_policy(*security);
+    } else if (const auto* edge = std::get_if<EdgeFrame>(&item)) {
+        _edges.on_edge_mapping(edge->mapping, edge->frame);
     } else if (auto* layout = std::get_if<LayoutFrame>(&item)) {
         forward_layout(*layout);
     } else if (const auto* test = std::get_if<proto::SelfTest>(&item)) {
@@ -1566,7 +1604,10 @@ auto HelmDaemon::replay_metadata(SlotState& slot) -> void {
 // ---- tunnel keys and network health -------------------------------------------
 
 auto HelmDaemon::is_net(const SlotState& slot) -> bool {
-    return slot.link && slot.inventory && slot.inventory->role == oar::Role::net &&
+    // Edge roles terminate the tunnel too: they are keyed, peered and
+    // credentialed like network roles.
+    return slot.link && slot.inventory &&
+           (slot.inventory->role == oar::Role::net || slot.inventory->role == oar::Role::edge) &&
            nonzero(slot.inventory->vtep);
 }
 
@@ -2232,6 +2273,11 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
         replay_layouts(slot);  // nor has a khold role
         return true;
     }
+    if (inv->role == oar::Role::edge) {
+        // Nor has an edge role: it gets the kept edge table and is polled.
+        _edges.add_slot(slot.number, slot.port);
+        return true;
+    }
     replay_vpc_configs(slot);        // before the router can prepare a NIC here
     replay_security_policies(slot);  // likewise: an enforced NIC must find its rules
     replay_metadata(slot);           // the records of NICs plugged here, in NIC ID order
@@ -2253,6 +2299,7 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
 auto HelmDaemon::detach(SlotState& slot) noexcept -> void {
     _groups.remove_slot(slot.number);
     _security_usage.remove_slot(slot.number);
+    _edges.remove_slot(slot.number);
     slot.link.reset();
     slot.binding.reset();
     slot.keys_pending = false;

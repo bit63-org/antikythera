@@ -608,6 +608,25 @@ BOOST_AUTO_TEST_CASE(instance_metadata_parses_with_sample_defaults) {
                std::string::npos);
     BOOST_TEST(parse_error("instance-metadata 17 100 3 i-1 tokens=maybe").find("unknown option") !=
                std::string::npos);
+
+    // vpc-internet-gateways task 3: public IPv4 associations, sorted by
+    // private address whatever order they were named in.
+    auto p = action(
+        "instance-metadata 17 100 4 i-1 assoc=10.0.0.6,198.51.100.9 assoc=10.0.0.5,203.0.113.7");
+    const auto& pm = std::get<harbor::SendInstanceMetadata>(p).metadata;
+    BOOST_REQUIRE(pm.associations.size() == 2U);
+    BOOST_TEST(std::to_integer<int>(pm.associations[0].private_address[3]) == 5);
+    BOOST_TEST(std::to_integer<int>(pm.associations[0].public_address[0]) == 203);
+    BOOST_TEST(std::to_integer<int>(pm.associations[1].public_address[3]) == 9);
+    BOOST_TEST(
+        parse_error("instance-metadata 17 100 3 i-1 assoc=10.0.0.5").find("PRIVATE,PUBLIC") !=
+        std::string::npos);
+    BOOST_TEST(
+        parse_error("instance-metadata 17 100 3 i-1 assoc=10.0.0.5,nope").find("PRIVATE,PUBLIC") !=
+        std::string::npos);
+    BOOST_TEST(parse_error("instance-metadata 17 100 3 i-1 assoc=10.0.0.5,203.0.113.7 "
+                           "assoc=10.0.0.6,203.0.113.7")
+                   .find("instance-metadata") != std::string::npos);  // a public twice
 }
 
 BOOST_AUTO_TEST_CASE(expectations_parse) {

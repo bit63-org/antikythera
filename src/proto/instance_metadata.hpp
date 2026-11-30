@@ -18,9 +18,15 @@
 // server, key and NIC IDs are inside the signed bytes, so it cannot be
 // replayed to another server or NIC.
 //
+// Version 2 (.kiro/specs/vpc-internet-gateways/ design "InstanceMetadata
+// version 2") adds the NIC's public IPv4 associations, so the metadata
+// service serves public-ipv4, public-ipv4s and ipv4-associations/. Nothing
+// outside this repository spoke version 1, so decode accepts version 2
+// only.
+//
 // Layout (little-endian):
 //   0x00  magic            u32  'AKIM'
-//   0x04  version          u16  frame format version (1)
+//   0x04  version          u16  frame format version (2)
 //   0x06  key_id           u16  controller key that signed it; non-zero
 //   0x08  server_id        u64  target server; non-zero
 //   0x10  nic_id           u64  the NIC the record answers for; non-zero
@@ -37,14 +43,20 @@
 //   0x38  strings, in order: instance_id, image_id, instance_type,
 //         account_id, local_hostname, availability_zone, region,
 //         interface_id, vpc_id; each { size u8 (1..255) | bytes }
+//   then  association_count u8  at most max_metadata_associations
+//   then  associations     association_count x { private [4] | public [4] },
+//                          strictly ascending by private address
 //   then  user_data        user_data_size bytes, served verbatim
 //   then  signature        64 bytes, Ed25519 over every byte before it
 //
 // Strings are printable ASCII without spaces (0x21..0x7E); local_hostname
 // is an RFC 1123 host name. The IDs keep EC2's prefixes (`i-`, `ami-`,
-// `eni-`, `vpc-`) because guests and SDKs parse them. The largest frame
-// (nine 255-byte strings, 16 KiB of user data) is max_instance_metadata_size
-// (18,808) bytes, which helm forwards in OarLink chunks like a MapUpdate.
+// `eni-`, `vpc-`) because guests and SDKs parse them. Associations map a
+// private IPv4 address of the NIC to the Elastic IP or auto-assigned public
+// IP the edge translates it to: both unicast, each private and each public
+// address at most once. The largest frame (nine 255-byte strings, 64
+// associations, 16 KiB of user data) is max_instance_metadata_size (19,321)
+// bytes, which helm forwards in OarLink chunks like a MapUpdate.
 
 #include <algorithm>
 #include <array>
@@ -64,13 +76,15 @@
 namespace ak::proto {
 
 inline constexpr std::uint32_t instance_metadata_magic = 0x4D49'4B41;  // "AKIM" as LE bytes
-inline constexpr std::uint16_t instance_metadata_version = 1;
+inline constexpr std::uint16_t instance_metadata_version = 2;
 inline constexpr std::size_t instance_metadata_header_size = 0x38;
 inline constexpr std::size_t instance_metadata_strings = 9;
 inline constexpr std::size_t max_metadata_string_size = 255;
 inline constexpr std::size_t max_user_data_size = 16384;  // EC2's limit
 inline constexpr std::uint8_t min_put_hop_limit = 1;
 inline constexpr std::uint8_t max_put_hop_limit = 64;
+inline constexpr std::size_t max_metadata_associations = 64;
+inline constexpr std::size_t metadata_association_size = 8;
 
 // Values are part of the wire protocol: never renumber.
 enum class MetadataEndpoint : std::uint8_t {
@@ -81,6 +95,16 @@ enum class MetadataEndpoint : std::uint8_t {
 enum class MetadataTokens : std::uint8_t {
     optional = 0,  // IMDSv1 and v2
     required = 1,  // IMDSv2 only
+};
+
+// A private IPv4 address of the NIC and the public address associated with
+// it (an Elastic IP or an auto-assigned public IP).
+struct MetadataAssociation {
+    Ipv4Address private_address{};
+    Ipv4Address public_address{};
+
+    friend auto operator==(const MetadataAssociation&, const MetadataAssociation&)
+        -> bool = default;
 };
 
 struct InstanceMetadata {
@@ -103,8 +127,9 @@ struct InstanceMetadata {
     std::string local_hostname{};
     std::string availability_zone{};
     std::string region{};
-    std::string interface_id{};  // eni-...
-    std::string vpc_id{};        // vpc-...
+    std::string interface_id{};                       // eni-...
+    std::string vpc_id{};                             // vpc-...
+    std::vector<MetadataAssociation> associations{};  // ascending by private address
     std::vector<std::byte> user_data{};
     Ed25519Signature signature{};
 
@@ -112,18 +137,20 @@ struct InstanceMetadata {
 };
 
 [[nodiscard]] inline constexpr auto instance_metadata_size(std::size_t string_bytes,
-                                                           std::size_t user_data) noexcept
+                                                           std::size_t user_data,
+                                                           std::size_t associations = 0) noexcept
     -> std::size_t {
-    return instance_metadata_header_size + instance_metadata_strings + string_bytes + user_data +
-           ed25519_signature_size;
+    return instance_metadata_header_size + instance_metadata_strings + string_bytes + 1 +
+           (associations * metadata_association_size) + user_data + ed25519_signature_size;
 }
 
 // Every string at least one byte.
 inline constexpr std::size_t min_instance_metadata_size =
     instance_metadata_size(instance_metadata_strings, 0);
-inline constexpr std::size_t max_instance_metadata_size = instance_metadata_size(
-    instance_metadata_strings * max_metadata_string_size, max_user_data_size);
-static_assert(max_instance_metadata_size == 18808);
+inline constexpr std::size_t max_instance_metadata_size =
+    instance_metadata_size(instance_metadata_strings * max_metadata_string_size, max_user_data_size,
+                           max_metadata_associations);
+static_assert(max_instance_metadata_size == 19321);
 
 // The bytes an InstanceMetadata signature covers: all but the trailing 64.
 [[nodiscard]] inline auto instance_metadata_signed_bytes(std::span<const std::byte> frame) noexcept
@@ -202,6 +229,23 @@ namespace detail {
         !vpc_valid_domain(m.local_hostname)) {
         return std::unexpected(DecodeError::bad_metadata);
     }
+    if (m.associations.size() > max_metadata_associations) {
+        return std::unexpected(DecodeError::too_many_addresses);
+    }
+    for (std::size_t i = 0; i < m.associations.size(); ++i) {
+        const auto& a = m.associations[i];
+        if (!unicast(a.private_address) || !unicast(a.public_address)) {
+            return std::unexpected(DecodeError::bad_guest_address);
+        }
+        if (i > 0 && !(m.associations[i - 1].private_address < a.private_address)) {
+            return std::unexpected(DecodeError::addresses_not_ascending);
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (m.associations[j].public_address == a.public_address) {
+                return std::unexpected(DecodeError::bad_metadata);
+            }
+        }
+    }
     return {};
 }
 
@@ -268,6 +312,23 @@ namespace detail {
         std::ranges::transform(*bytes, s->begin(),
                                [](std::byte b) { return static_cast<char>(b); });
     }
+    auto association_count = r.u8();
+    if (!association_count) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (*association_count > max_metadata_associations) {
+        return std::unexpected(DecodeError::too_many_addresses);
+    }
+    out.associations.resize(*association_count);
+    for (auto& a : out.associations) {
+        auto priv = r.bytes(ipv4_address_size);
+        auto pub = r.bytes(ipv4_address_size);
+        if (!priv || !pub) {
+            return std::unexpected(DecodeError::truncated);
+        }
+        std::ranges::copy(*priv, a.private_address.begin());
+        std::ranges::copy(*pub, a.public_address.begin());
+    }
     auto user_data = r.bytes(*user_data_size);
     auto signature = r.bytes(ed25519_signature_size);
     if (!user_data || !signature) {
@@ -296,7 +357,7 @@ namespace detail {
         string_bytes += s->size();
     }
     std::vector<std::byte> out;
-    out.reserve(instance_metadata_size(string_bytes, m.user_data.size()));
+    out.reserve(instance_metadata_size(string_bytes, m.user_data.size(), m.associations.size()));
     wire::Writer w{out};
     w.le32(instance_metadata_magic);
     w.le16(instance_metadata_version);
@@ -318,6 +379,11 @@ namespace detail {
         for (const char c : *s) {
             w.u8(static_cast<std::uint8_t>(c));
         }
+    }
+    w.u8(static_cast<std::uint8_t>(m.associations.size()));
+    for (const auto& a : m.associations) {
+        w.bytes(a.private_address);
+        w.bytes(a.public_address);
     }
     w.bytes(m.user_data);
     w.bytes(m.signature);

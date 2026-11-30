@@ -88,7 +88,9 @@
 //                        hostname, az, region, eni, vpc, endpoint
 //                        (enabled|disabled), tokens (optional|required), hop,
 //                        device, launch, pending, user-data, each with a
-//                        sample default, e.g. instance-metadata 17 100 1
+//                        sample default, and assoc=PRIVATE,PUBLIC (repeatable,
+//                        a public IPv4 association, vpc-internet-gateways
+//                        Requirement 12.2), e.g. instance-metadata 17 100 1
 //                        i-0123456789abcdef0 tokens=required hop=2
 //   security-policy VNI VERSION [group=ID] [in=GROUP,PROTO,PORTS|TYPE/CODE,PEER]
 //                   [out=...] [member=NIC,GROUP[,GROUP ...]]

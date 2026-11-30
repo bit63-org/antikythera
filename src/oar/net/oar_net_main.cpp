@@ -50,6 +50,18 @@
 // helm connection at a time. --addr/--eid are this board's bus address and
 // EID, --helm-addr/--helm-eid helm's.
 //
+// Edge mode (.kiro/specs/vpc-internet-gateways/ task 6, edge_role.hpp):
+//
+//   ak-oar-net --edge CONFIG --vtep ADDR --server-id N --underlay-mtu N
+//              [--tunnel-overhead N] --controller-key ID:HEX [...]
+//              --sideband PATH --addr A --helm-addr A --eid E --helm-eid E
+//              [--port P] [--source-ports N] [--scope IFINDEX]
+//
+// runs the role as an edge server's: no functions, the EdgeTable fed by
+// helm's edge_mapping frames, and the outside interface CONFIG names
+// (edge_config.hpp) opened with AF_PACKET (needs CAP_NET_RAW). The guest
+// MTU of the plan is the largest inner packet it sends to hosts.
+//
 // Standalone mode, for a single NIC without helm (harbor/oar_net_smoke.py):
 //
 //   ak-oar-net --socket PATH --nic-id ID --mac MAC
@@ -93,6 +105,9 @@
 #include "helm/sideband_binding.hpp"
 #include "hull/cell_keys.hpp"
 #include "hull/signature_verifier.hpp"
+#include "oar/net/edge/edge_config.hpp"
+#include "oar/net/edge/edge_role.hpp"
+#include "oar/net/edge/packet_socket_port.hpp"
 #include "oar/net/mtu.hpp"
 #include "oar/net/net_role.hpp"
 #include "oar/net/udp_endpoint.hpp"
@@ -347,11 +362,13 @@ constexpr std::string_view arg_port = "--port";
 constexpr std::string_view arg_source_ports = "--source-ports";
 constexpr std::string_view arg_scope = "--scope";
 constexpr std::string_view arg_metadata = "--metadata";
+constexpr std::string_view arg_edge = "--edge";
 constexpr std::string_view role_log = "ak-oar-net";
 constexpr std::uint64_t max_bus_addr = 0x7F;
 constexpr std::uint64_t max_eid = 0xFE;
 constexpr std::size_t key_hex_digits = 2 * ak::hull::ed25519_public_key_size;
 constexpr std::size_t udp_budget = 64;
+constexpr std::size_t outside_budget = 256;
 constexpr std::size_t udp_buffer_size = 65536;  // any UDP payload, so none is cut
 constexpr auto no_wait = std::chrono::milliseconds{0};
 
@@ -359,7 +376,10 @@ auto role_usage() -> int {
     std::println(stderr,
                  "usage: {} {} ADDR {} N {} N [{} N] {} ID:HEX [...] {} PATH {} A {} A {} E {} E "
                  "{} SOCKET [...] [{} P] [{} N] [{} IFINDEX] [{} TUN]\n"
-                 "       [--serial TEXT [--firmware TEXT]] [--cell-id N]\n"
+                 "       [--serial TEXT [--firmware TEXT]] [--cell-id N]
+                 "
+                 "       (or --edge CONFIG for the functions)
+                 "
                  "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
                  role_log, arg_vtep, arg_server_id, arg_underlay_mtu, arg_tunnel_overhead,
                  arg_controller_key, arg_sideband, arg_addr, arg_helm_addr, arg_eid, arg_helm_eid,
@@ -435,6 +455,7 @@ struct RoleOptions {
     std::uint64_t source_ports{0};
     std::uint64_t scope{0};
     std::optional<std::string> metadata;   // the TUN's name
+    std::optional<std::string> edge;       // the edge config file: edge mode
     ak::helm::oar::RoleIdentity identity;  // --serial, --firmware, --drive-serial
     bool has_identity{false};
 };
@@ -491,6 +512,11 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
             if (!assign(o.scope, value, UINT32_MAX)) {
                 return std::nullopt;
             }
+        } else if (arg == arg_edge) {
+            if (value.empty()) {
+                return std::nullopt;
+            }
+            o.edge = value;
         } else if (arg == arg_metadata) {
             if (value.empty() || value.size() >= IFNAMSIZ) {
                 return std::nullopt;
@@ -511,8 +537,12 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
         return std::nullopt;
     }
     if (!o.vtep || !o.server_id || *o.server_id == 0 || !o.underlay_mtu || o.keys.empty() ||
-        o.sideband.empty() || !o.addr || !o.helm_addr || !o.eid || !o.helm_eid ||
-        o.functions.empty()) {
+        o.sideband.empty() || !o.addr || !o.helm_addr || !o.eid || !o.helm_eid) {
+        return std::nullopt;
+    }
+    // A host role serves functions; an edge role serves none and no
+    // metadata.
+    if (o.edge ? (!o.functions.empty() || o.metadata.has_value()) : o.functions.empty()) {
         return std::nullopt;
     }
     // Cell keys need root keys to certify them.
@@ -755,6 +785,151 @@ auto run_role(const RoleOptions& opts) -> int {
     }
 }
 
+// Edge mode: the sideband, the underlay and the outside port on one thread.
+auto run_edge(const RoleOptions& opts) -> int {
+    auto edge_config = net::edge::load_edge_config(*opts.edge);
+    if (!edge_config) {
+        std::println(stderr, "{}: {}", role_log, edge_config.error());
+        return exit_usage;
+    }
+    auto plan = net::plan_mtu(static_cast<std::uint32_t>(*opts.underlay_mtu),
+                              static_cast<std::uint32_t>(opts.tunnel_overhead));
+    if (!plan) {
+        std::println(stderr, "{}: underlay MTU {} with tunnel overhead {}: {}", role_log,
+                     *opts.underlay_mtu, opts.tunnel_overhead, net::to_string(plan.error()));
+        return exit_usage;
+    }
+    auto keys = ak::hull::SignatureVerifier::create(opts.keys);
+    if (!keys) {
+        std::println(stderr, "{}: controller keys: {}", role_log,
+                     ak::hull::to_string(keys.error()));
+        return exit_usage;
+    }
+    auto verifier = std::make_shared<ak::hull::SignatureVerifier>(std::move(*keys));
+    auto udp =
+        net::UdpEndpoint::create({.bind = *opts.vtep,
+                                  .port = static_cast<std::uint16_t>(opts.port),
+                                  .scope_id = static_cast<std::uint32_t>(opts.scope),
+                                  .source_port_base = net::flow_port_base,
+                                  .source_ports = static_cast<std::uint16_t>(opts.source_ports)});
+    if (!udp) {
+        std::println(stderr, "{}: underlay: {}", role_log, udp.error());
+        return EXIT_FAILURE;
+    }
+    net::edge::PacketSocketConfig port_config;
+    port_config.interface = edge_config->interface;
+    auto port = net::edge::PacketSocketPort::create(port_config);
+    if (!port) {
+        std::println(stderr, "{}: outside port {}: {}", role_log, edge_config->interface,
+                     port.error());
+        return EXIT_FAILURE;
+    }
+    PeerLog peer_log;
+    const bool tunnel = opts.tunnel_overhead != 0;
+    const auto interface = edge_config->interface;
+    auto role = net::edge::EdgeRole::create(
+        {.vtep = *opts.vtep,
+         .server_id = *opts.server_id,
+         .mtu = *plan,
+         .vtep_config = {},
+         .tunnel = tunnel ? std::optional<net::TunnelConfig>{net::TunnelConfig{}} : std::nullopt,
+         .edge = std::move(*edge_config),
+         .outside_mac = (*port)->mac(),
+         .clock = {},
+         .epoch = 0},
+        [verifier](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
+                   std::uint16_t key_id) { return verifier->verify(msg, sig, key_id).has_value(); },
+        **udp, **port, &peer_log);
+    if (!role) {
+        std::println(stderr, "{}: {}", role_log, role.error());
+        return EXIT_FAILURE;
+    }
+    if (opts.has_identity) {
+        (*role)->set_identity(opts.identity);
+    }
+    remove_stale_socket(opts.sideband);
+    auto listener = helm::SocketListener::bind(opts.sideband);
+    if (!listener) {
+        std::println(stderr, "{}: listen on {}: {}", role_log, opts.sideband,
+                     helm::to_string(listener.error()));
+        return EXIT_FAILURE;
+    }
+    const helm::LinkConfig link{.address = {.local_addr = static_cast<std::uint8_t>(*opts.addr),
+                                            .peer_addr = static_cast<std::uint8_t>(*opts.helm_addr),
+                                            .local_eid = static_cast<std::uint8_t>(*opts.eid),
+                                            .peer_eid = static_cast<std::uint8_t>(*opts.helm_eid)},
+                                .mtu = helm::mctp::baseline_mtu,
+                                .timeout = {}};
+    std::unique_ptr<helm::SocketBinding> sideband;
+    std::unique_ptr<helm::OarEndpoint> endpoint;
+    std::println(stderr, "{}: edge on {}, inner MTU {} (underlay {}, tunnel {}), {}, sideband {}",
+                 role_log, interface, plan->guest_mtu, plan->underlay_mtu, plan->tunnel_overhead,
+                 tunnel ? "WireGuard, waiting for keys from helm" : "no tunnel", opts.sideband);
+
+    std::vector<std::byte> datagram(udp_buffer_size);
+    auto next_tick = net::VtepClock::now();
+    bool more = false;
+    for (;;) {
+        std::array<pollfd, 3> fds{pollfd{.fd = sideband ? sideband->fd() : (*listener)->fd(),
+                                         .events = POLLIN,
+                                         .revents = 0},
+                                  pollfd{.fd = (*udp)->poll_fd(), .events = POLLIN, .revents = 0},
+                                  pollfd{.fd = (*port)->poll_fd(), .events = POLLIN, .revents = 0}};
+        const auto wait =
+            std::chrono::ceil<std::chrono::milliseconds>(next_tick - net::VtepClock::now());
+        const int timeout =
+            more ? poll_now : static_cast<int>(std::max<std::int64_t>(0, wait.count()));
+        if (::poll(fds.data(), fds.size(), timeout) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            std::println(stderr, "{}: poll: {}", role_log, std::strerror(errno));
+            return EXIT_FAILURE;
+        }
+        const auto now = net::VtepClock::now();
+        if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            if (!sideband) {
+                auto accepted = (*listener)->accept(no_wait);
+                if (accepted) {
+                    sideband = std::move(*accepted);
+                    endpoint = std::make_unique<helm::OarEndpoint>(*sideband, link);
+                    std::println(stderr, "{}: helm connected", role_log);
+                }
+            } else {
+                for (;;) {
+                    auto r = endpoint->serve_one(**role, no_wait);
+                    if (r) {
+                        continue;
+                    }
+                    if (r.error() != helm::BindingError::timed_out) {
+                        std::println(stderr, "{}: helm sideband: {}", role_log,
+                                     helm::to_string(r.error()));
+                        endpoint.reset();
+                        sideband.reset();
+                    }
+                    break;
+                }
+            }
+        }
+        bool busy = false;
+        if ((fds[1].revents & POLLIN) != 0) {
+            busy = (*role)->pump(**udp, datagram, udp_budget, now) == udp_budget;
+        }
+        // The kernel hands receive blocks over on its own timer, so walk
+        // the ring every pass, not only when poll says so.
+        const auto outside = (*port)->receive(
+            outside_budget, [&](std::span<std::byte> frame) { (*role)->outside(frame, now); });
+        busy = busy || outside == outside_budget;
+        (*port)->flush();
+        if (now >= next_tick) {
+            next_tick = (*role)->tick(now);
+            (*port)->flush();
+        }
+        busy = (*role)->poll() != 0 || busy;
+        more = busy;
+    }
+}
+
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
@@ -768,5 +943,5 @@ auto main(int argc, char** argv) -> int {
     if (!opts) {
         return role_usage();
     }
-    return run_role(*opts);
+    return opts->edge ? run_edge(*opts) : run_role(*opts);
 }

@@ -439,4 +439,37 @@ inline constexpr std::string_view revocations91 =
 inline constexpr std::string_view revocations91_signature =
     "78f2faf25db9394c6fe5f44f5130977619f34e5c592c1919a05010ba82f9d6b75688646d37ee33f63f7d76f4"
     "1734aee5501a8ac920ffeb9ce4249df93137600c";
+
+// Vectors 110-119 are kythira's fleet-cells.
+//
+// Vector 110: a CellKeyCertificate (format v1) from root key 1 (key_id 1)
+// certifying key 2's public key as cell 3's key 0x10 for purpose cell,
+// valid from 1,795,000,000 for 30 days, serial 5.
+inline constexpr std::uint16_t cell_cert110_key_id = 1;
+inline constexpr std::uint32_t cell_cert110_cell_id = 3;
+inline constexpr std::uint16_t cell_cert110_cell_key_id = 0x10;
+inline constexpr std::uint64_t cell_cert110_not_before = 1'795'000'000;
+inline constexpr std::uint64_t cell_cert110_serial = 5;
+inline constexpr std::string_view cell_cert110 =
+    "414b434b010001000300000010000100000000003d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968c"
+    "c0cd55f12af4660cc086fd6a00000000c013256b000000000500000000000000c6944f47866fdc1b4779b77c"
+    "662e2fa6fb5d51f522bf389dcf541780cbe41d2990c367162b240c5eab06152979b59982c80f6252547b9213"
+    "049ce40cff598f01";
+inline constexpr std::string_view cell_cert110_signature =
+    "c6944f47866fdc1b4779b77c662e2fa6fb5d51f522bf389dcf541780cbe41d2990c367162b240c5eab061529"
+    "79b59982c80f6252547b9213049ce40cff598f01";
+
+// Vector 111: a CellKeyRevocations list (format v1) from root key 1
+// (key_id 1), list_version 2, revoking serial 3 (until vector 110's
+// not_before plus one day) and serial 4 (plus two days).
+inline constexpr std::uint16_t cell_rev111_key_id = 1;
+inline constexpr std::uint64_t cell_rev111_list_version = 2;
+inline constexpr std::string_view cell_rev111 =
+    "414b4b5201000100000000000000000002000000000000000200000000000000030000000000000040d8fe6a"
+    "000000000400000000000000c029006b000000000ff03b4472270876c5cf2c491a0c09345aba84bbb5e3d965"
+    "8139c62ba658c25a68c3ad215d68d5f16f71dd3565e95a59a0f593a7bddd826e334534bce6fb370c";
+inline constexpr std::string_view cell_rev111_signature =
+    "0ff03b4472270876c5cf2c491a0c09345aba84bbb5e3d9658139c62ba658c25a68c3ad215d68d5f16f71dd35"
+    "65e95a59a0f593a7bddd826e334534bce6fb370c";
+
 }  // namespace ak::proto::vectors

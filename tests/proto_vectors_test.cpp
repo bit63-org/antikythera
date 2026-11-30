@@ -23,6 +23,7 @@
 #include "helm/mailbox.hpp"
 #include "hull/signature_verifier.hpp"
 #include "proto/boot_image.hpp"
+#include "proto/cell_key.hpp"
 #include "proto/envelope.hpp"
 #include "proto/map_update.hpp"
 #include "proto/host_image.hpp"
@@ -613,6 +614,40 @@ BOOST_AUTO_TEST_CASE(revocations91_reproduces_and_verifies) {
         [](std::span<const std::byte> b) { return proto::decode_credential_revocations(b); },
         [](std::span<const std::byte> b) { return proto::credential_signed_bytes(b); },
         [](std::span<std::byte> b, const auto& sig) { proto::set_credential_signature(b, sig); });
+}
+
+BOOST_AUTO_TEST_CASE(cell_cert110_reproduces_and_verifies) {
+    proto::CellKeyCertificate fields{.key_id = vec::cell_cert110_key_id,
+                                     .cell_id = vec::cell_cert110_cell_id,
+                                     .cell_key_id = vec::cell_cert110_cell_key_id,
+                                     .purpose = proto::CellKeyPurpose::cell,
+                                     .public_key = {},
+                                     .not_before = vec::cell_cert110_not_before,
+                                     .not_after = vec::cell_cert110_not_before + (30 * 86'400),
+                                     .serial = vec::cell_cert110_serial,
+                                     .signature = {}};
+    std::ranges::copy(from_hex(vec::key2_public), fields.public_key.begin());
+    check_signed_vector(
+        vec::cell_cert110, vec::cell_cert110_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::CellKeyCertificate& c) { return proto::encode_cell_key_certificate(c); },
+        [](std::span<const std::byte> b) { return proto::decode_cell_key_certificate(b); },
+        [](std::span<const std::byte> b) { return proto::cell_key_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) { proto::set_cell_key_signature(b, sig); });
+}
+
+BOOST_AUTO_TEST_CASE(cell_rev111_reproduces_and_verifies) {
+    const proto::CellKeyRevocations fields{
+        .key_id = vec::cell_rev111_key_id,
+        .list_version = vec::cell_rev111_list_version,
+        .entries = {{.serial = 3, .not_after = vec::cell_cert110_not_before + 86'400},
+                    {.serial = 4, .not_after = vec::cell_cert110_not_before + (2 * 86'400)}},
+        .signature = {}};
+    check_signed_vector(
+        vec::cell_rev111, vec::cell_rev111_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::CellKeyRevocations& l) { return proto::encode_cell_key_revocations(l); },
+        [](std::span<const std::byte> b) { return proto::decode_cell_key_revocations(b); },
+        [](std::span<const std::byte> b) { return proto::cell_key_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) { proto::set_cell_key_signature(b, sig); });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

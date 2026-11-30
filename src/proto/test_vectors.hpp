@@ -472,4 +472,40 @@ inline constexpr std::string_view cell_rev111_signature =
     "0ff03b4472270876c5cf2c491a0c09345aba84bbb5e3d9658139c62ba658c25a68c3ad215d68d5f16f71dd35"
     "65e95a59a0f593a7bddd826e334534bce6fb370c";
 
+// Vectors 100-109 are kythira's ec2-controller-scale (batch signatures).
+//
+// Vector 100: a batch of three frames (the ASCII strings
+// "ak batch vector 100 frame 0", "... frame 1" and "... frame 2"), so the
+// last leaf is paired with itself, signed with key 1 (key_id 1) over
+// batch_signed_message. batch100_trailer2 is frame 2's encoded trailer.
+inline constexpr std::uint16_t batch100_key_id = 1;
+inline constexpr std::string_view batch100_frame0 =
+    "616b20626174636820766563746f7220313030206672616d652030";
+inline constexpr std::string_view batch100_frame1 =
+    "616b20626174636820766563746f7220313030206672616d652031";
+inline constexpr std::string_view batch100_frame2 =
+    "616b20626174636820766563746f7220313030206672616d652032";
+inline constexpr std::string_view batch100_root =
+    "05ccf7d52a98499f81063b15917f77052e7b693e837b56cc0bd2c775dedcc335";
+inline constexpr std::string_view batch100_signature =
+    "2e096e1bc87d913869ceed5db52154ff6097dd3022d2b6f64c4ab8f5c04342b70863e9f713c29ee9844ae7e7"
+    "a342c24cb862d4b56a119832fb4b582d9a0e1805";
+inline constexpr std::string_view batch100_trailer2 =
+    "05ccf7d52a98499f81063b15917f77052e7b693e837b56cc0bd2c775dedcc335020002003d0785468e9710f5"
+    "37bf4595b0dfe2c679c586e7a24c2876fa2905b98dfc60aa3b210bf616dc193ecc8a50158f4753ca9388319f"
+    "6ae4c6b711e8028f6f2f20b32e096e1bc87d913869ceed5db52154ff6097dd3022d2b6f64c4ab8f5c04342b7"
+    "0863e9f713c29ee9844ae7e7a342c24cb862d4b56a119832fb4b582d9a0e1805";
+
+// Vector 101: a batch of one frame ("ak batch vector 101 single frame"):
+// the root is the leaf and the proof is empty. Signed with key 2 (key_id 2).
+inline constexpr std::uint16_t batch101_key_id = 2;
+inline constexpr std::string_view batch101_frame =
+    "616b20626174636820766563746f72203130312073696e676c65206672616d65";
+inline constexpr std::string_view batch101_root =
+    "2ddee668e925a40fe5e2d167fcf136b8022bbfe2c9d353cb3a125b5adef49ac9";
+inline constexpr std::string_view batch101_trailer =
+    "2ddee668e925a40fe5e2d167fcf136b8022bbfe2c9d353cb3a125b5adef49ac9000000003597f26bfa068587"
+    "3c0b742c719a806bf4cd096fab6c5fa7daf39b83e0a87180885b574724ae4b394ff88f5f5e518262380bb642"
+    "2871a60d0c411ad2718bbe06";
+
 }  // namespace ak::proto::vectors

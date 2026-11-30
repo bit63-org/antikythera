@@ -99,6 +99,7 @@ enum class DecodeError : std::uint8_t {
     bad_validity,         // a credential's not_before is not before its not_after
     bad_list_version,     // revocation list version 0 (versions start at 1)
     bad_cell_key,         // a regional network key certificate naming a cell
+    bad_batch_proof,      // a batch trailer deeper than 12 levels or an index outside its depth
 };
 
 [[nodiscard]] inline constexpr auto to_string(DecodeError e) noexcept -> const char* {
@@ -239,6 +240,8 @@ enum class DecodeError : std::uint8_t {
             return "revocation list version is zero";
         case DecodeError::bad_cell_key:
             return "regional network key certificate names a cell";
+        case DecodeError::bad_batch_proof:
+            return "batch proof deeper than 12 levels or leaf index outside it";
     }
     return "unknown";
 }

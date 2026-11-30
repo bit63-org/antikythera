@@ -944,6 +944,29 @@ BOOST_AUTO_TEST_CASE(guests_on_two_vteps_talk_over_the_underlay,
     BOOST_TEST(h->fault_code == 0U);
 }
 
+// tick() runs the VSwitch's timers too: periodic router advertisements,
+// multicast queries and the security flow table's expiry, which nothing
+// else drives.
+BOOST_AUTO_TEST_CASE(tick_runs_the_vswitch_timers,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Board one{server_one, self_tail};
+    BOOST_REQUIRE(one.role->map_update(signed_map(server_one, 1, {{nic_a, self_tail}}, {nic_a})) ==
+                  Status::ok);
+    BOOST_REQUIRE(one.role->vpc_config(signed_vpc(server_one, 1)) == Status::ok);
+    BOOST_REQUIRE(one.prepare(fn0, nic_a) == Status::ok);
+    one.driver(fn0);
+    const auto buf = one.post_rx(fn0);
+    BOOST_TEST(one.role->vswitch().counters().ra_sent == 0U);
+
+    const auto t0 = net::VtepClock::now();
+    const auto next = one.role->tick(t0);
+    BOOST_TEST(one.role->vswitch().counters().ra_sent == 1U);  // unsolicited, nothing asked
+    BOOST_TEST(one.received(fn0, buf).has_value());
+    BOOST_TEST((next <= t0 + std::chrono::seconds{1}));
+    static_cast<void>(one.role->tick(t0));
+    BOOST_TEST(one.role->vswitch().counters().ra_sent == 1U);  // not due again for 200 s
+}
+
 BOOST_AUTO_TEST_CASE(health_reports_a_path_too_small_for_full_size_frames,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     Board one{server_one, self_tail};

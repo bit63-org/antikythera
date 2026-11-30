@@ -356,9 +356,10 @@ public:
     // Serves deferred transmit work on every function; true if any still
     // has work (call again soon).
     auto poll() -> bool;
-    // Runs the Vtep's timers (keepalives, MTU probes, peer liveness) and
-    // the tunnel's (handshake retries, session expiry); returns when it
-    // next needs to run.
+    // Runs the Vtep's timers (keepalives, MTU probes, peer liveness), the
+    // tunnel's (handshake retries, session expiry) and the VSwitch's
+    // (router advertisements, multicast queries, flow expiry); returns
+    // when it next needs to run, at most a second away.
     auto tick(VtepClock::time_point now) -> VtepClock::time_point;
 
     [[nodiscard]] auto function_count() const noexcept -> std::size_t { return _slots.size(); }

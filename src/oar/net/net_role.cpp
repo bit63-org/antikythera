@@ -28,6 +28,8 @@ namespace oar = helm::oar;
 // bottom, and a placeholder is never connected anyway; the range only keeps
 // the IDs valid and distinct.
 constexpr std::uint64_t placeholder_nic_base = 0xFFFF'FFFE'0000'0000;
+// Longest wait between two VSwitch::poll() calls from tick().
+constexpr std::chrono::seconds vswitch_poll_interval{1};
 // Metadata packets read from the TUN per poll().
 constexpr std::size_t metadata_budget = 64;
 
@@ -878,6 +880,12 @@ auto NetRole::tick(VtepClock::time_point now) -> VtepClock::time_point {
     if (_tunnel) {
         next = std::min(next, _tunnel->tick());
     }
+    // The vswitch's timers: periodic router advertisements, multicast
+    // queries and stale joins, and the security flow table's expiry
+    // wheel. It reads its own clock and runs whatever is due; flow
+    // timeouts are whole seconds, so once a second is often enough.
+    _vswitch->poll();
+    next = std::min(next, now + vswitch_poll_interval);
     track_mtu(now);
     return next;
 }

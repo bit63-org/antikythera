@@ -50,6 +50,13 @@ its management bridge; DSCP queueing there is `tc` on the bridge ports
 and only needs to show that marking is applied, not reproduce switch
 scheduling.
 
+## Before the backplane
+
+The first servers are commodity servers with a BMC and a BlueField-2
+(`../dpu-profiles/`): the card is the combined helm+net+blk placement
+and the BMC stands in for the host power lines. The requirements here
+stay the long-term target.
+
 ## Open choices (decide after harbor phase 5)
 
 - Combined helm+net board vs separate boards (both supported in software).

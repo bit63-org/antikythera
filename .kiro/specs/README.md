@@ -20,6 +20,7 @@ Steering that applies to all of them is in `../steering/`.
 | [cold-start](cold-start/) | Server side of kythira's AZ cold start: helm's sealed store, LKG boot, local staggered power-on, standing starts of pinned instances, replay protection across reboots | 0/11 |
 | [fleet-scale-networking](fleet-scale-networking/) | Certified VTEP credentials instead of peer lists, stable tunnel keys, VPC delta streams, bulk frames over Ethernet, mapping lookups, edge groups, reusable VNIs and MACs | 0/18 |
 | [server-provisioning](server-provisioning/) | helm's side of the kythira metal host lifecycle: enrollment, host power and boot, decommission | 6/7 |
+| [dpu-profiles](dpu-profiles/) | Hardware profiles: BlueField-2 first (Ethernet mailbox, BMC power, HTTP boot, virtio-net guest NICs (VF fallback), NVMe/TCP volumes), BlueField-3 later behind the same interfaces | 0/10 |
 | [backplane-hardware](backplane-hardware/) | Physical PCIe backplane requirements | deferred |
 | [build-and-ci](build-and-ci/) | Toolchain, vcpkg, caching and CI, following kythira | 9/11 |
 

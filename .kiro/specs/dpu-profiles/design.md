@@ -1,0 +1,175 @@
+# Design Document — DPU hardware profiles
+
+## Overview
+
+```
+ commodity server                                   management network
+ ┌──────────────────────────────────────────┐        (control VLAN)
+ │ host (x86-64) ── hull                     │            │
+ │   │ PF0 (host port: mailbox, HTTP boot)   │            │
+ │   │ PF1 VFs ──► guests (vfio)             │            │
+ │   ▼                                       │            │
+ │ BlueField-2 ── Arm: helm, oar-net, oar-blk│── OOB 1GbE ┤ controller link
+ │   eswitch, representors                   │── 25GbE ───┤ VPC + storage
+ │ BMC ◄── Redfish from helm ────────────────┼────────────┘
+ └──────────────────────────────────────────┘
+```
+
+On a DPU profile the card plays all three roles of the backplane in one
+place: helm (control plane, mgmt port, keys), oar-net (the card's ports
+and eswitch) and oar-blk (a network block target on the Arm cores). This
+is the backplane's "combined placement" (helm-control-plane Requirement 7)
+with in-process bindings, so no sideband segments are needed. The BMC
+stands in for the backplane's host power lines.
+
+## Profile interfaces
+
+| Interface | harbor | backplane | bluefield2 | bluefield3 |
+|---|---|---|---|---|
+| `MailboxTransport` | vfio-user BAR0 | pci-epf / FPGA BAR0 | `EthernetMailbox` on an emulated virtio-net function (fallback: the host port) | DevEmu BAR0 (if confirmed), else `EthernetMailbox` |
+| `HostPower` | L1 QEMU process | PERST# / PWR_EN | `RedfishPower` (IPMI fallback) | `RedfishPower` |
+| `BootDelivery` | boot disk (virtio-blk) | boot function | `HttpBootServer` on the host port | boot function over SNAP-4 |
+| `SecureElement` + attestation | software | discrete TPM | software, eMMC, card Secure Boot | fTPM over OP-TEE |
+| Guest NIC | virtio-net (oar-net) | virtio-net (oar-net) | virtio-net emulation (fallback: ConnectX VF), via representor | virtio-net emulation |
+| Guest block | virtio-blk (oar-blk) | virtio-blk (oar-blk) | NVMe/TCP and iSCSI target on the card | SNAP-4 NVMe / virtio-blk |
+
+`MailboxDevice` today is both the register file and its BAR0 server.
+It splits into the slot state machine (unchanged, already tested) and a
+`MailboxTransport` that moves bytes and doorbells. hull's
+`MailboxClient` splits the same way. The profile is chosen once, from
+helm's `profile` directive and, on the host, from the provisioning file
+(a new field, so hull knows which transport to open before it can talk
+to helm).
+
+## Ethernet mailbox
+
+- One ethertype (0x88B5, IEEE local experimental) on one host-facing
+  function only.
+  A frame is `magic 'AKMB' | version u8 | kind u8 (cmd, rsp, event,
+  ack) | epoch u32 | doorbell u32 | chunk u16 | chunks u16 | body`.
+  A slot (up to the BAR0 slot size) travels in at most a few 1500-byte
+  frames. The doorbell counters keep their BAR0 meaning, so a lost
+  frame is retried by doorbell value and a duplicate is ignored.
+- Ordering and the one-command rule come from the slot state machine
+  above it, not from the link.
+- Preferred (Clark, 2026-11-30): the card's virtio-net emulation
+  presents one extra virtio-net function for the mailbox. hull binds it
+  to vfio-pci and drives one receive and one transmit queue from
+  userspace, a small virtio 1.x driver that mirrors the device side of
+  `oar/virtio`. hull's kernel then needs no network stack at all. NVIDIA
+  documents the emulation for BlueField-2 with no license (unlike
+  SNAP); the controller ships in the card's BlueField OS image and is
+  enabled by `VIRTIO_NET_EMULATION_ENABLE` in the card's firmware
+  settings. Newer DOCA releases document it for BlueField-3 only, so a
+  BlueField-2 may stay on an older BlueField OS for it.
+- Fallback, for a card or BlueField OS without the emulation: hull opens
+  the ConnectX host port through the kernel's mlx5 driver and an
+  `AF_PACKET` socket bound to the ethertype. mlx5's Ethernet driver
+  depends on `CONFIG_INET`, so that hull kernel carries IP code, but
+  hull gives the port no address, disables IPv6 autoconfiguration, and
+  its nftables ruleset drops every IP frame. That is weaker than "no IP
+  stack" and is recorded as such. The frame format is the same, so helm
+  does not care which one hull uses.
+- Boot (below) always uses the ConnectX host port, because a server's
+  own UEFI has a driver for it (the card's option ROM) and none for
+  virtio-net.
+- DMA: either function DMAs into buffers hull's driver maps, under the IOMMU in
+  strict mode. A compromised card can corrupt only those buffers, and
+  every command is still signature-checked by hull.
+
+## Host power and boot on a BlueField-2
+
+- `RedfishPower` speaks DMTF Redfish to the BMC over HTTPS: `PowerState`,
+  `ComputerSystem.Reset` (On, ForceOff, ForceRestart, GracefulShutdown),
+  and `Boot.BootSourceOverrideTarget = UefiHttp` before every power-on
+  so the host boots only from helm. IPMI (`chassis power`, `chassis
+  bootdev`) is the fallback for BMCs without Redfish.
+- `HttpBootServer` runs on the representor of the host port: a DHCPv4
+  responder for one client (the host port's MAC) with an RFC 1918 /30
+  link, and an HTTP server that serves exactly two objects from the image
+  cache: the assigned UKI and the provisioning file. Both are read from
+  the chunks checked before boot (server-provisioning design "Host
+  images"). It stops when hull's first mailbox frame arrives.
+- The provisioning file reaches hull-init as an extra initrd, the way
+  harbor used OVMF HTTP Boot before the boot disk existed. PCR 15 is
+  extended with its digest as on the boot function.
+
+## Secure element on a BlueField-2
+
+The software secure element and software attestation (`src/helm/
+secure_element.hpp`, `src/helm/attestation.hpp`) run with their files on
+the card's eMMC, in a directory only helm can read. The card boots its
+own OS under UEFI Secure Boot with our keys enrolled, so a changed helm
+image does not start. This is the home-lab concession kythira metal
+already allows for hosts with no TPM: enrollment needs an operator-opened
+window, and the controller records that the server has no hardware root
+of trust, so placement can keep sensitive workloads off it.
+
+## Guest networking on a BlueField-2
+
+In DPU mode the card's Arm side manages the eswitch. Each guest NIC is,
+by preference, a virtio-net function from the card's emulation, so a
+guest sees the same device on every profile and needs no ConnectX
+driver. The card's virtio-net controller creates and hot-plugs it on
+helm's request, with the MAC helm sets. Where the emulation is not
+available, a guest NIC is a VF of PF1 instead (the host port is PF0 and
+carries boot and, in the fallback, the mailbox). Both kinds have a
+representor on the Arm side, and that representor is oar-net's guest
+port: oar-net reads
+it with AF_XDP, applies the mapping table, security groups and Geneve
+encapsulation it applies today, and sends on the uplink. The VF's MAC,
+spoof check and VLAN are set from the card (`devlink port function`),
+(or the virtio-net controller), so the guest cannot change them. Software forwarding on eight A72 cores
+is the first step; offloading established flows to the eswitch (TC
+flower with Geneve encap, which ConnectX-6 Dx supports) is a later task
+that changes no wire format.
+
+hull's open question on VF tokens (hull SR-IOV, PR #135) applies here:
+VFs of a vfio-pci PF need a token. On a BlueField-2 the PF stays on
+mlx5_core and only its VFs go to vfio-pci, so no token is needed.
+
+## Guest volumes on a BlueField-2
+
+Clark chose this option on 2026-11-30. The alternatives were a SNAP-3
+license per card (guests see NVMe, as on BlueField-3) and instance
+storage only on BlueField-2 servers.
+
+oar-blk on the Arm cores serves each guest's volumes as a network block
+target bound to that guest's NIC: an eswitch rule lets the NIC reach only
+the target's address on the card. The block layer under it (XTS with the
+volume key, image volumes, the khold and hold initiators) is the one
+oar-blk already has; only the guest-facing front end changes from
+virtio-blk to iSCSI and NVMe/TCP. Boot volumes use iSCSI because
+EDK2's network stack has an iSCSI driver (`IScsiDxe`) and no NVMe/TCP
+boot. The guest firmware hull starts must be built with it, and the
+target's IQN and address reach the guest through the firmware's iSCSI
+configuration, set by hull from the launch parameters.
+
+The cost is EC2 parity: a guest sees an iSCSI or NVMe/TCP disk instead of
+an NVMe device, and an operating system image needs those initiators.
+BlueField-3 removes the difference.
+
+## Moving to BlueField-3
+
+Nothing above the profile interfaces changes. A `bluefield3` server:
+
+- presents the mailbox as BAR0 if DOCA's generic PCI device emulation
+  can serve a register file with MSI-X and no DMA (checked in a task);
+- boots from the boot function and serves volumes over SNAP-4, which
+  needs no license on BlueField-3;
+- uses the fTPM through the TPM 2.0 code already written for the
+  backplane, so it enrolls with attestation and leaves the enrollment
+  window behind.
+
+A fleet can hold both profiles. The controller places by the profile
+in `hardware_identity`, and moving a server between them is a
+decommission and re-enrollment.
+
+## Open questions
+
+1. Which BlueField OS release is the newest that runs virtio-net
+   emulation on a BlueField-2? NVIDIA documents no license for it, the
+   controller ships in the BFB image, and its source is not public.
+   Checked on the first card with `virtnet version`.
+2. Does DOCA DevEmu on BlueField-3 serve a BAR-only device without DMA?
+3. Which BMCs are in the first rack (iDRAC9 on an R640 has Redfish)?

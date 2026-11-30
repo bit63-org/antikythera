@@ -98,6 +98,8 @@ enum class DecodeError : std::uint8_t {
     bad_security_policy,  // a security group, member or tracking entry outside its rules
     bad_validity,         // a credential's not_before is not before its not_after
     bad_list_version,     // revocation list version 0 (versions start at 1)
+    bad_gateway,          // a VPC gateway, its addresses or port blocks outside their rules
+    bad_edge_mapping,     // an edge mapping part, sequence or entry outside its rules
 };
 
 [[nodiscard]] inline constexpr auto to_string(DecodeError e) noexcept -> const char* {
@@ -236,6 +238,10 @@ enum class DecodeError : std::uint8_t {
             return "credential validity window is empty";
         case DecodeError::bad_list_version:
             return "revocation list version is zero";
+        case DecodeError::bad_gateway:
+            return "VPC gateway, address or port block outside its rules";
+        case DecodeError::bad_edge_mapping:
+            return "edge mapping part, sequence or entry outside its rules";
     }
     return "unknown";
 }

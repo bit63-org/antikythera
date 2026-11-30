@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // .kiro/specs/controller-interface/ Requirement 10 and
-// .kiro/specs/vpc-subnets-routing/ Requirements 1, 2, 4 and 5 (task 2):
-// the signed VpcConfig version 2 frame, its layout, its rules both ways,
-// and signing.
+// .kiro/specs/vpc-subnets-routing/ Requirements 1, 2, 4 and 5 (task 2),
+// .kiro/specs/vpc-internet-gateways/ Requirements 3.1, 3.2, 5.2 and 11.3
+// (task 1): the signed VpcConfig version 3 frame, its layout, its rules
+// both ways, and signing.
 
 #define BOOST_TEST_MODULE proto_vpc_config_test
 #include <boost/test/unit_test.hpp>
@@ -46,7 +47,8 @@ constexpr std::size_t off_lease = 0x28;
 constexpr std::size_t off_subnet_count = 0x2C;
 constexpr std::size_t off_table_count = 0x2E;
 constexpr std::size_t off_route_count = 0x30;
-constexpr std::size_t off_reserved2 = 0x32;
+constexpr std::size_t off_gateway_count = 0x32;
+constexpr std::size_t off_reserved2 = 0x33;
 constexpr std::size_t off_ipv6_block = 0x38;
 constexpr std::size_t off_blocks = 0x48;
 
@@ -169,9 +171,58 @@ auto route_total(const proto::VpcConfigFrame& c) -> std::size_t {
 }
 
 auto size_of(const proto::VpcConfigFrame& c) -> std::size_t {
+    std::size_t gateways = 0;
+    for (const auto& g : c.gateways) {
+        gateways += proto::vpc_gateway_wire_size(g.addresses.size(), g.blocks.size());
+    }
     return proto::vpc_config_size(c.ipv4_blocks.size(), c.dns4.size(), c.dns6.size(),
                                   c.subnets.size(), c.tables.size(), route_total(c),
-                                  c.domain.size());
+                                  c.domain.size()) +
+           gateways;
+}
+
+constexpr std::uint64_t igw_id = 0x7001;
+constexpr std::uint64_t eigw_id = 0x7002;
+constexpr std::uint64_t nat_id = 0x7003;
+constexpr std::uint64_t nat2_id = 0x7004;
+
+// full() with every gateway kind: an internet gateway, an egress-only
+// gateway and two NAT gateways in subnet 0x11 (10.0.1.0/24); table 1
+// routes the default to the internet gateway both ways, table 2 sends
+// IPv4 to a NAT gateway and IPv6 to the egress-only gateway.
+auto gateways() -> proto::VpcConfigFrame {
+    auto c = full();
+    c.gateways = {{.gateway_id = igw_id,
+                   .kind = proto::GatewayKind::igw,
+                   .subnet_id = 0,
+                   .addresses = {},
+                   .blocks = {}},
+                  {.gateway_id = eigw_id,
+                   .kind = proto::GatewayKind::eigw,
+                   .subnet_id = 0,
+                   .addresses = {},
+                   .blocks = {}},
+                  {.gateway_id = nat_id,
+                   .kind = proto::GatewayKind::nat,
+                   .subnet_id = 0x11,
+                   .addresses = {v4(10, 0, 1, 4), v4(10, 0, 1, 200)},
+                   .blocks = {{.address_index = 0, .block = 0},
+                              {.address_index = 0, .block = 62},
+                              {.address_index = 1, .block = 7}}},
+                  {.gateway_id = nat2_id,
+                   .kind = proto::GatewayKind::nat,
+                   .subnet_id = 0x11,
+                   .addresses = {v4(10, 0, 1, 5)},
+                   .blocks = {}}};
+    // Table 1: 0.0.0.0/0 igw first, ::/0 igw before the IPv6 local route.
+    auto& one = c.tables[0].routes;
+    one.insert(one.begin(), route4(RouteKind::igw, v4(0, 0, 0, 0), 0, igw_id));
+    one.insert(one.end() - 1, route6(RouteKind::igw, proto::Ipv6Address{}, 0, igw_id));
+    // Table 2: the NIC default route becomes a NAT route; ::/0 to eigw.
+    auto& two = c.tables[1].routes;
+    two[0] = route4(RouteKind::nat, v4(0, 0, 0, 0), 0, nat_id);
+    two.insert(two.end() - 1, route6(RouteKind::eigw, proto::Ipv6Address{}, 0, eigw_id));
+    return c;
 }
 
 auto encoded(const proto::VpcConfigFrame& c) -> std::vector<std::byte> {
@@ -211,7 +262,7 @@ constexpr std::size_t full_routes = full_tables + (2 * proto::vpc_table_size);
 BOOST_AUTO_TEST_SUITE(vpc_config, *boost::unit_test::timeout(unit_timeout_seconds))
 
 BOOST_AUTO_TEST_CASE(round_trips) {
-    for (auto c : {full(), minimal()}) {
+    for (auto c : {full(), minimal(), gateways()}) {
         c.signature.fill(std::byte{0x5A});
         const auto b = encoded(c);
         BOOST_TEST(b.size() == size_of(c));
@@ -229,7 +280,8 @@ BOOST_AUTO_TEST_CASE(layout_is_little_endian) {
     BOOST_TEST(std::to_integer<int>(b[0]) == 'A');
     BOOST_TEST(std::to_integer<int>(b[2]) == 'V');
     BOOST_TEST(std::to_integer<int>(b[3]) == 'C');
-    BOOST_TEST(le_at(b, 4, 2) == 2U);
+    BOOST_TEST(le_at(b, 4, 2) == 3U);
+    BOOST_TEST(std::to_integer<int>(b[off_gateway_count]) == 0);
     BOOST_TEST(le_at(b, 0x08, 8) == sample_server);
     BOOST_TEST(le_at(b, 0x10, 4) == sample_vni);
     BOOST_TEST(std::to_integer<int>(b[off_block_count]) == 2);
@@ -281,6 +333,269 @@ BOOST_AUTO_TEST_CASE(layout_is_little_endian) {
     BOOST_TEST(proto::vpc_config_signed_bytes(b).size() == b.size() - 64);
 }
 
+struct Case {
+    const char* what;
+    void (*change)(proto::VpcConfigFrame&);
+    DecodeError want;
+};
+
+auto check_cases(std::span<const Case> cases) -> void {
+    for (const auto& k : cases) {
+        auto c = full();
+        k.change(c);
+        BOOST_TEST_CONTEXT(k.what) {
+            BOOST_TEST((encode_error(c) == k.want));
+        }
+    }
+}
+
+// The gateways section follows the routes: 24 bytes per gateway, then a
+// NAT gateway's addresses and its blocks.
+BOOST_AUTO_TEST_CASE(gateway_layout) {
+    const auto c = gateways();
+    const auto b = encoded(c);
+    BOOST_TEST(std::to_integer<int>(b[off_gateway_count]) == 4);
+    BOOST_TEST(le_at(b, off_route_count, 2) == 11U);
+    // Table 1's first route is the IPv4 default to the internet gateway.
+    BOOST_TEST(le_at(b, full_routes, 8) == igw_id);
+    BOOST_TEST(std::to_integer<int>(b[full_routes + 8]) == 3);
+    BOOST_TEST(std::to_integer<int>(b[full_routes + 10]) == 0);
+    std::size_t g = full_routes + (11 * proto::vpc_route_size);
+    BOOST_TEST(le_at(b, g, 8) == igw_id);
+    BOOST_TEST(std::to_integer<int>(b[g + 8]) == 1);
+    BOOST_TEST(std::to_integer<int>(b[g + 9]) == 0);
+    BOOST_TEST(std::to_integer<int>(b[g + 10]) == 0);
+    g += proto::vpc_gateway_size;
+    BOOST_TEST(le_at(b, g, 8) == eigw_id);
+    BOOST_TEST(std::to_integer<int>(b[g + 8]) == 2);
+    g += proto::vpc_gateway_size;
+    BOOST_TEST(le_at(b, g, 8) == nat_id);
+    BOOST_TEST(std::to_integer<int>(b[g + 8]) == 3);
+    BOOST_TEST(std::to_integer<int>(b[g + 9]) == 2);
+    BOOST_TEST(std::to_integer<int>(b[g + 10]) == 3);
+    BOOST_TEST(le_at(b, g + 0x0C, 8) == 0x11U);
+    BOOST_TEST(std::to_integer<int>(b[g + 0x18 + 3]) == 4);
+    BOOST_TEST(std::to_integer<int>(b[g + 0x1C + 3]) == 200);
+    const std::size_t blocks = g + 0x20;
+    BOOST_TEST(std::to_integer<int>(b[blocks + 2]) == 0);
+    BOOST_TEST(std::to_integer<int>(b[blocks + 3]) == 62);
+    BOOST_TEST(std::to_integer<int>(b[blocks + 4]) == 1);
+    BOOST_TEST(std::to_integer<int>(b[blocks + 5]) == 7);
+    g = blocks + 6;
+    BOOST_TEST(le_at(b, g, 8) == nat2_id);
+    const std::size_t domain = g + proto::vpc_gateway_size + 4;
+    BOOST_TEST(std::string_view(reinterpret_cast<const char*>(&b[domain]), 12) == "ec2.internal");
+    BOOST_TEST(b.size() == domain + 12 + 64);
+
+    // The lookups the network role uses.
+    BOOST_TEST(c.gateway(nat_id) == &c.gateways[2]);
+    BOOST_TEST(c.gateway(0x7005) == nullptr);
+    BOOST_TEST(c.gateway_of(proto::GatewayKind::eigw) == &c.gateways[1]);
+    BOOST_TEST(minimal().gateway_of(proto::GatewayKind::igw) == nullptr);
+}
+
+BOOST_AUTO_TEST_CASE(nat_blocks_cover_ports_1024_up) {
+    static_assert(proto::nat_block_first_port(0) == 1024);
+    static_assert(proto::nat_block_first_port(62) == 64'512);
+    static_assert(proto::nat_block_first_port(62) + proto::nat_block_ports - 1 == 65'535);
+    BOOST_TEST(!proto::nat_port_block(1023).has_value());
+    BOOST_TEST(*proto::nat_port_block(1024) == 0);
+    BOOST_TEST(*proto::nat_port_block(2047) == 0);
+    BOOST_TEST(*proto::nat_port_block(2048) == 1);
+    BOOST_TEST(*proto::nat_port_block(65'535) == 62);
+}
+
+// Requirement 3.2 and design "VpcConfig version 3": gateway kinds and
+// counts, NAT addresses and blocks, and routes naming listed gateways.
+BOOST_AUTO_TEST_CASE(gateway_rules) {
+    const Case cases[] = {
+        {"gateway id 0", [](auto& c) { c.gateways[0].gateway_id = 0; }, DecodeError::bad_gateway},
+        {"gateway id broadcast",
+         [](auto& c) { c.gateways[3].gateway_id = proto::vpc_route_nic_broadcast; },
+         DecodeError::bad_gateway},
+        {"gateways descending", [](auto& c) { std::swap(c.gateways[2], c.gateways[3]); },
+         DecodeError::not_ascending},
+        {"unknown gateway kind",
+         [](auto& c) { c.gateways[3].kind = static_cast<proto::GatewayKind>(4); },
+         DecodeError::unknown_value},
+        {"two internet gateways",
+         [](auto& c) {
+             c.gateways[3] = {.gateway_id = nat2_id,
+                              .kind = proto::GatewayKind::igw,
+                              .subnet_id = 0,
+                              .addresses = {},
+                              .blocks = {}};
+         },
+         DecodeError::bad_gateway},
+        {"two egress-only gateways",
+         [](auto& c) {
+             c.gateways[0].kind = proto::GatewayKind::eigw;
+             c.tables[0].routes[0].kind = RouteKind::nat;  // keep routes out of it
+             c.tables[0].routes[0].target_nic = nat_id;
+         },
+         DecodeError::bad_gateway},
+        {"igw with an address", [](auto& c) { c.gateways[0].addresses = {v4(10, 0, 1, 9)}; },
+         DecodeError::bad_gateway},
+        {"eigw with a subnet", [](auto& c) { c.gateways[1].subnet_id = 0x11; },
+         DecodeError::bad_gateway},
+        {"nat without an address", [](auto& c) { c.gateways[3].addresses.clear(); },
+         DecodeError::bad_gateway},
+        {"nat with nine addresses",
+         [](auto& c) {
+             c.gateways[3].addresses.clear();
+             for (std::uint8_t i = 0; i < 9; ++i) {
+                 c.gateways[3].addresses.push_back(v4(10, 0, 1, static_cast<std::uint8_t>(20 + i)));
+             }
+         },
+         DecodeError::bad_gateway},
+        {"nat with seventeen blocks",
+         [](auto& c) {
+             c.gateways[3].blocks.clear();
+             for (std::uint8_t i = 0; i < 17; ++i) {
+                 c.gateways[3].blocks.push_back({.address_index = 0, .block = i});
+             }
+         },
+         DecodeError::bad_gateway},
+        {"nat in no subnet", [](auto& c) { c.gateways[3].subnet_id = 0; },
+         DecodeError::bad_gateway},
+        {"nat in an unlisted subnet", [](auto& c) { c.gateways[3].subnet_id = 0x14; },
+         DecodeError::bad_gateway},
+        {"nat address outside its subnet",
+         [](auto& c) { c.gateways[3].addresses[0] = v4(10, 0, 2, 5); }, DecodeError::bad_gateway},
+        {"nat address the subnet base",
+         [](auto& c) { c.gateways[3].addresses[0] = v4(10, 0, 1, 0); }, DecodeError::bad_gateway},
+        {"nat address the router", [](auto& c) { c.gateways[3].addresses[0] = v4(10, 0, 1, 1); },
+         DecodeError::bad_gateway},
+        {"nat address reserved for DNS",
+         [](auto& c) { c.gateways[3].addresses[0] = v4(10, 0, 1, 2); }, DecodeError::bad_gateway},
+        {"nat address reserved for later",
+         [](auto& c) { c.gateways[3].addresses[0] = v4(10, 0, 1, 3); }, DecodeError::bad_gateway},
+        {"nat address the broadcast",
+         [](auto& c) { c.gateways[3].addresses[0] = v4(10, 0, 1, 255); }, DecodeError::bad_gateway},
+        {"nat address twice", [](auto& c) { c.gateways[2].addresses[1] = v4(10, 0, 1, 4); },
+         DecodeError::bad_gateway},
+        {"block of an unlisted address", [](auto& c) { c.gateways[2].blocks[2].address_index = 2; },
+         DecodeError::bad_gateway},
+        {"block 63", [](auto& c) { c.gateways[2].blocks[2].block = 63; }, DecodeError::bad_gateway},
+        {"blocks descending",
+         [](auto& c) { std::swap(c.gateways[2].blocks[0], c.gateways[2].blocks[1]); },
+         DecodeError::not_ascending},
+        {"block twice", [](auto& c) { c.gateways[2].blocks[1] = c.gateways[2].blocks[0]; },
+         DecodeError::not_ascending},
+        {"seventeen NAT gateways",
+         [](auto& c) {
+             c.gateways.resize(2);
+             for (std::uint8_t i = 0; i < 17; ++i) {
+                 c.gateways.push_back(
+                     {.gateway_id = nat_id + i,
+                      .kind = proto::GatewayKind::nat,
+                      .subnet_id = 0x11,
+                      .addresses = {v4(10, 0, 1, static_cast<std::uint8_t>(10 + i))},
+                      .blocks = {}});
+             }
+         },
+         DecodeError::too_many_entries},
+        {"igw route to an unlisted gateway",
+         [](auto& c) { c.tables[0].routes[0].target_nic = 0x7009; }, DecodeError::bad_gateway},
+        {"igw route to the NAT gateway", [](auto& c) { c.tables[0].routes[0].target_nic = nat_id; },
+         DecodeError::bad_gateway},
+        {"nat route to the internet gateway",
+         [](auto& c) { c.tables[1].routes[0].target_nic = igw_id; }, DecodeError::bad_gateway},
+        {"eigw route to the internet gateway",
+         [](auto& c) { c.tables[1].routes[3].target_nic = igw_id; }, DecodeError::bad_gateway},
+        {"gateway route to id 0", [](auto& c) { c.tables[0].routes[0].target_nic = 0; },
+         DecodeError::bad_gateway},
+        {"NIC route to a gateway id", [](auto& c) { c.tables[0].routes[2].target_nic = nat2_id; },
+         DecodeError::bad_route},
+        {"nat route for IPv6",
+         [](auto& c) {
+             c.tables[1].routes[3].kind = RouteKind::nat;
+             c.tables[1].routes[3].target_nic = nat_id;
+         },
+         DecodeError::bad_route},
+        {"eigw route for IPv4",
+         [](auto& c) {
+             c.tables[1].routes[0].kind = RouteKind::eigw;
+             c.tables[1].routes[0].target_nic = eigw_id;
+         },
+         DecodeError::bad_route},
+        {"gateway route on a block",
+         [](auto& c) {
+             c.tables[0].routes[1].kind = RouteKind::igw;
+             c.tables[0].routes[1].target_nic = igw_id;
+         },
+         DecodeError::bad_route},
+    };
+    for (const auto& k : cases) {
+        auto c = gateways();
+        k.change(c);
+        BOOST_TEST_CONTEXT(k.what) {
+            BOOST_TEST((encode_error(c) == k.want));
+        }
+    }
+
+    // Gateways with no route to them are fine (a NAT gateway exists before
+    // a table routes to it); so is a NAT gateway with no blocks here.
+    auto c = gateways();
+    for (auto& t : c.tables) {
+        std::erase_if(t.routes, [](const proto::VpcRoute& r) {
+            return r.kind != RouteKind::local && r.kind != RouteKind::nic;
+        });
+    }
+    BOOST_TEST(proto::encode_vpc_config(c).has_value());
+    // A /28 subnet's last usable address before its broadcast is allowed.
+    c = gateways();
+    c.gateways[3].subnet_id = 0x13;  // 100.64.0.16/28
+    c.gateways[3].addresses = {v4(100, 64, 0, 30)};
+    BOOST_TEST(proto::encode_vpc_config(c).has_value());
+    c.gateways[3].addresses = {v4(100, 64, 0, 31)};
+    BOOST_TEST((encode_error(c) == DecodeError::bad_gateway));
+}
+
+// Gateway fields on the wire: reserved bytes, kinds and counts.
+BOOST_AUTO_TEST_CASE(gateway_framing) {
+    const auto good = encoded(gateways());
+    for (std::size_t n = 0; n < good.size(); ++n) {
+        BOOST_TEST_CONTEXT("length " << n) {
+            BOOST_TEST((decode_error(std::span{good}.first(n)) == DecodeError::truncated));
+        }
+    }
+    const std::size_t g = full_routes + (11 * proto::vpc_route_size);
+    for (const std::size_t off : {g + 0x0B, g + 0x14, g + 0x17}) {
+        BOOST_TEST_CONTEXT("offset " << off) {
+            auto b = good;
+            b[off] = std::byte{1};
+            BOOST_TEST((decode_error(b) == DecodeError::reserved_not_zero));
+        }
+    }
+    auto b = good;
+    b[g + 8] = std::byte{4};
+    BOOST_TEST((decode_error(b) == DecodeError::unknown_value));
+    b[g + 8] = std::byte{0};
+    BOOST_TEST((decode_error(b) == DecodeError::unknown_value));
+    b = good;
+    b[g + 9] = std::byte{9};  // nine addresses
+    BOOST_TEST((decode_error(b) == DecodeError::bad_gateway));
+    b = good;
+    b[g + 10] = std::byte{17};  // seventeen blocks
+    BOOST_TEST((decode_error(b) == DecodeError::bad_gateway));
+    b = good;
+    b[off_gateway_count] = std::byte{19};
+    BOOST_TEST((decode_error(b) == DecodeError::too_many_entries));
+    // One gateway fewer in the header: the last one's bytes are left over.
+    b = good;
+    b[off_gateway_count] = std::byte{3};
+    BOOST_TEST((decode_error(b) != DecodeError::truncated));
+    // An address count that runs a NAT gateway into the next one.
+    b = good;
+    b[g + (2 * proto::vpc_gateway_size) + 9] = std::byte{3};
+    BOOST_TEST(!proto::decode_vpc_config(b).has_value());
+    // Route kinds 3 to 5 decode; 6 does not.
+    b = good;
+    b[full_routes + 8] = std::byte{6};
+    BOOST_TEST((decode_error(b) == DecodeError::unknown_value));
+}
+
 BOOST_AUTO_TEST_CASE(the_subnet_gateway_is_base_plus_one) {
     const auto c = full();
     BOOST_TEST((proto::vpc_subnet_gateway(c.subnets[0]) == v4(10, 0, 1, 1)));
@@ -290,7 +605,7 @@ BOOST_AUTO_TEST_CASE(the_subnet_gateway_is_base_plus_one) {
 // The largest frame fits a link record; the sideband carries it in chunks.
 BOOST_AUTO_TEST_CASE(the_largest_frame_fits_a_record) {
     static_assert(proto::max_vpc_config_size <= proto::max_record_payload);
-    static_assert(proto::max_vpc_config_size == 139'581);
+    static_assert(proto::max_vpc_config_size == 141'037);
     proto::VpcConfigFrame c = minimal();
     c.ipv4_blocks = {{.prefix = v4(10, 0, 0, 0), .length = 16}};
     for (std::uint8_t i = 1; i < proto::max_vpc_ipv4_blocks; ++i) {
@@ -338,6 +653,37 @@ BOOST_AUTO_TEST_CASE(the_largest_frame_fits_a_record) {
     }
     BOOST_REQUIRE(nic_routes == 0U);
     BOOST_REQUIRE(route_total(c) == proto::max_vpc_routes);
+    // An internet gateway, an egress-only gateway and 16 full NAT gateways,
+    // each in its own subnet.
+    c.gateways = {{.gateway_id = 0x9000,
+                   .kind = proto::GatewayKind::igw,
+                   .subnet_id = 0,
+                   .addresses = {},
+                   .blocks = {}},
+                  {.gateway_id = 0x9001,
+                   .kind = proto::GatewayKind::eigw,
+                   .subnet_id = 0,
+                   .addresses = {},
+                   .blocks = {}}};
+    for (std::size_t n = 0; n < proto::max_vpc_nat_gateways; ++n) {
+        proto::VpcGateway g{.gateway_id = 0x9002 + n,
+                            .kind = proto::GatewayKind::nat,
+                            .subnet_id = n + 1,
+                            .addresses = {},
+                            .blocks = {}};
+        const auto& s = c.subnets[n];
+        for (std::uint8_t a = 0; a < proto::max_vpc_nat_addresses; ++a) {
+            g.addresses.push_back(v4(10, std::to_integer<std::uint8_t>(s.ipv4_prefix[1]),
+                                     std::to_integer<std::uint8_t>(s.ipv4_prefix[2]),
+                                     static_cast<std::uint8_t>(10 + a)));
+        }
+        for (std::uint8_t k = 0; k < proto::max_vpc_nat_blocks; ++k) {
+            g.blocks.push_back({.address_index = static_cast<std::uint8_t>(k % 8),
+                                .block = static_cast<std::uint8_t>(k)});
+        }
+        std::ranges::sort(g.blocks);
+        c.gateways.push_back(std::move(g));
+    }
     BOOST_TEST(encoded(c).size() == proto::max_vpc_config_size);
     BOOST_TEST(proto::encode_record(proto::RecordType::vpc_config, encoded(c)).has_value());
     c.tables.back().routes.insert(c.tables.back().routes.end() - 1,
@@ -365,22 +711,6 @@ BOOST_AUTO_TEST_CASE(header_rules) {
     BOOST_TEST((encode_error(c) == DecodeError::bad_mac));
     c.gateway_mac[0] = std::byte{0x00};  // universally administered
     BOOST_TEST((encode_error(c) == DecodeError::bad_mac));
-}
-
-struct Case {
-    const char* what;
-    void (*change)(proto::VpcConfigFrame&);
-    DecodeError want;
-};
-
-auto check_cases(std::span<const Case> cases) -> void {
-    for (const auto& k : cases) {
-        auto c = full();
-        k.change(c);
-        BOOST_TEST_CONTEXT(k.what) {
-            BOOST_TEST((encode_error(c) == k.want));
-        }
-    }
 }
 
 BOOST_AUTO_TEST_CASE(per_vpc_rules) {
@@ -560,7 +890,7 @@ BOOST_AUTO_TEST_CASE(table_and_route_rules) {
         {"unknown family",
          [](auto& c) { c.tables[0].routes[1].family = static_cast<RouteFamily>(5); },
          DecodeError::unknown_value},
-        {"unknown kind", [](auto& c) { c.tables[0].routes[1].kind = static_cast<RouteKind>(3); },
+        {"unknown kind", [](auto& c) { c.tables[0].routes[1].kind = static_cast<RouteKind>(6); },
          DecodeError::unknown_value},
         {"routes descending",
          [](auto& c) { std::swap(c.tables[0].routes[0], c.tables[0].routes[1]); },
@@ -609,14 +939,14 @@ BOOST_AUTO_TEST_CASE(strict_framing) {
     auto b = good;
     b[0] = std::byte{0};
     BOOST_TEST((decode_error(b) == DecodeError::bad_magic));
-    // Version 1 had one VPC-wide prefix and gateway.
-    for (const int v : {1, 3}) {
+    // Version 1 had one VPC-wide prefix and gateway; version 2 no gateways.
+    for (const int v : {1, 2, 4}) {
         b = good;
         b[4] = std::byte(v);
         BOOST_TEST((decode_error(b) == DecodeError::bad_version));
     }
     for (const std::size_t off :
-         {off_reserved1, off_reserved2, off_reserved2 + 5, off_blocks + 5, off_blocks + 7,
+         {off_reserved1, off_reserved2, off_reserved2 + 4, off_blocks + 5, off_blocks + 7,
           full_tables + 3, full_tables + 6, full_routes + 0x0B, full_routes + 0x0F}) {
         BOOST_TEST_CONTEXT("offset " << off) {
             b = good;
@@ -638,7 +968,7 @@ BOOST_AUTO_TEST_CASE(strict_framing) {
     BOOST_TEST((decode_error(b) == DecodeError::bad_vpc_config));
     // Unknown route kinds and families, on the wire.
     b = good;
-    b[full_routes + 8] = std::byte{3};
+    b[full_routes + 8] = std::byte{6};
     BOOST_TEST((decode_error(b) == DecodeError::unknown_value));
     b = good;
     b[full_routes + 9] = std::byte{5};
@@ -709,7 +1039,8 @@ BOOST_AUTO_TEST_CASE(signature_covers_the_config) {
 
 BOOST_AUTO_TEST_CASE(errors_have_names) {
     for (auto e :
-         {DecodeError::bad_config_version, DecodeError::bad_vpc_config, DecodeError::bad_route}) {
+         {DecodeError::bad_config_version, DecodeError::bad_vpc_config, DecodeError::bad_route,
+          DecodeError::bad_gateway, DecodeError::bad_edge_mapping}) {
         BOOST_TEST(std::string_view{proto::to_string(e)} != "unknown");
     }
 }

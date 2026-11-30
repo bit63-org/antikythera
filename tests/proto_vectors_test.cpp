@@ -297,7 +297,8 @@ BOOST_AUTO_TEST_CASE(vop5_reproduces_and_verifies) {
         [](std::span<std::byte> b, const auto& sig) { proto::set_volume_op_signature(b, sig); });
 }
 
-// Vector 12: VpcConfig version 2 (vpc-subnets-routing task 2).
+// Vector 12: VpcConfig version 3 (vpc-subnets-routing task 2,
+// vpc-internet-gateways task 1).
 BOOST_AUTO_TEST_CASE(vpc12_reproduces_and_verifies) {
     const auto a4 = [](std::uint8_t c, std::uint8_t d) -> proto::Ipv4Address {
         return {std::byte{guest_net}, std::byte{0}, std::byte{c}, std::byte{d}};
@@ -350,11 +351,30 @@ BOOST_AUTO_TEST_CASE(vpc12_reproduces_and_verifies) {
                        .ipv4_prefix = a4(2, 0),
                        .ipv4_length = 24,
                        .ipv6_prefix = std::nullopt}};
+    const proto::VpcRoute igw6{.kind = proto::RouteKind::igw,
+                               .family = proto::RouteFamily::ipv6,
+                               .length = 0,
+                               .prefix = {},
+                               .target_nic = vec::vpc12_igw};
     fields.tables = {
         {.table = 1,
          .main = true,
-         .routes = {local4, route4(proto::RouteKind::nic, a4(2, 0), 24, map2_nic_b), local6}},
-        {.table = 2, .main = false, .routes = {local4, local6}}};
+         .routes = {route4(proto::RouteKind::igw, {}, 0, vec::vpc12_igw), local4,
+                    route4(proto::RouteKind::nic, a4(2, 0), 24, map2_nic_b), igw6, local6}},
+        {.table = 2,
+         .main = false,
+         .routes = {route4(proto::RouteKind::nat, {}, 0, vec::vpc12_nat), local4, local6}}};
+    fields.gateways = {
+        {.gateway_id = vec::vpc12_igw,
+         .kind = proto::GatewayKind::igw,
+         .subnet_id = 0,
+         .addresses = {},
+         .blocks = {}},
+        {.gateway_id = vec::vpc12_nat,
+         .kind = proto::GatewayKind::nat,
+         .subnet_id = 0x5B01,
+         .addresses = {a4(1, 10), a4(1, 11)},
+         .blocks = {{.address_index = 0, .block = 5}, {.address_index = 1, .block = 0}}}};
     check_signed_vector(
         vec::vpc12, vec::vpc12_signature, fields, TestSigner{vec::key1_secret},
         [](const proto::VpcConfigFrame& c) { return proto::encode_vpc_config(c); },

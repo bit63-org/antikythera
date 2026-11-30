@@ -35,6 +35,9 @@ add_library(ak_oar_net
   oar/net/edge/edge_table.cpp
   oar/net/edge/edge_rewrite.cpp
   oar/net/edge/edge_forwarder.cpp
+  oar/net/edge/edge_config.cpp
+  oar/net/edge/outside_link.cpp
+  oar/net/edge/packet_socket_port.cpp
   oar/net/security_rules.cpp
   oar/net/flow_table.cpp
   oar/net/security_engine.cpp
@@ -309,7 +312,7 @@ target_link_libraries(ak_oar_blk
 # MappingTable, VSwitch and Vtep, and one virtio-net function per
 # transport (oar-net tasks 9 and 11). Apart from ak_oar_net for the same
 # reason as ak_oar_blk_role.
-add_library(ak_oar_net_role oar/net/net_role.cpp)
+add_library(ak_oar_net_role oar/net/net_role.cpp oar/net/edge/edge_role.cpp)
 add_library(ak::oar_net_role ALIAS ak_oar_net_role)
 target_link_libraries(ak_oar_net_role
   PUBLIC ak::oar_net ak::helm ak::proto

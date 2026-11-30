@@ -127,4 +127,13 @@ auto TunnelPeerSet::apply(std::span<const std::byte> frame) -> PeersResult {
     return count(PeersResult::applied);
 }
 
+auto TunnelPeerSet::peers() const -> std::vector<Ipv6Address> {
+    std::vector<Ipv6Address> out;
+    out.reserve(_installed.size());
+    for (const auto& [vtep, key] : _installed) {
+        out.push_back(vtep);
+    }
+    return out;
+}
+
 }  // namespace ak::oar::net

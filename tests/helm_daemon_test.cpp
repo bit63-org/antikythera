@@ -56,6 +56,7 @@
 #include "helm/sideband_binding.hpp"
 #include "helm/volume_key_seal.hpp"
 #include "hull/signature_verifier.hpp"
+#include "proto/edge_mapping.hpp"
 #include "proto/group_members.hpp"
 #include "proto/group_policy.hpp"
 #include "proto/test_vectors.hpp"
@@ -92,6 +93,7 @@ constexpr SlotNumber net_slot = 1;
 constexpr SlotNumber blk_slot = 2;
 constexpr SlotNumber hold_slot = 3;
 constexpr SlotNumber khold_slot = 4;
+constexpr SlotNumber edge_slot = 5;
 constexpr std::uint16_t net_functions = 2;
 constexpr std::uint16_t blk_functions = 1;
 constexpr std::uint64_t server = 7;
@@ -139,6 +141,10 @@ public:
         if (role == oar::Role::net) {
             _inventory.vtep.front() = std::byte{vtep_first};
             _inventory.vtep.back() = std::byte{vtep_last};
+        }
+        if (role == oar::Role::edge) {
+            _inventory.vtep.front() = std::byte{vtep_first};
+            _inventory.vtep.back() = std::byte{vtep_last + 1};
         }
     }
 
@@ -309,6 +315,35 @@ public:
         _security_policies.emplace_back(frame.begin(), frame.end());
         _security_prepares_before.push_back(_prepared.size());
         return security_status.load();
+    }
+
+    // An edge role's table frames, status and meters (vpc-internet-gateways
+    // task 6).
+    [[nodiscard]] auto edge_frames() const -> std::vector<std::vector<std::byte>> {
+        const std::scoped_lock lock{_mutex};
+        return _edge_frames;
+    }
+    auto set_edge_status(oar::EdgeStatus s) -> void {
+        const std::scoped_lock lock{_mutex};
+        _edge_status = s;
+    }
+    auto set_edge_meters(std::vector<proto::EdgeUsageEntry> m) -> void {
+        const std::scoped_lock lock{_mutex};
+        _edge_meters = std::move(m);
+    }
+    auto edge_mapping(std::span<const std::byte> frame) -> oar::Status override {
+        const std::scoped_lock lock{_mutex};
+        _edge_frames.emplace_back(frame.begin(), frame.end());
+        return oar::Status::ok;
+    }
+    auto edge_status() -> std::expected<oar::EdgeStatus, oar::Status> override {
+        const std::scoped_lock lock{_mutex};
+        return _edge_status;
+    }
+    auto edge_usage(std::uint32_t cursor)
+        -> std::expected<oar::EdgeUsagePage, oar::Status> override {
+        const std::scoped_lock lock{_mutex};
+        return _edge_pager.page(cursor, [this] { return _edge_meters; });
     }
 
     // A network role's instance metadata records, each with the number of
@@ -522,6 +557,16 @@ private:
     std::vector<std::vector<std::byte>> _frames;
     std::vector<std::vector<std::byte>> _vpc_configs;
     std::vector<std::vector<std::byte>> _security_policies;
+    std::vector<std::vector<std::byte>> _edge_frames;
+    oar::EdgeStatus _edge_status{.epoch = 3,
+                                 .snapshot_id = 0,
+                                 .applied_sequence = 0,
+                                 .entries = 0,
+                                 .capacity = 64,
+                                 .gap = false,
+                                 .overflow = false};
+    std::vector<proto::EdgeUsageEntry> _edge_meters;
+    oar::EdgeUsagePager _edge_pager;
     std::vector<std::size_t> _security_prepares_before;
     std::vector<std::size_t> _vpc_prepares_before;
     std::vector<Metadata> _metadata;
@@ -706,6 +751,7 @@ struct Rig {
     Board blk{blk_slot, oar::Role::blk, FunctionType::blk_fn, blk_functions};
     Board hold{hold_slot, oar::Role::hold, FunctionType::blk_fn, 0};
     Board khold{khold_slot, oar::Role::khold, FunctionType::blk_fn, 0};
+    Board edge{edge_slot, oar::Role::edge, FunctionType::nic_vf, 0};
     std::vector<proto::ReportBody> reports;  // loop thread only (the test thread)
     helm::HelmDaemon daemon;
 
@@ -733,6 +779,8 @@ struct Rig {
                              return blk.connect();
                          case khold_slot:
                              return khold.connect();
+                         case edge_slot:
+                             return edge.connect();
                          default:
                              return hold.connect();
                      }
@@ -1110,7 +1158,109 @@ auto security_frame(std::uint32_t net, std::uint64_t version, std::size_t groups
     return {p, *b};
 }
 
+// An edge table frame for this server (vpc-internet-gateways task 6):
+// one IPv4 pool entry, so it encodes.
+auto edge_frame(proto::EdgeMappingKind kind, std::uint64_t to)
+    -> std::pair<proto::EdgeMapping, std::vector<std::byte>> {
+    proto::EdgeMapping m{};
+    m.server_id = server;
+    m.key_id = 1;
+    m.kind = kind;
+    if (kind == proto::EdgeMappingKind::snapshot) {
+        m.snapshot_id = to;
+    } else {
+        m.from_sequence = to;
+    }
+    m.to_sequence = to;
+    proto::EdgeEntry pool{};
+    pool.kind = proto::EdgeEntryKind::pool;
+    pool.family = proto::edge_family_ipv4;
+    pool.length = 24;
+    pool.public_address[0] = std::byte{203};
+    pool.public_address[2] = std::byte{113};
+    m.entries.push_back(pool);
+    m.signature.fill(std::byte{sig_fill});
+    auto b = proto::encode_edge_mapping(m);
+    BOOST_REQUIRE(b.has_value());
+    return {m, *b};
+}
+
 }  // namespace
+
+// vpc-internet-gateways task 6: an edge role is keyed like a network
+// role but never reaches the router; it gets every edge table frame,
+// a restarted one is caught up from the kept snapshot and deltas, and
+// its status and meters are reported.
+BOOST_AUTO_TEST_CASE(edge_roles_get_the_table_and_report_status_and_usage) {
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [](helm::DaemonConfig& c) {
+              c.slots.push_back({.slot = edge_slot,
+                                 .link = {.address = helm_side(edge_slot),
+                                          .mtu = ak::helm::mctp::baseline_mtu,
+                                          .timeout = sideband_timeout}});
+              c.edge_status_interval = 0ms;  // every pass reads the status
+              c.edge_usage_interval = 0ms;   // and the meters
+          }};
+    (void)r.daemon.boot();
+    BOOST_REQUIRE(r.daemon.attached(edge_slot));
+    BOOST_TEST(r.free_functions() == net_functions + blk_functions);  // it adds none
+    r.daemon.run_once(0ms);
+    BOOST_REQUIRE(r.count<proto::EdgeApplied>() == 1U);
+    BOOST_TEST(r.last<proto::EdgeApplied>().slot == edge_slot);
+    BOOST_TEST(r.last<proto::EdgeApplied>().epoch == 3U);
+
+    const auto [snap, snap_frame] = edge_frame(proto::EdgeMappingKind::snapshot, 10);
+    const auto [d1, d1_frame] = edge_frame(proto::EdgeMappingKind::delta, 11);
+    std::thread{[&] { r.daemon.on_edge_mapping(snap, snap_frame); }}.join();
+    r.daemon.on_edge_mapping(d1, d1_frame);
+    r.daemon.run_once(0ms);
+    BOOST_TEST((r.edge.role.edge_frames() ==
+                std::vector<std::vector<std::byte>>{snap_frame, d1_frame}));  // unmodified
+    BOOST_TEST(r.net.role.edge_frames().empty());
+    BOOST_TEST(r.daemon.edge_feed().stats().snapshots_completed == 1U);
+
+    // A restarted role gets the snapshot and the delta again.
+    r.daemon.on_slot_recovered(edge_slot);
+    for (int i = 0; i < 100 && r.edge.role.edge_frames().size() < 4U; ++i) {
+        r.daemon.run_once(settle);
+    }
+    BOOST_TEST(r.edge.role.edge_frames().size() == 4U);
+    BOOST_TEST((r.edge.role.edge_frames()[2] == snap_frame));
+
+    // Status when it changes; meters when they moved.
+    auto st = oar::EdgeStatus{.epoch = 3,
+                              .snapshot_id = 10,
+                              .applied_sequence = 11,
+                              .entries = 1,
+                              .capacity = 64,
+                              .gap = false,
+                              .overflow = false};
+    r.edge.role.set_edge_status(st);
+    proto::EdgeUsageEntry meter{};
+    meter.address[0] = std::byte{203};
+    meter.address[2] = std::byte{113};
+    meter.address[3] = std::byte{9};
+    meter.packets_out = 5;
+    r.edge.role.set_edge_meters({meter});
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.last<proto::EdgeApplied>().applied_sequence == 11U);
+    BOOST_REQUIRE(r.count<proto::EdgeUsage>() == 1U);
+    BOOST_TEST(r.last<proto::EdgeUsage>().slot == edge_slot);
+    BOOST_TEST((r.last<proto::EdgeUsage>().entries == std::vector{meter}));
+    const auto applied = r.count<proto::EdgeApplied>();
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.count<proto::EdgeUsage>() == 1U);
+    BOOST_TEST(r.count<proto::EdgeApplied>() == applied);
+}
 
 // vpc-security-groups Requirement 5.4: helm forwards the newest policy
 // per VNI to every network role, and replays each to a role whose

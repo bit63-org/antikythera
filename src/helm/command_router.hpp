@@ -355,6 +355,21 @@ public:
         return std::unexpected(
             LinkError{.code = LinkErrc::refused, .status = oar::Status::unsupported});
     }
+    // An edge role's table and meters (EdgeFeed, vpc-internet-gateways
+    // task 6).
+    virtual auto edge_mapping(std::span<const std::byte> /*frame*/)
+        -> std::expected<void, LinkError> {
+        return std::unexpected(
+            LinkError{.code = LinkErrc::refused, .status = oar::Status::unsupported});
+    }
+    virtual auto edge_status() -> std::expected<oar::EdgeStatus, LinkError> {
+        return std::unexpected(
+            LinkError{.code = LinkErrc::refused, .status = oar::Status::unsupported});
+    }
+    virtual auto edge_usage() -> std::expected<std::vector<proto::EdgeUsageEntry>, LinkError> {
+        return std::unexpected(
+            LinkError{.code = LinkErrc::refused, .status = oar::Status::unsupported});
+    }
     // A network volume's ReplicaConfig, to the storage role that attaches it.
     virtual auto replica_config(std::span<const std::byte> /*frame*/)
         -> std::expected<void, LinkError> {
@@ -396,6 +411,9 @@ public:
     auto group_members(std::span<const std::byte> frame) -> std::expected<void, LinkError> override;
     auto group_membership(std::optional<std::uint32_t> since)
         -> std::expected<std::optional<OarLink::Memberships>, LinkError> override;
+    auto edge_mapping(std::span<const std::byte> frame) -> std::expected<void, LinkError> override;
+    auto edge_status() -> std::expected<oar::EdgeStatus, LinkError> override;
+    auto edge_usage() -> std::expected<std::vector<proto::EdgeUsageEntry>, LinkError> override;
     auto replica_config(std::span<const std::byte> frame)
         -> std::expected<void, LinkError> override;
     auto eject(const oar::Eject& request) -> std::expected<oar::EjectState, LinkError> override;

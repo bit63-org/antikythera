@@ -52,6 +52,11 @@ task 13.
   for tests; unit tests per counter and checksum case; `fuzz_edge`.
   _Requirements: 1.1, 1.4, 3.6, 4.3-4.6, 5.6, 6.2, 8.1, 8.2, 8.4, 8.5, 9_
   (cloud)
+  - Packet rewriting built first (`src/oar/net/edge/edge_rewrite.*`,
+    `edge_rewrite_test`, `fuzz_edge_rewrite`): translation with RFC 1624
+    checksum updates and ICMP quoted-packet rewriting, hop limits, IPv4
+    fragmentation (never splitting the L4 header, RFC 1858), ICMP and
+    ICMPv6 error and echo builders. The forwarder follows.
 - [ ] 6. Edge mode in `NetRole` and `ak-oar-net --edge CONFIG`:
   `PacketSocketPort` (TPACKET_V3 rings, PACKET_FANOUT over the
   data-plane threads), `EdgeConfig`, routed-mode next-hop resolution,

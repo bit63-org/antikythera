@@ -52,15 +52,16 @@ on:
 permissions:
   contents: read
 
-# Superseded runs are cancelled (Clark, 2026-11-30): a newer push to the
-# same PR, or to main, cancels the older run even once it has started, since
-# the newer run tests everything it would have. workflow_dispatch runs get a
-# group of their own (run id), so a push neither replaces nor cancels them.
-# cancel-stale-runs.yml handles stale runs a group cannot see (closed and
-# stacked PRs, a dispatch duplicating a PR run).
+# A newer push to a PR cancels its older run. On main a started run keeps the
+# group (GitHub collapses newer pushes into one pending run behind it);
+# cancel-stale-runs.yml cancels a superseded main run only while main has a
+# finished result from the last six hours, so main always gets one. It also
+# handles stale runs a group cannot see (closed and stacked PRs, a dispatch
+# duplicating a PR run). workflow_dispatch runs get a group of their own
+# (run id), so a push neither replaces nor cancels them.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || format('{0}-{1}', github.event_name, github.ref) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CMAKE_GENERATOR: Ninja

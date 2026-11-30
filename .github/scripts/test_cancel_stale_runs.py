@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Clark Rawlins
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for .github/scripts/cancel_stale_runs.py's decision logic (no network).
+"""Tests for scripts/cancel_stale_runs.py's decision logic (no network).
 
 Run: python3 .github/scripts/test_cancel_stale_runs.py
 """
@@ -94,8 +94,27 @@ class FindStale(unittest.TestCase):
         old = run("push", "main", "11111111", "T1", status="in_progress")
         new = run("push", "main", "22222222", "T2", status="pending")
         mod = run("push", "main", "11111111", "T1", wf=MOD)
-        got = kinds(find_stale([old, new, mod], [], "main", KEEP))
+        got = kinds(find_stale([old, new, mod], [], "main", KEEP,
+                               main_results={CI: "2026-11-30T10:00:00Z"},
+                               now="2026-11-30T12:00:00Z"))
         self.assertEqual(got, {old["id"]: "superseded"})
+
+    def test_main_run_finishes_without_a_recent_main_result(self):
+        old = run("push", "main", "11111111", "T1", status="in_progress")
+        new = run("push", "main", "22222222", "T2", status="pending")
+        now = "2026-11-30T12:00:00Z"
+        for results in ({}, {CI: None}, {CI: "2026-11-30T05:59:00Z"}):
+            self.assertEqual(find_stale([old, new], [], "main", KEEP, main_results=results,
+                                        now=now), [], results)
+        self.assertEqual(kinds(find_stale([old, new], [], "main", KEEP,
+                                          main_results={CI: "2026-11-30T06:00:00Z"}, now=now)),
+                         {old["id"]: "superseded"})
+
+    def test_other_branch_push_needs_no_main_result(self):
+        old = run("push", "release", "11111111", "T1", status="in_progress")
+        new = run("push", "release", "22222222", "T2", status="pending")
+        self.assertEqual(kinds(find_stale([old, new], [], "main", KEEP)),
+                         {old["id"]: "superseded"})
 
     def test_dispatch_schedule_kept_workflows_and_self_are_never_cancelled(self):
         d = run("workflow_dispatch", "gone", "aaaaaaaa", "T1")

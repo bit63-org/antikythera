@@ -125,7 +125,7 @@ listed in each other's peer sets for on-link failover.
 
 ## EdgeMapping frame
 
-Link record type 20 (`edge_mapping`), OarLink vendor type 0x21, chunked
+Link record type 20 (`edge_mapping`), OarLink vendor type 0x27, chunked
 like `group_members`.
 
 ```
@@ -361,7 +361,7 @@ associate again.
 ## helm on an edge server
 
 - Forwards `edge_mapping` link records to the edge role over OarLink
-  (0x21, chunked). Keeps the newest complete snapshot and the deltas
+  (0x27, chunked). Keeps the newest complete snapshot and the deltas
   after it (at most 64 MiB of deltas; past that it drops them and flags
   `need_snapshot`), and replays them in order when a role restarts.
 - Polls each edge role's `edge_status` (vendor type 0x24: snapshot ID,
@@ -373,8 +373,10 @@ associate again.
 On host servers helm reads `nat_usage` (vendor type 0x23, paged) every
 10 seconds from roles with NAT blocks and reports it as report kind 24
 `nat_usage`. Record and number reservations: link record 20; vendor
-types 0x21-0x24; report kinds 22-24 (security groups hold record 19,
-vendor types 0x25-0x26 and report kind 21).
+types 0x22-0x24 and 0x27; report kinds 22-24 (security groups hold
+record 19, vendor types 0x25-0x26 and report kind 21). The design first
+named 0x21 for `edge_mapping`, but `sanitize` (server provisioning) took
+0x21 before this build started, so `edge_mapping` moved to 0x27.
 
 ## InstanceMetadata version 2
 

@@ -21,6 +21,7 @@
 #include "proto/link.hpp"
 #include "proto/group_members.hpp"
 #include "proto/instance_metadata.hpp"
+#include "proto/edge_mapping.hpp"
 #include "proto/security_policy.hpp"
 #include "proto/vpc_config.hpp"
 #include "test_support.hpp"
@@ -53,6 +54,7 @@ struct RecordingSink final : helm::ControllerSink {
     std::vector<std::pair<proto::GroupMembers, std::vector<std::byte>>> members;
     std::vector<std::pair<proto::InstanceMetadata, std::vector<std::byte>>> metadata;
     std::vector<std::pair<proto::SecurityPolicy, std::vector<std::byte>>> security;
+    std::vector<std::pair<proto::EdgeMapping, std::vector<std::byte>>> edge;
 
     auto on_envelope(const proto::Envelope& e) -> void override { envelopes.push_back(e); }
     auto on_map_update(const proto::MapUpdate& u, std::span<const std::byte> frame)
@@ -97,6 +99,10 @@ struct RecordingSink final : helm::ControllerSink {
     auto on_security_policy(const proto::SecurityPolicy& p, std::span<const std::byte> frame)
         -> void override {
         security.emplace_back(p, std::vector<std::byte>{frame.begin(), frame.end()});
+    }
+    auto on_edge_mapping(const proto::EdgeMapping& m, std::span<const std::byte> frame)
+        -> void override {
+        edge.emplace_back(m, std::vector<std::byte>{frame.begin(), frame.end()});
     }
     std::vector<std::pair<proto::VolumeLayout, std::vector<std::byte>>> layouts;
     auto on_volume_layout(const proto::VolumeLayout& l, std::span<const std::byte> frame)
@@ -373,6 +379,29 @@ auto security_policy_record(std::uint64_t to) -> std::vector<std::byte> {
     auto b = proto::encode_security_policy(p);
     BOOST_REQUIRE(b.has_value());
     return framed(RecordType::security_policy, *b);
+}
+
+auto edge_mapping_record(std::uint64_t to) -> std::vector<std::byte> {
+    proto::EdgeMapping m{};
+    m.server_id = to;
+    m.key_id = key;
+    m.kind = proto::EdgeMappingKind::delta;
+    m.from_sequence = 4;
+    m.to_sequence = 4;
+    proto::EdgeEntry e{.op = proto::EdgeOp::put,
+                       .kind = proto::EdgeEntryKind::internet_gateway,
+                       .family = proto::edge_family_none,
+                       .length = 0,
+                       .vni = 5,
+                       .public_address = {},
+                       .private_address = {},
+                       .id = 0x7001,
+                       .owner_vtep = {},
+                       .port = 0};
+    m.entries = {e};
+    auto b = proto::encode_edge_mapping(m);
+    BOOST_REQUIRE(b.has_value());
+    return framed(RecordType::edge_mapping, *b);
 }
 
 auto volume_layout_record(std::uint64_t to) -> std::vector<std::byte> {
@@ -994,6 +1023,8 @@ BOOST_FIXTURE_TEST_CASE(protocol_violations_end_the_connection, Fixture) {
     auto bad_security = security_policy_record(server);
     bad_security[proto::record_header_size] = std::byte{0};  // SecurityPolicy magic
     bad_metadata[proto::record_header_size] = std::byte{0};  // InstanceMetadata magic
+    auto bad_edge = edge_mapping_record(server);
+    bad_edge[proto::record_header_size] = std::byte{0};  // EdgeMapping magic
     const Case cases[] = {
         {envelope_record(other_server, 10), SessionError::wrong_server},
         {map_update_record(other_server), SessionError::wrong_server},
@@ -1008,6 +1039,8 @@ BOOST_FIXTURE_TEST_CASE(protocol_violations_end_the_connection, Fixture) {
         {bad_metadata, SessionError::bad_record},
         {security_policy_record(other_server), SessionError::wrong_server},
         {bad_security, SessionError::bad_record},
+        {edge_mapping_record(other_server), SessionError::wrong_server},
+        {bad_edge, SessionError::bad_record},
         {bad_envelope, SessionError::bad_record},
         {bad_peers, SessionError::bad_record},
         {framed(RecordType::report, *report_payload), SessionError::wrong_direction},
@@ -1068,6 +1101,29 @@ BOOST_FIXTURE_TEST_CASE(security_policy_reaches_the_sink_unmodified, Fixture) {
     BOOST_TEST(std::ranges::equal(sink.security[0].second,
                                   std::span{rec}.subspan(proto::record_header_size)));
     // A sink that predates it drops it quietly.
+    DefaultSink quiet;
+    helm::ControllerSession other{server, boot,
+                                  [] {
+                                      proto::Inventory inv;
+                                      inv.boot_id = 1;
+                                      return inv;
+                                  },
+                                  quiet};
+    other.on_connected();
+    BOOST_TEST(other.on_bytes(rec).has_value());
+}
+
+// vpc-internet-gateways Requirement 7.1: an EdgeMapping for this edge
+// server reaches the sink as its exact frame, for helm to forward to its
+// edge roles; a sink with no edge role drops it quietly.
+BOOST_FIXTURE_TEST_CASE(edge_mappings_reach_the_sink_unmodified, Fixture) {
+    session.on_connected();
+    const auto rec = edge_mapping_record(server);
+    BOOST_REQUIRE(session.on_bytes(rec).has_value());
+    BOOST_REQUIRE(sink.edge.size() == 1U);
+    BOOST_TEST(sink.edge[0].first.to_sequence == 4U);
+    BOOST_TEST(
+        std::ranges::equal(sink.edge[0].second, std::span{rec}.subspan(proto::record_header_size)));
     DefaultSink quiet;
     helm::ControllerSession other{server, boot,
                                   [] {

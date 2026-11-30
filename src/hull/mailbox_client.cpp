@@ -68,6 +68,7 @@ auto status_for(AuthFailure f) -> mb::Status {
             return mb::Status::malformed;
         case AuthFailure::unknown_key:
         case AuthFailure::bad_signature:
+        case AuthFailure::key_not_valid:
             return mb::Status::bad_signature;
         case AuthFailure::crypto_failure:
             return mb::Status::internal_error;

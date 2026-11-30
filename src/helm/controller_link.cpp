@@ -386,6 +386,24 @@ auto ControllerSession::handle(const proto::Record& rec) -> std::expected<void, 
             _sink->on_credential_revocations(*list, rec.payload);
             return {};
         }
+        case proto::RecordType::cell_key_certificate: {
+            // Regional or per cell, never per server: helm cannot tell which
+            // cell is its own better than the receivers, which check it.
+            auto certificate = proto::decode_cell_key_certificate(rec.payload);
+            if (!certificate) {
+                return std::unexpected(SessionError::bad_record);
+            }
+            _sink->on_cell_key_certificate(*certificate, rec.payload);
+            return {};
+        }
+        case proto::RecordType::cell_key_revocations: {
+            auto list = proto::decode_cell_key_revocations(rec.payload);
+            if (!list) {
+                return std::unexpected(SessionError::bad_record);
+            }
+            _sink->on_cell_key_revocations(*list, rec.payload);
+            return {};
+        }
         case proto::RecordType::rotate_vtep_key: {
             auto request = proto::decode_rotate_vtep_key(rec.payload);
             if (!request) {

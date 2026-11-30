@@ -1362,6 +1362,43 @@ BOOST_AUTO_TEST_CASE(enrollment_requests_and_certificates_cross_whole) {
     }
 }
 
+// fleet-cells task 3c: cell key frames cross whole, in chunks, to the sink
+// the role set; a role with none answers unsupported.
+BOOST_AUTO_TEST_CASE(cell_key_frames_reach_the_role_s_sink_in_chunks) {
+    auto [helm_b, oar_b] = InProcessBinding::make_pair();
+    FakeOar fake;
+    std::vector<std::vector<std::byte>> sunk;  // read after the server stops
+    oar::Status answer = oar::Status::ok;
+    OarEndpoint endpoint{*oar_b, oar_config()};
+    OarLink link{*helm_b, config()};
+    const auto largest = pattern(oar::max_cell_key_frame);
+    const auto small = pattern(oar::max_map_chunk);  // one chunk
+    {
+        const Server server{endpoint, fake};
+        BOOST_TEST((link.cell_key(small).error().status == oar::Status::unsupported));
+    }
+    fake.set_cell_key_sink([&](std::span<const std::byte> frame) {
+        sunk.emplace_back(frame.begin(), frame.end());
+        return answer;
+    });
+    {
+        const Server server{endpoint, fake};
+        BOOST_TEST(link.cell_key(largest).has_value());
+        BOOST_TEST(link.cell_key(small).has_value());
+        BOOST_TEST((link.cell_key({}).error().code == LinkErrc::bad_request));  // never sent
+        BOOST_TEST((link.cell_key(pattern(oar::max_cell_key_frame + 1)).error().code ==
+                    LinkErrc::bad_request));
+    }
+    BOOST_REQUIRE(sunk.size() == 2U);
+    BOOST_TEST(sunk[0] == largest);
+    BOOST_TEST(sunk[1] == small);
+    answer = oar::Status::failed;
+    {
+        const Server server{endpoint, fake};
+        BOOST_TEST((link.cell_key(small).error().status == oar::Status::failed));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(roles_without_replicas_answer_unsupported) {
     auto [helm_b, oar_b] = InProcessBinding::make_pair();
     FakeOar fake;  // keeps the defaults

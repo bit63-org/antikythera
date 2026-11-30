@@ -81,6 +81,10 @@
 //   credential_revocations 0  total u32 | 4  offset u32 | 8  chunk (as map_update):
 //                          one controller proto::CredentialRevocations (signed;
 //                          at most max_credential_revocations_frame bytes)
+//   cell_key            0  total u32 | 4  offset u32 | 8  chunk (as map_update):
+//                          one controller proto::CellKeyCertificate or
+//                          CellKeyRevocations (root-signed; at most
+//                          max_cell_key_frame bytes), told apart by magic
 //   group_membership    0  cursor u16 | 2  flags u16 (bit 0: `since` is set)
 //                       4  since u32 (the generation helm last read whole)
 //   copy_volume         0  op u8 (CopyOp) | 1  direction u8 (CopyDirection) | 2  reserved u16
@@ -364,6 +368,9 @@ inline constexpr std::size_t max_tunnel_peers_frame = 0x30 + (2048 * 0x38) + 64;
 // (fleet-scale-networking task 2).
 inline constexpr std::size_t vtep_credential_frame = 160;
 inline constexpr std::size_t max_credential_revocations_frame = 0x20 + (16384 * 0x10) + 64;
+// The larger of a CellKeyCertificate (140 bytes) and the largest
+// CellKeyRevocations (proto::max_cell_key_revocations_size).
+inline constexpr std::size_t max_cell_key_frame = 0x20 + (1024 * 0x10) + 64;
 static_assert(max_tunnel_peers_frame <= max_map_frame);
 
 inline constexpr std::size_t response_head_size = 2;

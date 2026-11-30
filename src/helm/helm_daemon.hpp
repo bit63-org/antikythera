@@ -81,6 +81,16 @@
 // advertised `certified` in the inventory (task 4), which tells the
 // controller it may stop sending that VTEP TunnelPeers.
 //
+// Cell keys (kythira fleet-cells Requirement 5). A cell_key_certificate
+// is kept per certified key ID (the highest serial) and a
+// cell_key_revocations list once (the highest list_version); each kept
+// frame goes unmodified to every attached role, to helm's own verifier
+// and to hull (DaemonConfig::on_cell_key), and a role whose sideband
+// (re)opens gets them all before anything else, since a frame signed by a
+// cell key verifies only once the certificate is in. Each receiver checks
+// the root signature, its cell and the window itself; a role started
+// without a cell answers unsupported, which is not counted as a refusal.
+//
 // Network health (oar-net Requirement 6, task 11). Every check helm asks
 // each network role for its health; a degraded role (a peer VTEP down, a
 // path that does not carry full-size frames, an unkeyed tunnel: the
@@ -274,6 +284,9 @@ struct DaemonConfig {
     // rotation (Requirement 1.3: 10 minutes).
     KeyEpochs key_epochs;
     std::chrono::seconds tunnel_key_grace{std::chrono::minutes{10}};
+    // Each cell key certificate or revocation list helm keeps, for helm's
+    // own verifier and for hull. Empty: roles only.
+    std::function<void(std::span<const std::byte>)> on_cell_key;
     // Credential validity is in Unix seconds. Empty: system_clock::now.
     std::function<std::chrono::system_clock::time_point()> wall_clock;
     // How often network roles are asked whether their snooped joins
@@ -463,6 +476,10 @@ struct DaemonStats {
     std::uint64_t credential_revocations{0};          // lists kept: newer for their cell
     std::uint64_t credential_revocations_stale{0};    // not newer: dropped
     std::uint64_t credential_revocations_refused{0};  // a network role refused one
+    // Cell keys.
+    std::uint64_t cell_key_frames{0};          // kept: a newer certificate or list
+    std::uint64_t cell_key_frames_stale{0};    // not newer: dropped
+    std::uint64_t cell_key_frames_refused{0};  // a role refused one (not unsupported)
 };
 
 class HelmDaemon final : public ControllerSink, public ReportSink, public SequencerObserver {
@@ -596,6 +613,10 @@ public:
     auto on_rotate_vtep_key(const proto::RotateVtepKey& request) -> void override;
     auto on_vtep_credential(const proto::VtepCredential& credential,
                             std::span<const std::byte> frame) -> void override;
+    auto on_cell_key_certificate(const proto::CellKeyCertificate& certificate,
+                                 std::span<const std::byte> frame) -> void override;
+    auto on_cell_key_revocations(const proto::CellKeyRevocations& list,
+                                 std::span<const std::byte> frame) -> void override;
     auto on_credential_revocations(const proto::CredentialRevocations& list,
                                    std::span<const std::byte> frame) -> void override;
     // A slot hull wrote (RSP_SLOT or EVT_SLOT), from the MailboxDevice.
@@ -669,6 +690,12 @@ private:
         std::uint64_t list_version{0};
         std::vector<std::byte> frame;
     };
+    struct CellKeyFrame {
+        bool revocations{false};      // a CellKeyRevocations, else a certificate
+        proto::KeyId cell_key_id{0};  // certificates
+        std::uint64_t order{0};       // serial, or list_version
+        std::vector<std::byte> frame;
+    };
     struct LayoutFrame {
         std::uint64_t volume_id{0};
         std::uint64_t epoch{0};
@@ -714,7 +741,7 @@ private:
                      VpcFrame, PolicyFrame, MembersFrame, MetadataFrame, LayoutFrame,
                      proto::SelfTest, PowerPolicyFrame, StandingSetFrame, BootImageFrame,
                      HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
-                     RevocationsFrame, SecurityFrame>;
+                     RevocationsFrame, SecurityFrame, CellKeyFrame>;
     // Where a NIC with a kept record is plugged: its network role's slot
     // and function.
     struct MetadataHome {
@@ -896,6 +923,9 @@ private:
     auto keep_credential(CredentialFrame& credential) -> void;
     auto keep_revocations(RevocationsFrame& list) -> void;
     auto send_credentials(SlotState& slot) -> void;
+    auto keep_cell_key(CellKeyFrame& frame) -> void;
+    auto send_cell_keys(SlotState& slot) -> void;
+    auto count_cell_key_refusal(const std::expected<void, LinkError>& r) -> void;
     auto poll_health(SlotState& slot) -> void;
     // Opens the sideband, reads the inventory, registers with the router.
     auto attach(SlotState& slot) -> bool;
@@ -939,6 +969,8 @@ private:
     std::map<std::uint32_t, SecurityFrame> _security_policies;  // the newest, by VNI
     std::map<oar::Vtep, CredentialFrame> _credentials;          // the newest, by VTEP
     std::map<std::uint32_t, RevocationsFrame> _revocations;     // the newest, by cell
+    std::map<proto::KeyId, CellKeyFrame> _cell_certificates;    // the newest, by cell_key_id
+    std::optional<CellKeyFrame> _cell_revocations;              // the newest list
     std::map<std::uint64_t, MetadataFrame> _metadata;           // the newest, by NIC ID
     std::map<std::uint64_t, MetadataHome> _metadata_homes;      // by NIC ID
     GroupUsageReporter _groups;

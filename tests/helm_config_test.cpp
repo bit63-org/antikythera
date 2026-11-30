@@ -159,6 +159,21 @@ BOOST_AUTO_TEST_CASE(power_on_directives_parse) {
     BOOST_TEST(contains(error_of(base + "power-marker relative\n"), "absolute path"));
 }
 
+// fleet-cells task 3c: the cell whose certified keys helm trusts.
+BOOST_AUTO_TEST_CASE(cell_directive_parses) {
+    auto plain = helm::parse_helm_config(base);
+    BOOST_REQUIRE(plain.has_value());
+    BOOST_TEST(!plain->cell_id.has_value());
+    auto c = helm::parse_helm_config(base + "cell 0\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST(c->cell_id.value_or(1) == 0U);
+    auto big = helm::parse_helm_config(base + "cell 4294967295\n");
+    BOOST_REQUIRE(big.has_value());
+    BOOST_TEST(big->cell_id.value_or(0) == 4294967295U);
+    BOOST_TEST(contains(error_of(base + "cell 4294967296\n"), "32-bit"));
+    BOOST_TEST(contains(error_of(base + "cell three\n"), "32-bit"));
+}
+
 // server-provisioning Requirement 4: the boot function and the boot layer.
 BOOST_AUTO_TEST_CASE(boot_function_directives_parse) {
     auto plain = helm::parse_helm_config(base);

@@ -91,6 +91,7 @@
 #include "helm/store_anchor.hpp"
 #include "helm/time_floor.hpp"
 #include "hull/host_setup.hpp"
+#include "hull/cell_keys.hpp"
 #include "hull/signature_verifier.hpp"
 #include "objstore/image_store_config.hpp"
 #include "objstore/s3_object_store.hpp"
@@ -177,6 +178,10 @@ public:
                               std::span<const std::byte, ak::proto::ed25519_signature_size> sig,
                               std::uint16_t key_id) const -> bool override {
         return _verifier.verify(message, sig, key_id).has_value();
+    }
+    // A cell key frame helm keeps (fleet-cells Requirement 5).
+    auto install_cell_key(std::span<const std::byte> frame) -> void {
+        static_cast<void>(ak::hull::install_cell_key_frame(_verifier, frame));
     }
 
 private:
@@ -325,7 +330,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
                          controller_keys.error().reason);
             return exit_usage;
         }
-        auto v = ak::hull::SignatureVerifier::create(*controller_keys);
+        auto v = ak::hull::make_controller_verifier(*controller_keys, cfg.cell_id);
         if (!v) {
             std::println(stderr, "{}: controller-keys: {}", log_name,
                          ak::hull::to_string(v.error()));
@@ -386,6 +391,11 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // host_power records (server-provisioning Requirement 3) under the
     // same controller keys.
     daemon_config.controller_keys = verifier.get();
+    if (verifier && cfg.cell_id) {
+        daemon_config.on_cell_key = [v = verifier.get()](std::span<const std::byte> frame) {
+            v->install_cell_key(frame);
+        };
+    }
     // helm's enrollment state (server-provisioning task 2). With an
     // enrollment endpoint, helm measures its own image into PCR 11 and
     // enrolls by credential activation and a quote (Requirement 2.1),

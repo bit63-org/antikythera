@@ -66,6 +66,13 @@
 //                                      key for the network role in that slot
 //                                      at key_epoch (.kiro/specs/
 //                                      fleet-scale-networking/ Requirement 1)
+//   cell_key_certificate controller -> helm a CellKeyCertificate (cell_key.hpp):
+//                                      a root key delegating to a cell key or
+//                                      the regional network key (kythira
+//                                      fleet-cells Requirement 5)
+//   cell_key_revocations controller -> helm a CellKeyRevocations
+//                                      (cell_key.hpp): the root's revoked
+//                                      cell key certificates
 //
 //   host_power    controller -> helm   a HostPower (host_lifecycle.hpp):
 //                                      power the host on or off, cycle it,
@@ -116,6 +123,12 @@
 // khold role to measure its drives and link again (Requirement 12.1), and
 // the answer is the role's next capacity report.
 //
+// helm forwards cell_key_certificate and cell_key_revocations unmodified
+// to hull and every role, keeping the newest certificate per certified key
+// ID and the newest list to replay after a restart or a reopened sideband.
+// Each receiver verifies them under its own root keys; helm trusts them
+// no more than the receivers do. Types 40-49 are fleet-cells'.
+//
 // rotate_vtep_key is unsigned too: it travels only on this authenticated
 // link, carries no key, and only moves the slot's key epoch forward. helm
 // derives the new key from its secure element, keeps the epoch in its
@@ -153,6 +166,7 @@
 
 #include "common/wire.hpp"
 #include "proto/boot_image.hpp"
+#include "proto/cell_key.hpp"
 #include "proto/codec.hpp"
 #include "proto/der.hpp"
 #include "proto/envelope.hpp"
@@ -213,7 +227,9 @@ inline constexpr std::size_t max_record_payload =
               max_security_policy_size,
               rotate_vtep_key_size,
               vtep_credential_size,
-              max_credential_revocations_size});
+              max_credential_revocations_size,
+              cell_key_certificate_size,
+              max_cell_key_revocations_size});
 
 // Values are part of the wire protocol: never renumber.
 enum class RecordType : std::uint16_t {
@@ -244,6 +260,8 @@ enum class RecordType : std::uint16_t {
     vtep_credential = 30,
     credential_revocations = 31,
     rotate_vtep_key = 35,
+    cell_key_certificate = 40,
+    cell_key_revocations = 41,
 };
 
 // The command code a CommandOutcome carries for a link record helm acts on
@@ -311,7 +329,8 @@ namespace detail {
     return (t >= RecordType::envelope && t <= RecordType::security_policy) ||
            (t >= RecordType::host_power && t <= RecordType::boot_image) ||
            t == RecordType::vtep_credential || t == RecordType::credential_revocations ||
-           t == RecordType::rotate_vtep_key;
+           t == RecordType::rotate_vtep_key || t == RecordType::cell_key_certificate ||
+           t == RecordType::cell_key_revocations;
 }
 
 }  // namespace detail

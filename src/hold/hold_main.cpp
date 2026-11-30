@@ -23,6 +23,11 @@
 // 64 hex digits). The controller grants leases, so a primary serves reads
 // only while it holds one.
 //
+// --cell-id N (kythira fleet-cells Requirement 5) also trusts the keys the
+// root keys certify for cell N (0 for a deployment with no cells), which
+// helm forwards as cell key frames (hull/cell_keys.hpp). Without it only
+// the --controller-key keys verify, and cell key frames are refused.
+//
 // With the sideband the role enrolls (block-volume-service task 12): --key
 // is its own key, created (0600) if the file does not exist, and --cert
 // is where it keeps the certificate the controller's CA issues for it,
@@ -69,6 +74,7 @@
 #include "hold/server/hold_role.hpp"
 #include "hold/server/node.hpp"
 #include "hold/store/file_layer.hpp"
+#include "hull/cell_keys.hpp"
 #include "hull/signature_verifier.hpp"
 #include "proto/replica_config.hpp"
 #include "tls/role_identity.hpp"
@@ -96,6 +102,7 @@ struct Options {
     std::optional<std::uint64_t> eid;
     std::optional<std::uint64_t> helm_eid;
     std::vector<ak::hull::ControllerKey> keys;
+    std::optional<std::uint32_t> cell;     // --cell-id: trust this cell's keys
     ak::helm::oar::RoleIdentity identity;  // --serial, --firmware, --drive-serial
     bool has_identity{false};
     std::vector<ak::helm::SanitizeTarget> devices;  // --drive-device
@@ -113,6 +120,7 @@ auto usage() -> int {
         "               --ca FILE --cert FILE --key FILE\n"
         "               ( --sideband PATH --addr A --helm-addr A --eid E --helm-eid E\n"
         "                 --controller-key ID:HEX [--controller-key ID:HEX ...]\n"
+        "                 [--cell-id N]\n"
         "               | --configs DIR )\n"
         "               [--serial TEXT [--firmware TEXT] [--drive-serial SERIAL:BYTES ...]]\n"
         "               [--drive-device SERIAL:PATH ...]");
@@ -231,6 +239,10 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             o.eid = parse_bounded(value, max_eid);
         } else if (flag == "--helm-eid") {
             o.helm_eid = parse_bounded(value, max_eid);
+        } else if (const auto cell = ak::hull::parse_cell_option(flag, value, o.cell)) {
+            if (!*cell) {
+                return std::nullopt;
+            }
         } else if (flag == "--controller-key") {
             auto key = parse_controller_key(value);
             if (!key) {
@@ -267,6 +279,10 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
     }
     if (sideband && (o.sideband.empty() || !o.addr || !o.helm_addr || !o.eid || !o.helm_eid ||
                      o.keys.empty())) {
+        return std::nullopt;
+    }
+    // Cell keys need root keys to certify them.
+    if (o.cell && o.keys.empty()) {
         return std::nullopt;
     }
     return o;
@@ -482,7 +498,7 @@ auto main(int argc, char** argv) -> int {
         return 0;
     }
 
-    auto keys = ak::hull::SignatureVerifier::create(opts->keys);
+    auto keys = ak::hull::make_controller_verifier(opts->keys, opts->cell);
     if (!keys) {
         std::println(stderr, "ak-hold: controller keys: {}", ak::hull::to_string(keys.error()));
         return 2;
@@ -495,6 +511,9 @@ auto main(int argc, char** argv) -> int {
         random_seq()};
     if (opts->has_identity) {
         role.set_identity(opts->identity);
+    }
+    if (verifier && opts->cell) {
+        role.set_cell_key_sink(ak::hull::cell_key_sink(verifier));
     }
     // Media sanitize at decommission: every drive given a device, and
     // every drive named without one (reported failed).

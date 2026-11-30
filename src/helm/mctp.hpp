@@ -277,6 +277,8 @@ enum class VendorType : std::uint8_t {
     security_usage = 0x26,
     vtep_credential = 0x31,
     credential_revocations = 0x32,
+    // fleet-cells owns 0x38-0x3F.
+    cell_key = 0x38,
 };
 
 struct VendorHeader {

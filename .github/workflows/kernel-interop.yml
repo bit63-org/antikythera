@@ -6,11 +6,10 @@
 # runs on a GitHub-hosted VM and rebuilds the GCC tree (about a minute)
 # instead of sharing ci.yml's self-hosted build.
 #
-# A workflow of its own, not a job in ci.yml: ci.yml's main-branch
-# concurrency group lets a run in progress finish, so while this job sat
-# in the saturated hosted queue every later main run of ci.yml waited
-# "pending" behind it. Not a required check. Superseded runs are
-# cancelled on main too, since only the newest result matters.
+# A workflow of its own, not a job in ci.yml: its hosted queue wait would
+# otherwise hold ci.yml's concurrency group, and every later main run of
+# ci.yml would wait "pending" behind it. Not a required check. Superseded
+# runs are cancelled on main too, since only the newest result matters.
 
 name: kernel-interop
 
@@ -23,9 +22,15 @@ on:
 permissions:
   contents: read
 
+# Superseded runs are cancelled (Clark, 2026-11-30): a newer push to the
+# same PR, or to main, cancels the older run even once it has started, since
+# the newer run tests everything it would have. workflow_dispatch runs get a
+# group of their own (run id), so a push neither replaces nor cancels them.
+# cancel-stale-runs.yml handles stale runs a group cannot see (closed and
+# stacked PRs, a dispatch duplicating a PR run).
 concurrency:
-  group: kernel-interop-${{ github.ref }}
-  cancel-in-progress: true
+  group: kernel-interop-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
   CMAKE_GENERATOR: Ninja

@@ -8,7 +8,9 @@
 #include <charconv>
 #include <cstdio>
 #include <ctime>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -311,6 +313,32 @@ template<typename T, typename F> auto lines_of(const std::vector<T>& items, F te
     return out;
 }
 
+// The NIC's public IPv4 associations whose private address the NIC holds
+// now (a record can name an address the map no longer gives the NIC; that
+// one is not served), in record order.
+auto served_associations(const MetadataView& view) -> std::vector<proto::MetadataAssociation> {
+    std::vector<proto::MetadataAssociation> out;
+    for (const auto& a : view.record->associations) {
+        if (std::ranges::find(view.network.ipv4, a.private_address) != view.network.ipv4.end()) {
+            out.push_back(a);
+        }
+    }
+    return out;
+}
+
+// The public address of the NIC's primary private IPv4 address, if any.
+auto primary_public(const MetadataView& view) -> std::optional<neighbor::Ipv4Address> {
+    if (view.network.ipv4.empty()) {
+        return std::nullopt;
+    }
+    for (const auto& a : view.record->associations) {
+        if (a.private_address == view.network.ipv4.front()) {
+            return a.public_address;
+        }
+    }
+    return std::nullopt;
+}
+
 auto json_string(std::string_view s) -> std::string {
     std::string out{"\""};
     for (const char c : s) {
@@ -411,7 +439,7 @@ auto lookup(std::string_view rest, const MetadataView& view)
     if (key.empty() || key == "/") {
         return ok(lines({"ami-id", "ami-launch-index", "hostname", "instance-id", "instance-type",
                          "local-hostname", net.ipv4.empty() ? "" : "local-ipv4", "mac", "network/",
-                         "placement/"}));
+                         "placement/", primary_public(view) ? "public-ipv4" : ""}));
     }
     if (key == "/ami-id") {
         return ok(m.image_id);
@@ -437,6 +465,13 @@ auto lookup(std::string_view rest, const MetadataView& view)
     if (key == "/mac") {
         return ok(mac_text(net.mac));
     }
+    if (key == "/public-ipv4") {
+        const auto pub = primary_public(view);
+        if (!pub) {
+            return std::nullopt;
+        }
+        return ok(ipv4_text(*pub));
+    }
     if (is_dir(key, "/placement")) {
         return ok("availability-zone\nregion");
     }
@@ -461,20 +496,45 @@ auto lookup(std::string_view rest, const MetadataView& view)
         return std::nullopt;
     }
     const auto leaf = key.substr(prefix.size());
+    const auto associations = served_associations(view);
     if (leaf.empty() || leaf == "/") {
-        return ok(lines({"device-number", "interface-id", net.ipv6.empty() ? "" : "ipv6s",
-                         "local-ipv4s", "mac", net.subnet_id ? "subnet-id" : "",
-                         net.subnet4 ? "subnet-ipv4-cidr-block" : "",
-                         net.subnet6 ? "subnet-ipv6-cidr-blocks" : "", "vpc-id",
-                         net.vpc4.empty() ? "" : "vpc-ipv4-cidr-block",
-                         net.vpc4.empty() ? "" : "vpc-ipv4-cidr-blocks",
-                         net.vpc6 ? "vpc-ipv6-cidr-blocks" : ""}));
+        return ok(lines(
+            {"device-number", "interface-id", associations.empty() ? "" : "ipv4-associations/",
+             net.ipv6.empty() ? "" : "ipv6s", "local-ipv4s", "mac",
+             associations.empty() ? "" : "public-ipv4s", net.subnet_id ? "subnet-id" : "",
+             net.subnet4 ? "subnet-ipv4-cidr-block" : "",
+             net.subnet6 ? "subnet-ipv6-cidr-blocks" : "", "vpc-id",
+             net.vpc4.empty() ? "" : "vpc-ipv4-cidr-block",
+             net.vpc4.empty() ? "" : "vpc-ipv4-cidr-blocks",
+             net.vpc6 ? "vpc-ipv6-cidr-blocks" : ""}));
     }
     if (leaf == "/device-number") {
         return ok(std::to_string(m.device_index));
     }
     if (leaf == "/interface-id") {
         return ok(m.interface_id);
+    }
+    if (!associations.empty()) {
+        if (is_dir(leaf, "/ipv4-associations")) {
+            return ok(lines_of(associations, [](const proto::MetadataAssociation& a) {
+                return ipv4_text(a.public_address);
+            }));
+        }
+        constexpr std::string_view assoc = "/ipv4-associations/";
+        if (leaf.starts_with(assoc)) {
+            const auto pub = leaf.substr(assoc.size());
+            for (const auto& a : associations) {
+                if (ipv4_text(a.public_address) == pub) {
+                    return ok(ipv4_text(a.private_address));
+                }
+            }
+            return std::nullopt;
+        }
+        if (leaf == "/public-ipv4s") {
+            return ok(lines_of(associations, [](const proto::MetadataAssociation& a) {
+                return ipv4_text(a.public_address);
+            }));
+        }
     }
     if (leaf == "/ipv6s" && !net.ipv6.empty()) {
         return ok(lines_of(net.ipv6, ipv6_text));

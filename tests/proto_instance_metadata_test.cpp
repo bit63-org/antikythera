@@ -64,6 +64,10 @@ auto sample() -> proto::InstanceMetadata {
     return m;
 }
 
+auto v4(std::uint8_t a, std::uint8_t b, std::uint8_t c, std::uint8_t d) -> proto::Ipv4Address {
+    return {std::byte{a}, std::byte{b}, std::byte{c}, std::byte{d}};
+}
+
 auto encoded(const proto::InstanceMetadata& m) -> std::vector<std::byte> {
     auto b = proto::encode_instance_metadata(m);
     BOOST_REQUIRE_MESSAGE(b.has_value(), (b ? "" : proto::to_string(b.error())));
@@ -87,15 +91,15 @@ auto encode_error(const proto::InstanceMetadata& m) -> DecodeError {
 BOOST_AUTO_TEST_SUITE(instance_metadata, *boost::unit_test::timeout(unit_timeout_seconds))
 
 BOOST_AUTO_TEST_CASE(layout) {
-    static_assert(proto::min_instance_metadata_size == 0x38 + 18 + 64);
-    static_assert(proto::max_instance_metadata_size == 18'808);
+    static_assert(proto::min_instance_metadata_size == 0x38 + 18 + 1 + 64);
+    static_assert(proto::max_instance_metadata_size == 19'321);
     static_assert(proto::max_instance_metadata_size <= proto::max_record_payload);
     const auto m = sample();
     const auto b = encoded(m);
     const std::size_t strings = 19 + 8 + 8 + 12 + 25 + 9 + 8 + 8 + 8;
     BOOST_REQUIRE_EQUAL(b.size(), proto::instance_metadata_size(strings, m.user_data.size()));
     const auto header =
-        ak::test::bytes_of('A', 'K', 'I', 'M', 0x01, 0x00, 0x01, 0x00,      // magic, version, key
+        ak::test::bytes_of('A', 'K', 'I', 'M', 0x02, 0x00, 0x01, 0x00,      // magic, version, key
                            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,  // server
                            0x11, 0, 0, 0, 0, 0, 0, 0,                       // NIC
                            0x03, 0, 0, 0, 0, 0, 0, 0,                       // version
@@ -108,6 +112,24 @@ BOOST_AUTO_TEST_CASE(layout) {
     BOOST_TEST(std::to_integer<int>(b[off_strings]) == 19);
     BOOST_TEST(std::to_integer<char>(b[off_strings + 1]) == 'i');
     BOOST_TEST(std::to_integer<char>(b[b.size() - 64 - 1]) == '\n');
+    // No associations: one zero count byte between the strings and the
+    // user data.
+    BOOST_TEST(std::to_integer<int>(b[off_strings + strings + 9]) == 0);
+}
+
+BOOST_AUTO_TEST_CASE(association_layout) {
+    auto m = sample();
+    m.associations = {{.private_address = v4(10, 0, 0, 17), .public_address = v4(203, 0, 113, 7)},
+                      {.private_address = v4(10, 0, 0, 18), .public_address = v4(198, 51, 100, 9)}};
+    const auto b = encoded(m);
+    const std::size_t strings = 19 + 8 + 8 + 12 + 25 + 9 + 8 + 8 + 8;
+    BOOST_REQUIRE_EQUAL(b.size(), proto::instance_metadata_size(strings, m.user_data.size(), 2));
+    const auto at = off_strings + strings + 9;
+    const auto expect = ak::test::bytes_of(2, 10, 0, 0, 17, 203, 0, 113, 7,  // count, first pair
+                                           10, 0, 0, 18, 198, 51, 100, 9);   // second pair
+    BOOST_TEST(std::ranges::equal(std::span{b}.subspan(at, expect.size()), expect));
+    BOOST_TEST(std::to_integer<char>(b[at + expect.size()]) == '#');  // user data follows
+    BOOST_TEST((proto::decode_instance_metadata(b).value() == m));
 }
 
 BOOST_AUTO_TEST_CASE(round_trips) {
@@ -143,6 +165,11 @@ BOOST_AUTO_TEST_CASE(largest_frame_round_trips) {
     m.interface_id = "eni-" + fill;
     m.vpc_id = "vpc-" + fill;
     m.user_data.assign(proto::max_user_data_size, std::byte{0xFF});
+    for (std::size_t i = 0; i < proto::max_metadata_associations; ++i) {
+        const auto n = static_cast<std::uint8_t>(i + 1);
+        m.associations.push_back(
+            {.private_address = v4(10, 0, 1, n), .public_address = v4(203, 0, 113, n)});
+    }
     // local_hostname is the one string an RFC 1123 name limits to 253.
     BOOST_TEST((encode_error(m) == DecodeError::bad_metadata));
     m.local_hostname.resize(253);
@@ -215,7 +242,9 @@ BOOST_AUTO_TEST_CASE(strict_decode) {
     b[0] = std::byte{'X'};
     BOOST_TEST((decode_error(b) == DecodeError::bad_magic));
     b = good;
-    b[4] = std::byte{2};
+    b[4] = std::byte{1};  // version 1 is not accepted
+    BOOST_TEST((decode_error(b) == DecodeError::bad_version));
+    b[4] = std::byte{3};
     BOOST_TEST((decode_error(b) == DecodeError::bad_version));
     b = good;
     b[off_reserved + 1] = std::byte{1};
@@ -243,6 +272,58 @@ BOOST_AUTO_TEST_CASE(strict_decode) {
     b = good;
     b.push_back(std::byte{0});
     BOOST_TEST((decode_error(b) == DecodeError::trailing_bytes));
+}
+
+BOOST_AUTO_TEST_CASE(association_rules_both_ways) {
+    const auto with = [](std::vector<proto::MetadataAssociation> a) {
+        auto m = sample();
+        m.associations = std::move(a);
+        return m;
+    };
+    const auto pair = [](std::uint8_t priv, std::uint8_t pub) {
+        return proto::MetadataAssociation{.private_address = v4(10, 0, 0, priv),
+                                          .public_address = v4(203, 0, 113, pub)};
+    };
+    BOOST_TEST(proto::encode_instance_metadata(with({pair(1, 9), pair(2, 8)})).has_value());
+    // Ascending by private address, each private once.
+    BOOST_TEST(
+        (encode_error(with({pair(2, 9), pair(1, 8)})) == DecodeError::addresses_not_ascending));
+    BOOST_TEST(
+        (encode_error(with({pair(1, 9), pair(1, 8)})) == DecodeError::addresses_not_ascending));
+    // Each public once.
+    BOOST_TEST((encode_error(with({pair(1, 9), pair(2, 9)})) == DecodeError::bad_metadata));
+    // Both unicast.
+    auto bad = with({pair(1, 9)});
+    bad.associations[0].public_address = v4(0, 0, 0, 0);
+    BOOST_TEST((encode_error(bad) == DecodeError::bad_guest_address));
+    bad.associations[0].public_address = v4(224, 0, 0, 1);
+    BOOST_TEST((encode_error(bad) == DecodeError::bad_guest_address));
+    bad = with({pair(1, 9)});
+    bad.associations[0].private_address = v4(255, 255, 255, 255);
+    BOOST_TEST((encode_error(bad) == DecodeError::bad_guest_address));
+    // At most 64.
+    std::vector<proto::MetadataAssociation> many;
+    for (std::size_t i = 0; i <= proto::max_metadata_associations; ++i) {
+        const auto n = static_cast<std::uint8_t>(i + 1);
+        many.push_back(pair(n, n));
+    }
+    BOOST_TEST((encode_error(with(many)) == DecodeError::too_many_addresses));
+
+    // The same rules on decode: hand-edit a good two-pair frame.
+    const auto good = encoded(with({pair(1, 9), pair(2, 8)}));
+    const std::size_t at = off_strings + 19 + 8 + 8 + 12 + 25 + 9 + 8 + 8 + 8 + 9;
+    auto b = good;
+    b[at + 4] = std::byte{3};  // first private now above the second
+    BOOST_TEST((decode_error(b) == DecodeError::addresses_not_ascending));
+    b = good;
+    b[at + 16] = std::byte{9};  // second public equals the first
+    BOOST_TEST((decode_error(b) == DecodeError::bad_metadata));
+    b = good;
+    b[at + 5] = std::byte{240};  // first public 240.0.113.9
+    BOOST_TEST((decode_error(b) == DecodeError::bad_guest_address));
+    b = good;
+    b[at] = std::byte{65};
+    BOOST_TEST((decode_error(b) == DecodeError::too_many_addresses));
 }
 
 // Signed like the controller signs it, verified like oar-net will verify it.

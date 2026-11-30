@@ -405,6 +405,48 @@ BOOST_AUTO_TEST_CASE(the_path_table) {
     BOOST_TEST(doc.find("\"region\" : \"region-1\"") != std::string::npos);
 }
 
+// vpc-internet-gateways Requirement 12.2: public addresses from the
+// record's associations, only for private addresses the NIC holds.
+BOOST_AUTO_TEST_CASE(public_ipv4_paths) {
+    Answers a;
+    const auto v4 = [](std::uint8_t x, std::uint8_t y, std::uint8_t z, std::uint8_t w) {
+        return proto::Ipv4Address{std::byte{x}, std::byte{y}, std::byte{z}, std::byte{w}};
+    };
+    const std::string mac = "/latest/meta-data/network/interfaces/macs/02:00:00:0a:bc:de/";
+    // None yet: no public paths at all.
+    BOOST_TEST(a.status("/latest/meta-data/public-ipv4") == 404U);
+    BOOST_TEST(a.status(mac + "public-ipv4s") == 404U);
+    BOOST_TEST(a.status(mac + "ipv4-associations/") == 404U);
+
+    // The secondary address only: listed per interface, no public-ipv4.
+    a.m.associations = {
+        {.private_address = v4(10, 0, 0, 6), .public_address = v4(198, 51, 100, 9)},
+        {.private_address = v4(10, 0, 0, 77), .public_address = v4(198, 51, 100, 1)},  // gone
+    };
+    BOOST_TEST(a.status("/latest/meta-data/public-ipv4") == 404U);
+    BOOST_TEST(a.body(mac + "public-ipv4s") == "198.51.100.9");
+    BOOST_TEST(a.body(mac + "ipv4-associations") == "198.51.100.9");
+    BOOST_TEST(a.body(mac + "ipv4-associations/198.51.100.9") == "10.0.0.6");
+    BOOST_TEST(a.status(mac + "ipv4-associations/198.51.100.1") == 404U);
+
+    // And the primary: public-ipv4 everywhere.
+    a.m.associations.insert(a.m.associations.begin(), {.private_address = v4(10, 0, 0, 5),
+                                                       .public_address = v4(203, 0, 113, 7)});
+    BOOST_TEST(a.body("/latest/meta-data") ==
+               "ami-id\nami-launch-index\nhostname\ninstance-id\ninstance-type\n"
+               "local-hostname\nlocal-ipv4\nmac\nnetwork/\nplacement/\npublic-ipv4");
+    BOOST_TEST(a.body("/latest/meta-data/public-ipv4") == "203.0.113.7");
+    BOOST_TEST(a.body(mac) ==
+               "device-number\ninterface-id\nipv4-associations/\nipv6s\nlocal-ipv4s\nmac\n"
+               "public-ipv4s\nsubnet-id\nsubnet-ipv4-cidr-block\nsubnet-ipv6-cidr-blocks\n"
+               "vpc-id\nvpc-ipv4-cidr-block\nvpc-ipv4-cidr-blocks\nvpc-ipv6-cidr-blocks");
+    BOOST_TEST(a.body(mac + "public-ipv4s") == "203.0.113.7\n198.51.100.9");
+    BOOST_TEST(a.body(mac + "ipv4-associations/") == "203.0.113.7\n198.51.100.9");
+    BOOST_TEST(a.body(mac + "ipv4-associations/203.0.113.7") == "10.0.0.5");
+    BOOST_TEST(a.status(mac + "ipv4-associations/203.0.113.07") == 404U);
+    BOOST_TEST(a.status(mac + "ipv4-associations/10.0.0.5") == 404U);
+}
+
 BOOST_AUTO_TEST_CASE(imdsv2_rules) {
     Answers a;
     const auto issued = a(put_token("21600"));

@@ -251,6 +251,35 @@ checksum helpers.
    gateway when it has no internet gateway. Send to the VTEP through the
    tunnel with inner MACs set to the VPC's gateway MAC.
 
+### Forwarder notes (task 5)
+
+Built as `src/oar/net/edge/edge_rewrite.*` (pure packet rewriting) and
+`src/oar/net/edge/edge_forwarder.*` (`EdgeForwarder`, `OutsidePort`).
+Decisions made while building it:
+
+- The edge does not lower the TTL outbound; the source role already
+  did (Requirement 3.6). A hairpinned packet takes the inbound path and
+  is lowered there.
+- A NAT gateway's block is chosen by the TCP or UDP port, the ICMP echo
+  identifier, or, for an ICMP error, the quoted packet's port. A later
+  fragment has no port: outbound it passes when the tunnel peer owns any
+  block of that address; inbound it is dropped (`edge_drop_no_block`),
+  since a stateless edge cannot tie it to its first fragment.
+- Fragmentation needed and packet too big go back through the tunnel
+  from the role's outside address, with the gateway the frame was sent
+  to as source and the sender as destination, quoting the packet as the
+  NIC sent it (before translation). Inbound, a packet over `inner_mtu`
+  (the hosts' guest MTU) is fragmented or answered out the outside port
+  the same way.
+- Rate limits are token buckets: per source for errors sent to hosts,
+  one shared bucket for echo replies and time exceeded sent outside,
+  and the optional per-address inbound limit, checked only for
+  addresses in the table so packets cannot grow the bucket map.
+- Spoofed outside sources also include limited broadcast, the whole of
+  224/4 and 240/4, and IPv4-mapped IPv6 addresses.
+- Meters are keyed by public address and created only for table
+  entries, at most the table's capacity.
+
 ## Packet I/O
 
 Compared on 2026-11-27, with rough per-core figures from published

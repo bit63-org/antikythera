@@ -11,10 +11,12 @@ name: Cancel stale runs
 # itself), are in .github/scripts/cancel_stale_runs.py.
 #
 # Concurrency groups already cancel the commonest case, a newer push to the
-# same PR or to main, the moment the new run is created. This workflow
-# catches what a group cannot see: groups are per workflow and per PR
-# number, so they miss runs of a closed or recreated PR, stacked PRs, and
-# the duplicate a workflow_dispatch makes on a PR's head.
+# same PR, the moment the new run is created. This workflow catches what a
+# group cannot see: groups are per workflow and per PR number, so they miss
+# runs of a closed or recreated PR, stacked PRs, and the duplicate a
+# workflow_dispatch makes on a PR's head. It also cancels a superseded main
+# run, but only while main has a recent finished result, which a
+# concurrency flag cannot express.
 #
 # Triggers: every PR event that can make runs stale (a push, opening a
 # stacked PR, closing, a base change) so it acts within a minute, plus a

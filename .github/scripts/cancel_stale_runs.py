@@ -12,6 +12,13 @@ would arrive before anyone can act on it. This script cancels four kinds:
               run on a branch where a newer push run of the same workflow is
               already waiting. Each run tests the whole tree at its commit,
               so the newer run covers everything the older one would have.
+              On the default branch, though, only while that workflow has a
+              finished result (success or failure) on it from the last
+              --main-result-max-age-hours (6): otherwise the oldest running
+              main run is left to finish. With the queue hours long, main
+              had no finished CI run from 2026-11-28 to 11-30: each merge
+              replaced the pending run, and the started one was cancelled
+              as superseded before it got its runners.
   duplicate   a pull_request run of a workflow that a workflow_dispatch run
               also covers at the same commit (the dispatch run reports the
               same checks on that SHA), or the older of two pull_request runs
@@ -30,7 +37,8 @@ workflow), and the run this script is executing in.
 
 Usage:
   cancel_stale_runs.py --repo OWNER/NAME [--default-branch main]
-                       [--keep-workflow PATH ...] [--apply]
+                       [--keep-workflow PATH ...]
+                       [--main-result-max-age-hours 6] [--apply]
 
 Without --apply it only prints what it would cancel. Needs GH_TOKEN (or
 GITHUB_TOKEN) with actions:write and pull-requests:read.
@@ -42,6 +50,7 @@ The decision logic (find_stale) is a pure function over the API's JSON, so
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import sys
@@ -72,7 +81,10 @@ def _label(run: dict) -> str:
 
 def find_stale(runs: list[dict], open_prs: list[dict], default_branch: str,
                keep_workflows: set[str], own_run_id: int | None = None,
-               recent_dispatches: list[dict] | None = None) -> list[Decision]:
+               recent_dispatches: list[dict] | None = None,
+               main_results: dict[int, str] | None = None,
+               now: str | None = None,
+               main_result_max_age_hours: float = 6.0) -> list[Decision]:
     """Return the runs to cancel, oldest first.
 
     runs: active workflow runs as the REST API returns them.
@@ -81,6 +93,10 @@ def find_stale(runs: list[dict], open_prs: list[dict], default_branch: str,
     recent_dispatches: finished workflow_dispatch runs that succeeded, so a
       dispatch that already covered a commit still marks the PR run there
       as a duplicate. Active dispatch runs come from `runs`.
+    main_results: workflow_id -> ISO time its latest push run on the default
+      branch finished with success or failure. A superseded default-branch
+      push run is only cancelled when that time is within
+      main_result_max_age_hours of `now` (ISO, default: the current time).
     """
     prs_by_head: dict[str, list[dict]] = {}
     for pr in open_prs:
@@ -134,6 +150,13 @@ def find_stale(runs: list[dict], open_prs: list[dict], default_branch: str,
                                           f"{_label(run)}: stacked ({bases}); reruns when rebased onto {default_branch}"))
                 continue
         else:  # push
+            if run.get("head_branch") == default_branch and not _recent(
+                    (main_results or {}).get(run["workflow_id"]), now,
+                    main_result_max_age_hours):
+                # No recent finished result on the default branch: let this
+                # run finish. GitHub still collapses the newer ones into a
+                # single pending run behind it.
+                continue
             newer = [o for o in runs
                      if o["event"] == "push" and o["status"] != "completed"
                      and o.get("head_branch") == run.get("head_branch")
@@ -144,6 +167,17 @@ def find_stale(runs: list[dict], open_prs: list[dict], default_branch: str,
                 decisions.append(Decision(run["id"], "superseded",
                                           f"{_label(run)}: newer push run #{n['id']} at {n['head_sha'][:8]}"))
     return decisions
+
+
+def _parse(ts: str) -> dt.datetime:
+    return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+def _recent(finished_at: str | None, now: str | None, max_age_hours: float) -> bool:
+    if not finished_at:
+        return False
+    current = _parse(now) if now else dt.datetime.now(dt.timezone.utc)
+    return current - _parse(finished_at) <= dt.timedelta(hours=max_age_hours)
 
 
 class GitHub:
@@ -189,6 +223,18 @@ class GitHub:
         return self._pages("/actions/runs?event=workflow_dispatch&status=success",
                            "workflow_runs", limit=1)
 
+    def last_result(self, workflow_id: int, branch: str) -> str | None:
+        """When the newest push run on `branch` that passed or failed ended."""
+        status, body = self._request(
+            "GET", f"/actions/workflows/{workflow_id}/runs?branch={branch}"
+                   f"&event=push&status=completed&per_page=50")
+        if status != 200:
+            raise RuntimeError(f"GET runs of workflow {workflow_id} answered {status}")
+        for r in body["workflow_runs"]:
+            if r.get("conclusion") in ("success", "failure"):
+                return r["updated_at"]
+        return None
+
     def open_prs(self) -> list[dict]:
         return self._pages("/pulls?state=open", None)
 
@@ -203,6 +249,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--default-branch", default="main")
     p.add_argument("--keep-workflow", action="append", default=[],
                    help="workflow path (.github/workflows/x.yml) never to cancel")
+    p.add_argument("--main-result-max-age-hours", type=float, default=6.0,
+                   help="cancel a superseded default-branch run only if the "
+                        "workflow finished there this recently")
     p.add_argument("--apply", action="store_true", help="cancel; default is a dry run")
     args = p.parse_args(argv)
 
@@ -214,9 +263,14 @@ def main(argv: list[str] | None = None) -> int:
     own = os.environ.get("GITHUB_RUN_ID")
 
     runs = gh.active_runs()
+    main_results = {
+        wf: gh.last_result(wf, args.default_branch)
+        for wf in {r["workflow_id"] for r in runs
+                   if r["event"] == "push" and r.get("head_branch") == args.default_branch}}
     decisions = find_stale(runs, gh.open_prs(), args.default_branch,
                            set(args.keep_workflow), int(own) if own else None,
-                           gh.recent_dispatches())
+                           gh.recent_dispatches(), main_results,
+                           main_result_max_age_hours=args.main_result_max_age_hours)
     print(f"{len(runs)} active runs, {len(decisions)} stale")
     failed = 0
     for d in decisions:

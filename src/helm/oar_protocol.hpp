@@ -80,6 +80,11 @@
 //   credential_revocations 0  total u32 | 4  offset u32 | 8  chunk (as map_update):
 //                          one controller proto::CredentialRevocations (signed;
 //                          at most max_credential_revocations_frame bytes)
+//   edge_mapping        0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
+//                          controller proto::EdgeMapping part or delta (signed;
+//                          at most max_edge_mapping_frame bytes), for an edge role
+//   edge_status         (empty)
+//   edge_usage          0  cursor u32 | 4  reserved u32
 //   group_membership    0  cursor u16 | 2  flags u16 (bit 0: `since` is set)
 //                       4  since u32 (the generation helm last read whole)
 //   copy_volume         0  op u8 (CopyOp) | 1  direction u8 (CopyDirection) | 2  reserved u16
@@ -142,6 +147,18 @@
 // NIC's membership and the local NICs' tracking settings) unmodified, in
 // map_update's chunks: up to 360 KiB (.kiro/specs/vpc-security-groups/
 // task 6). Only the network role implements it.
+//
+// The edge requests go to an edge role (.kiro/specs/vpc-internet-gateways/
+// design "helm on an edge server"). edge_mapping forwards one controller
+// EdgeMapping frame (a snapshot part or a delta, src/proto/edge_mapping.hpp)
+// unmodified, in map_update's chunks; the role verifies it and orders it
+// against what it holds. edge_status reports the role's table: the epoch
+// (fresh each time the role starts), the snapshot it runs on, the last
+// delta sequence applied, entries in use against capacity, and whether a
+// delta was held or dropped (gap) or the table is full (overflow).
+// edge_usage reads the role's per-public-address meters a page at a time,
+// like group_usage: cursor 0 takes a new snapshot of the cumulative
+// meters, later cursors page through it.
 //
 // tunnel_peers forwards one controller TunnelPeers frame
 // (src/proto/tunnel_peers.hpp: the signed public keys of one VTEP's
@@ -259,6 +276,14 @@
 //                          drop_rate, drop_fanout: u64 each
 //                       entries [cursor, cursor + count) of the snapshot, which
 //                       is in strictly increasing (nic_id, attachment) order
+//   edge_status         2  snapshot_id u64 | 10 applied_sequence u64 | 18 entries u32
+//                       22 capacity u32 (non-zero; entries <= capacity)
+//                       26 flags u8 (bit 0: gap, bit 1: overflow) | 27 reserved [7]
+//                       34 epoch u64 (non-zero)
+//   edge_usage          2  total u32 | 6  count u16 | 8  reserved u16
+//                       10 count x 88 (the proto edge_usage report entry)
+//                       entries [cursor, cursor + count) of the snapshot, which
+//                       is in strictly increasing (family, address) order
 //   group_membership    2  generation u32 | 6  total u16 | 8  count u16
 //                       10 flags u8 (bit 0: unchanged) | 11 reserved [3]
 //                       14 count x 32 (the proto group_membership report entry):
@@ -373,6 +398,20 @@ inline constexpr std::size_t max_usage_page = 40;  // 3848 bytes: one message
 // proto::max_group_usage_entries, mirrored: one role never meters more.
 inline constexpr std::size_t max_usage_entries = 1024;
 inline constexpr std::uint8_t usage_detached = 0x01;
+// proto::max_edge_mapping_size, mirrored (4,096 entries of 72 bytes);
+// tests/oar_protocol_test.cpp pins it.
+inline constexpr std::size_t max_edge_mapping_frame = 295'032;
+static_assert(max_edge_mapping_frame <= max_map_frame);
+inline constexpr std::size_t edge_status_body_size = 40;
+inline constexpr std::uint8_t edge_status_gap = 0x01;
+inline constexpr std::uint8_t edge_status_overflow = 0x02;
+inline constexpr std::size_t edge_usage_request_size = 8;
+inline constexpr std::size_t edge_usage_head_size = 8;
+inline constexpr std::size_t edge_usage_entry_size = 88;
+inline constexpr std::size_t max_edge_usage_page = 46;  // 4058 bytes: one message
+// One edge role meters at most this many public addresses (an EdgeTable
+// past its default capacity of 1,048,576 entries is full anyway).
+inline constexpr std::size_t max_edge_usage_total = std::size_t{1} << 24U;
 // proto::ReplicaConfig frames, mirrored (one member and no attachment, five
 // members and sixteen attachments); tests/oar_protocol_test.cpp pins them.
 inline constexpr std::size_t min_replica_config_frame = 0x88 + 0x20 + 64;
@@ -466,6 +505,7 @@ enum class Role : std::uint8_t {
     gpu = 3,
     hold = 4,   // block volume replicas: no functions
     khold = 5,  // khold stripe group members (kythira khold-block-service): no functions
+    edge = 6,   // an edge server's role (vpc-internet-gateways): a VTEP, no functions
 };
 
 // Values are wire protocol.
@@ -553,6 +593,7 @@ enum class BodyError : std::uint8_t {
     bad_group,          // a membership's family is not 4 or 6, or an IPv4 group has a tail
     bad_secret,         // a secret name invalid or out of order, or a value empty or too long
     bad_text,           // an identity text not printable ASCII, or a required one empty
+    bad_address,        // an edge meter's family not 4 or 6, or its address not unicast
 };
 
 [[nodiscard]] auto to_string(BodyError e) noexcept -> const char*;
@@ -899,6 +940,50 @@ private:
     bool _open{false};  // a snapshot whose last page has not been served
 };
 
+// An edge role's table state (edge_status), as report kind 22 carries it.
+struct EdgeStatus {
+    std::uint64_t epoch{0};
+    std::uint64_t snapshot_id{0};
+    std::uint64_t applied_sequence{0};
+    std::uint32_t entries{0};
+    std::uint32_t capacity{0};
+    bool gap{false};
+    bool overflow{false};
+
+    friend auto operator==(const EdgeStatus&, const EdgeStatus&) -> bool = default;
+};
+
+struct EdgeUsagePage {
+    std::uint32_t total{0};  // entries in the whole snapshot
+    std::vector<proto::EdgeUsageEntry> entries;
+
+    friend auto operator==(const EdgeUsagePage&, const EdgeUsagePage&) -> bool = default;
+};
+
+// The role's side of edge_usage paging: `snapshot` is called on cursor 0
+// and returns every meter in (family, address) order; later cursors page
+// through that snapshot. Meters are cumulative since the role's epoch, so
+// a read that stops part way loses nothing: the next one starts over.
+class EdgeUsagePager {
+public:
+    using Snapshot = std::vector<proto::EdgeUsageEntry>;
+
+    template<typename F>
+    auto page(std::uint32_t cursor, F&& snapshot) -> std::expected<EdgeUsagePage, Status> {
+        if (cursor == 0) {
+            take(std::forward<F>(snapshot)());
+        }
+        return serve(cursor);
+    }
+
+private:
+    auto take(Snapshot fresh) -> void;
+    auto serve(std::uint32_t cursor) -> std::expected<EdgeUsagePage, Status>;
+
+    Snapshot _snapshot;
+    bool _open{false};
+};
+
 // One NIC's snooped join of one multicast group (oar-net VSwitch
 // Membership), as group_membership lists it.
 struct MembershipEntry {
@@ -1010,6 +1095,19 @@ struct ResponseView {
     -> std::expected<std::vector<std::byte>, BodyError>;
 [[nodiscard]] auto decode_usage_page(std::span<const std::byte> body, std::uint16_t cursor)
     -> std::expected<UsagePage, BodyError>;
+// edge_status and edge_usage bodies. decode_edge_usage_page checks the
+// page against the cursor it answers.
+[[nodiscard]] auto encode_edge_status(const EdgeStatus& status)
+    -> std::expected<std::vector<std::byte>, BodyError>;
+[[nodiscard]] auto decode_edge_status(std::span<const std::byte> body)
+    -> std::expected<EdgeStatus, BodyError>;
+[[nodiscard]] auto encode_edge_usage_request(std::uint32_t cursor) -> std::vector<std::byte>;
+[[nodiscard]] auto decode_edge_usage_request(std::span<const std::byte> body) noexcept
+    -> std::expected<std::uint32_t, BodyError>;
+[[nodiscard]] auto encode_edge_usage_page(const EdgeUsagePage& page, std::uint32_t cursor)
+    -> std::expected<std::vector<std::byte>, BodyError>;
+[[nodiscard]] auto decode_edge_usage_page(std::span<const std::byte> body, std::uint32_t cursor)
+    -> std::expected<EdgeUsagePage, BodyError>;
 // group_membership bodies. decode_membership_page checks the page against
 // the cursor that asked for it.
 [[nodiscard]] auto encode_membership_request(const MembershipRequest& request)

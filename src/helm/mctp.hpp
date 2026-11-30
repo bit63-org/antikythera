@@ -273,8 +273,12 @@ enum class VendorType : std::uint8_t {
     // internet gateways). fleet-scale-networking owns 0x30-0x35. Security
     // groups take 0x25 and 0x26; the internet gateways take 0x22-0x24 and
     // 0x27 (edge_usage, nat_usage, edge_status, edge_mapping;
-    // vpc-internet-gateways design "helm on an edge server").
+    // vpc-internet-gateways design "helm on an edge server"). nat_usage
+    // (0x23) arrives with the NAT engine (task 8).
+    edge_usage = 0x22,
+    edge_status = 0x24,
     security_policy = 0x25,
+    edge_mapping = 0x27,
     vtep_credential = 0x31,
     credential_revocations = 0x32,
 };

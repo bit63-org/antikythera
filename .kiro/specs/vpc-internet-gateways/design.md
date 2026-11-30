@@ -181,6 +181,21 @@ checksum helpers.
   control thread and swapped in by pointer; deltas are queued to the
   data-plane thread and applied between packet batches, at most 4,096
   entries per poll, so a large delta cannot stall forwarding.
+  Built (task 4) as `src/oar/net/edge/edge_table.{hpp,cpp}`:
+  `EdgeState` holds the indexes (keyed SipHash maps; pools in an
+  ordered map compiled into a RouteTrie per family) and `EdgeTable`
+  orders frames on the control thread and hands the data-plane thread
+  a finished snapshot or whole deltas through a small locked inbox. A
+  delta is never split across polls: the budget admits deltas while
+  they fit and always the first, and a delta is at most 4,096 entries.
+  A delta overlapping the accepted sequence can never apply whole, so
+  it is dropped and the gap flagged like a hold overflow. A put that
+  gives a `(vni, private)` already held by another public address
+  replaces that address (newest wins, counted) so the table stays 1:1
+  even if the controller's disassociate-first rule were broken. The
+  table holds `capacity` entries (default 1,048,576); a snapshot past
+  it is abandoned and a delta's puts of new keys past it are refused,
+  both raising an overflow flag for `edge_applied`.
 - **`OutsidePort`.** An interface like `Underlay`: `send(frame)` and a
   poll for received frames. First implementation: `PacketSocketPort`,
   AF_PACKET on a netdev with TPACKET_V3 memory-mapped rings (batched

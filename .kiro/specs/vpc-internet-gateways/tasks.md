@@ -1,6 +1,6 @@
 # Implementation Plan — VPC internet gateways, public addresses and NAT
 
-## Status: 3/16 tasks complete
+## Status: 4/16 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -38,7 +38,7 @@ task 13.
 
 ### Phase B: the edge role
 
-- [ ] 4. `EdgeTable`: indexes by public address, `(vni, private)`,
+- [x] 4. `EdgeTable`: indexes by public address, `(vni, private)`,
   `(public, block)`, gateway per VNI and pools; snapshot assembly off to
   the side and pointer swap; deltas strictly in sequence with a bounded
   hold and gap flag; bounded apply per poll; tests against a naive map

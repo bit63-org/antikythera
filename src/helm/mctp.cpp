@@ -94,6 +94,7 @@ constexpr auto known_vendor_type(std::uint8_t raw) noexcept -> bool {
         case VendorType::role_identity:
         case VendorType::sanitize:
         case VendorType::security_policy:
+        case VendorType::vpc_stream:
         case VendorType::vtep_credential:
         case VendorType::credential_revocations:
         case VendorType::frame_notice:

@@ -65,6 +65,10 @@
 //                                      a signed frame waiting in a frame
 //                                      store, for the network roles to
 //                                      fetch over their bulk channel
+//   vpc_stream    controller -> helm   a VpcStream (vpc_stream.hpp): one
+//                                      VPC's snapshot part or delta, signed
+//                                      once for every server, for the
+//                                      network roles
 //   rotate_vtep_key controller -> helm server_id u64 | slot u8 | rsvd [3]
 //                                      | key_epoch u32: derive a new tunnel
 //                                      key for the network role in that slot
@@ -176,6 +180,7 @@
 #include "proto/volume_layout.hpp"
 #include "proto/volume_op.hpp"
 #include "proto/vpc_config.hpp"
+#include "proto/vpc_stream.hpp"
 #include "proto/frame_notice.hpp"
 #include "proto/vtep_credential.hpp"
 
@@ -219,7 +224,8 @@ inline constexpr std::size_t max_record_payload =
               rotate_vtep_key_size,
               vtep_credential_size,
               max_credential_revocations_size,
-              frame_notice_record_size});
+              frame_notice_record_size,
+              max_vpc_stream_size});
 
 // Values are part of the wire protocol: never renumber.
 enum class RecordType : std::uint16_t {
@@ -249,6 +255,7 @@ enum class RecordType : std::uint16_t {
     boot_image = 25,
     vtep_credential = 30,
     credential_revocations = 31,
+    vpc_stream = 32,
     frame_notice = 33,
     rotate_vtep_key = 35,
 };
@@ -318,7 +325,8 @@ namespace detail {
     return (t >= RecordType::envelope && t <= RecordType::security_policy) ||
            (t >= RecordType::host_power && t <= RecordType::boot_image) ||
            t == RecordType::vtep_credential || t == RecordType::credential_revocations ||
-           t == RecordType::frame_notice || t == RecordType::rotate_vtep_key;
+           t == RecordType::vpc_stream || t == RecordType::frame_notice ||
+           t == RecordType::rotate_vtep_key;
 }
 
 }  // namespace detail

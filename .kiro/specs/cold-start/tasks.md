@@ -38,9 +38,9 @@ and `helm-control-plane`. Pairs with kythira's
     provisioning frame. With no agent within `host-start-timeout-ms`
     (120 s) helm reboots the host once onto the next image. The
     cold_start report carries the boot source and a flag (bit 2) when an
-    assigned image was unavailable. ak-helm cannot hear hull's agent
-    until its mailbox device exists (helm task 8), so the start timeout
-    is off there unless configured.
+    assigned image was unavailable. ak-helm hears hull's agent only
+    through its `mailbox` socket (helm task 8), so without one the start
+    timeout is off unless configured.
 
 - [x] 5. Local power-on policy
   - Store the newest `power_policy`; tier, slot and jitter wait after

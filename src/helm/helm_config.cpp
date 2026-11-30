@@ -266,6 +266,8 @@ private:
             _config.boot_function = std::filesystem::path{value};
         } else if (name == "boot-layer") {
             _config.boot_layer = std::filesystem::path{value};
+        } else if (name == "mailbox") {
+            _config.mailbox = std::filesystem::path{value};
         } else if (name == "host-start-timeout-ms") {
             return millis(value, _config.host_start_timeout);
         } else if (name == "board-serial" || name == "board-firmware") {

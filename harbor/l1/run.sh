@@ -12,7 +12,7 @@
 #
 # Usage: harbor/l1/run.sh [--name srv1] [--slots N] [--topology rootports|switch]
 #                         [--mem 4G] [--cpus 4] [--ssh-port 2222]
-#                         [--boot-function PATH]
+#                         [--boot-function PATH] [--mailbox SOCKET]
 #
 # --boot-function attaches the disk helm writes before every host release
 # (ak-helm's boot-function directive; .kiro/specs/server-provisioning/
@@ -22,6 +22,11 @@
 # function. Booting the UKI from it also needs OVMF in place of this
 # VM's firmware, which the strict hull run (phase 6, server-provisioning
 # task 7) supplies.
+#
+# --mailbox connects a vfio-user-pci device on its own root port to
+# ak-helm's mailbox socket (its `mailbox` directive; helm task 8): the
+# control mailbox function hull finds by vendor and device ID and maps
+# through VFIO. ak-helm must already be serving the socket.
 #
 # Topologies:
 #   rootports  one pcie-root-port per slot (default)
@@ -41,6 +46,7 @@ cpus=4
 ssh_port=2222
 overlay_size="20G"
 boot_function=""
+mailbox=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -51,6 +57,7 @@ while [[ $# -gt 0 ]]; do
         --cpus) cpus="$2"; shift 2 ;;
         --ssh-port) ssh_port="$2"; shift 2 ;;
         --boot-function) boot_function="$2"; shift 2 ;;
+        --mailbox) mailbox="$2"; shift 2 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
@@ -133,6 +140,14 @@ args=(
 if [[ -n "${boot_function}" ]]; then
     [[ -f "${boot_function}" ]] || die "boot function ${boot_function} does not exist (has helm filled it?)"
     args+=(-drive "file=${boot_function},if=virtio,format=raw,readonly=on")
+fi
+
+if [[ -n "${mailbox}" ]]; then
+    [[ -S "${mailbox}" ]] || die "mailbox socket ${mailbox} does not exist (is ak-helm serving it?)"
+    # Its own root port, so the function has an IOMMU group of its own.
+    # Chassis numbers 2..slots+1 belong to the slots.
+    args+=(-device "pcie-root-port,id=mbx,chassis=$((slots + 2)),slot=0"
+           -device "{\"driver\":\"vfio-user-pci\",\"id\":\"mailbox\",\"bus\":\"mbx\",\"socket\":{\"type\":\"unix\",\"path\":\"${mailbox}\"}}")
 fi
 
 if [[ "${topology}" == "switch" ]]; then

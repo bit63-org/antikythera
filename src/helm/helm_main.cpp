@@ -17,10 +17,14 @@
 // inventory already lists every function. SIGTERM or SIGINT stops the loop,
 // then holds the host and powers the slots off.
 //
-// The mailbox to hull (MailboxDevice, helm task 8) is not built yet: until
-// it is, every command the router relays fails to post and is answered
-// internal_error. Everything else (registration, inventory, slot power,
-// cleaning, mapping updates to net roles, status reports) runs.
+// The mailbox to hull (MailboxDevice, helm task 8) is served over vfio-user
+// on the `mailbox` socket, where harbor's L1 QEMU connects its
+// vfio-user-pci client; that needs ak-helm built with libvfio-user. Without
+// a mailbox, every command the router relays fails to post and is answered
+// internal_error, and hull's agent is never heard, so the host start
+// timeout is off unless configured. Everything else (registration,
+// inventory, slot power, cleaning, mapping updates to net roles, status
+// reports) runs either way.
 //
 // Exit status: 0 after a clean stop, 1 for a runtime failure, 2 for a usage
 // or configuration error.
@@ -69,6 +73,9 @@
 #include "helm/image_cache.hpp"
 #include "helm/image_keys.hpp"
 #include "helm/key_store.hpp"
+#if AK_HAS_LIBVFIO_USER
+#include "helm/mailbox_vfu_server.hpp"
+#endif
 #include "helm/power_on.hpp"
 #include "helm/standing_frames.hpp"
 #include "helm/standing_set_keeper.hpp"
@@ -171,7 +178,7 @@ private:
     ak::hull::SignatureVerifier _verifier;
 };
 
-// Stands in for the MailboxDevice (helm task 8) until it exists.
+// Stands in for the MailboxDevice (helm task 8) when there is no mailbox.
 class DetachedHostPort final : public helm::HostPort {
 public:
     auto post_command(const helm::mailbox::Slot& /*slot*/) -> bool override { return false; }
@@ -206,6 +213,13 @@ auto make_daemon_config(const helm::HelmConfig& cfg) -> helm::DaemonConfig {
 }
 
 auto run(const helm::HelmConfig& cfg) -> int {
+#if !AK_HAS_LIBVFIO_USER
+    if (cfg.mailbox) {
+        std::println(stderr, "{}: mailbox {}: ak-helm was built without libvfio-user", log_name,
+                     cfg.mailbox->string());
+        return exit_usage;
+    }
+#endif
     const auto ca = read_file(cfg.ca);
     if (!ca) {
         std::println(stderr, "{}: cannot read {}", log_name, cfg.ca.string());
@@ -511,10 +525,14 @@ auto run(const helm::HelmConfig& cfg) -> int {
                                 return helm::write_boot_disk_file(path, uki, p);
                             });
         daemon_config.host_booter = &*host_booter;
-        // No mailbox device yet (helm task 8): hull's agent cannot be
-        // heard, so a start timeout would always fire.
-        daemon_config.host_start_timeout =
-            cfg.host_start_timeout.value_or(std::chrono::milliseconds{0});
+        // Without a mailbox hull's agent cannot be heard, so a start
+        // timeout would always fire: off unless configured. With one, the
+        // default (cold-start Requirement 2.4) applies.
+        if (cfg.host_start_timeout) {
+            daemon_config.host_start_timeout = *cfg.host_start_timeout;
+        } else if (!cfg.mailbox) {
+            daemon_config.host_start_timeout = std::chrono::milliseconds{0};
+        }
         daemon_config.on_host_boot =
             [](const std::expected<helm::HostBoot, helm::HostBootFailure>& b) {
                 if (!b) {
@@ -706,14 +724,36 @@ auto run(const helm::HelmConfig& cfg) -> int {
         }
     };
 
-    DetachedHostPort host;
-    std::println(stderr, "{}: no mailbox device yet (helm task 8): commands are refused", log_name);
+    // The mailbox function. Slots hull rings for go to the daemon from the
+    // server's thread, which starts only once the daemon exists.
+    DetachedHostPort detached;
+    helm::HostPort* host = &detached;
+#if AK_HAS_LIBVFIO_USER
+    std::unique_ptr<helm::MailboxVfuServer> mailbox;
+    if (cfg.mailbox) {
+        auto created = helm::MailboxVfuServer::create(
+            cfg.mailbox->string(),
+            [&daemon_ptr](helm::HostSlotKind /*kind*/, const helm::mailbox::Slot& slot) {
+                daemon_ptr->post_host_slot(slot);
+            });
+        if (!created) {
+            std::println(stderr, "{}: mailbox {}: {}", log_name, cfg.mailbox->string(),
+                         created.error());
+            return exit_failed;
+        }
+        mailbox = std::move(*created);
+        host = &mailbox->host_port();
+    }
+#endif
+    if (host == &detached) {
+        std::println(stderr, "{}: no mailbox: commands are refused", log_name);
+    }
 
     helm::HelmDaemon daemon{
         std::move(daemon_config),
         keys,
         *audit,
-        host,
+        *host,
         backplane,
         [&cfg](helm::SlotNumber slot)
             -> std::expected<std::unique_ptr<helm::Binding>, helm::BindingError> {
@@ -848,9 +888,30 @@ auto run(const helm::HelmConfig& cfg) -> int {
     daemon.schedule_boot(std::chrono::steady_clock::now() + plan.wait);
 
     std::jthread link_runner{[&link](const std::stop_token& st) { link->run(st); }};
+#if AK_HAS_LIBVFIO_USER
+    // Serves one client after another (an L1 QEMU restart reconnects)
+    // until stopped. A libvfio-user failure leaves helm without a mailbox:
+    // commands then fail to post, and the host start timeout reboots the
+    // host once, as for a hull that never came up.
+    std::jthread mailbox_runner;
+    if (mailbox) {
+        std::println(stderr, "{}: mailbox: serving {}", log_name, cfg.mailbox->string());
+        mailbox_runner = std::jthread{[&mailbox] {
+            if (auto served = mailbox->serve(); !served) {
+                std::println(stderr, "{}: mailbox: {}", log_name, served.error());
+            }
+        }};
+    }
+#endif
     daemon.run(stop.get_token());
 
     std::println(stderr, "{}: stopping", log_name);
+#if AK_HAS_LIBVFIO_USER
+    if (mailbox_runner.joinable()) {
+        mailbox->stop();
+        mailbox_runner.join();
+    }
+#endif
     if (renewer.joinable()) {
         renewer.request_stop();
         renewer.join();

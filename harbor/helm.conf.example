@@ -36,6 +36,10 @@ power-on-policy skip
 # image-keys 1:<64 hex digits>
 # boot-function /run/antikythera/boot-function.img
 # boot-layer /etc/antikythera/boot-layer.conf   # where assigned images are fetched
+# The mailbox function to hull (helm task 8), served over vfio-user when
+# ak-helm is built with libvfio-user; pass the same path to
+# harbor/l1/run.sh --mailbox. Without it, commands are refused.
+# mailbox /run/antikythera/mailbox.sock
 
 command-timeout-ms 30000
 link-timeout-ms 30000

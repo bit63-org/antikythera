@@ -24,6 +24,7 @@
 #include "hull/signature_verifier.hpp"
 #include "proto/boot_image.hpp"
 #include "proto/cell_key.hpp"
+#include "proto/edge_mapping.hpp"
 #include "proto/envelope.hpp"
 #include "proto/map_update.hpp"
 #include "proto/host_image.hpp"
@@ -32,6 +33,7 @@
 #include "proto/replica_config.hpp"
 #include "proto/security_policy.hpp"
 #include "proto/standing_set.hpp"
+#include "proto/tunnel_peers.hpp"
 #include "proto/test_vectors.hpp"
 #include "proto/volume_layout.hpp"
 #include "proto/volume_op.hpp"
@@ -668,6 +670,123 @@ BOOST_AUTO_TEST_CASE(cell_rev111_reproduces_and_verifies) {
         [](std::span<const std::byte> b) { return proto::decode_cell_key_revocations(b); },
         [](std::span<const std::byte> b) { return proto::cell_key_signed_bytes(b); },
         [](std::span<std::byte> b, const auto& sig) { proto::set_cell_key_signature(b, sig); });
+}
+
+// vpc-internet-gateways task 2: the edge flag and the edge table.
+namespace {
+
+auto vt(std::uint8_t tail) -> proto::VtepAddress {
+    proto::VtepAddress a{};
+    a[0] = std::byte{0xFD};
+    a[15] = std::byte{tail};
+    return a;
+}
+
+// IPv4 a.b.c.d in a 16-byte edge field.
+auto e4(std::uint8_t a, std::uint8_t b, std::uint8_t c, std::uint8_t d) -> proto::Ipv6Address {
+    return {std::byte{a}, std::byte{b}, std::byte{c}, std::byte{d}};
+}
+
+auto e6(std::initializer_list<std::uint8_t> bytes) -> proto::Ipv6Address {
+    proto::Ipv6Address a{};
+    std::size_t i = 0;
+    for (const auto b : bytes) {
+        a[i++] = std::byte{b};
+    }
+    return a;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(peers30_reproduces_and_verifies) {
+    proto::TunnelPeers fields{.server_id = 7,
+                              .key_id = 1,
+                              .vtep = vt(1),
+                              .peers_version = 3,
+                              .peers = {},
+                              .signature = {}};
+    proto::TunnelPeer a{.vtep = vt(2), .mode = proto::TunnelMode::wireguard, .spi = 0, .key = {}};
+    a.key.fill(std::byte{0x22});
+    proto::TunnelPeer e{
+        .vtep = vt(0xE1), .mode = proto::TunnelMode::wireguard, .spi = 0, .key = {}, .edge = true};
+    e.key.fill(std::byte{0x33});
+    fields.peers = {a, e};
+    check_signed_vector(
+        vec::peers30, vec::peers30_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::TunnelPeers& t) { return proto::encode_tunnel_peers(t); },
+        [](std::span<const std::byte> b) { return proto::decode_tunnel_peers(b); },
+        [](std::span<const std::byte> b) { return proto::tunnel_peers_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) { proto::set_tunnel_peers_signature(b, sig); });
+}
+
+BOOST_AUTO_TEST_CASE(edge31_reproduces_and_verifies) {
+    using K = proto::EdgeEntryKind;
+    constexpr std::uint32_t vni = 0xABCD;
+    const auto entry = [](K kind, std::uint8_t family, std::uint8_t length, std::uint32_t v,
+                          proto::Ipv6Address pub, proto::Ipv6Address priv, std::uint64_t id,
+                          proto::VtepAddress owner, std::uint16_t port) {
+        return proto::EdgeEntry{.op = proto::EdgeOp::put,
+                                .kind = kind,
+                                .family = family,
+                                .length = length,
+                                .vni = v,
+                                .public_address = pub,
+                                .private_address = priv,
+                                .id = id,
+                                .owner_vtep = owner,
+                                .port = port};
+    };
+    const auto v6addr =
+        e6({0x20, 0x01, 0x0D, 0xB8, 0x12, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 5});
+    proto::EdgeMapping fields{};
+    fields.server_id = 7;
+    fields.key_id = 1;
+    fields.kind = proto::EdgeMappingKind::snapshot;
+    fields.part = 0;
+    fields.part_count = 2;
+    fields.snapshot_id = vec::edge31_snapshot;
+    fields.to_sequence = 41;
+    fields.entries = {
+        entry(K::pool, 4, 24, 0, e4(203, 0, 113, 0), {}, 0, {}, 0),
+        entry(K::pool, 6, 40, 0, e6({0x20, 0x01, 0x0D, 0xB8, 0xFF}), {}, 0, {}, 0),
+        entry(K::internet_gateway, 0, 0, vni, {}, {}, 0x6001, {}, 0),
+        entry(K::address, 4, 32, vni, e4(203, 0, 113, 9), e4(10, 0, 1, 5), 0x11, vt(2), 0),
+        entry(K::address, 4, 32, vni, e4(203, 0, 113, 10), e4(10, 0, 1, 10), 0x6003, {}, 0),
+        entry(K::nat_block, 4, 32, vni, e4(203, 0, 113, 10), {}, 0x6003, vt(2), 5120),
+        entry(K::address, 6, 128, vni, v6addr, v6addr, 0x11, vt(2), 0)};
+    check_signed_vector(
+        vec::edge31, vec::edge31_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::EdgeMapping& m) { return proto::encode_edge_mapping(m); },
+        [](std::span<const std::byte> b) { return proto::decode_edge_mapping(b); },
+        [](std::span<const std::byte> b) { return proto::edge_mapping_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) { proto::set_edge_mapping_signature(b, sig); });
+}
+
+BOOST_AUTO_TEST_CASE(edge32_reproduces_and_verifies) {
+    proto::EdgeMapping fields{};
+    fields.server_id = 7;
+    fields.key_id = 1;
+    fields.kind = proto::EdgeMappingKind::delta;
+    fields.from_sequence = 42;
+    fields.to_sequence = 43;
+    proto::EdgeEntry gone{};
+    gone.op = proto::EdgeOp::remove;
+    gone.kind = proto::EdgeEntryKind::address;
+    gone.family = 4;
+    gone.length = 32;
+    gone.public_address = e4(203, 0, 113, 9);
+    proto::EdgeEntry eigw{};
+    eigw.kind = proto::EdgeEntryKind::egress_only_gateway;
+    eigw.family = 0;
+    eigw.vni = 0xABCD;
+    eigw.id = 0x6002;
+    fields.entries = {gone, eigw};
+    check_signed_vector(
+        vec::edge32, vec::edge32_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::EdgeMapping& m) { return proto::encode_edge_mapping(m); },
+        [](std::span<const std::byte> b) { return proto::decode_edge_mapping(b); },
+        [](std::span<const std::byte> b) { return proto::edge_mapping_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) { proto::set_edge_mapping_signature(b, sig); });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

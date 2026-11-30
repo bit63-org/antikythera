@@ -691,9 +691,9 @@ BOOST_AUTO_TEST_CASE(link_frames_the_new_records) {
         BOOST_REQUIRE(r->has_value());
         BOOST_TEST(((*r)->type == t));
     }
-    // 20 and 26-29 belong to no record yet, and stay unknown here (19 is
-    // the security policy).
-    for (int t : {20, 26, 29}) {
+    // 26-29 belong to no record yet, and stay unknown here (19 is the
+    // security policy, 20 the edge mapping).
+    for (int t : {26, 27, 29}) {
         BOOST_TEST(!proto::encode_record(static_cast<proto::RecordType>(t), {}).has_value());
     }
 }

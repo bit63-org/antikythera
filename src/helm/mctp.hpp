@@ -271,8 +271,9 @@ enum class VendorType : std::uint8_t {
     sanitize = 0x21,
     // 0x22-0x2F: claimed by specs still being built (security groups,
     // internet gateways). fleet-scale-networking owns 0x30-0x35. Security
-    // groups take 0x25 and 0x26; 0x21-0x24 are the internet gateways'
-    // (vpc-internet-gateways design).
+    // groups take 0x25 and 0x26; the internet gateways take 0x22-0x24 and
+    // 0x27 (edge_usage, nat_usage, edge_status, edge_mapping;
+    // vpc-internet-gateways design "helm on an edge server").
     security_policy = 0x25,
     security_usage = 0x26,
     vtep_credential = 0x31,

@@ -381,11 +381,19 @@ named 0x21 for `edge_mapping`, but `sanitize` (server provisioning) took
 ## InstanceMetadata version 2
 
 Adds, per NIC, `association_count u8 (<= 64)` and that many `{ private
-[4] | public [4] }` pairs after the existing fields. `metadata_http`
-serves `public-ipv4` (the primary address's association), and under
+[4] | public [4] }` pairs after the nine strings and before `user_data`
+(the user data stays last, before the signature).
+Pairs are strictly ascending by private address, both addresses unicast,
+and each public address at most once; decode accepts version 2 only,
+since nothing outside this repository spoke version 1. The largest frame
+grows from 18,808 to 19,321 bytes. `metadata_http` serves `public-ipv4`
+(the primary address's association), and under
 `network/interfaces/macs/<mac>/` `public-ipv4s` and
-`ipv4-associations/<public-ip>`. `public-hostname` stays absent until
-there is DNS.
+`ipv4-associations/` with `ipv4-associations/<public-ip>` answering the
+private address. It serves only associations whose private address the
+NIC holds in its current map, so a record that runs ahead of or behind
+the map never names an address the guest does not have.
+`public-hostname` stays absent until there is DNS.
 
 ## Counters
 

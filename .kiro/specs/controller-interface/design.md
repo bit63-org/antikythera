@@ -257,7 +257,7 @@ answers them from the same frames the data plane enforces.
 ```
 InstanceMetadata {            // controller -> helm -> oar-net, signed;
                               // src/proto/instance_metadata.hpp, LE
-  0x00 magic 'AKIM' u32, 0x04 version u16 (1), 0x06 key_id u16,
+  0x00 magic 'AKIM' u32, 0x04 version u16 (2), 0x06 key_id u16,
   0x08 server_id u64, 0x10 nic_id u64, 0x18 metadata_version u64,
   0x20 vni u32, 0x24 http_endpoint u8 (0 disabled, 1 enabled),
   0x25 http_tokens u8 (0 optional, 1 required),
@@ -267,6 +267,8 @@ InstanceMetadata {            // controller -> helm -> oar-net, signed;
   0x38 strings: instance_id, image_id, instance_type, account_id,
        local_hostname, availability_zone, region, interface_id, vpc_id,
        each { size u8 | bytes },
+       association_count u8 (<= 64),
+       associations [count] { private [4] | public [4] },  // v2
        user_data [user_data_size],
        signature [64]         // Ed25519 over every byte before it
 }
@@ -275,8 +277,12 @@ InstanceMetadata {            // controller -> helm -> oar-net, signed;
 Strings are 1 to 255 printable ASCII bytes without spaces, except that
 `local_hostname` follows RFC 1123 host name syntax. The IDs keep EC2's
 prefixes (`i-`, `ami-`, `eni-`, `vpc-`) because guests parse them. User
-data is opaque bytes, served verbatim. The largest frame is 18,808 bytes
-(nine 255-byte strings and 16 KiB of user data), so helm forwards it as
+data is opaque bytes, served verbatim. Version 2
+(`vpc-internet-gateways` task 3) adds the NIC's public IPv4
+associations: unicast pairs strictly ascending by private address with
+each public address once, served as `public-ipv4`, `public-ipv4s` and
+`ipv4-associations/`. The largest frame is 19,321 bytes (nine 255-byte
+strings, 64 associations and 16 KiB of user data), so helm forwards it as
 consecutive chunks like `MapUpdate`. The link record is type 16 (15 is
 `group_members`).
 

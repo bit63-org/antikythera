@@ -1,6 +1,6 @@
 # Implementation Plan — VPC internet gateways, public addresses and NAT
 
-## Status: 2/16 tasks complete
+## Status: 3/16 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -31,7 +31,7 @@ task 13.
   `fuzz_edge_mapping`, `ControllerSink::on_edge_mapping` (default drop),
   `ak-test-controller tunnel-peers … edge` and `edge-mapping`.
   _Requirements: 7.1, 7.4_ (cloud)
-- [ ] 3. `InstanceMetadata` version 2 with per-NIC associations;
+- [x] 3. `InstanceMetadata` version 2 with per-NIC associations;
   `metadata_http` serves `public-ipv4`, `public-ipv4s` and
   `ipv4-associations/<public-ip>`; tests and fuzz updated.
   _Requirements: 12.2_ (cloud)

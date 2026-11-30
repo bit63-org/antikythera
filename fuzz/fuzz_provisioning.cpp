@@ -4,7 +4,7 @@
 // Fuzzes hull's provisioning file reader (.kiro/specs/cold-start/
 // Requirement 6): a Provisioning frame must decode to something that
 // re-encodes to identical bytes, and anything else is read only as the
-// older decimal server ID, never with an epoch or a floor.
+// older decimal server ID, never with an epoch, a floor or a cell.
 
 #include <algorithm>
 #include <cstddef>
@@ -29,7 +29,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         if (!again || !std::ranges::equal(*again, bytes)) {
             std::abort();
         }
-    } else if (p->boot_epoch != 0 || p->sequence_floor != 0) {
+    } else if (p->boot_epoch != 0 || p->sequence_floor != 0 || p->cell_id) {
         std::abort();
     }
     return 0;

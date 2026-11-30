@@ -538,7 +538,8 @@ auto run(const helm::HelmConfig& cfg) -> int {
     std::optional<helm::HostBooter> host_booter;
     if (cfg.boot_function && images) {
         host_booter.emplace(helm::HostBootConfig{.server_id = cfg.server_id,
-                                                 .mailbox = helm::mailbox_transport(cfg)},
+                                                 .mailbox = helm::mailbox_transport(cfg),
+                                                 .cell_id = cfg.cell_id},
                             *images, boot_images, *store, *anchor,
                             boot_layer ? helm::object_store_fetch(*boot_layer, boot_layer_prefix)
                                        : helm::ImageFetch{},

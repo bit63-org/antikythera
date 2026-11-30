@@ -228,6 +228,27 @@ BOOST_AUTO_TEST_CASE(measures_the_frame_before_using_it) {
     BOOST_TEST((tpm.command() == hull::pcr_extend_command(hull::provisioning_pcr, *digest)));
 }
 
+// kythira fleet-cells task 3c: a version 2 frame (with the cell) is read
+// and measured whole, and nothing past it.
+BOOST_AUTO_TEST_CASE(a_frame_with_a_cell_is_measured_whole) {
+    TempDir dir;
+    const auto sys = dir.path() / "sys";
+    add_block(sys, "vda2", "ak-provisioning");
+    auto f = proto::encode_provisioning(
+        {.server_id = 77, .boot_epoch = 5, .sequence_floor = 9, .cell_id = 4});
+    BOOST_REQUIRE(f.has_value());
+    auto part = *f;
+    part.resize(4096, std::byte{0xFF});
+    write_file(dir.path() / "dev/vda2", part);
+    FakeTpm tpm{0};
+    auto p = hull::read_measured_provisioning(sys, dir.path() / "dev", tpm.path());
+    BOOST_REQUIRE_MESSAGE(p.has_value(), (p ? "" : p.error().step + ": " + p.error().detail));
+    BOOST_TEST(p->cell_id.value_or(0) == 4U);
+    const auto digest = hull::sha256(*f);
+    BOOST_REQUIRE(digest.has_value());
+    BOOST_TEST((tpm.command() == hull::pcr_extend_command(hull::provisioning_pcr, *digest)));
+}
+
 BOOST_AUTO_TEST_CASE(fails_closed) {
     TempDir dir;
     const auto sys = dir.path() / "sys";

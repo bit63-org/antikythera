@@ -173,8 +173,8 @@ struct Fixture {
         keeper = std::make_unique<helm::BootImageKeeper>(server, store.get(), &keys, &keys);
         (void)keeper->load();
         booter = std::make_unique<helm::HostBooter>(
-            helm::HostBootConfig{.server_id = server, .mailbox = transport}, *cache, *keeper,
-            *store, *anchor, helm::object_store_fetch(layer),
+            helm::HostBootConfig{.server_id = server, .mailbox = transport, .cell_id = cell},
+            *cache, *keeper, *store, *anchor, helm::object_store_fetch(layer),
             [this](std::span<const std::byte> uki,
                    const proto::Provisioning& p) -> std::expected<void, helm::BootDiskError> {
                 if (write_fails) {
@@ -215,6 +215,7 @@ struct Fixture {
     Clock::time_point now{Clock::time_point{} + std::chrono::hours{1}};
     bool write_fails{false};
     proto::MailboxTransport transport{proto::MailboxTransport::bar0};
+    std::optional<std::uint32_t> cell;  // HostBootConfig::cell_id, at reopen()
     std::vector<std::byte> written;
     proto::Provisioning provisioning{};
 };
@@ -285,6 +286,16 @@ BOOST_FIXTURE_TEST_CASE(the_frame_names_the_profiles_mailbox_transport, Fixture)
     const auto b = boot();
     BOOST_TEST((b.provisioning.mailbox == proto::MailboxTransport::ethernet));
     BOOST_TEST((provisioning == b.provisioning));
+}
+
+// kythira fleet-cells task 3c: helm's cell goes into the frame hull reads.
+BOOST_FIXTURE_TEST_CASE(the_cell_goes_into_the_provisioning_frame, Fixture) {
+    make_lkg(image(1), 5);
+    BOOST_TEST(!boot().provisioning.cell_id.has_value());
+    cell = 6;
+    reopen();
+    BOOST_TEST(boot().provisioning.cell_id.value_or(0) == 6U);
+    BOOST_TEST(provisioning.cell_id.value_or(0) == 6U);
 }
 
 BOOST_FIXTURE_TEST_CASE(an_assigned_image_is_fetched_once_within_the_limit, Fixture) {

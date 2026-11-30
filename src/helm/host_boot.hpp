@@ -158,6 +158,9 @@ struct HostBootConfig {
     // Written into every provisioning frame (dpu-profiles task 1).
     proto::MailboxTransport mailbox{proto::MailboxTransport::bar0};
     std::chrono::milliseconds fetch_limit{default_image_fetch_limit};
+    // The cell written into the provisioning frame (version 2), so hull
+    // trusts that cell's certified keys (kythira fleet-cells Requirement 5).
+    std::optional<std::uint32_t> cell_id{};
 };
 
 class HostBooter {

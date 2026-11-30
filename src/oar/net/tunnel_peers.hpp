@@ -112,6 +112,9 @@ public:
     // gateway traffic only to these and accepts gateway-sourced frames
     // only from them; the healthy subset is the edge set.
     [[nodiscard]] auto edges() const noexcept -> std::span<const Ipv6Address> { return _edges; }
+    // Every controller-managed peer installed, ascending (an edge role
+    // keeps all of them alive as Vtep peers: hosts and the other edges).
+    [[nodiscard]] auto peers() const -> std::vector<Ipv6Address>;
     [[nodiscard]] auto is_edge(const Ipv6Address& vtep) const noexcept -> bool {
         return std::ranges::binary_search(_edges, vtep);
     }

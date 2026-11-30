@@ -59,7 +59,7 @@ task 13.
     ICMPv6 error and echo builders. Then `EdgeForwarder`
     (`edge_forwarder_test`, `fuzz_edge`); notes in design "Forwarder
     notes (task 5)".
-- [ ] 6. Edge mode in `NetRole` and `ak-oar-net --edge CONFIG`:
+- [x] 6. Edge mode in `NetRole` and `ak-oar-net --edge CONFIG`:
   `PacketSocketPort` (TPACKET_V3 rings, PACKET_FANOUT over the
   data-plane threads), `EdgeConfig`, routed-mode next-hop resolution,
   on-link ARP/ND responder with rendezvous ownership and gratuitous
@@ -69,6 +69,13 @@ task 13.
   `edge_applied`, `edge_usage` (0x22, paged) into report kind 23; codecs
   for both reports; tests. _Requirements: 1.2, 1.5, 7.2, 7.3, 7.6, 10.1_
   (cloud)
+  - Built as a separate `EdgeRole` handler (`oar::Role::edge`) rather
+    than a mode inside `NetRole`, with `OutsideLink` (next hop and
+    on-link responder) between the forwarder and `PacketSocketPort`, and
+    helm's `EdgeFeed`; tests `edge_config_test`, `outside_link_test`,
+    `packet_socket_port_test`, `edge_role_test`, `edge_feed_test` and a
+    `helm_daemon_test` case; `fuzz_outside_link`; notes in design "Edge
+    role notes (task 6)".
 
 ### Phase C: the host side
 

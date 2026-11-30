@@ -89,6 +89,17 @@ auto decoders(std::span<const std::byte> body) -> void {
     if (auto st = oar::decode_sanitize_status(body)) {
         same(body, oar::encode_sanitize_status(*st));
     }
+    if (auto st = oar::decode_edge_status(body)) {
+        same(body, oar::encode_edge_status(*st));
+    }
+    if (auto c = oar::decode_edge_usage_request(body)) {
+        same(body, std::optional{oar::encode_edge_usage_request(*c)});
+    }
+    for (const std::uint32_t cursor : {std::uint32_t{0}, std::uint32_t{oar::max_edge_usage_page}}) {
+        if (auto u = oar::decode_edge_usage_page(body, cursor)) {
+            same(body, oar::encode_edge_usage_page(*u, cursor));
+        }
+    }
     if (auto c = oar::decode_usage_request(body)) {
         same(body, oar::encode_usage_request(*c));
     }

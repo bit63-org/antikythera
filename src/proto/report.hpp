@@ -146,9 +146,30 @@
 //     zero = none, and no previous without an LKG)
 //     standing_generation u64 | policy_version u64 (0 = none stored)
 //     store_free_bytes u64 | store_total_bytes u64 (free <= total)
-//   Kinds 21-24, 29 and 30 belong to other specs still being built, so the
-//   known kinds are not one contiguous range: report_kind() maps each body
-//   to its kind.
+//   Kinds 21, 24, 29 and 30 belong to other specs still being built, so
+//   the known kinds are not one contiguous range: report_kind() maps each
+//   body to its kind.
+//
+// Edge servers (.kiro/specs/vpc-internet-gateways/ Requirements 7.3 and
+// 10.1, design "helm on an edge server"), from helm for one edge role
+// (`slot`). `epoch` is non-zero and fresh each time the role starts; its
+// table and meters start over with it.
+//   edge_applied  -- kind 22, whenever the role's table state changes
+//     slot u8 | flags u8 (bit 0: gap, a delta was held or dropped; bit 1:
+//     overflow, the table is full) | rsvd [6]
+//     epoch u64 | snapshot_id u64 (0 before the first snapshot)
+//     applied_sequence u64 (0 before anything applied)
+//     entries u32 | capacity u32 (entries <= capacity, capacity non-zero)
+//   edge_usage  -- kind 23, cumulative per-public-address meters since
+//                  `epoch`, every minute and on demand
+//     slot u8 | rsvd u8 | count u16 | rsvd u32 | epoch u64
+//     entries  count x 88, strictly increasing (family, address), at most
+//              max_edge_usage_entries (more addresses: several reports):
+//       family u8 (4 or 6) | rsvd [7] | address [16] (unicast; IPv4 in
+//       the first four bytes, the rest zero)
+//       packets_out u64 | bytes_out u64 | packets_in u64 | bytes_in u64
+//       drops_rate u64 | drops_ttl u64 | drops_too_big u64
+//       drops_no_block u64
 //
 // Server provisioning (.kiro/specs/server-provisioning/ Requirements 5 and
 // 6), from helm. Text fields are printable ASCII (0x20-0x7E) padded with
@@ -192,8 +213,8 @@
 //   credential_request  -- kind 31: certify the VTEP's current tunnel key
 //     slot u8 | rsvd [3] | key_epoch u32 (1..65535) | vtep [16] (unicast)
 //     public_key [32] (never all zero)
-//   The controller answers with a vtep_credential link record. Kinds 21-24,
-//   29 and 30 belong to specs still being built (30 is this spec's
+//   The controller answers with a vtep_credential link record. Kinds 21,
+//   24, 29 and 30 belong to specs still being built (30 is this spec's
 //   stream_status); report_kind() maps each body to its kind.
 //
 // The controller seals every VolumeKey for this server to the newest
@@ -348,11 +369,22 @@ inline constexpr std::uint8_t identity_host_reported = 0x04;
 inline constexpr std::uint8_t known_identity_flags =
     identity_secure_boot | identity_iommu | identity_host_reported;
 inline constexpr std::size_t credential_request_size = 8 + vtep_address_size + tunnel_key_size;
+inline constexpr std::size_t edge_applied_size = 40;
+inline constexpr std::uint8_t edge_applied_gap = 0x01;
+inline constexpr std::uint8_t edge_applied_overflow = 0x02;
+inline constexpr std::uint8_t known_edge_applied_flags = edge_applied_gap | edge_applied_overflow;
+inline constexpr std::size_t edge_usage_fixed_size = 16;
+inline constexpr std::size_t edge_usage_entry_size = 88;
+inline constexpr std::size_t max_edge_usage_entries = 1024;
+inline constexpr std::size_t max_edge_usage_size =
+    edge_usage_fixed_size + (max_edge_usage_entries * edge_usage_entry_size);
+inline constexpr std::uint8_t edge_usage_ipv4 = 4;
+inline constexpr std::uint8_t edge_usage_ipv6 = 6;
 
 inline constexpr std::size_t max_report_size =
     report_header_size +
     std::max({max_inventory_size, max_group_usage_size, max_replica_status_size,
-              max_group_status_size, max_hardware_identity_size});
+              max_group_status_size, max_hardware_identity_size, max_edge_usage_size});
 
 // Values are part of the wire protocol: never renumber.
 enum class ReportKind : std::uint16_t {
@@ -380,6 +412,8 @@ enum class ReportKind : std::uint16_t {
     decommission_progress = 26,
     cold_start = 27,
     boot_cache = 28,
+    edge_applied = 22,
+    edge_usage = 23,
     credential_request = 31,
 };
 
@@ -974,6 +1008,41 @@ struct CredentialRequest {
     friend auto operator==(const CredentialRequest&, const CredentialRequest&) -> bool = default;
 };
 
+// An edge role's table state (edge_applied).
+struct EdgeApplied {
+    std::uint8_t slot{0};
+    bool gap{false};
+    bool overflow{false};
+    std::uint64_t epoch{0};
+    std::uint64_t snapshot_id{0};
+    std::uint64_t applied_sequence{0};
+    std::uint32_t entries{0};
+    std::uint32_t capacity{0};
+    friend auto operator==(const EdgeApplied&, const EdgeApplied&) -> bool = default;
+};
+
+// One public address's cumulative meters (edge_usage).
+struct EdgeUsageEntry {
+    std::uint8_t family{edge_usage_ipv4};
+    std::array<std::byte, 16> address{};  // IPv4 in the first four bytes
+    std::uint64_t packets_out{0};
+    std::uint64_t bytes_out{0};
+    std::uint64_t packets_in{0};
+    std::uint64_t bytes_in{0};
+    std::uint64_t drops_rate{0};
+    std::uint64_t drops_ttl{0};
+    std::uint64_t drops_too_big{0};
+    std::uint64_t drops_no_block{0};
+    friend auto operator==(const EdgeUsageEntry&, const EdgeUsageEntry&) -> bool = default;
+};
+
+struct EdgeUsage {
+    std::uint8_t slot{0};
+    std::uint64_t epoch{0};
+    std::vector<EdgeUsageEntry> entries;
+    friend auto operator==(const EdgeUsage&, const EdgeUsage&) -> bool = default;
+};
+
 struct CertRequest {
     std::uint8_t slot{0};
     StorageRole role{StorageRole::hold};
@@ -986,7 +1055,8 @@ using ReportBody =
                  HostFaultReport, GroupUsage, ReplicaStatus, VolumeFault, AttachmentStatus,
                  DemotionConfirmed, OpOutcome, SnapshotProgress, Enrollment, CertRequest,
                  GroupMembership, GroupStatus, Capacity, GroupFault, ConversionProgress, ColdStart,
-                 BootCache, HardwareIdentity, DecommissionProgress, CredentialRequest>;
+                 BootCache, HardwareIdentity, DecommissionProgress, CredentialRequest, EdgeApplied,
+                 EdgeUsage>;
 
 struct Report {
     std::uint64_t server_id{0};
@@ -999,8 +1069,10 @@ struct Report {
 // have the kinds in this table, in the variant's order (which is the order
 // they were added, not their kind numbers).
 inline constexpr std::array report_kinds_after_contiguous{
-    ReportKind::cold_start, ReportKind::boot_cache, ReportKind::hardware_identity,
-    ReportKind::decommission_progress, ReportKind::credential_request};
+    ReportKind::cold_start,         ReportKind::boot_cache,
+    ReportKind::hardware_identity,  ReportKind::decommission_progress,
+    ReportKind::credential_request, ReportKind::edge_applied,
+    ReportKind::edge_usage};
 [[nodiscard]] inline auto report_kind(const ReportBody& body) noexcept -> ReportKind {
     constexpr auto contiguous = static_cast<std::size_t>(ReportKind::conversion_progress);
     if (body.index() < contiguous) {
@@ -1544,6 +1616,46 @@ namespace detail {
     }
     if (all_zero(c.public_key)) {
         return std::unexpected(DecodeError::bad_public_key);
+    }
+    return {};
+}
+
+[[nodiscard]] inline auto check_body(const EdgeApplied& a) noexcept
+    -> std::expected<void, DecodeError> {
+    if (a.epoch == 0) {
+        return std::unexpected(DecodeError::bad_id);
+    }
+    if (a.capacity == 0 || a.entries > a.capacity) {
+        return std::unexpected(DecodeError::bad_capacity);
+    }
+    return {};
+}
+
+[[nodiscard]] inline auto check_body(const EdgeUsage& u) noexcept
+    -> std::expected<void, DecodeError> {
+    if (u.epoch == 0) {
+        return std::unexpected(DecodeError::bad_id);
+    }
+    if (u.entries.size() > max_edge_usage_entries) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    for (const auto& e : u.entries) {
+        if (e.family != edge_usage_ipv4 && e.family != edge_usage_ipv6) {
+            return std::unexpected(DecodeError::unknown_value);
+        }
+        const auto tail = std::span{e.address}.subspan(e.family == edge_usage_ipv4 ? 4 : 16);
+        const auto head = std::span{e.address}.first(e.family == edge_usage_ipv4 ? 4 : 16);
+        if (!all_zero(tail) || all_zero(head) ||
+            (e.family == edge_usage_ipv6 &&
+             std::to_integer<std::uint8_t>(e.address[0]) == ipv6_multicast_prefix)) {
+            return std::unexpected(DecodeError::bad_guest_address);
+        }
+    }
+    const auto key = [](const EdgeUsageEntry& e) { return std::pair{e.family, e.address}; };
+    if (std::ranges::adjacent_find(u.entries, [&](const auto& a, const auto& b) {
+            return key(a) >= key(b);
+        }) != u.entries.end()) {
+        return std::unexpected(DecodeError::not_ascending);
     }
     return {};
 }
@@ -2238,6 +2350,107 @@ inline auto write_volume_event(wire::Writer& w, const ConversionProgress& b) -> 
     return out;
 }
 
+[[nodiscard]] inline auto decode_edge_applied(std::span<const std::byte> body)
+    -> std::expected<EdgeApplied, DecodeError> {
+    if (body.size() < edge_applied_size) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (body.size() > edge_applied_size) {
+        return std::unexpected(DecodeError::trailing_bytes);
+    }
+    BodyReader in{.r = wire::Reader{body}};
+    EdgeApplied out;
+    out.slot = in.u8();
+    const std::uint8_t flags = in.u8();
+    const bool zero = in.zeros(6) && (flags & ~known_edge_applied_flags) == 0;
+    out.gap = (flags & edge_applied_gap) != 0;
+    out.overflow = (flags & edge_applied_overflow) != 0;
+    out.epoch = in.le64();
+    out.snapshot_id = in.le64();
+    out.applied_sequence = in.le64();
+    out.entries = in.le32();
+    out.capacity = in.le32();
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = check_body(out); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return out;
+}
+
+[[nodiscard]] inline auto decode_edge_usage(std::span<const std::byte> body)
+    -> std::expected<EdgeUsage, DecodeError> {
+    BodyReader in{.r = wire::Reader{body}};
+    EdgeUsage u;
+    u.slot = in.u8();
+    bool zero = in.zeros(1);
+    const std::size_t count = in.le16();
+    zero = in.zeros(4) && zero;
+    u.epoch = in.le64();
+    if (!in.ok) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (count > max_edge_usage_entries) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    const std::size_t want = edge_usage_fixed_size + (count * edge_usage_entry_size);
+    if (body.size() < want) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (body.size() > want) {
+        return std::unexpected(DecodeError::trailing_bytes);
+    }
+    u.entries.resize(count);
+    for (auto& e : u.entries) {
+        e.family = in.u8();
+        zero = in.zeros(7) && zero;
+        in.bytes(e.address);
+        for (std::uint64_t* v :
+             {&e.packets_out, &e.bytes_out, &e.packets_in, &e.bytes_in, &e.drops_rate, &e.drops_ttl,
+              &e.drops_too_big, &e.drops_no_block}) {
+            *v = in.le64();
+        }
+    }
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = check_body(u); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return u;
+}
+
+inline auto write_edge_body(wire::Writer& w, const EdgeApplied& a) -> void {
+    w.u8(a.slot);
+    w.u8(static_cast<std::uint8_t>((a.gap ? edge_applied_gap : 0U) |
+                                   (a.overflow ? edge_applied_overflow : 0U)));
+    w.bytes(std::array<std::byte, 6>{});
+    w.le64(a.epoch);
+    w.le64(a.snapshot_id);
+    w.le64(a.applied_sequence);
+    w.le32(a.entries);
+    w.le32(a.capacity);
+}
+
+inline auto write_edge_body(wire::Writer& w, const EdgeUsage& u) -> void {
+    w.u8(u.slot);
+    w.u8(0);
+    w.le16(static_cast<std::uint16_t>(u.entries.size()));
+    w.le32(0);
+    w.le64(u.epoch);
+    for (const auto& e : u.entries) {
+        w.u8(e.family);
+        w.bytes(std::array<std::byte, 7>{});
+        w.bytes(e.address);
+        for (const std::uint64_t v :
+             {e.packets_out, e.bytes_out, e.packets_in, e.bytes_in, e.drops_rate, e.drops_ttl,
+              e.drops_too_big, e.drops_no_block}) {
+            w.le64(v);
+        }
+    }
+}
+
 [[nodiscard]] inline auto decode_cert_request(std::span<const std::byte> body)
     -> std::expected<CertRequest, DecodeError> {
     wire::Reader r{body};
@@ -2766,6 +2979,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
                 w.le32(b.key_epoch);
                 w.bytes(b.vtep);
                 w.bytes(b.public_key);
+            } else if constexpr (std::is_same_v<T, EdgeApplied> || std::is_same_v<T, EdgeUsage>) {
+                write_edge_body(w, b);
             } else if constexpr (std::is_same_v<T, CertRequest>) {
                 w.u8(b.slot);
                 w.u8(static_cast<std::uint8_t>(b.role));
@@ -2882,6 +3097,10 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
             return wrap(detail::decode_decommission_progress(body));
         case ReportKind::credential_request:
             return wrap(detail::decode_credential_request(body));
+        case ReportKind::edge_applied:
+            return wrap(detail::decode_edge_applied(body));
+        case ReportKind::edge_usage:
+            return wrap(detail::decode_edge_usage(body));
     }
     return std::unexpected(DecodeError::unknown_value);
 }

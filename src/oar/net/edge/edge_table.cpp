@@ -350,6 +350,7 @@ auto EdgeTable::submit_part(const proto::EdgeMapping& frame)
     }
 
     const auto sequence = a.to_sequence;
+    const auto snapshot_id = a.snapshot_id;
     if (sequence < _accepted) {
         _assembly.reset();
         return EdgeSubmit::snapshot_stale;
@@ -368,6 +369,7 @@ auto EdgeTable::submit_part(const proto::EdgeMapping& frame)
     std::scoped_lock lock{_mutex};
     _inbox.snapshot = std::move(state);
     _inbox.snapshot_sequence = sequence;
+    _inbox.snapshot_id = snapshot_id;
     _inbox.deltas.clear();  // every queued delta ends at or below the snapshot
     _accepted = sequence;
     _gap.store(false, std::memory_order_release);
@@ -429,6 +431,7 @@ auto EdgeTable::poll() -> std::size_t {
             applied += _live->size();
             ++_counters.snapshots_installed;
             _applied.store(_inbox.snapshot_sequence, std::memory_order_release);
+            _snapshot_id.store(_inbox.snapshot_id, std::memory_order_release);
             _overflow.store(false, std::memory_order_release);
         }
         for (auto& d : _inbox.deltas) {
@@ -455,6 +458,7 @@ auto EdgeTable::poll() -> std::size_t {
         _applied.store(d.to, std::memory_order_release);
         _pending.pop_front();
     }
+    _entries.store(_live->size(), std::memory_order_release);
     return applied;
 }
 

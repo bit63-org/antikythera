@@ -31,8 +31,8 @@
 //
 // The two meet only at a small mutex-guarded inbox that poll() empties
 // with a pointer swap and a move, so neither side waits on the other's
-// work. applied_sequence(), gap() and overflow() are atomics any thread
-// may read for the edge_applied report.
+// work. applied_sequence(), snapshot_id(), entries(), gap() and
+// overflow() are atomics any thread may read for the edge_applied report.
 //
 // Capacity: the state holds at most `capacity` entries (Requirement 11.1:
 // at least 1,048,576). A snapshot over it is abandoned and a delta's puts
@@ -240,6 +240,15 @@ public:
     [[nodiscard]] auto overflow() const noexcept -> bool {
         return _overflow.load(std::memory_order_acquire);
     }
+    // The snapshot the live state started from (0 before the first), and
+    // the entries it holds as poll() last left it (edge_status).
+    [[nodiscard]] auto snapshot_id() const noexcept -> std::uint64_t {
+        return _snapshot_id.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] auto entries() const noexcept -> std::size_t {
+        return _entries.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] auto capacity() const noexcept -> std::size_t { return _capacity; }
 
     // Control thread, for tests: deltas held for a gap, and the sequence
     // the next queued delta must start after.
@@ -263,6 +272,7 @@ private:
     struct Inbox {
         std::unique_ptr<EdgeState> snapshot;  // replaces the live state, then the deltas
         std::uint64_t snapshot_sequence{0};
+        std::uint64_t snapshot_id{0};
         std::deque<Delta> deltas;
     };
 
@@ -288,6 +298,8 @@ private:
     Counters _counters{};
 
     std::atomic<std::uint64_t> _applied{0};
+    std::atomic<std::uint64_t> _snapshot_id{0};
+    std::atomic<std::size_t> _entries{0};
     std::atomic<bool> _gap{false};
     std::atomic<bool> _overflow{false};
 };

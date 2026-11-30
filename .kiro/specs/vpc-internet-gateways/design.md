@@ -280,6 +280,82 @@ Decisions made while building it:
 - Meters are keyed by public address and created only for table
   entries, at most the table's capacity.
 
+### Edge role notes (task 6)
+
+Built as `EdgeRole` (`src/oar/net/edge/edge_role.*`, in
+`ak_oar_net_role`), `OutsideLink`, `PacketSocketPort` and `EdgeConfig`
+(`src/oar/net/edge/`), `ak-oar-net --edge CONFIG`, and helm's
+`EdgeFeed` (`src/helm/edge_feed.*`). Decisions made while building it:
+
+- **Its own handler, not a mode of `NetRole`.** An edge role has no
+  functions, no VSwitch and no metadata, and `NetRole` would need a
+  branch in most of its requests. `EdgeRole` is a separate `OarHandler`
+  that reuses the same pieces (Vtep, tunnel, `TunnelPeerSet`,
+  `UdpEndpoint`) and answers the tunnel requests exactly as `NetRole`
+  does. It reports `oar::Role::edge` (6) with its VTEP and no functions;
+  helm keys, peers, credentials and health-checks it like a network role
+  but never registers it with the command router.
+- **One data-plane thread for now.** `run_edge` polls the sideband, the
+  underlay socket and the outside port from one thread, walking at most
+  256 outside frames per pass and flushing the TX ring after each pass.
+  `PacketSocketPort` already takes a `PACKET_FANOUT_HASH` group, so
+  task 11 can add threads (one ring each) once it measures the need.
+- **`PacketSocketPort`.** A TPACKET_V3 RX ring (default 16 blocks of
+  1 MiB) and a TX ring (default 512 slots of 16 KiB) flushed with one
+  `sendto` per pass, both locked in memory where the limit allows
+  (falling back to unlocked).
+  `PACKET_IGNORE_OUTGOING` keeps our own transmissions out of RX where
+  the kernel has it. A frame too large for a TX slot is refused and
+  counted, never truncated. Its test runs on `lo` and skips with a
+  message without `CAP_NET_RAW`.
+- **`OutsideLink` sits between the forwarder and the port**, itself an
+  `OutsidePort`, so the forwarder never sees ARP or ND and never picks a
+  MAC. It learns only what it can trust: the sender of a reply to a
+  request it sent or one aimed at its own address, the sender of a
+  request for one of its addresses, the target of an advertisement it
+  asked for; an unsolicited reply refreshes an entry it holds but never
+  adds one. A multicast, zero or own MAC is never learned (the fuzzer's
+  invariant). The cache holds at most 4,096 neighbors; entries are
+  re-asked after 30 s and forgotten after 120 s unconfirmed, with at
+  most one request per neighbor per second. A frame whose neighbor is
+  unresolved is dropped (counted), not queued: the forwarder is
+  stateless and the next packet goes once the reply is in.
+- **Rendezvous for the on-link responder** is SipHash-2-4 under a
+  fixed, public key over (VTEP, family, address); the highest rank wins
+  and a tie (never in practice) goes to the lower VTEP. The live set is
+  the configured `lan-edge` VTEPs the Vtep's keepalives report up.
+  Gained addresses are announced with gratuitous ARP and unsolicited NA
+  with the override flag; a request for an address another edge wins is
+  counted `not_owned` and left for it.
+- **`EdgeConfig`** is a line-per-setting file (`key value...`, `#`
+  comments) parsed strictly: unknown keys, repeats and bad values fail
+  with "line N: key: what", and whole-file rules (interface and IPv4
+  outside address and next hop required, IPv6 address and next hop
+  together, the next hop not the role's own address, `lan-edge` only in
+  on-link mode) follow. The MTU is 1,280 to 9,000.
+- **helm's `EdgeFeed`.** Frames are queued from the controller link's
+  thread and handled on the loop. Every frame goes to every edge role
+  unmodified (the role verifies the signature and orders it). helm keeps
+  the newest complete snapshot (its parts by part number; a part of a
+  different snapshot abandons the one assembling, a snapshot older than
+  the kept one is forwarded but not kept) and the deltas after it. A
+  delta at or below the kept snapshot's sequence is stale and dropped.
+  Past 64 MiB of deltas helm drops them all and keeps none until the
+  next snapshot, raising the `edge_applied` gap flag so the controller
+  sends one. A role whose sideband (re)opens gets the snapshot's parts
+  then the deltas, before anything new.
+- **Reports.** Status is read every second and reported when any field
+  changed, so a restarted role (new epoch) reports at once. Meters are
+  read every minute (paged, 46 entries per page) and only entries that
+  moved since the last report for that slot and epoch are reported, in
+  reports of at most 1,024 entries; a new epoch reports everything
+  again. A usage read waits for the slot's first status, which gives
+  the epoch, and each usage pass reads the status first.
+- **The forwarder meters `packets_out` before the outside send**, so a
+  frame the link drops while its neighbor resolves still counts. The
+  difference is a handful of packets per neighbor per two minutes and
+  keeps the meter on the forwarder's own path.
+
 ### Host notes (task 7)
 
 Built in `VSwitch` (`route_gateway`, `receive_gateway`, `set_edges`,

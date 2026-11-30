@@ -100,6 +100,8 @@ enum class DecodeError : std::uint8_t {
     bad_list_version,     // revocation list version 0 (versions start at 1)
     bad_cell_key,         // a regional network key certificate naming a cell
     bad_batch_proof,      // a batch trailer deeper than 12 levels or an index outside its depth
+    bad_gateway,          // a VPC gateway, its addresses or port blocks outside their rules
+    bad_edge_mapping,     // an edge mapping part, sequence or entry outside its rules
 };
 
 [[nodiscard]] inline constexpr auto to_string(DecodeError e) noexcept -> const char* {
@@ -242,6 +244,10 @@ enum class DecodeError : std::uint8_t {
             return "regional network key certificate names a cell";
         case DecodeError::bad_batch_proof:
             return "batch proof deeper than 12 levels or leaf index outside it";
+        case DecodeError::bad_gateway:
+            return "VPC gateway, address or port block outside its rules";
+        case DecodeError::bad_edge_mapping:
+            return "edge mapping part, sequence or entry outside its rules";
     }
     return "unknown";
 }

@@ -212,14 +212,20 @@ subnet's policy was in force.
 ## VpcConfig
 
 Requirement 10 and oar-net Requirements 11.10 and 12. One frame per VPC
-per server, like `GroupPolicy`. The current format is version 2, specified
-in `.kiro/specs/vpc-subnets-routing/` design "VpcConfig version 2"
-(`src/proto/vpc_config.hpp`, built by that spec's task 2): the VPC's CIDR
-blocks, its subnets (ID, IPv4 prefix whose base + 1 is the gateway,
-optional IPv6 /64, route table) and its route tables (`local` routes, one
-per block, and NIC routes), with the per-VPC gateway MAC, DNS servers,
-domain and lease time. Version 1, one VPC-wide prefix, gateway and route
-list, is no longer accepted; nothing outside this repository spoke it.
+per server, like `GroupPolicy`. The current format is version 3, specified
+in `.kiro/specs/vpc-subnets-routing/` design "VpcConfig version 2" and
+`.kiro/specs/vpc-internet-gateways/` design "VpcConfig version 3"
+(`src/proto/vpc_config.hpp`, built by those specs' tasks 2 and 1): the
+VPC's CIDR blocks, its subnets (ID, IPv4 prefix whose base + 1 is the
+gateway, optional IPv6 /64, route table), its route tables (`local`
+routes, one per block, NIC routes, and routes to gateways: `igw`, `nat`
+for IPv4, `eigw` for IPv6) and its gateways (internet, egress-only, and
+NAT gateways with their private addresses and the port blocks this server
+owns), with the per-VPC gateway MAC, DNS servers, domain and lease time.
+Versions 1 and 2 are no longer accepted; nothing outside this repository
+spoke them. Until the network role routes to gateways (vpc-internet-
+gateways tasks 7 and 8) it refuses a frame with a gateway route whole
+(`vpc_unsupported`).
 
 Routes name NICs, not addresses or VTEPs. Only a NIC whose
 source/destination check is off (oar-net Requirement 11.10, a per-NIC flag

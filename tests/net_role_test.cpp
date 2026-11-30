@@ -857,6 +857,24 @@ BOOST_FIXTURE_TEST_CASE(vpc_configs_are_checked, One,
     BOOST_TEST(std::ranges::count_if(routes, [](const net::VpcRoute& r) { return r.local; }) == 2);
     BOOST_TEST(std::ranges::any_of(
         routes, [](const net::VpcRoute& r) { return !r.local && r.target.value == nic_b; }));
+
+    // A route to a gateway waits for the edge set and the NAT engine
+    // (vpc-internet-gateways tasks 7 and 8): refused whole, the old
+    // config kept.
+    proto::VpcConfigFrame gw = *proto::decode_vpc_config(signed_vpc(server_one, 5, 600, true));
+    gw.gateways = {{.gateway_id = 0x7001,
+                    .kind = proto::GatewayKind::igw,
+                    .subnet_id = 0,
+                    .addresses = {},
+                    .blocks = {}}};
+    gw.tables.front().routes.front().kind = proto::RouteKind::igw;
+    gw.tables.front().routes.front().target_nic = 0x7001;
+    auto gw_frame = *proto::encode_vpc_config(gw);
+    proto::set_vpc_config_signature(gw_frame,
+                                    signer().sign(proto::vpc_config_signed_bytes(gw_frame)));
+    BOOST_TEST((role->vpc_config(gw_frame) == Status::unsupported));
+    BOOST_TEST(role->counters().vpc_unsupported == 1U);
+    BOOST_TEST(role->vswitch().vpc_config(vpc)->lease_seconds == 600U);
 }
 
 auto arp_request(std::uint64_t nic, const proto::Ipv4Address& target) -> std::vector<std::byte> {

@@ -1,6 +1,6 @@
 # Implementation Plan — VPC internet gateways, public addresses and NAT
 
-## Status: 0/16 tasks complete
+## Status: 1/16 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -19,7 +19,7 @@ task 13.
 
 ### Phase A: frames
 
-- [ ] 1. `VpcConfig` version 3 (design "VpcConfig version 3"): gateways
+- [x] 1. `VpcConfig` version 3 (design "VpcConfig version 3"): gateways
   section, route kinds `igw`, `nat`, `eigw`, every rule, the new largest
   size; signing vectors, `fuzz_vpc_config` with a re-encode round trip;
   the VSwitch keeps refusing the new route kinds (`vpc_unsupported`)

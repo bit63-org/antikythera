@@ -5,7 +5,8 @@
 
 // VpcConfig: the controller's configuration for one VPC, sent to every
 // server hosting a NIC in it (.kiro/specs/controller-interface/ Requirement
-// 10; .kiro/specs/vpc-subnets-routing/ design "VpcConfig version 2"). helm
+// 10; .kiro/specs/vpc-subnets-routing/ design "VpcConfig version 2";
+// .kiro/specs/vpc-internet-gateways/ design "VpcConfig version 3"). helm
 // forwards it unmodified to the network roles, which check the signature
 // and apply it to the VSwitch.
 //
@@ -19,12 +20,17 @@
 // needs the sender's subnet, the table associated with it and the table's
 // routes together, and separate frames would need an ordering rule on
 // every change. Version 1's VPC-wide prefix, gateway and routes are gone.
-// Nothing outside this repository spoke version 1, so decode accepts
-// version 2 only.
+//
+// Version 3 adds the VPC's gateways (an internet gateway, an egress-only
+// internet gateway and up to 16 NAT gateways) and three route kinds that
+// target them. A NAT gateway lists the port blocks of its addresses that
+// this server owns: the frame is signed for one server_id, so each server
+// sees only its own blocks. Nothing outside this repository spoke version
+// 2, so decode accepts version 3 only.
 //
 // Layout (little-endian):
 //   0x00  magic            u32  'AKVC'
-//   0x04  version          u16  frame format version (2)
+//   0x04  version          u16  frame format version (3)
 //   0x06  key_id           u16  controller key that signed it; non-zero
 //   0x08  server_id        u64  target server; non-zero
 //   0x10  vni              u32  VPC's 24-bit Geneve VNI; non-zero
@@ -40,7 +46,8 @@
 //   0x2C  subnet_count     u16  1 .. max_vpc_subnets
 //   0x2E  table_count      u16  1 .. max_vpc_tables
 //   0x30  route_count      u16  at most max_vpc_routes, every table's routes
-//   0x32  reserved         [6]  zero
+//   0x32  gateway_count    u8   at most max_vpc_gateways
+//   0x33  reserved         [5]  zero
 //   0x38  ipv6_block       [16] a /56; all zero without the flag
 //   0x48  ipv4_blocks      ipv4_block_count x 8 bytes, the primary first:
 //           +0x00 prefix [4] | +0x04 length u8 | +0x05 reserved [3]
@@ -56,9 +63,19 @@
 //   then  routes           route_count x 32 bytes, table by table in table
 //                          order, each table's strictly ascending by
 //                          (family, prefix, length):
-//           +0x00 target_nic u64 (0 for local) | +0x08 kind u8 (1 local, 2 NIC)
+//           +0x00 target u64 (NIC ID, gateway ID, or 0 for local)
+//           +0x08 kind u8 (1 local, 2 NIC, 3 igw, 4 nat, 5 eigw)
 //           +0x09 family u8 (4, 6) | +0x0A length u8 | +0x0B reserved [5]
 //           +0x10 prefix [16] (IPv4 in the first 4 bytes, the rest zero)
+//   then  gateways         gateway_count entries, gateway IDs strictly ascending:
+//           +0x00 gateway_id u64 | +0x08 kind u8 (1 igw, 2 eigw, 3 nat)
+//           +0x09 address_count u8 (nat: 1..8; else 0)
+//           +0x0A block_count u8 (nat: 0..16; else 0) | +0x0B reserved u8
+//           +0x0C subnet_id u64 (nat: its subnet; else 0) | +0x14 reserved u32
+//           +0x18 addresses address_count x [4] (nat: private IPv4, primary first)
+//           then  blocks block_count x 2 bytes, strictly ascending:
+//                 address_index u8 | block u8 (0..62: ports 1024 + 1024 x block
+//                 .. 2047 + 1024 x block)
 //   then  domain           domain_size bytes, RFC 1035 preferred name syntax
 //   then  signature        64 bytes, Ed25519 over every byte before it
 //
@@ -75,15 +92,29 @@
 //   - Routes: no bits past the length. Exactly one `local` route per VPC
 //     block in every table, with the block as its prefix and target 0. NIC
 //     routes name a real NIC (not 0 or the broadcast ID), at most
-//     max_vpc_nic_routes per table, never with a `local` route's prefix
-//     and length. Any other kind refuses the frame: a new target comes
-//     with a new version and a role that understands it.
+//     max_vpc_nic_routes per table (gateway routes count too), never with
+//     a `local` route's prefix and length. An `igw` route names the listed
+//     internet gateway; an `eigw` route has family 6 and names the listed
+//     egress-only gateway; a `nat` route has family 4 and names a listed
+//     NAT gateway. A route to a gateway the frame does not list, or a NIC
+//     route whose target is a gateway ID, refuses the frame whole: gateway
+//     and NIC IDs share the controller's never-reused ID space. Any other
+//     kind refuses the frame: a new target comes with a new version and a
+//     role that understands it.
+//   - Gateways: non-zero IDs (not the broadcast ID), at most one `igw`,
+//     one `eigw` and max_vpc_nat_gateways `nat`. igw and eigw carry no
+//     addresses, blocks or subnet. A NAT gateway names a listed subnet;
+//     its 1..8 addresses are distinct, inside the subnet's IPv4 prefix
+//     and not one of the subnet's reserved addresses (the base, the next
+//     three, the last); its blocks name a listed address and a block
+//     0..62, strictly ascending by (address_index, block).
 //
 // The largest frame (five IPv4 blocks, four DNS servers of each family,
-// 200 subnets, 200 tables, 4,096 routes and the longest domain) is
-// max_vpc_config_size, 139,581 bytes: under the largest MapUpdate, so
-// proto::max_record_payload does not grow. helm sends it over OarLink in
-// chunks.
+// 200 subnets, 200 tables, 4,096 routes, the longest domain, an internet
+// gateway, an egress-only gateway and 16 NAT gateways of eight addresses
+// and sixteen blocks) is max_vpc_config_size, 141,037 bytes: under the
+// largest MapUpdate, so proto::max_record_payload does not grow. helm
+// sends it over OarLink in chunks.
 
 #include <algorithm>
 #include <array>
@@ -103,12 +134,22 @@
 namespace ak::proto {
 
 inline constexpr std::uint32_t vpc_config_magic = 0x4356'4B41;  // "AKVC" as little-endian bytes
-inline constexpr std::uint16_t vpc_config_version = 2;
+inline constexpr std::uint16_t vpc_config_version = 3;
 inline constexpr std::size_t vpc_config_header_size = 0x48;
 inline constexpr std::size_t vpc_ipv4_block_size = 0x08;
 inline constexpr std::size_t vpc_subnet_size = 0x20;
 inline constexpr std::size_t vpc_table_size = 0x08;
 inline constexpr std::size_t vpc_route_size = 0x20;
+inline constexpr std::size_t vpc_gateway_size = 0x18;     // before its addresses and blocks
+inline constexpr std::size_t vpc_gateway_block_size = 2;  // address_index u8 | block u8
+inline constexpr std::size_t max_vpc_nat_gateways = 16;   // EC2's per-VPC quota is per zone;
+                                                          // 16 bounds the frame
+inline constexpr std::size_t max_vpc_gateways = max_vpc_nat_gateways + 2;  // + igw + eigw
+inline constexpr std::size_t max_vpc_nat_addresses = 8;  // a primary and seven secondaries
+inline constexpr std::size_t max_vpc_nat_blocks = 16;    // per server and gateway
+inline constexpr std::uint8_t max_nat_block = 62;        // 63 blocks of 1,024 from port 1,024
+inline constexpr std::uint16_t nat_block_ports = 1024;
+inline constexpr std::uint16_t nat_first_port = 1024;
 inline constexpr std::size_t max_vpc_ipv4_blocks = 5;  // a primary and four secondaries
 inline constexpr std::size_t max_vpc_dns = 4;
 inline constexpr std::size_t max_vpc_domain_size = 253;
@@ -137,7 +178,32 @@ enum class RouteFamily : std::uint8_t {
 enum class RouteKind : std::uint8_t {
     local = 1,  // the NIC in the VPC owning the destination address
     nic = 2,    // target_nic (oar-net Requirement 12.7)
+    igw = 3,    // the VPC's internet gateway (vpc-internet-gateways Req 3.2)
+    nat = 4,    // a NAT gateway of the VPC; IPv4 only
+    eigw = 5,   // the VPC's egress-only internet gateway; IPv6 only
 };
+
+// Values are part of the wire protocol: never renumber.
+enum class GatewayKind : std::uint8_t {
+    igw = 1,   // internet gateway
+    eigw = 2,  // egress-only internet gateway
+    nat = 3,   // NAT gateway (public connectivity)
+};
+
+// The first port of NAT port block `block` (0..max_nat_block).
+[[nodiscard]] inline constexpr auto nat_block_first_port(std::uint8_t block) noexcept
+    -> std::uint16_t {
+    return static_cast<std::uint16_t>(nat_first_port + (nat_block_ports * block));
+}
+
+// The block holding `port`, or std::nullopt below nat_first_port.
+[[nodiscard]] inline constexpr auto nat_port_block(std::uint16_t port) noexcept
+    -> std::optional<std::uint8_t> {
+    if (port < nat_first_port) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint8_t>((port - nat_first_port) / nat_block_ports);
+}
 
 struct VpcIpv4Block {
     Ipv4Address prefix{};
@@ -161,7 +227,7 @@ struct VpcRoute {
     RouteFamily family{RouteFamily::ipv4};
     std::uint8_t length{0};
     Ipv6Address prefix{};         // IPv4 prefixes in the first four bytes, the rest zero
-    std::uint64_t target_nic{0};  // 0 for local
+    std::uint64_t target_nic{0};  // the NIC or gateway ID; 0 for local
 
     friend auto operator==(const VpcRoute&, const VpcRoute&) -> bool = default;
 };
@@ -172,6 +238,25 @@ struct VpcRouteTable {
     std::vector<VpcRoute> routes{};  // strictly ascending (family, prefix, length)
 
     friend auto operator==(const VpcRouteTable&, const VpcRouteTable&) -> bool = default;
+};
+
+// A NAT gateway's port block this server owns.
+struct VpcNatBlock {
+    std::uint8_t address_index{0};  // into VpcGateway::addresses
+    std::uint8_t block{0};          // 0..max_nat_block
+
+    friend auto operator==(const VpcNatBlock&, const VpcNatBlock&) -> bool = default;
+    friend auto operator<=>(const VpcNatBlock&, const VpcNatBlock&) = default;
+};
+
+struct VpcGateway {
+    std::uint64_t gateway_id{0};
+    GatewayKind kind{GatewayKind::igw};
+    std::uint64_t subnet_id{0};            // nat: the subnet of its addresses; else 0
+    std::vector<Ipv4Address> addresses{};  // nat: private IPv4, primary first; else empty
+    std::vector<VpcNatBlock> blocks{};     // nat: blocks this server owns, ascending
+
+    friend auto operator==(const VpcGateway&, const VpcGateway&) -> bool = default;
 };
 
 struct VpcConfigFrame {
@@ -188,10 +273,35 @@ struct VpcConfigFrame {
     std::uint32_t lease_seconds{0};
     std::vector<VpcSubnet> subnets{};     // subnet IDs strictly ascending
     std::vector<VpcRouteTable> tables{};  // table numbers strictly ascending
+    std::vector<VpcGateway> gateways{};   // gateway IDs strictly ascending
     Ed25519Signature signature{};
 
     friend auto operator==(const VpcConfigFrame&, const VpcConfigFrame&) -> bool = default;
+
+    // The listed gateway with this ID, or nullptr.
+    [[nodiscard]] auto gateway(std::uint64_t id) const noexcept -> const VpcGateway* {
+        const auto it =
+            std::ranges::lower_bound(gateways, id, std::ranges::less{}, &VpcGateway::gateway_id);
+        return it != gateways.end() && it->gateway_id == id ? &*it : nullptr;
+    }
+
+    // The gateway of `kind` (igw or eigw: at most one), or nullptr.
+    [[nodiscard]] auto gateway_of(GatewayKind kind) const noexcept -> const VpcGateway* {
+        const auto it = std::ranges::find(gateways, kind, &VpcGateway::kind);
+        return it != gateways.end() ? &*it : nullptr;
+    }
 };
+
+[[nodiscard]] inline constexpr auto vpc_gateway_wire_size(std::size_t addresses,
+                                                          std::size_t blocks) noexcept
+    -> std::size_t {
+    return vpc_gateway_size + (addresses * ipv4_address_size) + (blocks * vpc_gateway_block_size);
+}
+
+// The largest gateways section: an igw, an eigw, and 16 full NAT gateways.
+inline constexpr std::size_t max_vpc_gateways_size =
+    (2 * vpc_gateway_wire_size(0, 0)) +
+    (max_vpc_nat_gateways * vpc_gateway_wire_size(max_vpc_nat_addresses, max_vpc_nat_blocks));
 
 [[nodiscard]] inline constexpr auto vpc_config_size(std::size_t ipv4_blocks, std::size_t dns4,
                                                     std::size_t dns6, std::size_t subnets,
@@ -206,8 +316,9 @@ struct VpcConfigFrame {
 inline constexpr std::size_t min_vpc_config_size = vpc_config_size(1, 0, 0, 1, 1, 1, 0);
 inline constexpr std::size_t max_vpc_config_size =
     vpc_config_size(max_vpc_ipv4_blocks, max_vpc_dns, max_vpc_dns, max_vpc_subnets, max_vpc_tables,
-                    max_vpc_routes, max_vpc_domain_size);
-static_assert(max_vpc_config_size == 139'581);
+                    max_vpc_routes, max_vpc_domain_size) +
+    max_vpc_gateways_size;
+static_assert(max_vpc_config_size == 141'037);
 
 // The bytes a VpcConfig signature covers: all but the trailing 64.
 [[nodiscard]] inline auto vpc_config_signed_bytes(std::span<const std::byte> frame) noexcept
@@ -374,6 +485,14 @@ namespace detail {
         if (r.target_nic == 0 || r.target_nic == vpc_route_nic_broadcast) {
             return std::unexpected(DecodeError::bad_nic_id);
         }
+    } else if (r.kind == RouteKind::igw || r.kind == RouteKind::nat || r.kind == RouteKind::eigw) {
+        if (r.target_nic == 0 || r.target_nic == vpc_route_nic_broadcast) {
+            return std::unexpected(DecodeError::bad_gateway);
+        }
+        if ((r.kind == RouteKind::nat && r.family != RouteFamily::ipv4) ||
+            (r.kind == RouteKind::eigw && r.family != RouteFamily::ipv6)) {
+            return std::unexpected(DecodeError::bad_route);
+        }
     } else {
         return std::unexpected(DecodeError::unknown_value);
     }
@@ -461,6 +580,107 @@ namespace detail {
     return {};
 }
 
+// A gateway route names a listed gateway of the matching kind; a NIC route
+// does not name a gateway (the two share one ID space).
+[[nodiscard]] inline auto check_vpc_route_target(const VpcConfigFrame& c,
+                                                 const VpcRoute& r) noexcept
+    -> std::expected<void, DecodeError> {
+    const VpcGateway* g = c.gateway(r.target_nic);
+    switch (r.kind) {
+        case RouteKind::nic:
+            return g == nullptr ? std::expected<void, DecodeError>{}
+                                : std::unexpected(DecodeError::bad_route);
+        case RouteKind::igw:
+            return g != nullptr && g->kind == GatewayKind::igw
+                       ? std::expected<void, DecodeError>{}
+                       : std::unexpected(DecodeError::bad_gateway);
+        case RouteKind::eigw:
+            return g != nullptr && g->kind == GatewayKind::eigw
+                       ? std::expected<void, DecodeError>{}
+                       : std::unexpected(DecodeError::bad_gateway);
+        case RouteKind::nat:
+            return g != nullptr && g->kind == GatewayKind::nat
+                       ? std::expected<void, DecodeError>{}
+                       : std::unexpected(DecodeError::bad_gateway);
+        case RouteKind::local:
+            break;
+    }
+    return {};
+}
+
+// One of the subnet's reserved IPv4 addresses: its base, the next three
+// (router, DNS, future use) and its last, as EC2 reserves them.
+[[nodiscard]] inline auto vpc_subnet_reserved(const VpcSubnet& s, const Ipv4Address& a) noexcept
+    -> bool {
+    const std::uint32_t base = vpc_u32(s.ipv4_prefix);
+    const std::uint32_t last = base | ~vpc_mask4(s.ipv4_length);
+    const std::uint32_t v = vpc_u32(a);
+    return (v >= base && v <= base + 3) || v == last;
+}
+
+[[nodiscard]] inline auto check_vpc_gateways(const VpcConfigFrame& c) noexcept
+    -> std::expected<void, DecodeError> {
+    if (c.gateways.size() > max_vpc_gateways) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    std::size_t igws = 0;
+    std::size_t eigws = 0;
+    std::size_t nats = 0;
+    for (std::size_t i = 0; i < c.gateways.size(); ++i) {
+        const auto& g = c.gateways[i];
+        if (g.gateway_id == 0 || g.gateway_id == vpc_route_nic_broadcast) {
+            return std::unexpected(DecodeError::bad_gateway);
+        }
+        if (i > 0 && c.gateways[i - 1].gateway_id >= g.gateway_id) {
+            return std::unexpected(DecodeError::not_ascending);
+        }
+        switch (g.kind) {
+            case GatewayKind::igw:
+            case GatewayKind::eigw:
+                if (++(g.kind == GatewayKind::igw ? igws : eigws) > 1) {
+                    return std::unexpected(DecodeError::bad_gateway);
+                }
+                if (g.subnet_id != 0 || !g.addresses.empty() || !g.blocks.empty()) {
+                    return std::unexpected(DecodeError::bad_gateway);
+                }
+                continue;
+            case GatewayKind::nat:
+                break;
+            default:
+                return std::unexpected(DecodeError::unknown_value);
+        }
+        if (++nats > max_vpc_nat_gateways || g.addresses.empty() ||
+            g.addresses.size() > max_vpc_nat_addresses || g.blocks.size() > max_vpc_nat_blocks) {
+            return std::unexpected(DecodeError::bad_gateway);
+        }
+        const auto subnet = std::ranges::lower_bound(c.subnets, g.subnet_id, std::ranges::less{},
+                                                     &VpcSubnet::subnet_id);
+        if (g.subnet_id == 0 || subnet == c.subnets.end() || subnet->subnet_id != g.subnet_id) {
+            return std::unexpected(DecodeError::bad_gateway);
+        }
+        for (std::size_t a = 0; a < g.addresses.size(); ++a) {
+            const auto& addr = g.addresses[a];
+            if (!vpc_inside4(addr, 32, subnet->ipv4_prefix, subnet->ipv4_length) ||
+                vpc_subnet_reserved(*subnet, addr) ||
+                std::ranges::find(g.addresses.begin(),
+                                  g.addresses.begin() + static_cast<std::ptrdiff_t>(a),
+                                  addr) != g.addresses.begin() + static_cast<std::ptrdiff_t>(a)) {
+                return std::unexpected(DecodeError::bad_gateway);
+            }
+        }
+        for (std::size_t b = 0; b < g.blocks.size(); ++b) {
+            const auto& blk = g.blocks[b];
+            if (blk.address_index >= g.addresses.size() || blk.block > max_nat_block) {
+                return std::unexpected(DecodeError::bad_gateway);
+            }
+            if (b > 0 && !(g.blocks[b - 1] < blk)) {
+                return std::unexpected(DecodeError::not_ascending);
+            }
+        }
+    }
+    return {};
+}
+
 [[nodiscard]] inline auto check_vpc_tables(const VpcConfigFrame& c) noexcept
     -> std::expected<void, DecodeError> {
     if (c.tables.empty() || c.tables.size() > max_vpc_tables) {
@@ -502,6 +722,9 @@ namespace detail {
             } else {
                 if (block) {
                     return std::unexpected(DecodeError::bad_route);
+                }
+                if (auto ok = check_vpc_route_target(c, r); !ok) {
+                    return ok;
                 }
                 ++nics;
             }
@@ -560,7 +783,20 @@ namespace detail {
     if (c.lease_seconds < min_vpc_lease_seconds || c.lease_seconds > max_vpc_lease_seconds) {
         return std::unexpected(DecodeError::bad_vpc_config);
     }
-    // Tables before subnets: a subnet names a table.
+    // Gateways before tables (a route names a gateway) but after subnets
+    // (a NAT gateway names a subnet); subnets name tables, so their table
+    // references are checked last.
+    if (c.subnets.empty() || c.subnets.size() > max_vpc_subnets) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    for (std::size_t i = 1; i < c.subnets.size(); ++i) {
+        if (c.subnets[i - 1].subnet_id >= c.subnets[i].subnet_id) {
+            return std::unexpected(DecodeError::not_ascending);
+        }
+    }
+    if (auto ok = check_vpc_gateways(c); !ok) {
+        return ok;
+    }
     if (auto ok = check_vpc_tables(c); !ok) {
         return ok;
     }
@@ -595,12 +831,13 @@ namespace detail {
     auto subnet_count = r.le16();
     auto table_count = r.le16();
     auto route_count = r.le16();
-    auto reserved2 = r.bytes(6);
+    auto gateway_count = r.u8();
+    auto reserved2 = r.bytes(5);
     auto ipv6_block = r.bytes(ipv6_address_size);
     if (!magic || !version || !key_id || !server_id || !vni || !block_count || !flags ||
         !dns4_count || !dns6_count || !config_version || !gateway_mac || !domain_size ||
-        !reserved1 || !lease || !subnet_count || !table_count || !route_count || !reserved2 ||
-        !ipv6_block) {
+        !reserved1 || !lease || !subnet_count || !table_count || !route_count || !gateway_count ||
+        !reserved2 || !ipv6_block) {
         return std::unexpected(DecodeError::truncated);
     }
     if (*magic != vpc_config_magic) {
@@ -621,20 +858,22 @@ namespace detail {
         return std::unexpected(DecodeError::too_many_addresses);
     }
     if (*subnet_count == 0 || *subnet_count > max_vpc_subnets || *table_count == 0 ||
-        *table_count > max_vpc_tables || *route_count > max_vpc_routes) {
+        *table_count > max_vpc_tables || *route_count > max_vpc_routes ||
+        *gateway_count > max_vpc_gateways) {
         return std::unexpected(DecodeError::too_many_entries);
     }
-    const std::size_t want = vpc_config_size(*block_count, *dns4_count, *dns6_count, *subnet_count,
-                                             *table_count, *route_count, *domain_size) -
-                             vpc_config_header_size;
-    if (r.remaining() < want) {
+    // Everything but the gateways section has a size fixed by the header;
+    // the gateways' sizes are read as they come, so a fixed-part length
+    // check here and an exact one after the gateways.
+    const std::size_t fixed = vpc_config_size(*block_count, *dns4_count, *dns6_count, *subnet_count,
+                                              *table_count, *route_count, *domain_size) -
+                              vpc_config_header_size;
+    if (r.remaining() < fixed + (*gateway_count * vpc_gateway_size)) {
         return std::unexpected(DecodeError::truncated);
     }
-    if (r.remaining() > want) {
-        return std::unexpected(DecodeError::trailing_bytes);
-    }
 
-    // The length is exact from here on: these reads cannot fail.
+    // The fixed part is present from here on: these reads cannot fail until
+    // the gateways, whose reads check as they go.
     const auto take = [&r](std::span<std::byte> out) {
         std::ranges::copy(r.bytes(out.size()).value_or(std::span<const std::byte>{}), out.begin());
     };
@@ -719,8 +958,8 @@ namespace detail {
                 return std::unexpected(DecodeError::reserved_not_zero);
             }
             take(route.prefix);
-            if (kind != static_cast<std::uint8_t>(RouteKind::local) &&
-                kind != static_cast<std::uint8_t>(RouteKind::nic)) {
+            if (kind < static_cast<std::uint8_t>(RouteKind::local) ||
+                kind > static_cast<std::uint8_t>(RouteKind::eigw)) {
                 return std::unexpected(DecodeError::unknown_value);
             }
             if (family != static_cast<std::uint8_t>(RouteFamily::ipv4) &&
@@ -730,6 +969,53 @@ namespace detail {
             route.kind = static_cast<RouteKind>(kind);
             route.family = static_cast<RouteFamily>(family);
         }
+    }
+    out.gateways.reserve(*gateway_count);
+    for (std::uint8_t i = 0; i < *gateway_count; ++i) {
+        auto gateway_id = r.le64();
+        auto kind = r.u8();
+        auto address_count = r.u8();
+        auto blocks = r.u8();
+        auto pad1 = r.u8();
+        auto subnet_id = r.le64();
+        auto pad2 = r.le32();
+        if (!gateway_id || !kind || !address_count || !blocks || !pad1 || !subnet_id || !pad2) {
+            return std::unexpected(DecodeError::truncated);
+        }
+        if (*pad1 != 0 || *pad2 != 0) {
+            return std::unexpected(DecodeError::reserved_not_zero);
+        }
+        if (*kind < static_cast<std::uint8_t>(GatewayKind::igw) ||
+            *kind > static_cast<std::uint8_t>(GatewayKind::nat)) {
+            return std::unexpected(DecodeError::unknown_value);
+        }
+        if (*address_count > max_vpc_nat_addresses || *blocks > max_vpc_nat_blocks) {
+            return std::unexpected(DecodeError::bad_gateway);
+        }
+        VpcGateway g{};
+        g.gateway_id = *gateway_id;
+        g.kind = static_cast<GatewayKind>(*kind);
+        g.subnet_id = *subnet_id;
+        if (r.remaining() < vpc_gateway_wire_size(*address_count, *blocks) - vpc_gateway_size) {
+            return std::unexpected(DecodeError::truncated);
+        }
+        for (std::uint8_t a = 0; a < *address_count; ++a) {
+            take(g.addresses.emplace_back());
+        }
+        for (std::uint8_t b = 0; b < *blocks; ++b) {
+            VpcNatBlock blk{};
+            blk.address_index = r.u8().value_or(0);
+            blk.block = r.u8().value_or(0);
+            g.blocks.push_back(blk);
+        }
+        out.gateways.push_back(std::move(g));
+    }
+    const std::size_t tail = *domain_size + ed25519_signature_size;
+    if (r.remaining() < tail) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (r.remaining() > tail) {
+        return std::unexpected(DecodeError::trailing_bytes);
     }
     auto domain = r.bytes(*domain_size).value_or(std::span<const std::byte>{});
     out.domain.assign(reinterpret_cast<const char*>(domain.data()), domain.size());
@@ -751,9 +1037,14 @@ namespace detail {
     for (const auto& t : c.tables) {
         routes += t.routes.size();
     }
+    std::size_t gateways = 0;
+    for (const auto& g : c.gateways) {
+        gateways += vpc_gateway_wire_size(g.addresses.size(), g.blocks.size());
+    }
     std::vector<std::byte> out;
     out.reserve(vpc_config_size(c.ipv4_blocks.size(), c.dns4.size(), c.dns6.size(),
-                                c.subnets.size(), c.tables.size(), routes, c.domain.size()));
+                                c.subnets.size(), c.tables.size(), routes, c.domain.size()) +
+                gateways);
     wire::Writer w{out};
     w.le32(vpc_config_magic);
     w.le16(vpc_config_version);
@@ -772,7 +1063,8 @@ namespace detail {
     w.le16(static_cast<std::uint16_t>(c.subnets.size()));
     w.le16(static_cast<std::uint16_t>(c.tables.size()));
     w.le16(static_cast<std::uint16_t>(routes));
-    w.bytes(std::array<std::byte, 6>{});
+    w.u8(static_cast<std::uint8_t>(c.gateways.size()));
+    w.bytes(std::array<std::byte, 5>{});
     w.bytes(c.ipv6_block.value_or(Ipv6Address{}));
     for (const auto& b : c.ipv4_blocks) {
         w.bytes(b.prefix);
@@ -808,6 +1100,22 @@ namespace detail {
             w.u8(route.length);
             w.bytes(std::array<std::byte, 5>{});
             w.bytes(route.prefix);
+        }
+    }
+    for (const auto& g : c.gateways) {
+        w.le64(g.gateway_id);
+        w.u8(static_cast<std::uint8_t>(g.kind));
+        w.u8(static_cast<std::uint8_t>(g.addresses.size()));
+        w.u8(static_cast<std::uint8_t>(g.blocks.size()));
+        w.u8(0);
+        w.le64(g.subnet_id);
+        w.le32(0);
+        for (const auto& a : g.addresses) {
+            w.bytes(a);
+        }
+        for (const auto& b : g.blocks) {
+            w.u8(b.address_index);
+            w.u8(b.block);
         }
     }
     w.bytes(std::as_bytes(std::span{c.domain}));

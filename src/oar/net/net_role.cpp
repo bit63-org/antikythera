@@ -40,7 +40,7 @@ constexpr std::size_t mac_board = 3;
 constexpr std::size_t mac_fn_high = 4;
 constexpr std::size_t mac_fn_low = 5;
 
-// The VSwitch's config from a decoded VpcConfig version 2 frame.
+// The VSwitch's config from a decoded VpcConfig version 3 frame.
 // decode_vpc_config already checked every value; the VSwitch checks the
 // result again.
 auto to_vpc_config(const proto::VpcConfigFrame& f) -> VpcConfig {
@@ -472,6 +472,17 @@ auto NetRole::vpc_config(std::span<const std::byte> frame) -> oar::Status {
             ++_counters.vpc_stale;
             return oar::Status::failed;
         }
+    }
+    // Routes to gateways need the edge set and the NAT engine
+    // (vpc-internet-gateways tasks 7 and 8); until then a frame with one is
+    // refused whole rather than routed as if the gateway were a NIC.
+    if (std::ranges::any_of(config->tables, [](const proto::VpcRouteTable& t) {
+            return std::ranges::any_of(t.routes, [](const proto::VpcRoute& r) {
+                return r.kind != proto::RouteKind::local && r.kind != proto::RouteKind::nic;
+            });
+        })) {
+        ++_counters.vpc_unsupported;
+        return oar::Status::unsupported;
     }
     if (!_vswitch->set_vpc_config(config->vni, to_vpc_config(*config))) {
         ++_counters.vpc_rejected;

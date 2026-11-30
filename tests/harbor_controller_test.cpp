@@ -344,6 +344,50 @@ BOOST_AUTO_TEST_CASE(vpc_configs_parse_and_sort) {
                    .find("unknown option") != std::string::npos);
 }
 
+// vpc-internet-gateways design "Test controller and harbor": gateway=ID,...
+// beside gateway=MAC, and igw:/eigw:/nat: route targets.
+BOOST_AUTO_TEST_CASE(vpc_config_gateways_parse) {
+    auto a = action(
+        "vpc-config 100 2 gateway=02:00:00:00:ff:01 block=10.0.0.0/16 "
+        "block6=2001:db8:1200::/56 subnet=0x11,10.0.1.0/24,2001:db8:1200:1::/64,1 table=1,main "
+        "gateway=0x7003,nat,0x11,10.0.1.10,10.0.1.11,blocks=1:4,0:9 gateway=0x7001,igw "
+        "gateway=0x7002,eigw route=1,0.0.0.0/0,nat:0x7003 route=1,::/0,eigw:0x7002 "
+        "route=1,203.0.113.0/24,igw:0x7001");
+    BOOST_REQUIRE(std::holds_alternative<harbor::SendVpcConfig>(a));
+    const auto& c = std::get<harbor::SendVpcConfig>(a).config;
+    BOOST_TEST(std::to_integer<int>(c.gateway_mac[5]) == 1);
+    BOOST_REQUIRE(c.gateways.size() == 3U);
+    BOOST_TEST(c.gateways[0].gateway_id == 0x7001U);
+    BOOST_TEST((c.gateways[0].kind == proto::GatewayKind::igw));
+    BOOST_TEST((c.gateways[1].kind == proto::GatewayKind::eigw));
+    const auto& nat = c.gateways[2];
+    BOOST_TEST((nat.kind == proto::GatewayKind::nat));
+    BOOST_TEST(nat.subnet_id == 0x11U);
+    BOOST_REQUIRE(nat.addresses.size() == 2U);
+    BOOST_TEST(std::to_integer<int>(nat.addresses[1][3]) == 11);
+    BOOST_REQUIRE(nat.blocks.size() == 2U);
+    BOOST_TEST(nat.blocks[0].address_index == 0U);  // sorted
+    BOOST_TEST(nat.blocks[0].block == 9U);
+    BOOST_TEST(nat.blocks[1].block == 4U);
+    const auto& routes = c.tables[0].routes;
+    BOOST_REQUIRE(routes.size() == 5U);
+    BOOST_TEST((routes[0].kind == proto::RouteKind::nat));
+    BOOST_TEST(routes[0].target_nic == 0x7003U);
+    BOOST_TEST((routes[2].kind == proto::RouteKind::igw));
+    BOOST_TEST((routes[3].kind == proto::RouteKind::eigw));
+
+    const std::string base =
+        "vpc-config 100 1 gateway=02:00:00:00:ff:01 block=10.0.0.0/24 subnet=1,10.0.0.0/24,0 "
+        "table=0,main ";
+    BOOST_TEST(parse_error(base + "gateway=5,bridge").find("ID,igw|eigw") != std::string::npos);
+    BOOST_TEST(parse_error(base + "gateway=5,nat,1,10.0.0.9,blocks=3").find("INDEX:BLOCK") !=
+               std::string::npos);
+    BOOST_TEST(parse_error(base + "gateway=5,nat,1,nowhere").find("NAT gateway address") !=
+               std::string::npos);
+    BOOST_TEST(parse_error(base + "route=0,0.0.0.0/0,igw:5").find("gateway") != std::string::npos);
+    BOOST_TEST(parse_error(base + "gateway=5,nat,1,10.0.0.1").find("gateway") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_CASE(group_members_parse_and_sort) {
     auto a = action(
         "group-members 100 2 ff05::42=fd00::2 239.1.2.3=fd00::3,fd00::1 224.0.0.251=fd00::1");

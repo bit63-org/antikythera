@@ -192,6 +192,7 @@ ak_add_test(proto_host_lifecycle_test SOURCES proto_host_lifecycle_test.cpp LIBS
 ak_add_test(proto_host_image_test SOURCES proto_host_image_test.cpp LIBS ak::proto ak::hull)
 ak_add_test(proto_boot_image_test SOURCES proto_boot_image_test.cpp LIBS ak::proto ak::hull)
 ak_add_test(proto_vtep_credential_test SOURCES proto_vtep_credential_test.cpp LIBS ak::proto)
+ak_add_test(proto_cell_key_test SOURCES proto_cell_key_test.cpp LIBS ak::proto)
 ak_add_test(proto_vectors_test    SOURCES proto_vectors_test.cpp    LIBS ak::proto ak::hull)
 ak_add_test(controller_session_test SOURCES controller_session_test.cpp LIBS ak::helm)
 ak_add_test(controller_link_test    SOURCES controller_link_test.cpp    LIBS ak::helm OpenSSL::Crypto)

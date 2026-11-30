@@ -36,8 +36,9 @@
   that slot. `src/helm/mailbox_vfu_server.*` serves it over vfio-user
   with one MSI-X vector, FLR and no DMA setup at all, so libvfio-user
   ignores the client's DMA maps. `harbor/mailbox_smoke.py` drives it as a
-  vfio-user client in ctest where libvfio-user is built. Wiring it into
-  `ak-helm` in place of the detached host port waits for helm main.)
+  vfio-user client in ctest where libvfio-user is built. `ak-helm` serves
+  it on its `mailbox` socket in place of the detached host port, and
+  `harbor/l1/run.sh --mailbox` connects L1's vfio-user-pci client to it.)
 - [x] 9. CommandRouter with compensation and timeouts. _Requirements: 3, 9_
   (`src/helm/command_router.*`: sequencing and retries, one command in
   the mailbox, creative steps before relay and destructive steps after

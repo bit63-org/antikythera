@@ -182,6 +182,18 @@ BOOST_AUTO_TEST_CASE(boot_function_directives_parse) {
     BOOST_TEST(contains(error_of(base + "host-start-timeout-ms 0\n"), "bad milliseconds"));
 }
 
+// helm task 8: the mailbox function served over vfio-user.
+BOOST_AUTO_TEST_CASE(mailbox_directive_parses) {
+    auto plain = helm::parse_helm_config(base);
+    BOOST_REQUIRE(plain.has_value());
+    BOOST_TEST(!plain->mailbox.has_value());
+
+    auto c = helm::parse_helm_config(base + "mailbox /run/helm/mailbox.sock\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST(c->mailbox->string() == "/run/helm/mailbox.sock");
+    BOOST_TEST(contains(error_of(base + "mailbox /a\nmailbox /b\n"), "duplicate mailbox"));
+}
+
 // server-provisioning Requirement 2: helm enrolls itself.
 BOOST_AUTO_TEST_CASE(enrollment_directives_parse) {
     const auto plain = helm::parse_helm_config(base);

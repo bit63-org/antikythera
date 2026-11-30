@@ -66,7 +66,15 @@
 //                               only stored images boot
 //   host-start-timeout-ms N     how long hull's agent has to come up before
 //                               helm reboots the host once onto another
-//                               image (default 120000; cold-start 2.4)
+//                               image (default 120000 with a mailbox; with
+//                               none hull cannot be heard, so the timeout
+//                               is off unless given; cold-start 2.4)
+//   mailbox SOCKET              serve the mailbox function to hull over
+//                               vfio-user on SOCKET (harbor: the L1 QEMU's
+//                               vfio-user-pci client connects to it; helm
+//                               task 8). Needs ak-helm built with
+//                               libvfio-user. Optional: without, every
+//                               command the router relays fails to post
 //   power-marker PATH           a file in a tmpfs whose absence means helm's
 //                               own power returned (default
 //                               /run/ak-helm/powered; cold-start Requirement 3.6)
@@ -148,8 +156,9 @@ struct HelmConfig {
     std::optional<std::filesystem::path> boot_function;  // nullopt: helm does not fill it
     std::optional<std::filesystem::path> boot_layer;     // nullopt: no fetches
     std::optional<std::chrono::milliseconds> host_start_timeout;
-    std::string board_serial;    // empty: no hardware identity reported
-    std::string board_firmware;  // empty: none given
+    std::optional<std::filesystem::path> mailbox;  // nullopt: no mailbox function
+    std::string board_serial;                      // empty: no hardware identity reported
+    std::string board_firmware;                    // empty: none given
     std::filesystem::path power_marker{"/run/ak-helm/powered"};
     bool apply_power_policy{true};
     std::optional<std::filesystem::path> key_epochs;  // nullopt: in memory

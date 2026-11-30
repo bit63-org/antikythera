@@ -472,6 +472,8 @@ if(LIBVFIO_USER_FOUND)
     PUBLIC ak::helm
     PRIVATE ak_libvfio_user ak::warnings ak::hardening)
   target_compile_options(ak_helm_vfu PRIVATE -Wno-pedantic)
+  # ak-helm serves it on its `mailbox` socket.
+  target_link_libraries(ak-helm PRIVATE ak::helm_vfu)
 
   add_executable(ak-oar-net oar/net/oar_net_main.cpp)
   target_link_libraries(ak-oar-net
@@ -500,6 +502,8 @@ else()
                     "-DAK_VFIO_USER=OFF to silence this warning.")
   endif()
 endif()
+# ak-helm refuses a `mailbox` directive when built without libvfio-user.
+target_compile_definitions(ak-helm PRIVATE AK_HAS_LIBVFIO_USER=$<BOOL:${AK_HAS_LIBVFIO_USER}>)
 unset(_ak_vfio_user_required)
 unset(_ak_vfio_user_reason)
 unset(_ak_vfio_user_via)

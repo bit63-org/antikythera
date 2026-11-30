@@ -212,6 +212,17 @@ auto ControllerSession::handle(const proto::Record& rec) -> std::expected<void, 
             _sink->on_security_policy(*policy, rec.payload);
             return {};
         }
+        case proto::RecordType::edge_mapping: {
+            auto mapping = proto::decode_edge_mapping(rec.payload);
+            if (!mapping) {
+                return std::unexpected(SessionError::bad_record);
+            }
+            if (mapping->server_id != _server_id) {
+                return std::unexpected(SessionError::wrong_server);
+            }
+            _sink->on_edge_mapping(*mapping, rec.payload);
+            return {};
+        }
         case proto::RecordType::tunnel_peers: {
             auto peers = proto::decode_tunnel_peers(rec.payload);
             if (!peers) {

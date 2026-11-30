@@ -24,6 +24,7 @@
 //      removed first (so a key that moved between VTEPs is never held by
 //      two peers at once), then every peer in the frame is set. Unchanged
 //      peers keep their sessions (Tunnel::set_peer leaves them alone).
+//      The peers flagged edge become edges().
 //
 // Every peer must be in WireGuard mode: the role advertises only WireGuard,
 // so a PSP peer is a controller error, and the whole frame is refused
@@ -40,11 +41,13 @@
 // Not thread-safe: it belongs to the role's data-plane thread, like the
 // Tunnel.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <span>
+#include <vector>
 
 #include "oar/net/tunnel.hpp"
 #include "oar/net/vtep_policy.hpp"
@@ -104,6 +107,14 @@ public:
     // How many controller-managed peers are installed.
     [[nodiscard]] auto size() const noexcept -> std::size_t { return _installed.size(); }
     [[nodiscard]] auto counters() const noexcept -> const PeerSetCounters& { return _counters; }
+    // The peers the last applied frame flagged edge (TunnelPeers version 2,
+    // vpc-internet-gateways Requirement 7.4), ascending. A host role sends
+    // gateway traffic only to these and accepts gateway-sourced frames
+    // only from them; the healthy subset is the edge set.
+    [[nodiscard]] auto edges() const noexcept -> std::span<const Ipv6Address> { return _edges; }
+    [[nodiscard]] auto is_edge(const Ipv6Address& vtep) const noexcept -> bool {
+        return std::ranges::binary_search(_edges, vtep);
+    }
 
 private:
     auto count(PeersResult r) -> PeersResult;
@@ -115,6 +126,7 @@ private:
     std::uint64_t _version{0};
     // The peers the last frames installed, by VTEP.
     std::map<Ipv6Address, wg::Key> _installed;
+    std::vector<Ipv6Address> _edges;
     PeerSetCounters _counters;
 };
 

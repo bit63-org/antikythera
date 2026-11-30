@@ -116,6 +116,13 @@ auto TunnelPeerSet::apply(std::span<const std::byte> frame) -> PeersResult {
             ++_counters.peers_added;
         }
     }
+    // Peers arrive in ascending VTEP order, so the edge list is sorted.
+    _edges.clear();
+    for (const auto& p : peers->peers) {
+        if (p.edge) {
+            _edges.push_back(p.vtep);
+        }
+    }
     _version = peers->peers_version;
     return count(PeersResult::applied);
 }

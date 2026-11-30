@@ -65,11 +65,13 @@
 //                        task 12), e.g. group-policy 100 4 subnets 7,100,200,65536,131072,4
 //   vpc-config VNI VERSION gateway=MAC block=PREFIX/LEN [block=...] [block6=PREFIX/56]
 //              subnet=ID,PREFIX/LEN[,PREFIX/64],TABLE ... table=N[,main] ...
-//              [route=TABLE,PREFIX/LEN,local|NIC ...] [dns=ADDRESS ...]
-//              [domain=NAME] [lease=SECONDS]
-//                        the VPC's blocks, subnets, route tables, DHCP options
-//                        and gateway (VpcConfig version 2, vpc-subnets-routing
-//                        Requirements 1 to 5), e.g. vpc-config 100 1
+//              [gateway=ID,igw|eigw ...] [gateway=ID,nat,SUBNET,ADDR...[,blocks=I:B,...] ...]
+//              [route=TABLE,PREFIX/LEN,local|NIC|igw:ID|eigw:ID|nat:ID ...]
+//              [dns=ADDRESS ...] [domain=NAME] [lease=SECONDS]
+//                        the VPC's blocks, subnets, route tables, gateways,
+//                        DHCP options and gateway MAC (VpcConfig version 3,
+//                        vpc-subnets-routing Requirements 1 to 5,
+//                        vpc-internet-gateways Requirement 3), e.g. vpc-config 100 1
 //                        gateway=02:00:00:00:ff:01 block=10.0.0.0/16
 //                        block6=2001:db8:1200::/56
 //                        subnet=7,10.0.1.0/24,2001:db8:1200:1::/64,1 table=1,main
@@ -99,9 +101,19 @@
 //                        in=0x5601,tcp,8080,sg:0x5600 in=0x5600,tcp,80,0.0.0.0/0
 //                        out=0x5600,all,any,0.0.0.0/0 member=17,0x5600,0x5601
 //                        track=17,3600,120,45,1000
-//   tunnel-peers VTEP VERSION [PEER_VTEP,KEY ...]
+//   tunnel-peers VTEP VERSION [PEER_VTEP,KEY[,edge] ...]
 //                        the WireGuard peers of this server's VTEP; KEY is the
-//                        peer's X25519 public key as 64 hex digits
+//                        peer's X25519 public key as 64 hex digits, and edge
+//                        flags an edge role's VTEP (TunnelPeers version 2)
+//   edge-mapping snapshot SNAPSHOT_ID PART/COUNT SEQUENCE [ENTRY ...]
+//   edge-mapping delta FROM TO ENTRY [ENTRY ...]
+//                        a part of the regional edge table for this edge
+//                        server (vpc-internet-gateways Requirement 7); ENTRY
+//                        pool=PREFIX/LEN, igw=VNI,ID, eigw=VNI,ID,
+//                        addr=PUBLIC,VNI,PRIVATE,ID[,OWNER_VTEP] or
+//                        block=PUBLIC:PORT,VNI,ID,OWNER_VTEP, and with a
+//                        leading '-' and the key alone to remove, e.g.
+//                        edge-mapping delta 8 8 addr=203.0.113.9,100,10.0.1.5,0x21,fd00::1
 //   issue-credential [LIFETIME_S [CELL]]
 //                        waits for helm's next credential_request and
 //                        answers it with a signed VtepCredential for that
@@ -143,6 +155,7 @@
 #include "proto/group_policy.hpp"
 #include "proto/map_update.hpp"
 #include "proto/report.hpp"
+#include "proto/edge_mapping.hpp"
 #include "proto/security_policy.hpp"
 #include "proto/tunnel_peers.hpp"
 #include "proto/group_members.hpp"
@@ -193,6 +206,9 @@ public:
         -> std::optional<std::vector<std::byte>>;
     // `policy` encoded and signed (its signature field is ignored).
     [[nodiscard]] auto security_policy(const proto::SecurityPolicy& policy) const
+        -> std::optional<std::vector<std::byte>>;
+    // `mapping` encoded and signed (its signature field is ignored).
+    [[nodiscard]] auto edge_mapping(const proto::EdgeMapping& mapping) const
         -> std::optional<std::vector<std::byte>>;
     // `peers` encoded and signed (its signature field is ignored).
     [[nodiscard]] auto tunnel_peers(const proto::TunnelPeers& peers) const
@@ -257,6 +273,10 @@ struct SendInstanceMetadata {
 struct SendSecurityPolicy {
     proto::SecurityPolicy policy;
 };
+// Every field of the frame but the server and key.
+struct SendEdgeMapping {
+    proto::EdgeMapping mapping;
+};
 struct IssueCredential {
     std::uint64_t lifetime_s{86400};
     std::uint32_t cell_id{0};
@@ -275,8 +295,8 @@ struct WaitReport {
 
 using Action =
     std::variant<SendCommand, SendMapUpdate, SendGroupPolicy, SendTunnelPeers, SendVpcConfig,
-                 SendGroupMembers, SendInstanceMetadata, SendSecurityPolicy, IssueCredential,
-                 SendRevocations, ExpectOutcome, WaitReport>;
+                 SendGroupMembers, SendInstanceMetadata, SendSecurityPolicy, SendEdgeMapping,
+                 IssueCredential, SendRevocations, ExpectOutcome, WaitReport>;
 
 // One script line: an action, nothing (blank or comment), or a message
 // saying what is wrong with it.

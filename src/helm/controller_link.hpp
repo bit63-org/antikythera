@@ -83,6 +83,7 @@
 #include "proto/tunnel_peers.hpp"
 #include "proto/group_members.hpp"
 #include "proto/instance_metadata.hpp"
+#include "proto/edge_mapping.hpp"
 #include "proto/security_policy.hpp"
 #include "proto/vpc_config.hpp"
 #include "tls/tls.hpp"
@@ -136,6 +137,12 @@ public:
     // (vpc-security-groups task 6). The default drops it.
     virtual auto on_security_policy(const proto::SecurityPolicy& /*policy*/,
                                     std::span<const std::byte> /*frame*/) -> void {}
+    // A snapshot part or delta of the regional edge table, for this edge
+    // server; `frame` is its exact encoding, which helm forwards unmodified
+    // to its edge roles (vpc-internet-gateways task 6). The default drops
+    // it, for sinks that run no edge role.
+    virtual auto on_edge_mapping(const proto::EdgeMapping& /*mapping*/,
+                                 std::span<const std::byte> /*frame*/) -> void {}
     // Block volumes (.kiro/specs/block-volume-service/ task 12). A volume's
     // replica set and attachments at one epoch; `frame` is its exact
     // encoding, which the storage roles verify.

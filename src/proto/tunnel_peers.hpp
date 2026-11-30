@@ -21,9 +21,16 @@
 // (server, VTEP) and start at 1; a new helm boot generates new keys, which
 // the controller sees in the inventory and answers with a new version.
 //
+// Version 2 (.kiro/specs/vpc-internet-gateways/ design "TunnelPeers
+// version 2") turns the first of each peer's reserved bytes into flags,
+// bit 0 marking an edge VTEP: a host network role sends gateway traffic
+// only to peers so marked and accepts gateway-sourced frames only from
+// them. Nothing outside this repository spoke version 1, so decode accepts
+// version 2 only.
+//
 // Layout (little-endian):
 //   0x00  magic          u32  'AKTP'
-//   0x04  version        u16  frame format version (1)
+//   0x04  version        u16  frame format version (2)
 //   0x06  key_id         u16  controller key that signed it; non-zero
 //   0x08  server_id      u64  target server; non-zero
 //   0x10  vtep           [16] the target VTEP (IPv6 underlay address)
@@ -32,7 +39,8 @@
 //   0x2A  reserved       [6]  zero
 //   0x30  peers          peer_count x 56 bytes, VTEPs strictly ascending:
 //           +0x00 vtep [16] (IPv6, network order) | +0x10 mode u8 (TunnelMode)
-//           +0x11 reserved [3] | +0x14 spi u32 | +0x18 key [32]
+//           +0x11 flags u8 (bit 0: edge) | +0x12 reserved [2]
+//           +0x14 spi u32 | +0x18 key [32]
 //   then  signature      64 bytes, Ed25519 over every byte before it
 //
 // key_id, server_id and the target VTEP are inside the signed bytes, so a
@@ -70,7 +78,8 @@
 namespace ak::proto {
 
 inline constexpr std::uint32_t tunnel_peers_magic = 0x5054'4B41;  // "AKTP" as little-endian bytes
-inline constexpr std::uint16_t tunnel_peers_version = 1;
+inline constexpr std::uint16_t tunnel_peers_version = 2;
+inline constexpr std::uint8_t tunnel_peer_flag_edge = 0x01;
 inline constexpr std::size_t tunnel_peers_header_size = 0x30;
 inline constexpr std::size_t tunnel_key_size = 32;
 inline constexpr std::size_t tunnel_peer_size = vtep_address_size + 8 + tunnel_key_size;  // 56
@@ -103,6 +112,7 @@ struct TunnelPeer {
     TunnelMode mode{TunnelMode::wireguard};
     std::uint32_t spi{0};  // psp only
     TunnelKey key{};       // wireguard: X25519 public key; psp: the derived key
+    bool edge{false};      // an edge role's VTEP (vpc-internet-gateways Requirement 7.4)
 
     friend auto operator==(const TunnelPeer&, const TunnelPeer&) -> bool = default;
 };
@@ -246,7 +256,10 @@ namespace detail {
         std::ranges::copy(r.bytes(vtep_address_size).value_or(std::span<const std::byte>{}),
                           p.vtep.begin());
         p.mode = static_cast<TunnelMode>(r.u8().value_or(0));
-        zero = detail::all_zero(r.bytes(3).value_or(std::span<const std::byte>{})) && zero;
+        const auto flags = r.u8().value_or(0);
+        p.edge = (flags & tunnel_peer_flag_edge) != 0;
+        zero = (flags & ~tunnel_peer_flag_edge) == 0 &&
+               detail::all_zero(r.bytes(2).value_or(std::span<const std::byte>{})) && zero;
         p.spi = r.le32().value_or(0);
         std::ranges::copy(r.bytes(tunnel_key_size).value_or(std::span<const std::byte>{}),
                           p.key.begin());
@@ -282,9 +295,10 @@ namespace detail {
     w.le16(static_cast<std::uint16_t>(t.peers.size()));
     w.bytes(pad);
     for (const auto& p : t.peers) {
-        constexpr std::array<std::byte, 3> rsvd{};
+        constexpr std::array<std::byte, 2> rsvd{};
         w.bytes(p.vtep);
         w.u8(static_cast<std::uint8_t>(p.mode));
+        w.u8(p.edge ? tunnel_peer_flag_edge : std::uint8_t{0});
         w.bytes(rsvd);
         w.le32(p.spi);
         w.bytes(p.key);

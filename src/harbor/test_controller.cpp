@@ -195,6 +195,20 @@ auto Signer::security_policy(const proto::SecurityPolicy& policy) const
     return *frame;
 }
 
+auto Signer::edge_mapping(const proto::EdgeMapping& mapping) const
+    -> std::optional<std::vector<std::byte>> {
+    auto frame = proto::encode_edge_mapping(mapping);
+    if (!frame) {
+        return std::nullopt;
+    }
+    const auto sig = sign(proto::edge_mapping_signed_bytes(*frame));
+    if (!sig) {
+        return std::nullopt;
+    }
+    proto::set_edge_mapping_signature(*frame, *sig);
+    return std::move(*frame);
+}
+
 auto Signer::tunnel_peers(const proto::TunnelPeers& peers) const
     -> std::optional<std::vector<std::byte>> {
     auto frame = proto::encode_tunnel_peers(peers);
@@ -1195,17 +1209,23 @@ auto instance_metadata(std::span<const std::string_view> args)
     return out;
 }
 
+// VTEP,KEY[,edge]
 auto tunnel_peer(std::string_view s) -> std::expected<proto::TunnelPeer, std::string> {
     const auto c = s.find(',');
     if (c == std::string_view::npos) {
-        return std::unexpected("tunnel peer must be VTEP,KEY");
+        return std::unexpected("tunnel peer must be VTEP,KEY[,edge]");
     }
     auto v = vtep(s.substr(0, c));
     if (!v) {
         return std::unexpected(v.error());
     }
-    const auto hex = s.substr(c + 1);
-    proto::TunnelPeer p{.vtep = *v, .mode = proto::TunnelMode::wireguard, .spi = 0, .key = {}};
+    auto hex = s.substr(c + 1);
+    proto::TunnelPeer p{
+        .vtep = *v, .mode = proto::TunnelMode::wireguard, .spi = 0, .key = {}, .edge = false};
+    if (hex.ends_with(",edge")) {
+        p.edge = true;
+        hex.remove_suffix(std::string_view{",edge"}.size());
+    }
     if (hex.size() != 2 * p.key.size()) {
         return std::unexpected("tunnel peer key must be 64 hex digits");
     }
@@ -1219,6 +1239,204 @@ auto tunnel_peer(std::string_view s) -> std::expected<proto::TunnelPeer, std::st
         p.key[i] = std::byte{b};
     }
     return p;
+}
+
+// An address for an edge entry, either family, in a 16-byte field (IPv4
+// in the first four bytes).
+auto edge_address(std::string_view s, std::uint8_t& family)
+    -> std::expected<proto::Ipv6Address, std::string> {
+    const std::string text{s};
+    proto::Ipv6Address out{};
+    if (inet_pton(AF_INET, text.c_str(), out.data()) == 1) {
+        family = proto::edge_family_ipv4;
+        return out;
+    }
+    if (inet_pton(AF_INET6, text.c_str(), out.data()) == 1) {
+        family = proto::edge_family_ipv6;
+        return out;
+    }
+    return std::unexpected("edge-mapping: bad address " + text);
+}
+
+// One edge-mapping entry (vpc-internet-gateways design "Test controller and
+// harbor"):
+//   pool=PREFIX/LEN              igw=VNI,ID         eigw=VNI,ID
+//   addr=PUBLIC,VNI,PRIVATE,ID[,OWNER_VTEP]   (IPv6: PRIVATE = PUBLIC)
+//   block=PUBLIC:PORT,VNI,ID,OWNER_VTEP
+// and the same keys with a leading '-' to remove: -pool=PREFIX/LEN,
+// -igw=VNI, -eigw=VNI, -addr=PUBLIC, -block=PUBLIC:PORT.
+auto edge_entry(std::string_view opt) -> std::expected<proto::EdgeEntry, std::string> {
+    proto::EdgeEntry e{};
+    if (opt.starts_with('-')) {
+        e.op = proto::EdgeOp::remove;
+        opt.remove_prefix(1);
+    }
+    const auto eq = opt.find('=');
+    if (eq == std::string_view::npos) {
+        return std::unexpected("edge-mapping: entry wants KIND=VALUE: " + std::string{opt});
+    }
+    const auto key = opt.substr(0, eq);
+    const auto fields = split(opt.substr(eq + 1), ',');
+    const bool put = e.op == proto::EdgeOp::put;
+    const auto bad = [&](const char* want) {
+        return std::unexpected(std::string{"edge-mapping: "} + std::string{key} + " wants " + want);
+    };
+    if (key == "pool") {
+        auto p = prefix(fields[0]);
+        if (!p || fields.size() != 1) {
+            return bad("PREFIX/LEN");
+        }
+        e.kind = proto::EdgeEntryKind::pool;
+        e.family = p->ipv6 ? proto::edge_family_ipv6 : proto::edge_family_ipv4;
+        e.length = p->length;
+        e.public_address = p->address;
+        return e;
+    }
+    if (key == "igw" || key == "eigw") {
+        e.kind = key == "igw" ? proto::EdgeEntryKind::internet_gateway
+                              : proto::EdgeEntryKind::egress_only_gateway;
+        e.family = proto::edge_family_none;
+        auto vni = number<std::uint32_t>(fields[0], "edge gateway VNI");
+        if (!vni || fields.size() != (put ? 2U : 1U)) {
+            return bad(put ? "VNI,ID" : "VNI");
+        }
+        e.vni = *vni;
+        if (put) {
+            auto id = number<std::uint64_t>(fields[1], "edge gateway id");
+            if (!id) {
+                return std::unexpected(id.error());
+            }
+            e.id = *id;
+        }
+        return e;
+    }
+    if (key == "addr") {
+        e.kind = proto::EdgeEntryKind::address;
+        auto pub = edge_address(fields[0], e.family);
+        if (!pub) {
+            return std::unexpected(pub.error());
+        }
+        e.public_address = *pub;
+        e.length = e.family == proto::edge_family_ipv4 ? 32 : 128;
+        if (!put) {
+            return fields.size() == 1 ? std::expected<proto::EdgeEntry, std::string>{e}
+                                      : bad("PUBLIC");
+        }
+        if (fields.size() != 4 && fields.size() != 5) {
+            return bad("PUBLIC,VNI,PRIVATE,ID[,OWNER_VTEP]");
+        }
+        auto vni = number<std::uint32_t>(fields[1], "edge address VNI");
+        std::uint8_t private_family = 0;
+        auto priv = edge_address(fields[2], private_family);
+        auto id = number<std::uint64_t>(fields[3], "edge address id");
+        if (!vni || !priv || !id || private_family != e.family) {
+            return bad("PUBLIC,VNI,PRIVATE,ID[,OWNER_VTEP] with both addresses of one family");
+        }
+        e.vni = *vni;
+        e.private_address = *priv;
+        e.id = *id;
+        if (fields.size() == 5) {
+            auto owner = vtep(fields[4]);
+            if (!owner) {
+                return std::unexpected(owner.error());
+            }
+            e.owner_vtep = *owner;
+        }
+        return e;
+    }
+    if (key == "block") {
+        e.kind = proto::EdgeEntryKind::nat_block;
+        const auto colon = fields[0].rfind(':');
+        if (colon == std::string_view::npos) {
+            return bad("PUBLIC:PORT,...");
+        }
+        auto pub = edge_address(fields[0].substr(0, colon), e.family);
+        auto port = number<std::uint16_t>(fields[0].substr(colon + 1), "edge block port");
+        if (!pub || !port) {
+            return bad("PUBLIC:PORT with an IPv4 address");
+        }
+        e.public_address = *pub;
+        e.length = 32;
+        e.port = *port;
+        if (!put) {
+            return fields.size() == 1 ? std::expected<proto::EdgeEntry, std::string>{e}
+                                      : bad("PUBLIC:PORT");
+        }
+        if (fields.size() != 4) {
+            return bad("PUBLIC:PORT,VNI,ID,OWNER_VTEP");
+        }
+        auto vni = number<std::uint32_t>(fields[1], "edge block VNI");
+        auto id = number<std::uint64_t>(fields[2], "edge block NAT gateway id");
+        auto owner = vtep(fields[3]);
+        if (!vni || !id || !owner) {
+            return bad("PUBLIC:PORT,VNI,ID,OWNER_VTEP");
+        }
+        e.vni = *vni;
+        e.id = *id;
+        e.owner_vtep = *owner;
+        return e;
+    }
+    return std::unexpected("edge-mapping: unknown entry kind " + std::string{key});
+}
+
+// edge-mapping snapshot SNAPSHOT_ID PART/COUNT SEQUENCE [ENTRY ...]
+// edge-mapping delta FROM TO ENTRY [ENTRY ...]
+auto edge_mapping(std::span<const std::string_view> args)
+    -> std::expected<SendEdgeMapping, std::string> {
+    constexpr const char* usage =
+        "edge-mapping: want snapshot SNAPSHOT_ID PART/COUNT SEQUENCE [ENTRY ...] or delta FROM "
+        "TO ENTRY [ENTRY ...]";
+    if (args.size() < 3) {
+        return std::unexpected(usage);
+    }
+    SendEdgeMapping out{};
+    auto& m = out.mapping;
+    std::span<const std::string_view> entries;
+    if (args[0] == "snapshot" && args.size() >= 4) {
+        m.kind = proto::EdgeMappingKind::snapshot;
+        auto id = number<std::uint64_t>(args[1], "snapshot id");
+        const auto slash = args[2].find('/');
+        if (!id || slash == std::string_view::npos) {
+            return std::unexpected(usage);
+        }
+        auto part = number<std::uint16_t>(args[2].substr(0, slash), "snapshot part");
+        auto count = number<std::uint16_t>(args[2].substr(slash + 1), "snapshot part count");
+        auto seq = number<std::uint64_t>(args[3], "snapshot sequence");
+        if (!part || !count || !seq) {
+            return std::unexpected(usage);
+        }
+        m.snapshot_id = *id;
+        m.part = *part;
+        m.part_count = *count;
+        m.to_sequence = *seq;
+        entries = args.subspan(4);
+    } else if (args[0] == "delta") {
+        m.kind = proto::EdgeMappingKind::delta;
+        auto from = number<std::uint64_t>(args[1], "delta from");
+        auto to = number<std::uint64_t>(args[2], "delta to");
+        if (!from || !to) {
+            return std::unexpected(usage);
+        }
+        m.from_sequence = *from;
+        m.to_sequence = *to;
+        entries = args.subspan(3);
+    } else {
+        return std::unexpected(usage);
+    }
+    for (const auto opt : entries) {
+        auto e = edge_entry(opt);
+        if (!e) {
+            return std::unexpected(e.error());
+        }
+        m.entries.push_back(*e);
+    }
+    auto check = m;
+    check.server_id = 1;
+    check.key_id = 1;
+    if (auto ok = proto::encode_edge_mapping(check); !ok) {
+        return std::unexpected(std::string{"edge-mapping: "} + proto::to_string(ok.error()));
+    }
+    return out;
 }
 
 constexpr std::array status_names{
@@ -1699,9 +1917,16 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
         std::ranges::sort(a.entries, {}, &proto::Revocation::serial);
         return std::optional<Action>{std::move(a)};
     }
+    if (verb == "edge-mapping") {
+        auto m = edge_mapping(args);
+        if (!m) {
+            return std::unexpected(m.error());
+        }
+        return std::optional<Action>{std::move(*m)};
+    }
     if (verb == "tunnel-peers") {
         if (args.size() < 2) {
-            return std::unexpected("tunnel-peers: want VTEP VERSION [PEER_VTEP,KEY ...]");
+            return std::unexpected("tunnel-peers: want VTEP VERSION [PEER_VTEP,KEY[,edge] ...]");
         }
         auto v = vtep(args[0]);
         auto version = number<std::uint64_t>(args[1], "peer set version");
@@ -1971,6 +2196,7 @@ auto TestController::handle(const proto::Record& rec)
         case proto::RecordType::volume_layout:
         case proto::RecordType::self_test:
         case proto::RecordType::security_policy:
+        case proto::RecordType::edge_mapping:
         case proto::RecordType::host_power:
         case proto::RecordType::decommission:
         case proto::RecordType::standing_set:
@@ -2132,6 +2358,15 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                     return std::unexpected("could not encode or sign the security policy");
                 }
                 return send(proto::RecordType::security_policy, *frame);
+            } else if constexpr (std::is_same_v<T, SendEdgeMapping>) {
+                auto m = a.mapping;
+                m.server_id = _options.server_id;
+                m.key_id = _options.key_id;
+                auto frame = _signer.edge_mapping(m);
+                if (!frame) {
+                    return std::unexpected("could not encode or sign the edge mapping");
+                }
+                return send(proto::RecordType::edge_mapping, *frame);
             } else if constexpr (std::is_same_v<T, SendInstanceMetadata>) {
                 auto m = a.metadata;
                 m.server_id = _options.server_id;

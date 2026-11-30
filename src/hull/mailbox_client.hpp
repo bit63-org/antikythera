@@ -17,9 +17,10 @@
 //   2. copies CMD_SLOT out once (on BAR0, with 64 32-bit reads) into a
 //      local Slot (3.4) -- nothing is ever parsed in place in device memory;
 //   3. authenticates the copy (decode, signature, sequence; command_auth.hpp),
-//      or, for helm's own STANDING_CHUNK and STANDING_START, decodes it and
-//      checks the server it names (StandingStarts verifies the controller's
-//      signature over the set they carry);
+//      or, for helm's own STANDING_CHUNK, STANDING_START and CELL_KEY_CHUNK,
+//      decodes it and checks the server it names (StandingStarts and
+//      CellKeyReceiver verify the controller's signature over the frame
+//      they carry);
 //   4. decodes and validates the body;
 //   5. hands the command to the CommandHandler, and
 //   6. writes exactly one response into RSP_SLOT with 32-bit writes, then
@@ -50,6 +51,7 @@
 
 namespace ak::hull {
 
+class CellKeyReceiver;
 class StandingStarts;
 
 // What the agent did with an authenticated, well-formed command.
@@ -122,6 +124,10 @@ public:
     // accepted closes it (StandingStarts::close).
     auto set_standing_starts(StandingStarts* standing) noexcept -> void { _standing = standing; }
 
+    // Where helm's CELL_KEY_CHUNK goes (not owned; kythira fleet-cells
+    // Requirement 5). With none it is answered `unsupported`.
+    auto set_cell_keys(CellKeyReceiver* cell_keys) noexcept -> void { _cell_keys = cell_keys; }
+
     // Checks the transport (on BAR0, MAGIC and VERSION) and takes the
     // doorbell baseline.
     [[nodiscard]] auto attach() -> std::expected<void, AttachError>;
@@ -150,6 +156,7 @@ private:
     SequenceTracker* _sequence;
     CommandHandler* _handler;
     StandingStarts* _standing{nullptr};
+    CellKeyReceiver* _cell_keys{nullptr};
     std::uint32_t _last_doorbell{0};
     std::uint64_t _next_seq{1};  // header seq of hull's responses and events
     MailboxClientStats _stats;

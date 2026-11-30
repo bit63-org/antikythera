@@ -112,6 +112,7 @@ enum class Type : std::uint16_t {
     // is_helm_command.
     standing_chunk = 0x0050,  // part of the standing set
     standing_start = 0x0051,  // start one instance of that set
+    cell_key_chunk = 0x0052,  // part of a cell key certificate or revocation list
 
     // Responses (host agent -> control plane).
     response = 0x0100,
@@ -126,7 +127,7 @@ enum class Type : std::uint16_t {
 
 [[nodiscard]] auto is_command(Type t) noexcept -> bool;
 
-// helm's own commands: STANDING_CHUNK and STANDING_START
+// helm's own commands: STANDING_CHUNK, STANDING_START and CELL_KEY_CHUNK
 // (.kiro/specs/cold-start/ Requirement 4.4-4.5). They carry no controller
 // signature of their own: key_id is no_key_id and the signature bytes are
 // zero. They still name the server. What makes hull act on them is the
@@ -134,6 +135,13 @@ enum class Type : std::uint16_t {
 // verifies itself once the set is complete. They never consume or check
 // a command sequence number. hull takes them only at the start of a boot,
 // before the first signed command is accepted.
+//
+// CELL_KEY_CHUNK (kythira fleet-cells Requirement 5) works the same way
+// for a CellKeyCertificate or CellKeyRevocations (proto/cell_key.hpp),
+// signed by a compiled-in root key, and is taken at any time: a cell's
+// controller may rotate its key while the host runs, and hull holds its
+// certified keys in memory only, so helm sends every one again after
+// HOST_FAULT agent_restarted.
 [[nodiscard]] auto is_helm_command(Type t) noexcept -> bool;
 
 struct Header {
@@ -441,6 +449,25 @@ struct StandingChunk {
     friend auto operator==(const StandingChunk&, const StandingChunk&) -> bool = default;
 };
 
+// CELL_KEY_CHUNK: the STANDING_CHUNK layout and chunk rules, carrying one
+// cell key frame (told apart by magic) of 1..max_cell_key_transfer bytes.
+// The answer to the chunk that completes the frame says whether hull
+// installed it; earlier chunks are answered ok.
+// proto::max_cell_key_revocations_size; hull/cell_keys.cpp pins them equal.
+inline constexpr std::uint32_t max_cell_key_transfer = 0x20U + (1024U * 0x10U) + 64U;
+
+struct CellKeyChunk {
+    std::uint32_t total{0};
+    std::uint32_t offset{0};
+    std::uint16_t len{0};
+    std::array<std::byte, max_standing_chunk> bytes{};
+
+    [[nodiscard]] auto chunk_bytes() const noexcept -> std::span<const std::byte> {
+        return std::span{bytes}.first(std::min<std::size_t>(len, max_standing_chunk));
+    }
+    friend auto operator==(const CellKeyChunk&, const CellKeyChunk&) -> bool = default;
+};
+
 // STANDING_START: generation u64 | index u16 | rsvd [6]  (16 bytes)
 // Starts entry `index` of the standing set hull holds, which must be the
 // set at `generation` (non-zero). index < max_standing_index.
@@ -624,11 +651,11 @@ struct BootReleased {
 
 // ---- Any body -------------------------------------------------------------
 
-using Body =
-    std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice, CreateVolume,
-                 DeleteVolume, AttachVolume, DetachVolume, RewrapVolume, WithdrawDetach,
-                 CreateNetwork, DeleteNetwork, Response, VmExited, DeviceReleased, HostFault,
-                 ScrubDone, BootReleased, ConvertVolume, StandingChunk, StandingStart>;
+using Body = std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice,
+                          CreateVolume, DeleteVolume, AttachVolume, DetachVolume, RewrapVolume,
+                          WithdrawDetach, CreateNetwork, DeleteNetwork, Response, VmExited,
+                          DeviceReleased, HostFault, ScrubDone, BootReleased, ConvertVolume,
+                          StandingChunk, StandingStart, CellKeyChunk>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

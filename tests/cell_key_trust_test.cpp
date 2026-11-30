@@ -13,10 +13,12 @@
 #define BOOST_TEST_MODULE cell_key_trust_test
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <cstddef>
 #include <cstdint>
@@ -369,6 +371,86 @@ BOOST_AUTO_TEST_CASE(the_sink_installs_either_frame_and_answers_the_link) {
     const auto refuse =
         ak::hull::cell_key_sink(std::make_shared<SignatureVerifier>(std::move(*plain)));
     BOOST_TEST((refuse(cell_cert(5)) == Status::unsupported));
+}
+
+// hull-agent's end of CELL_KEY_CHUNK (task 3c): chunks reassemble in order,
+// anything else aborts, and the install's answer goes back to helm.
+auto chunks(const std::vector<std::byte>& frame) -> std::vector<ak::helm::mailbox::CellKeyChunk> {
+    namespace mb = ak::helm::mailbox;
+    std::vector<mb::CellKeyChunk> out;
+    for (std::size_t off = 0; off < frame.size(); off += mb::max_standing_chunk) {
+        const auto n = std::min(mb::max_standing_chunk, frame.size() - off);
+        mb::CellKeyChunk c{.total = static_cast<std::uint32_t>(frame.size()),
+                           .offset = static_cast<std::uint32_t>(off),
+                           .len = static_cast<std::uint16_t>(n),
+                           .bytes = {}};
+        std::copy_n(frame.begin() + static_cast<std::ptrdiff_t>(off), n, c.bytes.begin());
+        out.push_back(c);
+    }
+    return out;
+}
+
+BOOST_AUTO_TEST_CASE(the_receiver_reassembles_and_installs) {
+    using Status = ak::helm::mailbox::Status;
+    ak::hull::CellKeyReceiver receiver{verifier};
+    const auto cert = chunks(cell_cert(5));
+    BOOST_REQUIRE(cert.size() == 1U);
+    BOOST_TEST((receiver.chunk(cert[0]) == Status::ok));
+    BOOST_TEST(check(verifier, cell, cell_key_id).has_value());
+
+    // A list of 100 entries spans many chunks; only the last one answers
+    // for the install.
+    std::vector<std::uint64_t> serials(100);
+    std::ranges::iota(serials, std::uint64_t{100});
+    serials.front() = 5;  // entries are in serial order
+    const auto list = chunks(revocations(1, serials));
+    BOOST_REQUIRE(list.size() > 2U);
+    for (std::size_t i = 0; i + 1 < list.size(); ++i) {
+        BOOST_TEST((receiver.chunk(list[i]) == Status::ok));
+    }
+    BOOST_TEST(verifier.revocations_version() == 0U);
+    BOOST_TEST((receiver.chunk(list.back()) == Status::ok));
+    BOOST_TEST(verifier.revocations_version() == 1U);
+    BOOST_TEST((check(verifier, cell, cell_key_id).error() == VerifyError::unknown_key));
+
+    // A gap, a changed total or a stray continuation aborts the transfer.
+    const auto next = chunks(revocations(2, serials));
+    BOOST_TEST((receiver.chunk(next[0]) == Status::ok));
+    BOOST_TEST((receiver.chunk(next[2]) == Status::malformed));
+    BOOST_TEST((receiver.chunk(next[1]) == Status::malformed));  // nothing started now
+    auto changed = next[1];
+    BOOST_TEST((receiver.chunk(next[0]) == Status::ok));
+    changed.total += 1;
+    BOOST_TEST((receiver.chunk(changed) == Status::malformed));
+    BOOST_TEST(receiver.stats().transfers_aborted == 3U);
+    BOOST_TEST(verifier.revocations_version() == 1U);
+
+    // Refusals: stale, revoked, another cell, not root-signed.
+    BOOST_TEST((receiver.chunk(list.back()) == Status::malformed));  // a lone continuation
+    BOOST_TEST((receiver.chunk(chunks(revocations(1, {}))[0]) == Status::conflict));
+    BOOST_TEST((receiver.chunk(cert[0]) == Status::conflict));
+    BOOST_TEST((receiver.chunk(chunks(cell_cert(9, my_cell + 1))[0]) == Status::conflict));
+    BOOST_TEST(
+        (receiver.chunk(chunks(certificate(fields(proto::CellKeyPurpose::cell, my_cell, cell_key_id,
+                                                  ak::test::rfc_test2_public, 9),
+                                           cell))[0]) == Status::bad_signature));
+    BOOST_TEST(receiver.stats().installed == 2U);
+    BOOST_TEST(receiver.stats().refused == 4U);
+}
+
+BOOST_AUTO_TEST_CASE(mailbox_answers_follow_the_install) {
+    using Status = ak::helm::mailbox::Status;
+    using R = std::expected<InstallResult, CertificateError>;
+    BOOST_TEST((ak::hull::mailbox_status(R{InstallResult::installed}) == Status::ok));
+    BOOST_TEST((ak::hull::mailbox_status(R{InstallResult::redelivered}) == Status::ok));
+    BOOST_TEST((ak::hull::mailbox_status(R{std::unexpect, CertificateError::no_cell_trust}) ==
+                Status::unsupported));
+    BOOST_TEST((ak::hull::mailbox_status(R{std::unexpect, CertificateError::undecodable}) ==
+                Status::malformed));
+    BOOST_TEST((ak::hull::mailbox_status(R{std::unexpect, CertificateError::not_a_root_key}) ==
+                Status::bad_signature));
+    BOOST_TEST((ak::hull::mailbox_status(R{std::unexpect, CertificateError::table_full}) ==
+                Status::conflict));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

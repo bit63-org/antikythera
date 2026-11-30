@@ -14,6 +14,7 @@ namespace ak::hull {
 // The sideband carries the largest of either frame whole.
 static_assert(helm::oar::max_cell_key_frame == proto::max_cell_key_revocations_size);
 static_assert(helm::oar::max_cell_key_frame >= proto::cell_key_certificate_size);
+static_assert(helm::mailbox::max_cell_key_transfer == proto::max_cell_key_revocations_size);
 
 auto parse_cell_option(std::string_view flag, std::string_view value,
                        std::optional<std::uint32_t>& out) -> std::optional<bool> {
@@ -73,6 +74,62 @@ auto cell_key_sink(std::shared_ptr<SignatureVerifier> verifier)
     return [v = std::move(verifier)](std::span<const std::byte> frame) {
         return cell_key_status(install_cell_key_frame(*v, frame));
     };
+}
+
+auto mailbox_status(const std::expected<InstallResult, CertificateError>& r)
+    -> helm::mailbox::Status {
+    using helm::mailbox::Status;
+    if (r) {
+        return Status::ok;
+    }
+    switch (r.error()) {
+        case CertificateError::no_cell_trust:
+            return Status::unsupported;
+        case CertificateError::undecodable:
+        case CertificateError::invalid_key:
+            return Status::malformed;
+        case CertificateError::not_a_root_key:
+        case CertificateError::bad_signature:
+            return Status::bad_signature;
+        case CertificateError::wrong_cell:
+        case CertificateError::key_id_collision:
+        case CertificateError::expired:
+        case CertificateError::revoked:
+        case CertificateError::stale:
+        case CertificateError::table_full:
+            return Status::conflict;
+    }
+    return Status::internal_error;
+}
+
+auto CellKeyReceiver::chunk(const helm::mailbox::CellKeyChunk& c) -> helm::mailbox::Status {
+    ++_stats.chunks;
+    if (c.offset == 0) {
+        _buffer.clear();
+        _buffer.reserve(c.total);
+        _total = c.total;
+    } else if (_total == 0 || c.total != _total || c.offset != _buffer.size()) {
+        _buffer.clear();
+        _total = 0;
+        ++_stats.transfers_aborted;
+        return helm::mailbox::Status::malformed;
+    }
+    const auto bytes = c.chunk_bytes();
+    _buffer.insert(_buffer.end(), bytes.begin(), bytes.end());
+    if (_buffer.size() < _total) {
+        return helm::mailbox::Status::ok;
+    }
+    const auto frame = std::exchange(_buffer, {});
+    _total = 0;
+    const auto r = install_cell_key_frame(*_verifier, frame);
+    if (!r) {
+        ++_stats.refused;
+    } else if (*r == InstallResult::installed) {
+        ++_stats.installed;
+    } else {
+        ++_stats.redelivered;
+    }
+    return mailbox_status(r);
 }
 
 }  // namespace ak::hull

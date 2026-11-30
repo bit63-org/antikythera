@@ -6,13 +6,16 @@
 // a standing instance only from a complete set that verifies under a
 // compiled-in controller key and names this server, only before the
 // first signed command of the boot, never consuming a sequence number,
-// and undoes a start that fails part way.
+// and undoes a start that fails part way. Also helm's CELL_KEY_CHUNK
+// (kythira fleet-cells task 3c), which shares the chunk layout and reaches
+// hull's CellKeyReceiver at any time.
 
 #define BOOST_TEST_MODULE standing_starts_test
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -27,8 +30,10 @@
 #include "ed25519_test_support.hpp"
 #include "helm/mailbox.hpp"
 #include "helm/mailbox_device.hpp"
+#include "hull/cell_keys.hpp"
 #include "hull/mailbox_client.hpp"
 #include "hull/standing_starts.hpp"
+#include "proto/cell_key.hpp"
 #include "proto/standing_set.hpp"
 #include "test_support.hpp"
 
@@ -301,6 +306,30 @@ BOOST_AUTO_TEST_CASE(chunk_rules, *boost::unit_test::timeout(unit_timeout_second
     BOOST_TEST((body_error(mb::Type::standing_start, start) == BodyError::invalid_field));
     BOOST_TEST((body_error(mb::Type::standing_start, std::span{start}.first(15)) ==
                 BodyError::wrong_length));
+}
+
+BOOST_AUTO_TEST_CASE(cell_key_chunks, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    using mb::BodyError;
+    BOOST_TEST(mb::is_helm_command(mb::Type::cell_key_chunk));
+    BOOST_TEST(mb::is_command(mb::Type::cell_key_chunk));
+    mb::CellKeyChunk c{.total = mb::max_cell_key_transfer,
+                       .offset = mb::max_cell_key_transfer - 4,
+                       .len = 4,
+                       .bytes = {}};
+    c.bytes[3] = std::byte{0x7E};
+    const auto msg = helm_message(c);
+    BOOST_REQUIRE(msg.has_value());
+    BOOST_TEST((std::get<mb::CellKeyChunk>(*mb::decode_body(*msg)) == c));
+    BOOST_TEST((helm_message(c, controller).error() == mb::DecodeError::bad_key_id));
+    const auto t = mb::Type::cell_key_chunk;
+    BOOST_TEST((body_error(t, chunk_bytes(mb::max_cell_key_transfer + 1, 0, 4, 0, 4)) ==
+                BodyError::invalid_field));
+    BOOST_TEST((body_error(t, chunk_bytes(10, 8, 4, 0, 4)) == BodyError::invalid_field));
+    BOOST_TEST((body_error(t, chunk_bytes(10, 0, 4, 1, 4)) == BodyError::invalid_field));
+    BOOST_TEST((body_error(t, chunk_bytes(10, 0, 4, 0, 3)) == BodyError::wrong_length));
+    // A standing set is far larger than any cell key frame.
+    BOOST_TEST((body_error(t, chunk_bytes(mb::max_standing_transfer, 0, 4, 0, 4)) ==
+                BodyError::invalid_field));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -589,6 +618,72 @@ BOOST_AUTO_TEST_CASE(without_standing_starts_they_are_unsupported,
     const auto rsp = exchange(helm_slot(mb::StandingStart{.generation = generation, .index = 0}));
     BOOST_TEST((rsp.status == mb::Status::unsupported));
     BOOST_TEST(client.stats().unsupported == 1U);
+}
+
+// A root-signed certificate for cell `cell`, valid now.
+auto cell_certificate(const TestSigner& root, std::uint32_t cell) -> std::vector<std::byte> {
+    const auto now =
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                       std::chrono::system_clock::now().time_since_epoch())
+                                       .count());
+    constexpr std::uint64_t window = 3600;
+    proto::CellKeyCertificate c{
+        .key_id = controller,
+        .cell_id = cell,
+        .cell_key_id = 0x10,
+        .purpose = proto::CellKeyPurpose::cell,
+        .public_key =
+            ak::test::fixed_from_hex<proto::ed25519_public_key_size>(ak::test::rfc_test2_public),
+        .not_before = now - window,
+        .not_after = now + window,
+        .serial = 1,
+        .signature = {}};
+    auto b = proto::encode_cell_key_certificate(c);
+    BOOST_REQUIRE(b.has_value());
+    proto::set_cell_key_signature(*b, root.sign(proto::cell_key_signed_bytes(*b)));
+    return *b;
+}
+
+auto cell_chunks_of(const std::vector<std::byte>& frame) -> std::vector<mb::CellKeyChunk> {
+    std::vector<mb::CellKeyChunk> out;
+    for (const auto& c : chunks_of(frame)) {
+        out.push_back({.total = c.total, .offset = c.offset, .len = c.len, .bytes = c.bytes});
+    }
+    return out;
+}
+
+BOOST_AUTO_TEST_CASE(cell_key_chunks_reach_the_receiver_at_any_time,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    constexpr std::uint32_t cell = 3;
+    const auto frame = cell_certificate(signer, cell);
+    const auto pieces = cell_chunks_of(frame);
+    BOOST_REQUIRE(pieces.size() == 1U);  // a certificate fits one chunk
+
+    // No receiver: unsupported, whatever else is set.
+    BOOST_TEST((exchange(helm_slot(pieces[0])).status == mb::Status::unsupported));
+
+    const std::array keys{controller_key(controller, ak::test::rfc_test1_public)};
+    auto celled = ak::hull::make_controller_verifier(keys, cell);
+    BOOST_REQUIRE(celled.has_value());
+    ak::hull::CellKeyReceiver receiver{*celled};
+    client.set_cell_keys(&receiver);
+    // After the first signed command (which closes standing starts) too.
+    standing.close();
+    const auto rsp = exchange(helm_slot(pieces[0]));
+    BOOST_TEST((rsp.command == mb::Type::cell_key_chunk));
+    BOOST_TEST((rsp.status == mb::Status::ok));
+    BOOST_TEST(receiver.stats().installed == 1U);
+    BOOST_TEST(celled->certificates().size() == 1U);
+    BOOST_TEST(sequence.last_accepted() == 0U);  // untouched
+    BOOST_TEST((exchange(helm_slot(pieces[0])).status == mb::Status::ok));
+    BOOST_TEST(receiver.stats().redelivered == 1U);
+    // Another server's, and another cell's.
+    BOOST_TEST((exchange(helm_slot(pieces[0], other_server)).status == mb::Status::wrong_server));
+    BOOST_TEST((exchange(helm_slot(cell_chunks_of(cell_certificate(signer, cell + 1))[0])).status ==
+                mb::Status::conflict));
+    // Not root-signed.
+    BOOST_TEST((exchange(helm_slot(cell_chunks_of(cell_certificate(forger, cell))[0])).status ==
+                mb::Status::bad_signature));
 }
 
 BOOST_AUTO_TEST_CASE(a_signed_slot_of_a_helm_type_is_malformed,

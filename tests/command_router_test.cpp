@@ -2458,6 +2458,113 @@ BOOST_AUTO_TEST_CASE(a_standing_start_that_times_out_is_not_retried,
     BOOST_TEST(!h.router.standing());
 }
 
+// ---- cell keys (kythira fleet-cells task 3c) ---------------------------------
+
+namespace {
+
+auto key_frame(std::size_t size, std::uint8_t fill) -> std::vector<std::byte> {
+    std::vector<std::byte> f(size, std::byte{fill});
+    f.front() = std::byte{static_cast<std::uint8_t>(size & 0xFFU)};
+    return f;
+}
+
+// Answers each CELL_KEY_CHUNK helm posts with `status` (ok for all but a
+// frame's last chunk) until it posts something else or nothing more;
+// returns the frames hull was given whole.
+auto take_cell_keys(Helm& h, mb::Status status = mb::Status::ok)
+    -> std::vector<std::vector<std::byte>> {
+    std::vector<std::vector<std::byte>> frames;
+    std::vector<std::byte> current;
+    std::size_t seen = 0;
+    while (h.host.posted.size() > seen) {
+        seen = h.host.posted.size();
+        const auto [header, body] = last_posted(h);
+        const auto* chunk = std::get_if<mb::CellKeyChunk>(&body);
+        if (chunk == nullptr) {
+            break;
+        }
+        BOOST_TEST(header.key_id == mb::no_key_id);  // helm's own: unsigned
+        BOOST_TEST(chunk->offset == current.size());
+        current.insert(current.end(), chunk->chunk_bytes().begin(), chunk->chunk_bytes().end());
+        const bool last = chunk->offset + chunk->len == chunk->total;
+        if (last) {
+            frames.push_back(std::exchange(current, {}));
+        }
+        h.router.on_host_slot(
+            response(header.seq, mb::Type::cell_key_chunk, last ? status : mb::Status::ok));
+    }
+    return frames;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(cell_keys_go_to_hull_first_and_again_after_a_restart,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    const auto list = key_frame(400, 0xA1);  // three chunks
+    const auto cert = key_frame(140, 0xC1);
+    h.router.set_cell_keys({list, cert});
+    const auto live = h.send(create(vm_three));  // waits behind them
+    BOOST_TEST((take_cell_keys(h) == std::vector<std::vector<std::byte>>{list, cert}));
+    BOOST_TEST((h.host.posted.back() == command_slot(live, create(vm_three))));
+    h.answer(live, create(vm_three));
+    BOOST_TEST(h.router.stats().cell_keys_installed == 2U);
+
+    // The same set again sends nothing; a rotated certificate goes alone.
+    const auto posted = h.host.posted.size();
+    h.router.set_cell_keys({list, cert});
+    BOOST_TEST(h.host.posted.size() == posted);
+    const auto rotated = key_frame(140, 0xC2);
+    h.router.set_cell_keys({list, rotated});
+    BOOST_TEST((take_cell_keys(h) == std::vector<std::vector<std::byte>>{rotated}));
+
+    // A new agent holds nothing: everything again, the list first, and a
+    // transfer cut short by the restart starts over.
+    const auto cert_b = key_frame(150, 0xB1);
+    h.router.set_cell_keys({list, rotated, cert_b});
+    BOOST_REQUIRE(std::holds_alternative<mb::CellKeyChunk>(last_posted(h).second));
+    hull_is_up(h);
+    h.t += command_timeout;  // the cut-short chunk is never answered
+    h.router.poll();
+    BOOST_TEST((take_cell_keys(h) == std::vector<std::vector<std::byte>>{list, rotated, cert_b}));
+    BOOST_TEST(h.router.stats().cell_keys_installed == 6U);
+    BOOST_TEST(h.router.stats().agent_restarts == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_refused_cell_key_is_dropped_until_the_set_changes,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    const auto bad = key_frame(140, 0xEE);
+    const auto good = key_frame(140, 0xC1);
+    h.router.set_cell_keys({bad});
+    BOOST_TEST(take_cell_keys(h, mb::Status::conflict).size() == 1U);
+    BOOST_TEST(h.router.stats().cell_keys_refused == 1U);
+    // Not retried on its own; a changed set sends what hull lacks, the
+    // refused frame included.
+    const auto posted = h.host.posted.size();
+    h.router.poll();
+    BOOST_TEST(h.host.posted.size() == posted);
+    h.router.set_cell_keys({bad, good});
+    BOOST_TEST((take_cell_keys(h) == std::vector<std::vector<std::byte>>{bad, good}));
+
+    // One hull never answers is dropped at the command timeout, and the
+    // next one goes.
+    const auto slow = key_frame(140, 0x51);
+    const auto next = key_frame(140, 0x52);
+    h.router.set_cell_keys({good, slow, next});
+    BOOST_TEST(
+        (std::get<mb::CellKeyChunk>(last_posted(h).second).chunk_bytes()[1] == std::byte{0x51}));
+    h.t += command_timeout;
+    h.router.poll();
+    BOOST_TEST((take_cell_keys(h) == std::vector<std::vector<std::byte>>{next}));
+    BOOST_TEST(h.router.stats().cell_keys_refused == 2U);
+
+    // A mailbox helm cannot post to drops the frame too.
+    h.host.fail = true;
+    h.router.set_cell_keys({good, next, key_frame(140, 0x53)});
+    BOOST_TEST(h.router.stats().cell_keys_refused == 3U);
+}
+
 BOOST_AUTO_TEST_CASE(an_empty_standing_set_holds_nothing,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     Helm h;

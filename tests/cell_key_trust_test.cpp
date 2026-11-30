@@ -6,7 +6,9 @@
 // compiled in; a cell key is accepted only with a root-signed certificate
 // for this verifier's cell, inside its window and not revoked; the regional
 // network key verifies regional frames only; a one-cell deployment keeps
-// working on root keys alone, and moves to delegated keys and back.
+// working on root keys alone, and moves to delegated keys and back. Also
+// the roles' wiring (hull/cell_keys.hpp, task 3c): --cell-id, and the
+// sink that installs the frames helm forwards.
 
 #define BOOST_TEST_MODULE cell_key_trust_test
 #include <boost/test/unit_test.hpp>
@@ -14,6 +16,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <memory>
+#include <optional>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -21,6 +25,7 @@
 #include <vector>
 
 #include "ed25519_test_support.hpp"
+#include "hull/cell_keys.hpp"
 #include "hull/signature_verifier.hpp"
 #include "proto/cell_key.hpp"
 #include "test_support.hpp"
@@ -309,6 +314,61 @@ BOOST_AUTO_TEST_CASE(installs_race_safely_with_verification) {
     stop.store(true);
     readers.clear();
     BOOST_TEST(failures.load() == 0);
+}
+
+BOOST_AUTO_TEST_CASE(the_cell_id_option_is_parsed) {
+    std::optional<std::uint32_t> parsed;
+    BOOST_TEST(!ak::hull::parse_cell_option("--controller-key", "7", parsed).has_value());
+    BOOST_TEST(!parsed.has_value());
+    BOOST_TEST(
+        (ak::hull::parse_cell_option("--cell-id", "7", parsed) == std::optional<bool>{true}));
+    BOOST_TEST(parsed.value_or(~0U) == 7U);
+    BOOST_TEST(
+        (ak::hull::parse_cell_option("--cell-id", "0x10", parsed) == std::optional<bool>{true}));
+    BOOST_TEST(parsed.value_or(~0U) == 0x10U);
+    BOOST_TEST(
+        (ak::hull::parse_cell_option("--cell-id", "0", parsed) == std::optional<bool>{true}));
+    BOOST_TEST(parsed.value_or(~0U) == 0U);
+    for (const auto* bad : {"", "0x", "-1", "7x", "4294967296", "cell"}) {
+        BOOST_TEST(
+            (ak::hull::parse_cell_option("--cell-id", bad, parsed) == std::optional<bool>{false}));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_role_delegates_only_with_a_cell) {
+    const std::array keys{ak::test::controller_key(root_id, ak::test::rfc_test1_public)};
+    auto plain = ak::hull::make_controller_verifier(keys, std::nullopt);
+    BOOST_REQUIRE(plain.has_value());
+    BOOST_TEST((ak::hull::install_cell_key_frame(*plain, revocations(1, {})).error() ==
+                CertificateError::no_cell_trust));
+    auto celled = ak::hull::make_controller_verifier(keys, my_cell);
+    BOOST_REQUIRE(celled.has_value());
+    BOOST_TEST((ak::hull::install_cell_key_frame(*celled, revocations(1, {})) ==
+                InstallResult::installed));
+    BOOST_TEST(check(*celled, root, root_id).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(the_sink_installs_either_frame_and_answers_the_link) {
+    using Status = ak::helm::oar::Status;
+    auto shared = std::make_shared<SignatureVerifier>(make(my_cell));
+    const auto sink = ak::hull::cell_key_sink(shared);
+    BOOST_TEST((sink(cell_cert(5)) == Status::ok));
+    BOOST_TEST((sink(cell_cert(5)) == Status::ok));  // redelivered after a restart
+    BOOST_TEST(check(*shared, cell, cell_key_id).has_value());
+    BOOST_TEST((sink(revocations(1, {5})) == Status::ok));
+    BOOST_TEST((check(*shared, cell, cell_key_id).error() == VerifyError::unknown_key));
+    BOOST_TEST(shared->revocations_version() == 1U);
+    BOOST_TEST((sink(cell_cert(7, my_cell + 1)) == Status::failed));  // another cell's
+    BOOST_TEST((sink(revocations(1, {})) == Status::failed));         // not newer
+    BOOST_TEST((sink(std::vector<std::byte>(3)) == Status::bad_request));
+    BOOST_TEST((sink({}) == Status::bad_request));
+
+    const std::array keys{ak::test::controller_key(root_id, ak::test::rfc_test1_public)};
+    auto plain = ak::hull::make_controller_verifier(keys, std::nullopt);
+    BOOST_REQUIRE(plain.has_value());
+    const auto refuse =
+        ak::hull::cell_key_sink(std::make_shared<SignatureVerifier>(std::move(*plain)));
+    BOOST_TEST((refuse(cell_cert(5)) == Status::unsupported));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

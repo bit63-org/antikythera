@@ -195,6 +195,13 @@ public:
     virtual auto on_credential_revocations(const proto::CredentialRevocations& /*list*/,
                                            std::span<const std::byte> /*frame*/) -> void {}
     virtual auto on_rotate_vtep_key(const proto::RotateVtepKey& /*request*/) -> void {}
+    // A root key's certificate for a cell key or the regional network key,
+    // and the root's revocation list (kythira fleet-cells Requirement 5);
+    // `frame` is the exact encoding, which every receiver verifies.
+    virtual auto on_cell_key_certificate(const proto::CellKeyCertificate& /*certificate*/,
+                                         std::span<const std::byte> /*frame*/) -> void {}
+    virtual auto on_cell_key_revocations(const proto::CellKeyRevocations& /*list*/,
+                                         std::span<const std::byte> /*frame*/) -> void {}
 };
 
 enum class SessionError : std::uint8_t {

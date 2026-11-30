@@ -1073,6 +1073,22 @@ auto HelmDaemon::on_vtep_credential(const proto::VtepCredential& credential,
     enqueue(CredentialFrame{.credential = credential, .frame = {frame.begin(), frame.end()}});
 }
 
+auto HelmDaemon::on_cell_key_certificate(const proto::CellKeyCertificate& certificate,
+                                         std::span<const std::byte> frame) -> void {
+    enqueue(CellKeyFrame{.revocations = false,
+                         .cell_key_id = certificate.cell_key_id,
+                         .order = certificate.serial,
+                         .frame = {frame.begin(), frame.end()}});
+}
+
+auto HelmDaemon::on_cell_key_revocations(const proto::CellKeyRevocations& list,
+                                         std::span<const std::byte> frame) -> void {
+    enqueue(CellKeyFrame{.revocations = true,
+                         .cell_key_id = 0,
+                         .order = list.list_version,
+                         .frame = {frame.begin(), frame.end()}});
+}
+
 auto HelmDaemon::on_credential_revocations(const proto::CredentialRevocations& list,
                                            std::span<const std::byte> frame) -> void {
     enqueue(RevocationsFrame{.cell_id = list.cell_id,
@@ -1269,6 +1285,8 @@ auto HelmDaemon::handle(Item& item) -> void {
         keep_credential(*credential);
     } else if (auto* list = std::get_if<RevocationsFrame>(&item)) {
         keep_revocations(*list);
+    } else if (auto* cell_key = std::get_if<CellKeyFrame>(&item)) {
+        keep_cell_key(*cell_key);
     }
 }
 
@@ -1680,6 +1698,61 @@ auto HelmDaemon::keep_revocations(RevocationsFrame& list) -> void {
     ++_stats.credential_revocations;
     if (refused) {
         ++_stats.credential_revocations_refused;
+    }
+}
+
+auto HelmDaemon::count_cell_key_refusal(const std::expected<void, LinkError>& r) -> void {
+    // unsupported: a role run without a cell, which delegates nothing.
+    if (!r &&
+        (r.error().code != LinkErrc::refused || r.error().status != oar::Status::unsupported)) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.cell_key_frames_refused;
+    }
+}
+
+auto HelmDaemon::keep_cell_key(CellKeyFrame& frame) -> void {
+    const CellKeyFrame* kept = nullptr;
+    if (frame.revocations) {
+        if (_cell_revocations && frame.order <= _cell_revocations->order) {
+            const std::scoped_lock lock{_inbox_mutex};
+            ++_stats.cell_key_frames_stale;
+            return;
+        }
+        _cell_revocations = std::move(frame);
+        kept = &*_cell_revocations;
+    } else {
+        auto it = _cell_certificates.find(frame.cell_key_id);
+        if (it != _cell_certificates.end() && frame.order <= it->second.order) {
+            const std::scoped_lock lock{_inbox_mutex};
+            ++_stats.cell_key_frames_stale;
+            return;
+        }
+        auto& slot = _cell_certificates[frame.cell_key_id];
+        slot = std::move(frame);
+        kept = &slot;
+    }
+    {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.cell_key_frames;
+    }
+    if (_config.on_cell_key) {
+        _config.on_cell_key(kept->frame);
+    }
+    for (auto& [n, slot] : _slots) {
+        if (slot->link) {
+            count_cell_key_refusal(slot->link->cell_key(kept->frame));
+        }
+    }
+}
+
+auto HelmDaemon::send_cell_keys(SlotState& slot) -> void {
+    // The list first, so a revoked certificate never verifies a frame in
+    // between; then each certificate.
+    if (_cell_revocations) {
+        count_cell_key_refusal(slot.link->cell_key(_cell_revocations->frame));
+    }
+    for (const auto& [id, certificate] : _cell_certificates) {
+        count_cell_key_refusal(slot.link->cell_key(certificate.frame));
     }
 }
 
@@ -2133,6 +2206,7 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
     slot.pending = false;
     slot.inventory = *inv;
     read_identity(slot);
+    send_cell_keys(slot);       // before any frame a cell key signed
     slot.reported_csr.clear();  // a restarted role's request is reported afresh
     slot.health.reset();
     provision_tunnel(slot);  // network roles: before any NIC is prepared on it

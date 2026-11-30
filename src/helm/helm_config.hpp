@@ -50,6 +50,12 @@
 //                               host_power) with
 //                               them. Optional: without, every such record is
 //                               refused and the defaults apply
+//   cell N                      this server's cell (kythira fleet-cells; 0
+//                               for a deployment without cells). helm then
+//                               accepts cell keys that a controller key
+//                               certified for it, beside controller-keys.
+//                               Optional: without, only controller-keys
+//                               verify
 //   image-keys ID:HEX;...       image signing public keys (same format) that
 //                               hull images in the sealed store must verify
 //                               under (cold-start Requirement 2.5); refused
@@ -165,6 +171,7 @@ struct HelmConfig {
     std::uint64_t store_size{std::uint64_t{1} << 20};
     std::optional<std::filesystem::path> store_anchor;   // nullopt: ephemeral
     std::string controller_keys;                         // empty: none
+    std::optional<std::uint32_t> cell_id;                // nullopt: no delegated keys
     std::string image_keys;                              // empty: none
     std::optional<std::filesystem::path> boot_function;  // nullopt: helm does not fill it
     std::optional<std::filesystem::path> boot_layer;     // nullopt: no fetches

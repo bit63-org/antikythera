@@ -283,6 +283,12 @@ private:
             }
         } else if (name == "controller-keys") {
             _config.controller_keys = value;
+        } else if (name == "cell") {
+            const auto v = parse_u64(value);
+            if (!v || *v > std::numeric_limits<std::uint32_t>::max()) {
+                return fail("cell must be a 32-bit number");
+            }
+            _config.cell_id = static_cast<std::uint32_t>(*v);
         } else if (name == "image-keys") {
             _config.image_keys = value;
         } else if (name == "boot-function") {

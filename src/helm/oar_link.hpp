@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -139,6 +140,8 @@ public:
     // chunks like tunnel_peers (fleet-scale-networking task 2).
     auto vtep_credential(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
     auto credential_revocations(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
+    // A CellKeyCertificate or CellKeyRevocations, for any role.
+    auto cell_key(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
     auto health() -> std::expected<oar::Health, LinkError>;
     // Forwards one controller GroupPolicy frame to a network role in
     // chunks, like map_update; fails without sending unless it is
@@ -336,6 +339,20 @@ public:
     virtual auto credential_revocations(std::span<const std::byte> /*frame*/) -> oar::Status {
         return oar::Status::unsupported;
     }
+    // A whole, reassembled CellKeyCertificate or CellKeyRevocations
+    // (kythira fleet-cells Requirement 5), for every role: handed to the
+    // sink set_cell_key_sink() gave, which installs it into the role's
+    // controller-key verifier (hull::cell_key_sink). Without one (a role
+    // process started without --cell-id): unsupported.
+    virtual auto cell_key(std::span<const std::byte> frame) -> oar::Status {
+        if (!_cell_key_sink) {
+            return oar::Status::unsupported;
+        }
+        return _cell_key_sink(frame);
+    }
+    auto set_cell_key_sink(std::function<oar::Status(std::span<const std::byte>)> sink) -> void {
+        _cell_key_sink = std::move(sink);
+    }
     virtual auto tunnel_peers(std::span<const std::byte> /*frame*/) -> oar::Status {
         return oar::Status::unsupported;
     }
@@ -429,6 +446,7 @@ public:
 private:
     std::optional<oar::RoleIdentity> _identity;
     std::shared_ptr<MediaSanitizer> _sanitizer;
+    std::function<oar::Status(std::span<const std::byte>)> _cell_key_sink;
 };
 
 class OarEndpoint {

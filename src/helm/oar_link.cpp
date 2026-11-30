@@ -39,6 +39,8 @@ constexpr auto frame_limit(mctp::VendorType type) noexcept -> std::size_t {
             return oar::vtep_credential_frame;
         case mctp::VendorType::credential_revocations:
             return oar::max_credential_revocations_frame;
+        case mctp::VendorType::cell_key:
+            return oar::max_cell_key_frame;
         case mctp::VendorType::group_members:
             return oar::max_group_members_frame;
         case mctp::VendorType::instance_metadata:
@@ -274,6 +276,13 @@ auto OarLink::credential_revocations(std::span<const std::byte> frame)
         return std::unexpected(bad_request());
     }
     return send_chunked(mctp::VendorType::credential_revocations, frame);
+}
+
+auto OarLink::cell_key(std::span<const std::byte> frame) -> std::expected<void, LinkError> {
+    if (frame.empty() || frame.size() > oar::max_cell_key_frame) {
+        return std::unexpected(bad_request());
+    }
+    return send_chunked(mctp::VendorType::cell_key, frame);
 }
 
 auto OarLink::group_members(std::span<const std::byte> frame) -> std::expected<void, LinkError> {
@@ -870,6 +879,7 @@ auto OarEndpoint::dispatch(OarHandler& handler, mctp::VendorType type,
         case mctp::VendorType::tunnel_peers:
         case mctp::VendorType::vtep_credential:
         case mctp::VendorType::credential_revocations:
+        case mctp::VendorType::cell_key:
         case mctp::VendorType::group_members:
         case mctp::VendorType::instance_metadata:
         case mctp::VendorType::volume_layout:
@@ -1053,6 +1063,9 @@ auto OarEndpoint::frame_chunk(OarHandler& handler, mctp::VendorType type,
             break;
         case mctp::VendorType::credential_revocations:
             status = handler.credential_revocations(_frame);
+            break;
+        case mctp::VendorType::cell_key:
+            status = handler.cell_key(_frame);
             break;
         case mctp::VendorType::group_members:
             status = handler.group_members(_frame);

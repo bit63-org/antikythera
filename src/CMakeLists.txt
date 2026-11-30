@@ -181,6 +181,7 @@ add_library(ak_hull
   hull/measured_boot.cpp
   hull/resource_allocator.cpp
   hull/sequence_tracker.cpp
+  hull/cell_keys.cpp
   hull/signature_verifier.cpp
   hull/standing_starts.cpp
   hull/vfio_device.cpp

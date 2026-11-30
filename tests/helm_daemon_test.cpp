@@ -39,6 +39,7 @@
 #include "helm/helm_daemon.hpp"
 #include "helm/host_boot.hpp"
 #include "proto/boot_image.hpp"
+#include "proto/cell_key.hpp"
 #include "proto/host_lifecycle.hpp"
 #include <openssl/sha.h>
 #include "proto/host_image.hpp"
@@ -246,6 +247,18 @@ public:
         const std::scoped_lock lock{_mutex};
         _credentials.emplace_back(frame.begin(), frame.end());
         return oar::Status::ok;
+    }
+    // fleet-cells task 3c: the cell key frames helm forwards, exactly as
+    // sent, answered with cell_key_status.
+    std::atomic<oar::Status> cell_key_status{oar::Status::ok};
+    [[nodiscard]] auto cell_keys() const -> std::vector<std::vector<std::byte>> {
+        const std::scoped_lock lock{_mutex};
+        return _cell_keys;
+    }
+    auto cell_key(std::span<const std::byte> frame) -> oar::Status override {
+        const std::scoped_lock lock{_mutex};
+        _cell_keys.emplace_back(frame.begin(), frame.end());
+        return cell_key_status.load();
     }
     auto credential_revocations(std::span<const std::byte> frame) -> oar::Status override {
         if (!tunnel) {
@@ -504,6 +517,7 @@ private:
     std::vector<std::vector<std::byte>> _peer_sets;
     std::vector<std::vector<std::byte>> _credentials;
     std::vector<std::vector<std::byte>> _revocation_lists;
+    std::vector<std::vector<std::byte>> _cell_keys;
     std::vector<oar::PrepareFunction> _prepared;
     std::vector<std::vector<std::byte>> _frames;
     std::vector<std::vector<std::byte>> _vpc_configs;
@@ -2128,6 +2142,112 @@ BOOST_AUTO_TEST_CASE(net_roles_get_credentials_for_their_current_key) {
     BOOST_TEST(r.daemon.stats().vtep_credentials_refused == 0U);
     BOOST_TEST(r.daemon.stats().credential_revocations_refused == 0U);
     wall_now = t0;
+}
+
+struct CellCertificateFrame {
+    proto::CellKeyCertificate certificate;
+    std::vector<std::byte> frame;
+};
+
+auto cell_certificate_frame(proto::KeyId cell_key_id, std::uint64_t serial)
+    -> CellCertificateFrame {
+    proto::CellKeyCertificate c{.key_id = 1,
+                                .cell_id = 3,
+                                .cell_key_id = cell_key_id,
+                                .purpose = proto::CellKeyPurpose::cell,
+                                .public_key = {},
+                                .not_before = wall_now.load(),
+                                .not_after = wall_now.load() + 100,
+                                .serial = serial,
+                                .signature = {}};
+    c.public_key.fill(static_cast<std::byte>(cell_key_id & 0xFFU));
+    c.signature.fill(std::byte{sig_fill});
+    auto bytes = proto::encode_cell_key_certificate(c);
+    BOOST_REQUIRE(bytes.has_value());
+    return {.certificate = c, .frame = std::move(*bytes)};
+}
+
+struct CellRevocationsFrame {
+    proto::CellKeyRevocations list;
+    std::vector<std::byte> frame;
+};
+
+auto cell_revocations_frame(std::uint64_t version) -> CellRevocationsFrame {
+    proto::CellKeyRevocations l{.key_id = 1,
+                                .list_version = version,
+                                .entries = {{.serial = 9, .not_after = wall_now.load() + 100}},
+                                .signature = {}};
+    l.signature.fill(std::byte{sig_fill});
+    auto bytes = proto::encode_cell_key_revocations(l);
+    BOOST_REQUIRE(bytes.has_value());
+    return {.list = std::move(l), .frame = std::move(*bytes)};
+}
+
+BOOST_AUTO_TEST_CASE(cell_keys_reach_every_role_hull_and_a_restarted_role_first) {
+    std::vector<std::vector<std::byte>> to_hull;  // loop thread only (the test thread)
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [&](helm::DaemonConfig& c) {
+              c.on_cell_key = [&](std::span<const std::byte> frame) {
+                  to_hull.emplace_back(frame.begin(), frame.end());
+              };
+          }};
+    (void)r.daemon.boot();
+    r.daemon.run_once(0ms);
+
+    // Each newer frame goes, unmodified, to hull and every role; older or
+    // repeated ones are dropped.
+    const auto a2 = cell_certificate_frame(0x10, 2);
+    const auto a1 = cell_certificate_frame(0x10, 1);
+    const auto b1 = cell_certificate_frame(0x11, 1);
+    const auto list2 = cell_revocations_frame(2);
+    const auto list1 = cell_revocations_frame(1);
+    std::thread{[&] { r.daemon.on_cell_key_certificate(a2.certificate, a2.frame); }}.join();
+    r.daemon.on_cell_key_certificate(a1.certificate, a1.frame);
+    r.daemon.on_cell_key_certificate(a2.certificate, a2.frame);
+    r.daemon.on_cell_key_certificate(b1.certificate, b1.frame);
+    r.daemon.on_cell_key_revocations(list2.list, list2.frame);
+    r.daemon.on_cell_key_revocations(list1.list, list1.frame);
+    r.daemon.run_once(0ms);
+    const std::vector<std::vector<std::byte>> kept{a2.frame, b1.frame, list2.frame};
+    BOOST_TEST((to_hull == kept));
+    BOOST_TEST((r.net.role.cell_keys() == kept));
+    BOOST_TEST((r.blk.role.cell_keys() == kept));
+    BOOST_TEST(r.daemon.stats().cell_key_frames == 3U);
+    BOOST_TEST(r.daemon.stats().cell_key_frames_stale == 3U);
+    BOOST_TEST(r.daemon.stats().cell_key_frames_refused == 0U);
+
+    // A role started without a cell answers unsupported: not a refusal. A
+    // refusal is counted.
+    r.blk.role.cell_key_status = oar::Status::unsupported;
+    const auto a3 = cell_certificate_frame(0x10, 3);
+    r.daemon.on_cell_key_certificate(a3.certificate, a3.frame);
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.daemon.stats().cell_key_frames_refused == 0U);
+    r.net.role.cell_key_status = oar::Status::failed;
+    const auto a4 = cell_certificate_frame(0x10, 4);
+    r.daemon.on_cell_key_certificate(a4.certificate, a4.frame);
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.daemon.stats().cell_key_frames_refused == 1U);
+    r.net.role.cell_key_status = oar::Status::ok;
+
+    // A restarted role gets the list first, then every newest certificate.
+    const auto before = r.net.role.cell_keys().size();
+    r.daemon.on_slot_recovered(net_slot);
+    const auto after = r.net.role.cell_keys();
+    BOOST_REQUIRE(after.size() == before + 3);
+    BOOST_TEST((after[before] == list2.frame));
+    BOOST_TEST((after[before + 1] == a4.frame));
+    BOOST_TEST((after[before + 2] == b1.frame));
+    BOOST_TEST(to_hull.size() == 5U);  // a restart does not resend to hull
 }
 
 BOOST_AUTO_TEST_CASE(an_unkeyed_net_role_is_retried_and_one_without_a_tunnel_left_alone) {

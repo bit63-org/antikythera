@@ -24,7 +24,10 @@
 // index for a link-local --vtep. --server-id is the server the controller's
 // map_updates must name. Each --controller-key is a controller key ID and
 // its Ed25519 public key in 64 hex digits; a map_update must verify under
-// one of them, and so must the controller's tunnel_peers frames.
+// one of them, and so must the controller's tunnel_peers frames. With
+// --cell-id N (kythira fleet-cells Requirement 5) the keys they certify
+// for cell N verify too, delivered by helm as cell key frames
+// (hull/cell_keys.hpp); 0 is the cell of a deployment with no cells.
 // --underlay-mtu and --tunnel-overhead (default 48, the larger of WireGuard
 // and PSP, so a pair's tunnel can change without changing a guest MTU) give
 // the MTU plan (mtu.hpp): every function advertises the guest MTU, and the
@@ -88,6 +91,7 @@
 
 #include "helm/oar_link.hpp"
 #include "helm/sideband_binding.hpp"
+#include "hull/cell_keys.hpp"
 #include "hull/signature_verifier.hpp"
 #include "oar/net/mtu.hpp"
 #include "oar/net/net_role.hpp"
@@ -355,7 +359,7 @@ auto role_usage() -> int {
     std::println(stderr,
                  "usage: {} {} ADDR {} N {} N [{} N] {} ID:HEX [...] {} PATH {} A {} A {} E {} E "
                  "{} SOCKET [...] [{} P] [{} N] [{} IFINDEX] [{} TUN]\n"
-                 "       [--serial TEXT [--firmware TEXT]]\n"
+                 "       [--serial TEXT [--firmware TEXT]] [--cell-id N]\n"
                  "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
                  role_log, arg_vtep, arg_server_id, arg_underlay_mtu, arg_tunnel_overhead,
                  arg_controller_key, arg_sideband, arg_addr, arg_helm_addr, arg_eid, arg_helm_eid,
@@ -420,6 +424,7 @@ struct RoleOptions {
     std::optional<std::uint64_t> underlay_mtu;
     std::uint64_t tunnel_overhead{net::tunnel_overhead_budget};
     std::vector<ak::hull::ControllerKey> keys;
+    std::optional<std::uint32_t> cell;  // --cell-id: trust this cell's keys
     std::string sideband;
     std::optional<std::uint64_t> addr;
     std::optional<std::uint64_t> helm_addr;
@@ -450,6 +455,10 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
             o.underlay_mtu = parse_bounded(value, UINT32_MAX);
         } else if (arg == arg_tunnel_overhead) {
             if (!assign(o.tunnel_overhead, value, UINT32_MAX)) {
+                return std::nullopt;
+            }
+        } else if (const auto cell = ak::hull::parse_cell_option(arg, value, o.cell)) {
+            if (!*cell) {
                 return std::nullopt;
             }
         } else if (arg == arg_controller_key) {
@@ -506,6 +515,10 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
         o.functions.empty()) {
         return std::nullopt;
     }
+    // Cell keys need root keys to certify them.
+    if (o.cell && o.keys.empty()) {
+        return std::nullopt;
+    }
     return o;
 }
 
@@ -557,7 +570,7 @@ auto run_role(const RoleOptions& opts) -> int {
                      *opts.underlay_mtu, opts.tunnel_overhead, net::to_string(plan.error()));
         return exit_usage;
     }
-    auto keys = ak::hull::SignatureVerifier::create(opts.keys);
+    auto keys = ak::hull::make_controller_verifier(opts.keys, opts.cell);
     if (!keys) {
         std::println(stderr, "{}: controller keys: {}", role_log,
                      ak::hull::to_string(keys.error()));
@@ -631,6 +644,9 @@ auto run_role(const RoleOptions& opts) -> int {
     }
     if (opts.has_identity) {
         (*role)->set_identity(opts.identity);
+    }
+    if (verifier && opts.cell) {
+        (*role)->set_cell_key_sink(ak::hull::cell_key_sink(verifier));
     }
 
     remove_stale_socket(opts.sideband);

@@ -42,7 +42,9 @@
 // controller's CA issues for it, asked for through helm and checked
 // against --storage-ca, the server and the key. A --storage-cert that
 // already passes is used at once; until one does, network attachments
-// are refused.
+// are refused. --cell-id N (kythira fleet-cells Requirement 5), with the
+// network volume options, also trusts the keys the root keys certify for
+// cell N, delivered by helm as cell key frames (hull/cell_keys.hpp).
 //
 // Volume keys arrive only over the sideband and live only in each
 // function's locked key slot; the process disables core dumps and ptrace
@@ -75,6 +77,7 @@
 
 #include "helm/oar_link.hpp"
 #include "helm/sideband_binding.hpp"
+#include "hull/cell_keys.hpp"
 #include "hull/signature_verifier.hpp"
 #include "oar/blk/blk_role.hpp"
 #include "objstore/chunk_cache.hpp"
@@ -126,7 +129,7 @@ auto usage() -> int {
     std::println(stderr,
                  "usage: {} {} DIR {} PATH {} A {} A {} E {} E {} SOCKET [{} SOCKET ...] [{} N]\n"
                  "       [{} DIR [{} N] {} ID=PATH ...]\n"
-                 "       [{} N {} ID:HEX [{} ID:HEX ...] {} FILE {} FILE {} FILE]\n"
+                 "       [{} N {} ID:HEX [{} ID:HEX ...] {} FILE {} FILE {} FILE [--cell-id N]]\n"
                  "       [--serial TEXT [--firmware TEXT] [--drive-serial SERIAL:BYTES ...]]",
                  log_name, arg_volumes, arg_sideband, arg_addr, arg_helm_addr, arg_eid,
                  arg_helm_eid, arg_function, arg_function, arg_queues, arg_image_cache,
@@ -233,6 +236,7 @@ struct Options {
     std::map<std::uint16_t, std::string> image_stores;
     std::optional<std::uint64_t> server_id;
     std::vector<ak::hull::ControllerKey> keys;
+    std::optional<std::uint32_t> cell;  // --cell-id: trust this cell's keys
     std::string storage_ca;
     std::string storage_cert;
     std::string storage_key;
@@ -290,6 +294,10 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
                 return std::nullopt;
             }
             o.server_id = id;
+        } else if (const auto cell = ak::hull::parse_cell_option(arg, value, o.cell)) {
+            if (!*cell) {
+                return std::nullopt;
+            }
         } else if (arg == arg_controller_key) {
             auto key = parse_controller_key(value);
             if (!key) {
@@ -326,6 +334,10 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
     const bool all = o.server_id && !o.keys.empty() && !o.storage_ca.empty() &&
                      !o.storage_cert.empty() && !o.storage_key.empty();
     if (any != all) {
+        return std::nullopt;
+    }
+    // Cell keys need root keys to certify them.
+    if (o.cell && o.keys.empty()) {
         return std::nullopt;
     }
     return o;
@@ -417,14 +429,16 @@ auto main(int argc, char** argv) -> int {
         verify;
     std::optional<ak::tls::Config> storage_tls;
     std::optional<ak::tls::RoleIdentity> identity;
+    std::shared_ptr<ak::hull::SignatureVerifier> cell_verifier;
     if (opts->server_id) {
-        auto keys = ak::hull::SignatureVerifier::create(opts->keys);
+        auto keys = ak::hull::make_controller_verifier(opts->keys, opts->cell);
         if (!keys) {
             std::println(stderr, "{}: controller keys: {}", log_name,
                          ak::hull::to_string(keys.error()));
             return exit_usage;
         }
         auto verifier = std::make_shared<ak::hull::SignatureVerifier>(std::move(*keys));
+        cell_verifier = verifier;
         verify = [verifier](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
                             std::uint16_t key_id) {
             return verifier->verify(msg, sig, key_id).has_value();
@@ -483,6 +497,9 @@ auto main(int argc, char** argv) -> int {
     }
     if (opts->has_identity) {
         (*role)->set_identity(opts->identity);
+    }
+    if (cell_verifier && opts->cell) {
+        (*role)->set_cell_key_sink(ak::hull::cell_key_sink(cell_verifier));
     }
     std::optional<helm::RoleEnrollment> enrollment;
     if (identity) {

@@ -1880,6 +1880,8 @@ auto TestController::handle(const proto::Record& rec)
         case proto::RecordType::vtep_credential:
         case proto::RecordType::credential_revocations:
         case proto::RecordType::rotate_vtep_key:
+        case proto::RecordType::cell_key_certificate:
+        case proto::RecordType::cell_key_revocations:
             break;
     }
     return std::unexpected("helm sent a controller-only record");

@@ -79,9 +79,12 @@
 //   security_policy controller -> helm a SecurityPolicy
 //                                      (security_policy.hpp), for the
 //                                      network roles
+//   edge_mapping  controller -> helm   an EdgeMapping (edge_mapping.hpp):
+//                                      a snapshot part or delta of the
+//                                      regional edge table, for an edge
+//                                      server's edge roles
 //
-// Record number 20 is claimed by a spec still being built
-// (vpc-internet-gateways) and 30-35 by
+// Record numbers 30-35 are claimed by
 // fleet-scale-networking; the AZ cold start (.kiro/specs/cold-start/) owns
 // 23-24 and server provisioning (.kiro/specs/server-provisioning/) 21-22
 // and 25.
@@ -165,6 +168,7 @@
 #include "proto/power_policy.hpp"
 #include "proto/replica_config.hpp"
 #include "proto/report.hpp"
+#include "proto/edge_mapping.hpp"
 #include "proto/security_policy.hpp"
 #include "proto/standing_set.hpp"
 #include "proto/tunnel_peers.hpp"
@@ -211,6 +215,7 @@ inline constexpr std::size_t max_record_payload =
               decommission_size,
               boot_image_size,
               max_security_policy_size,
+              max_edge_mapping_size,
               rotate_vtep_key_size,
               vtep_credential_size,
               max_credential_revocations_size});
@@ -236,6 +241,7 @@ enum class RecordType : std::uint16_t {
     volume_layout = 17,
     self_test = 18,
     security_policy = 19,
+    edge_mapping = 20,
     host_power = 21,
     decommission = 22,
     standing_set = 23,
@@ -308,8 +314,7 @@ struct RoleCertificate {
 namespace detail {
 
 [[nodiscard]] constexpr auto known(RecordType t) noexcept -> bool {
-    return (t >= RecordType::envelope && t <= RecordType::security_policy) ||
-           (t >= RecordType::host_power && t <= RecordType::boot_image) ||
+    return (t >= RecordType::envelope && t <= RecordType::boot_image) ||
            t == RecordType::vtep_credential || t == RecordType::credential_revocations ||
            t == RecordType::rotate_vtep_key;
 }

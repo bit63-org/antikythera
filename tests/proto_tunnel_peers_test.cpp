@@ -204,12 +204,37 @@ BOOST_AUTO_TEST_CASE(psp_peers_round_trip) {
     BOOST_TEST(proto::tunnel_mode_bit(proto::TunnelMode::wireguard) == 0x01U);
     BOOST_TEST(proto::tunnel_mode_bit(proto::TunnelMode::psp) == 0x02U);
 
-    // The three reserved bytes after the mode must be zero.
-    for (std::size_t off = 17; off < 20; ++off) {
+    // Of the three bytes after the mode, the flags byte holds only the edge
+    // bit and the other two are reserved.
+    for (std::size_t off = 18; off < 20; ++off) {
         auto bad = b;
         bad[p1 + off] = std::byte{1};
         BOOST_TEST((decode_error(bad) == DecodeError::reserved_not_zero), "offset " << off);
     }
+    for (const int flags : {0x02, 0x80, 0x03}) {
+        auto bad = b;
+        bad[p1 + 17] = std::byte(flags);
+        BOOST_TEST((decode_error(bad) == DecodeError::reserved_not_zero), "flags " << flags);
+    }
+}
+
+// vpc-internet-gateways Requirement 7.4: bit 0 of a peer's flags marks an
+// edge VTEP, and only that peer.
+BOOST_AUTO_TEST_CASE(the_edge_flag_marks_one_peer) {
+    auto t = sample();
+    t.peers[1].edge = true;
+    const auto b = encoded(t);
+    const std::size_t p0 = proto::tunnel_peers_header_size;
+    const std::size_t p1 = p0 + proto::tunnel_peer_size;
+    BOOST_TEST((b[p0 + 17] == std::byte{0}));
+    BOOST_TEST((b[p1 + 17] == std::byte{proto::tunnel_peer_flag_edge}));
+    BOOST_TEST((b[p1 + 18] == std::byte{0}));
+    auto back = proto::decode_tunnel_peers(b);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST(!back->peers[0].edge);
+    BOOST_TEST(back->peers[1].edge);
+    BOOST_TEST((*back == t));
+    BOOST_TEST((encoded(*back) == b));
 }
 
 BOOST_AUTO_TEST_CASE(header_rules) {
@@ -217,9 +242,12 @@ BOOST_AUTO_TEST_CASE(header_rules) {
     auto b = good;
     b[0] = std::byte{0};
     BOOST_TEST((decode_error(b) == DecodeError::bad_magic));
-    b = good;
-    b[4] = std::byte{2};
-    BOOST_TEST((decode_error(b) == DecodeError::bad_version));
+    // Version 1 had no flags byte.
+    for (const int v : {1, 3}) {
+        b = good;
+        b[4] = std::byte(v);
+        BOOST_TEST((decode_error(b) == DecodeError::bad_version));
+    }
     for (std::size_t off = 0x2A; off < 0x30; ++off) {
         b = good;
         b[off] = std::byte{1};

@@ -321,11 +321,11 @@ distributed through the controller (Requirement 8):
    VTEP a `TunnelPeers` frame (`src/proto/tunnel_peers.hpp`):
 
    ```
-   0x00 magic 'AKTP' u32 | 0x04 version u16 (1) | 0x06 key_id u16
+   0x00 magic 'AKTP' u32 | 0x04 version u16 (2) | 0x06 key_id u16
    0x08 server_id u64 | 0x10 vtep [16] | 0x20 peers_version u64
    0x28 peer_count u16 | 0x2A reserved [6]
-   0x30 peers: peer_count x { vtep [16] | mode u8 | reserved [3] | spi u32 | key [32] },
-        VTEPs ascending
+   0x30 peers: peer_count x { vtep [16] | mode u8 | flags u8 (bit 0 edge) |
+        reserved [2] | spi u32 | key [32] }, VTEPs ascending
    then Ed25519 signature [64] over every byte before it
    ```
 
@@ -335,7 +335,11 @@ distributed through the controller (Requirement 8):
    signed, so a set cannot be replayed elsewhere. No peer is the target
    VTEP, no key is zero, no two WireGuard peers share a key, and at most
    2048 peers fit (112 KiB). Pre-shared keys are not distributed: peers
-   installed this way have none.
+   installed this way have none. Version 2 (`vpc-internet-gateways`
+   design "TunnelPeers version 2") adds the per-peer flags byte; bit 0
+   marks an edge role's VTEP, the only peers a host role sends gateway
+   traffic to and accepts gateway-sourced frames from. Version 1 is no
+   longer accepted.
 
    Each peer names its tunnel mode (Requirement 8.5). For `wireguard`,
    `key` is the peer's X25519 public key and `spi` is 0. `psp` is room for
@@ -376,7 +380,9 @@ CREATE_VOLUME is about to create, `.kiro/specs/oar-blk-data-plane/` task 15),
 `vpc_config` (type 14, a VpcConfig frame), `group_members` (type 15,
 a GroupMembers frame), `instance_metadata` (type 16, an
 InstanceMetadata frame), `security_policy` (type 19, a SecurityPolicy
-frame, `.kiro/specs/vpc-security-groups/`), and from fleet-scale-networking
+frame, `.kiro/specs/vpc-security-groups/`), `edge_mapping` (type 20, an
+EdgeMapping snapshot part or delta for an edge server,
+`.kiro/specs/vpc-internet-gateways/`), and from fleet-scale-networking
 `vtep_credential` (type 30), `credential_revocations` (type 31) and
 `rotate_vtep_key` (type 35); the other numbers below 36 are reserved by
 specs still being built and refused until built. Helm to controller: `hello` (`server_id u64 |

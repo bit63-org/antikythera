@@ -279,6 +279,47 @@ BOOST_FIXTURE_TEST_CASE(peers_added_by_hand_are_left_alone, Fixture) {
     BOOST_TEST((peer_vteps() == std::vector{vtep(8)}));
 }
 
+// vpc-internet-gateways Requirement 7.4: the peers a frame flags edge are
+// the set's edges, replaced with every applied frame and kept across a
+// re-delivery or a refused frame.
+BOOST_FIXTURE_TEST_CASE(edge_peers_follow_the_applied_frame, Fixture) {
+    Frame f{.version = 1,
+            .peers = {{.vtep = vtep(2),
+                       .mode = proto::TunnelMode::wireguard,
+                       .spi = 0,
+                       .key = public_of(2),
+                       .edge = false},
+                      {.vtep = vtep(3),
+                       .mode = proto::TunnelMode::wireguard,
+                       .spi = 0,
+                       .key = public_of(3),
+                       .edge = true},
+                      {.vtep = vtep(4),
+                       .mode = proto::TunnelMode::wireguard,
+                       .spi = 0,
+                       .key = public_of(4),
+                       .edge = true}}};
+    BOOST_TEST(set.edges().empty());
+    BOOST_REQUIRE((set.apply(f.bytes()) == net::PeersResult::applied));
+    BOOST_REQUIRE(set.edges().size() == 2U);
+    BOOST_TEST((set.edges()[0] == vtep(3)));
+    BOOST_TEST(set.is_edge(vtep(4)));
+    BOOST_TEST(!set.is_edge(vtep(2)));
+    BOOST_TEST((set.apply(f.bytes()) == net::PeersResult::redelivered));
+    BOOST_TEST(set.edges().size() == 2U);
+
+    // A stale frame changes nothing; a newer one replaces the edges.
+    f.peers[1].edge = false;
+    f.version = 2;
+    BOOST_REQUIRE((set.apply(f.bytes()) == net::PeersResult::applied));
+    BOOST_REQUIRE(set.edges().size() == 1U);
+    BOOST_TEST((set.edges()[0] == vtep(4)));
+    f.peers[1].edge = true;
+    f.version = 1;
+    BOOST_TEST((set.apply(f.bytes()) == net::PeersResult::stale));
+    BOOST_TEST(set.edges().size() == 1U);
+}
+
 BOOST_AUTO_TEST_CASE(no_verifier_trusts_nothing) {
     NullSender sender;
     auto tunnel = net::Tunnel::create(sender, {}).value();

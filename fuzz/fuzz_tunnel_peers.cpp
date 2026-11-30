@@ -4,7 +4,8 @@
 // Fuzzes the TunnelPeers decoder and TunnelPeerSet::apply. An accepted
 // frame must re-encode to identical bytes (the encoding is canonical) and
 // satisfy the invariants the role relies on (ascending, unique VTEPs and
-// WireGuard keys, none the target). A frame with a PSP peer is refused. The verifier accepts
+// WireGuard keys, none the target). A frame with a PSP peer is refused.
+// The peers flagged edge (version 2) become the set's edges. The verifier accepts
 // everything, so whatever decodes also reaches the Tunnel: applying it must leave the Tunnel with
 // exactly the frame's peers, or report that the Tunnel refused one.
 
@@ -70,6 +71,16 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     } else if (r == net::PeersResult::applied) {
         if ((*tunnel)->peers().size() != t->peers.size() || set.version() != t->peers_version) {
             std::abort();
+        }
+        // The edge set is exactly the flagged peers, in order.
+        if (static_cast<std::size_t>(std::ranges::count_if(t->peers, &proto::TunnelPeer::edge)) !=
+            set.edges().size()) {
+            std::abort();
+        }
+        for (const auto& p : t->peers) {
+            if (set.is_edge(p.vtep) != p.edge) {
+                std::abort();
+            }
         }
     } else if (r != net::PeersResult::rejected) {
         std::abort();

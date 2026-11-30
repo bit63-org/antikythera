@@ -98,7 +98,7 @@ BOOST_AUTO_TEST_CASE(oversized_record_fails_before_its_payload_arrives) {
 BOOST_AUTO_TEST_CASE(bad_type_and_reserved_break_the_stream) {
     for (const auto& [bytes, want] :
          {std::pair{bytes_of(0, 0, 0, 0, 0, 0, 0, 0), DecodeError::bad_record_type},
-          std::pair{bytes_of(0, 0, 0, 0, 20, 0, 0, 0), DecodeError::bad_record_type},
+          std::pair{bytes_of(0, 0, 0, 0, 26, 0, 0, 0), DecodeError::bad_record_type},
           std::pair{bytes_of(0, 0, 0, 0, 1, 0, 0, 1), DecodeError::reserved_not_zero}}) {
         proto::RecordDecoder d;
         d.feed(bytes);
@@ -132,6 +132,13 @@ BOOST_AUTO_TEST_CASE(largest_volume_layout_fits_a_record) {
 BOOST_AUTO_TEST_CASE(largest_security_policy_fits_a_record) {
     BOOST_TEST(static_cast<std::uint16_t>(RecordType::security_policy) == 19U);
     BOOST_TEST(proto::max_record_payload >= proto::max_security_policy_size);
+}
+
+BOOST_AUTO_TEST_CASE(largest_edge_mapping_fits_a_record) {
+    BOOST_TEST(static_cast<std::uint16_t>(RecordType::edge_mapping) == 20U);
+    BOOST_TEST(proto::max_record_payload >= proto::max_edge_mapping_size);
+    BOOST_TEST(
+        proto::encode_record(RecordType::edge_mapping, std::vector<std::byte>(4)).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(self_test_round_trips_and_is_strict) {
@@ -239,7 +246,7 @@ BOOST_AUTO_TEST_CASE(credential_records_are_framed) {
 }
 
 BOOST_AUTO_TEST_CASE(encode_refuses_what_decode_would) {
-    auto bad_type = proto::encode_record(static_cast<RecordType>(20), {});
+    auto bad_type = proto::encode_record(static_cast<RecordType>(26), {});
     BOOST_REQUIRE(!bad_type.has_value());
     BOOST_TEST((bad_type.error() == DecodeError::bad_record_type));
     const std::vector<std::byte> huge(proto::max_record_payload + 1);
@@ -341,7 +348,7 @@ BOOST_AUTO_TEST_CASE(block_volume_frames_fit_a_record) {
     }
     BOOST_TEST(
         proto::encode_record(RecordType::role_certificate, std::vector<std::byte>(4)).has_value());
-    BOOST_TEST(!proto::encode_record(static_cast<RecordType>(20), {}).has_value());
+    BOOST_TEST(!proto::encode_record(static_cast<RecordType>(26), {}).has_value());
 }
 
 namespace {

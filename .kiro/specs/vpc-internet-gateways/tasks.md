@@ -1,6 +1,6 @@
 # Implementation Plan — VPC internet gateways, public addresses and NAT
 
-## Status: 1/16 tasks complete
+## Status: 2/16 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -25,7 +25,7 @@ task 13.
   the VSwitch keeps refusing the new route kinds (`vpc_unsupported`)
   until task 7; `ak-test-controller vpc-config` gateway and target
   syntax. _Requirements: 3.1, 3.2, 5.2, 11.3_ (cloud)
-- [ ] 2. `TunnelPeers` version 2 (edge flag) and the `EdgeMapping` codec
+- [x] 2. `TunnelPeers` version 2 (edge flag) and the `EdgeMapping` codec
   (`src/proto/edge_mapping.hpp`, link record type 20, every rule in design
   "EdgeMapping frame"), signing vectors, `fuzz_tunnel_peers` updated and
   `fuzz_edge_mapping`, `ControllerSink::on_edge_mapping` (default drop),
@@ -56,7 +56,7 @@ task 13.
   `PacketSocketPort` (TPACKET_V3 rings, PACKET_FANOUT over the
   data-plane threads), `EdgeConfig`, routed-mode next-hop resolution,
   on-link ARP/ND responder with rendezvous ownership and gratuitous
-  announcements on failover; helm: OarLink `edge_mapping` (0x21,
+  announcements on failover; helm: OarLink `edge_mapping` (0x27,
   chunked) with snapshot-plus-deltas buffering and replay on role
   restart, `edge_status` (0x24) polled into report kind 22
   `edge_applied`, `edge_usage` (0x22, paged) into report kind 23; codecs

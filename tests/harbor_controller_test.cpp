@@ -344,6 +344,62 @@ BOOST_AUTO_TEST_CASE(vpc_configs_parse_and_sort) {
                    .find("unknown option") != std::string::npos);
 }
 
+// vpc-internet-gateways design "Test controller and harbor": tunnel peers
+// flagged edge, and edge-mapping snapshots and deltas.
+BOOST_AUTO_TEST_CASE(edge_peers_and_mappings_parse) {
+    const std::string key(64, 'a');
+    auto t = action("tunnel-peers fd00::1 3 fd00::e1," + key + ",edge fd00::2," + key);
+    BOOST_REQUIRE(std::holds_alternative<harbor::SendTunnelPeers>(t));
+    const auto& peers = std::get<harbor::SendTunnelPeers>(t).peers;
+    BOOST_REQUIRE(peers.size() == 2U);
+    BOOST_TEST(!peers[0].edge);  // fd00::2 sorts first
+    BOOST_TEST(peers[1].edge);
+
+    auto s = action(
+        "edge-mapping snapshot 0x5E01 1/3 41 pool=203.0.113.0/24 pool=2001:db8:ff00::/40 "
+        "igw=100,0x7001 eigw=100,0x7002 addr=203.0.113.9,100,10.0.1.5,0x11,fd00::2 "
+        "addr=203.0.113.10,100,10.0.1.10,0x7003 block=203.0.113.10:5120,100,0x7003,fd00::3 "
+        "addr=2001:db8:1200:1::5,100,2001:db8:1200:1::5,0x11,fd00::2");
+    BOOST_REQUIRE(std::holds_alternative<harbor::SendEdgeMapping>(s));
+    const auto& snap = std::get<harbor::SendEdgeMapping>(s).mapping;
+    BOOST_TEST((snap.kind == proto::EdgeMappingKind::snapshot));
+    BOOST_TEST(snap.snapshot_id == 0x5E01U);
+    BOOST_TEST(snap.part == 1U);
+    BOOST_TEST(snap.part_count == 3U);
+    BOOST_TEST(snap.to_sequence == 41U);
+    BOOST_REQUIRE(snap.entries.size() == 8U);
+    BOOST_TEST(snap.entries[1].length == 40U);
+    BOOST_TEST((snap.entries[3].kind == proto::EdgeEntryKind::egress_only_gateway));
+    BOOST_TEST(snap.entries[4].id == 0x11U);
+    BOOST_TEST(std::to_integer<int>(snap.entries[4].owner_vtep[15]) == 2);
+    BOOST_TEST(proto::detail::all_zero(snap.entries[5].owner_vtep));
+    BOOST_TEST(snap.entries[6].port == 5120U);
+    BOOST_TEST(snap.entries[7].family == proto::edge_family_ipv6);
+
+    auto d = action(
+        "edge-mapping delta 42 44 -addr=203.0.113.9 -block=203.0.113.10:5120 -igw=100 "
+        "-pool=203.0.113.0/24");
+    BOOST_REQUIRE(std::holds_alternative<harbor::SendEdgeMapping>(d));
+    const auto& del = std::get<harbor::SendEdgeMapping>(d).mapping;
+    BOOST_TEST(del.from_sequence == 42U);
+    BOOST_TEST(del.to_sequence == 44U);
+    BOOST_REQUIRE(del.entries.size() == 4U);
+    BOOST_TEST((del.entries[0].op == proto::EdgeOp::remove));
+    BOOST_TEST(del.entries[1].port == 5120U);
+
+    BOOST_TEST(parse_error("edge-mapping delta 1").find("want snapshot") != std::string::npos);
+    BOOST_TEST(parse_error("edge-mapping delta 2 1 igw=100,0x7001").find("edge mapping") !=
+               std::string::npos);
+    BOOST_TEST(parse_error("edge-mapping delta 1 1 tunnel=1").find("unknown entry kind") !=
+               std::string::npos);
+    BOOST_TEST(parse_error("edge-mapping delta 1 1 addr=203.0.113.9,100,fd00::5,0x11")
+                   .find("one family") != std::string::npos);
+    BOOST_TEST(parse_error("edge-mapping delta 1 1 block=203.0.113.10,100,1,fd00::1")
+                   .find("PUBLIC:PORT") != std::string::npos);
+    BOOST_TEST(parse_error("tunnel-peers fd00::1 3 fd00::2," + key + ",core").find("64 hex") !=
+               std::string::npos);
+}
+
 // vpc-internet-gateways design "Test controller and harbor": gateway=ID,...
 // beside gateway=MAC, and igw:/eigw:/nat: route targets.
 BOOST_AUTO_TEST_CASE(vpc_config_gateways_parse) {

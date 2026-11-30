@@ -26,6 +26,7 @@ enum class AuthFailure : std::uint8_t {
     bad_signature,   // the signature does not verify
     crypto_failure,  // OpenSSL failed before it could decide
     replayed,        // sequence number not above the last accepted one
+    key_not_valid,   // a certified key outside its window, revoked, or not for commands
 };
 
 struct AuthError {

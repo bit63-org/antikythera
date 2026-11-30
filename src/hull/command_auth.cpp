@@ -19,6 +19,9 @@ auto to_failure(VerifyError e) noexcept -> AuthFailure {
             return AuthFailure::bad_signature;
         case VerifyError::crypto_failure:
             return AuthFailure::crypto_failure;
+        case VerifyError::wrong_purpose:
+        case VerifyError::not_valid_now:
+            return AuthFailure::key_not_valid;
     }
     return AuthFailure::crypto_failure;
 }
@@ -41,6 +44,8 @@ auto to_string(AuthFailure f) noexcept -> const char* {
             return "crypto_failure";
         case AuthFailure::replayed:
             return "replayed";
+        case AuthFailure::key_not_valid:
+            return "key_not_valid";
     }
     return "unknown";
 }

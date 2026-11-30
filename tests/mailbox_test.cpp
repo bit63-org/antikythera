@@ -211,7 +211,7 @@ BOOST_AUTO_TEST_CASE(commands_need_a_key_id, *boost::unit_test::timeout(unit_tim
 BOOST_AUTO_TEST_CASE(responses_and_events_carry_no_key_id,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     for (const auto type : {mb::Type::response, mb::Type::vm_exited, mb::Type::device_released,
-                            mb::Type::host_fault, mb::Type::scrub_done}) {
+                            mb::Type::host_fault, mb::Type::scrub_done, mb::Type::boot_released}) {
         auto s = slot_for(type, {});
         BOOST_REQUIRE(mb::decode(s).has_value());
         BOOST_TEST(mb::decode(s)->header.key_id == mb::no_key_id);
@@ -254,7 +254,7 @@ BOOST_AUTO_TEST_CASE(commands_need_a_server_id, *boost::unit_test::timeout(unit_
 BOOST_AUTO_TEST_CASE(responses_and_events_carry_no_server_id,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     for (const auto type : {mb::Type::response, mb::Type::vm_exited, mb::Type::device_released,
-                            mb::Type::host_fault, mb::Type::scrub_done}) {
+                            mb::Type::host_fault, mb::Type::scrub_done, mb::Type::boot_released}) {
         auto s = slot_for(type, {});
         BOOST_TEST(mb::decode(s)->header.server_id == mb::no_server_id);
         s[server_id_offset + sizeof(mb::ServerId) - 1] = nonzero;

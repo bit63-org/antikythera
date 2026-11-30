@@ -19,6 +19,7 @@
 #include <csignal>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -2814,6 +2815,106 @@ BOOST_AUTO_TEST_CASE(an_agent_that_comes_up_ends_the_watch) {
     BOOST_TEST(b.writes == 1);
     BOOST_TEST(r.daemon.stats().host_fallbacks == 0U);
     BOOST_TEST(r.daemon.stats().host_start_timeouts == 0U);
+}
+
+namespace {
+
+// The control slot's boot function as a board would expose it.
+struct FakeBootControl final : helm::BootFunctionControl {
+    auto set_presented(bool p) -> bool override {
+        calls.push_back(p);
+        if (!works) {
+            return false;
+        }
+        presented = p;
+        return true;
+    }
+    auto host_resets() -> std::uint64_t override { return resets; }
+
+    bool presented{false};
+    bool works{true};
+    std::uint64_t resets{40};  // any starting point
+    std::vector<bool> calls;
+};
+
+}  // namespace
+
+// server-provisioning Requirement 4.2: hull reports BOOT_RELEASED, helm
+// hides the function, and shows it again for the next release or when the
+// host resets on its own.
+BOOST_AUTO_TEST_CASE(a_released_boot_function_is_hidden_until_the_host_resets) {
+    BootRig b;
+    b.make_lkg(BootRig::uki(0xA1));
+    FakeBootControl control;
+    auto adjust = [&b, &control](helm::DaemonConfig& c) {
+        b.adjust()(c);
+        c.boot_function_control = &control;
+    };
+    Rig r{link_timeout, nullptr, false,   false,          nullptr, nullptr,
+          {},           nullptr, nullptr, b.images.get(), adjust};
+    BOOST_REQUIRE(r.daemon.boot().host_released);
+    BOOST_TEST(control.presented);  // shown before the release
+    BOOST_REQUIRE(r.daemon.host_boot().has_value());
+    const auto epoch = r.daemon.host_boot()->provisioning.boot_epoch;
+    BOOST_REQUIRE(epoch != 0U);
+
+    // A release naming another boot (an agent left over from an older
+    // epoch) changes nothing.
+    r.daemon.post_host_slot(event(mb::BootReleased{.boot_epoch = epoch + 7}));
+    r.daemon.run_once(0ms);
+    BOOST_TEST(control.presented);
+    BOOST_TEST(r.daemon.stats().boot_releases_stale == 1U);
+
+    r.daemon.post_host_slot(
+        event(mb::HostFault{.code = mb::FaultCode::agent_restarted, .slot = 0, .detail = 0}));
+    r.daemon.post_host_slot(event(mb::BootReleased{.boot_epoch = epoch}));
+    r.daemon.run_once(0ms);
+    BOOST_TEST(!control.presented);
+    BOOST_TEST(r.daemon.stats().boot_releases == 1U);
+    BOOST_TEST(r.daemon.stats().boot_functions_hidden == 1U);
+    {
+        std::ifstream in{r.dir.path / "audit.log"};
+        const std::string text{std::istreambuf_iterator<char>{in}, {}};
+        BOOST_TEST(text.find("ev=boot_released") != std::string::npos);
+    }
+
+    // A restarted agent says it again: already hidden, nothing to do.
+    r.daemon.post_host_slot(event(mb::BootReleased{.boot_epoch = epoch}));
+    r.daemon.run_once(0ms);
+    BOOST_TEST(control.calls.size() == 2U);
+    BOOST_TEST(r.daemon.stats().boot_releases == 2U);
+
+    // The host resets on its own: its firmware needs the function again.
+    ++control.resets;
+    r.daemon.run_once(0ms);
+    BOOST_TEST(control.presented);
+    BOOST_TEST(r.daemon.stats().boot_functions_reshown == 1U);
+    // Nothing more while the count holds.
+    r.daemon.run_once(0ms);
+    BOOST_TEST(control.calls.size() == 3U);
+}
+
+BOOST_AUTO_TEST_CASE(a_boot_function_that_cannot_be_hidden_is_counted) {
+    BootRig b;
+    b.make_lkg(BootRig::uki(0xA1));
+    FakeBootControl control;
+    auto adjust = [&b, &control](helm::DaemonConfig& c) {
+        b.adjust()(c);
+        c.boot_function_control = &control;
+    };
+    Rig r{link_timeout, nullptr, false,   false,          nullptr, nullptr,
+          {},           nullptr, nullptr, b.images.get(), adjust};
+    BOOST_REQUIRE(r.daemon.boot().host_released);
+    control.works = false;
+    r.daemon.post_host_slot(
+        event(mb::BootReleased{.boot_epoch = r.daemon.host_boot()->provisioning.boot_epoch}));
+    r.daemon.run_once(0ms);
+    BOOST_TEST(control.presented);
+    BOOST_TEST(r.daemon.stats().boot_function_failures == 1U);
+    // Not hidden, so a host reset has nothing to show again.
+    ++control.resets;
+    r.daemon.run_once(0ms);
+    BOOST_TEST(control.calls.size() == 2U);
 }
 
 BOOST_AUTO_TEST_CASE(a_host_with_nothing_to_boot_waits_for_an_assignment) {

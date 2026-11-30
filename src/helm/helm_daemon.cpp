@@ -273,6 +273,7 @@ auto HelmDaemon::fill_boot_function(const std::optional<proto::ImageDigest>& fai
     auto prepared = _config.host_booter->prepare(failed);
     if (prepared) {
         _host_boot = *prepared;
+        show_boot_function();
     }
     {
         const std::scoped_lock lock{_inbox_mutex};
@@ -282,6 +283,68 @@ auto HelmDaemon::fill_boot_function(const std::optional<proto::ImageDigest>& fai
         _config.on_host_boot(prepared);
     }
     return prepared.has_value();
+}
+
+auto HelmDaemon::show_boot_function() -> void {
+    auto* control = _config.boot_function_control;
+    if (control == nullptr) {
+        return;
+    }
+    // Always, not only when hidden: after a helm restart the function's
+    // state is not known, and the host must find it on this release.
+    const bool shown = control->set_presented(true);
+    if (shown) {
+        _boot_hidden = false;
+    }
+    const std::scoped_lock lock{_inbox_mutex};
+    if (!shown) {
+        ++_stats.boot_function_failures;
+    }
+}
+
+auto HelmDaemon::check_boot_release() -> void {
+    auto* control = _config.boot_function_control;
+    const auto& router = _router.stats();
+    if (router.boot_releases != _boot_releases_seen) {
+        _boot_releases_seen = router.boot_releases;
+        // Only the release of the boot helm filled the function for: an
+        // agent restarted under an older epoch, or a host helm has since
+        // held, must not hide the function the next boot needs.
+        const bool ours = _host_boot && _sequencer.host_released() &&
+                          router.last_boot_release == _host_boot->provisioning.boot_epoch;
+        bool hidden = false;
+        bool failed = false;
+        if (ours && control != nullptr && !_boot_hidden) {
+            hidden = control->set_presented(false);
+            failed = !hidden;
+            _boot_hidden = hidden;
+        }
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(ours ? _stats.boot_releases : _stats.boot_releases_stale);
+        _stats.boot_functions_hidden += hidden ? 1U : 0U;
+        _stats.boot_function_failures += failed ? 1U : 0U;
+    }
+    if (control == nullptr) {
+        return;
+    }
+    // A host that reset on its own is back in its firmware, which boots
+    // from this function: show it again.
+    const auto resets = control->host_resets();
+    if (!_host_resets_seen) {
+        _host_resets_seen = resets;
+        return;
+    }
+    if (resets == *_host_resets_seen) {
+        return;
+    }
+    _host_resets_seen = resets;
+    if (!_boot_hidden) {
+        return;
+    }
+    const bool shown = control->set_presented(true);
+    _boot_hidden = !shown;
+    const std::scoped_lock lock{_inbox_mutex};
+    ++(shown ? _stats.boot_functions_reshown : _stats.boot_function_failures);
 }
 
 auto HelmDaemon::watch_host_start() -> void {
@@ -817,6 +880,7 @@ auto HelmDaemon::run_once(std::chrono::milliseconds wait) -> void {
     boot_if_due();
     _router.poll();
     check_host_start();
+    check_boot_release();
     report_identity();
     if (now() >= _next_check) {
         check();

@@ -120,7 +120,8 @@ enum class Type : std::uint16_t {
     vm_exited = 0x0200,
     device_released = 0x0201,  // slot/function reset done; control plane wipes or scrubs next
     host_fault = 0x0202,
-    scrub_done = 0x0203,  // reserved for GPU scrub
+    scrub_done = 0x0203,     // reserved for GPU scrub
+    boot_released = 0x0204,  // hull is done with the boot function
 };
 
 [[nodiscard]] auto is_command(Type t) noexcept -> bool;
@@ -610,13 +611,24 @@ struct ScrubDone {
     friend auto operator==(const ScrubDone&, const ScrubDone&) -> bool = default;
 };
 
+// BOOT_RELEASED: boot_epoch u64 (8 bytes), never 0. hull's agent sends it
+// once, right after HOST_FAULT agent_restarted, when hull-init read its
+// provisioning frame from helm's boot function and has unbound the
+// function from the host (.kiro/specs/server-provisioning/ Requirement
+// 4.2, design "Releasing the boot function"). boot_epoch is the frame's,
+// so helm acts only on the release of the boot it filled the function for.
+struct BootReleased {
+    std::uint64_t boot_epoch{0};
+    friend auto operator==(const BootReleased&, const BootReleased&) -> bool = default;
+};
+
 // ---- Any body -------------------------------------------------------------
 
 using Body =
     std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice, CreateVolume,
                  DeleteVolume, AttachVolume, DetachVolume, RewrapVolume, WithdrawDetach,
                  CreateNetwork, DeleteNetwork, Response, VmExited, DeviceReleased, HostFault,
-                 ScrubDone, ConvertVolume, StandingChunk, StandingStart>;
+                 ScrubDone, BootReleased, ConvertVolume, StandingChunk, StandingStart>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

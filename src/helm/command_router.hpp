@@ -493,6 +493,8 @@ struct RouterStats {
     std::uint64_t standing_failed{0};     // attempts that failed (each may be retried)
     std::uint64_t standing_abandoned{0};  // never started: the controller took over
     std::uint64_t agent_restarts{0};      // HOST_FAULT agent_restarted: hull's agent came up
+    std::uint64_t boot_releases{0};       // BOOT_RELEASED: hull is done with the boot function
+    std::uint64_t last_boot_release{0};   // the boot epoch the newest BOOT_RELEASED named
 };
 
 class CommandRouter {

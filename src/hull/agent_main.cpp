@@ -13,7 +13,9 @@
 //   - the mailbox through VFIO (BAR0 mapped, MSI-X on an eventfd, no DMA).
 // Then it drops every capability it does not need (capabilities.hpp,
 // Requirement 9.1), tells helm it (re)started with HOST_FAULT
-// agent_restarted, and runs one loop:
+// agent_restarted (followed by BOOT_RELEASED when hull-init read its
+// provisioning frame from helm's boot function and unbound it), and runs
+// one loop:
 //   - poll the MSI-X eventfd and every VMM's pidfd;
 //   - on an interrupt, take commands until the doorbell is quiet;
 //   - handle VMM exits and pending detaches;
@@ -21,6 +23,7 @@
 //
 // Usage:
 //   hull-agent --mailbox <bdf> --inventory <file> --server-id <n>
+//              [--boot-epoch <n>] [--sequence-floor <n>] [--boot-function <bdf>]
 //              [--cloud-hypervisor <path>] (--firmware <path> |
 //              --kernel <path> [--cmdline <text>] [--initramfs <path>])
 //              [--run-dir <dir>] [--cgroup <dir>] [--uid-base <n>]
@@ -76,6 +79,10 @@ struct Options {
     // it, below which every command is a replay.
     std::uint64_t boot_epoch{0};
     std::uint64_t sequence_floor{0};
+    // The boot function hull-init read the provisioning frame from and then
+    // unbound (server-provisioning Requirement 4.2); empty when the server
+    // ID came from elsewhere.
+    std::string boot_function;
     fs::path cloud_hypervisor{"/usr/bin/cloud-hypervisor"};
     BootPayload payload;
     fs::path run_dir{"/run/hull"};
@@ -121,6 +128,11 @@ auto parse_args(int argc, char** argv) -> Options {
             o.boot_epoch = number<std::uint64_t>(value(), "--boot-epoch");
         } else if (a == "--sequence-floor") {
             o.sequence_floor = number<std::uint64_t>(value(), "--sequence-floor");
+        } else if (a == "--boot-function") {
+            o.boot_function = value();
+            if (!valid_bdf(o.boot_function)) {
+                die("bad --boot-function");
+            }
         } else if (a == "--cloud-hypervisor") {
             o.cloud_hypervisor = value();
         } else if (a == "--firmware") {
@@ -278,6 +290,13 @@ auto main(int argc, char** argv) -> int {
     // helm cannot know what a previous run of the agent left behind.
     (void)client.send_event(
         mb::HostFault{.code = mb::FaultCode::agent_restarted, .slot = mb::no_slot, .detail = 0});
+    // hull-init is done with the boot function: helm may hide it. Sent
+    // after agent_restarted so helm has started watching this boot first.
+    // A restarted agent sends it again; helm takes a repeat for the same
+    // epoch as a no-op.
+    if (!opt.boot_function.empty() && opt.boot_epoch != 0) {
+        (void)client.send_event(mb::BootReleased{.boot_epoch = opt.boot_epoch});
+    }
 
     for (;;) {
         std::vector<pollfd> fds{{.fd = (*mailbox)->irq_fd(), .events = POLLIN, .revents = 0}};

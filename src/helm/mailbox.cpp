@@ -43,6 +43,7 @@ constexpr std::size_t vm_exited_body_len = 14;
 constexpr std::size_t device_released_body_len = 14;
 constexpr std::size_t host_fault_body_len = 12;
 constexpr std::size_t scrub_done_body_len = 6;
+constexpr std::size_t boot_released_body_len = 8;
 constexpr std::size_t standing_start_body_len = 16;
 constexpr std::uint8_t reserved_byte = 0;
 
@@ -71,6 +72,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::device_released:
         case Type::host_fault:
         case Type::scrub_done:
+        case Type::boot_released:
             return true;
     }
     return false;
@@ -490,6 +492,19 @@ auto decode_scrub_done(const Message& msg) noexcept -> std::expected<ScrubDone, 
     return out;
 }
 
+auto decode_boot_released(const Message& msg) noexcept -> std::expected<BootReleased, BodyError> {
+    auto r = check_shape(msg, Type::boot_released, boot_released_body_len);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    BootReleased out;
+    out.boot_epoch = *r->le64();
+    if (out.boot_epoch == 0) {
+        return invalid();
+    }
+    return out;
+}
+
 auto decode_standing_chunk(const Message& msg) noexcept -> std::expected<StandingChunk, BodyError> {
     if (msg.header.type != Type::standing_chunk) {
         return std::unexpected(BodyError::wrong_type);
@@ -763,6 +778,8 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
             return to_body(decode_host_fault(msg));
         case Type::scrub_done:
             return to_body(decode_scrub_done(msg));
+        case Type::boot_released:
+            return to_body(decode_boot_released(msg));
     }
     // decode() admits only known types, but a hand-built Message may not.
     return std::unexpected(BodyError::wrong_type);
@@ -790,6 +807,7 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const DeviceReleased&) { return Type::device_released; },
                           [](const HostFault&) { return Type::host_fault; },
                           [](const ScrubDone&) { return Type::scrub_done; },
+                          [](const BootReleased&) { return Type::boot_released; },
                           [](const StandingChunk&) { return Type::standing_chunk; },
                           [](const StandingStart&) { return Type::standing_start; },
                       },
@@ -903,6 +921,7 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                        w.u8(std::to_underlying(b.result));
                        w.u8(reserved_byte);
                    },
+                   [&](const BootReleased& b) { w.le64(b.boot_epoch); },
                    [&](const StandingChunk& b) {
                        w.le32(b.total);
                        w.le32(b.offset);

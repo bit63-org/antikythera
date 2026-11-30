@@ -76,7 +76,7 @@ and 16 there). Each task is one PR unless noted.
     too, so the next `on` sequences them first; `cycle` is a new boot
     with a fresh epoch and its own fallback.
 
-- [ ] 4. Boot function and provisioning file
+- [x] 4. Boot function and provisioning file
   - Fetch and verify the UKI; build the ESP and provisioning partition;
     hull-init measures and reads the file, then the agent releases the
     function; last-known-good UKI in helm's sealed store, fetched only
@@ -90,8 +90,13 @@ and 16 there). Each task is one PR unless noted.
     `boot-function` / `boot-layer` directives. The harbor stand-in is the
     boot disk attached read-only (`harbor/l1/run.sh --boot-function`)
     rather than OVMF HTTP Boot, so harbor boots the same bytes a board
-    would. Left: the agent releasing the function (a mailbox command, with
-    helm's mailbox device) and booting the UKI under OVMF (task 7).
+    would. The release (design "Releasing the boot function"): hull-init
+    unbinds the function and the agent sends `BOOT_RELEASED` (mailbox
+    event 0x0204) with the boot epoch; helm audits it, hides the function
+    through `BootFunctionControl` for its own epoch, and shows it again
+    before each release and after a host reset (`measured_boot_test`,
+    `mailbox_bodies_test`, `helm_daemon_test`). Left: booting the UKI
+    under OVMF (task 7).
 
 - [x] 5. Decommission
   - Key destruction, `sanitize` MCTP request to storage roles, identity

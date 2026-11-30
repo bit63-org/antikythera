@@ -269,4 +269,56 @@ BOOST_AUTO_TEST_CASE(fails_closed) {
     }
 }
 
+// Requirement 4.2: once the frame is read, hull-init finds the PCI function
+// under the partition and releases it.
+BOOST_AUTO_TEST_CASE(finds_the_function_under_a_partition) {
+    TempDir dir;
+    const auto sys = dir.path() / "sys";
+    // As sysfs links them: class/block/<dev> -> the device below its PCI
+    // function (here behind a bridge, so the deepest address is the one).
+    const auto real = sys / "devices/pci0000:00/0000:00:1c.0/0000:01:00.0/virtio1/block/vda/vda2";
+    fs::create_directories(real);
+    fs::create_directories(sys / "class/block");
+    fs::create_symlink(real, sys / "class/block/vda2");
+    auto fn = hull::block_device_function(sys, "vda2");
+    BOOST_REQUIRE_MESSAGE(fn.has_value(), (fn ? "" : fn.error().detail));
+    BOOST_TEST(*fn == "0000:01:00.0");
+
+    BOOST_TEST(!hull::block_device_function(sys, "vdb").has_value());
+    // A block device on no PCI function (a loop device, say) is refused.
+    fs::create_directories(sys / "devices/virtual/block/loop0");
+    fs::create_symlink(sys / "devices/virtual/block/loop0", sys / "class/block/loop0");
+    const auto none = hull::block_device_function(sys, "loop0");
+    BOOST_REQUIRE(!none.has_value());
+    BOOST_TEST(none.error().step == "release");
+}
+
+BOOST_AUTO_TEST_CASE(releases_the_function_from_its_driver) {
+    TempDir dir;
+    const auto sys = dir.path() / "sys";
+    const std::string bdf = "0000:01:00.0";
+    const auto dev = sys / "bus/pci/devices" / bdf;
+    write_text(dev / "driver_override", "(null)\n");
+    auto read = [](const fs::path& p) {
+        std::ifstream in{p};
+        return std::string{std::istreambuf_iterator<char>{in}, {}};
+    };
+
+    // Already unbound: only pinned.
+    BOOST_REQUIRE(hull::release_boot_function(sys, bdf).has_value());
+    BOOST_TEST(read(dev / "driver_override") == "none");
+
+    // Bound: unbound through the driver. A fake driver cannot let go, so
+    // the check after the unbind fails closed.
+    write_text(sys / "bus/pci/drivers/virtio-pci/unbind", "");
+    fs::create_symlink(sys / "bus/pci/drivers/virtio-pci", dev / "driver");
+    const auto r = hull::release_boot_function(sys, bdf);
+    BOOST_REQUIRE(!r.has_value());
+    BOOST_TEST(r.error().detail.find("still bound") != std::string::npos);
+    BOOST_TEST(read(sys / "bus/pci/drivers/virtio-pci/unbind") == bdf);
+
+    BOOST_TEST(!hull::release_boot_function(sys, "../../etc").has_value());
+    BOOST_TEST(!hull::release_boot_function(sys, "0000:02:00.0").has_value());  // no such device
+}
+
 BOOST_AUTO_TEST_SUITE_END()

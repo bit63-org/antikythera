@@ -219,6 +219,32 @@ struct SlotSideband {
     LinkConfig link;
 };
 
+// Whether the host sees the boot function (.kiro/specs/server-provisioning/
+// Requirement 4.2, design "Releasing the boot function"). helm shows it
+// before every host release and hides it once hull's agent reports
+// BOOT_RELEASED for the boot helm filled it for. A host that resets on its
+// own (a panic, a reboot helm did not order) goes back to its firmware,
+// which must find the function again: so helm also shows it again whenever
+// the function has seen a host reset since helm last looked. On a board
+// the control slot's function does both; harbor attaches the boot disk as
+// a plain file and has none. Called on the loop thread only.
+class BootFunctionControl {
+public:
+    BootFunctionControl() = default;
+    BootFunctionControl(const BootFunctionControl&) = delete;
+    auto operator=(const BootFunctionControl&) -> BootFunctionControl& = delete;
+    BootFunctionControl(BootFunctionControl&&) = delete;
+    auto operator=(BootFunctionControl&&) -> BootFunctionControl& = delete;
+    virtual ~BootFunctionControl() = default;
+
+    // Shows the function to the host (true) or hides it (false). False if
+    // that could not be done.
+    virtual auto set_presented(bool presented) -> bool = 0;
+    // Resets the host has put the function through (its link reset or
+    // PERST#), counted from any starting point; only changes matter.
+    [[nodiscard]] virtual auto host_resets() -> std::uint64_t = 0;
+};
+
 struct DaemonConfig {
     using Clock = std::chrono::steady_clock;
 
@@ -295,6 +321,9 @@ struct DaemonConfig {
     // reboots the host once onto another image (Requirement 2.4). Zero:
     // never (no mailbox to hear the agent on).
     std::chrono::milliseconds host_start_timeout{std::chrono::seconds{120}};
+    // With a host_booter: shows and hides the boot function (Requirement
+    // 4.2). Null: helm only records BOOT_RELEASED (harbor). Not owned.
+    BootFunctionControl* boot_function_control{nullptr};
     // Called on the loop thread after every attempt to fill the boot
     // function, including the fallback reboot.
     std::function<void(const std::expected<HostBoot, HostBootFailure>&)> on_host_boot;
@@ -399,6 +428,12 @@ struct DaemonStats {
     std::uint64_t host_starts{0};          // hull's agent came up after a release
     std::uint64_t host_fallbacks{0};       // rebooted onto another image after a failed start
     std::uint64_t host_start_timeouts{0};  // no agent, and the one fallback was already used
+    // Releasing the boot function (server-provisioning Requirement 4.2).
+    std::uint64_t boot_releases{0};           // BOOT_RELEASED for the boot helm filled
+    std::uint64_t boot_releases_stale{0};     // for another boot epoch, or no released host
+    std::uint64_t boot_functions_hidden{0};   // hidden after a release
+    std::uint64_t boot_functions_reshown{0};  // shown again after the host reset on its own
+    std::uint64_t boot_function_failures{0};  // the control could not show or hide it
     // host_power records (server-provisioning Requirement 3).
     std::uint64_t host_power{0};          // applied
     std::uint64_t host_power_refused{0};  // unsigned, stale, VMs running, or the backplane failed
@@ -795,6 +830,11 @@ private:
     auto watch_host_start() -> void;
     // The agent came up, or its time ran out: the fallback (once).
     auto check_host_start() -> void;
+    // Shows the boot function before a release (Requirement 4.2).
+    auto show_boot_function() -> void;
+    // Acts on a new BOOT_RELEASED, and shows a hidden function again after
+    // a host reset.
+    auto check_boot_release() -> void;
     // Asks a slot's role for its board identity (server-provisioning 6.1).
     auto read_identity(SlotState& slot) -> void;
     // Sends a hardware_identity report when the identity changed.
@@ -869,6 +909,11 @@ private:
     std::optional<HostBoot> _host_boot;
     std::optional<Clock::time_point> _start_deadline;
     std::uint64_t _restarts_at_release{0};
+    // The boot function's state (Requirement 4.2): BOOT_RELEASED events
+    // handled, the host resets last seen, and whether it is hidden.
+    std::uint64_t _boot_releases_seen{0};
+    std::optional<std::uint64_t> _host_resets_seen;
+    bool _boot_hidden{false};
     bool _fallback_used{false};
     HostPowerOverride _host_override{HostPowerOverride::none};
     bool _booted{false};

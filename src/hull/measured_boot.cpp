@@ -45,6 +45,22 @@ auto read_be32(std::span<const std::byte> b, std::size_t at) -> std::uint32_t {
     return v;
 }
 
+// Writes `value` to a sysfs attribute as a shell's `echo value > file`
+// does; 0 or the errno.
+auto write_sysfs(const fs::path& file, std::string_view value) -> int {
+    const int fd = ::open(file.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (fd < 0) {
+        return errno;
+    }
+    ssize_t n = -1;
+    do {
+        n = ::write(fd, value.data(), value.size());
+    } while (n < 0 && errno == EINTR);
+    const int err = n == static_cast<ssize_t>(value.size()) ? 0 : (n < 0 ? errno : EIO);
+    ::close(fd);
+    return err;
+}
+
 auto failure(std::string step, std::string detail, int err = 0) -> SetupFailure {
     return SetupFailure{.step = std::move(step), .detail = std::move(detail), .sys_errno = err};
 }
@@ -223,6 +239,43 @@ auto read_measured_provisioning(const fs::path& sysfs, const fs::path& dev, cons
             failure("provisioning", std::string{"bad frame: "} + proto::to_string(p.error())));
     }
     return *p;
+}
+
+auto block_device_function(const fs::path& sysfs, std::string_view devname)
+    -> std::expected<std::string, SetupFailure> {
+    std::error_code ec;
+    const auto real = fs::canonical(sysfs / "class" / "block" / devname, ec);
+    if (ec) {
+        return std::unexpected(
+            failure("release", "no block device " + std::string{devname}, ec.value()));
+    }
+    for (auto p = real; p.has_relative_path() && p != p.parent_path(); p = p.parent_path()) {
+        if (auto name = p.filename().string(); valid_bdf(name)) {
+            return name;
+        }
+    }
+    return std::unexpected(failure("release", std::string{devname} + " is not on a PCI function"));
+}
+
+auto release_boot_function(const fs::path& sysfs, const std::string& bdf)
+    -> std::expected<void, SetupFailure> {
+    if (!valid_bdf(bdf)) {
+        return std::unexpected(failure("release", bdf, EINVAL));
+    }
+    const auto dir = sysfs / "bus" / "pci" / "devices" / bdf;
+    // Pin first, so a probe racing the unbind finds no driver to take it.
+    if (const int err = write_sysfs(dir / "driver_override", "none"); err != 0) {
+        return std::unexpected(failure("release", (dir / "driver_override").string(), err));
+    }
+    if (fs::is_symlink(dir / "driver")) {
+        if (const int err = write_sysfs(dir / "driver" / "unbind", bdf); err != 0) {
+            return std::unexpected(failure("release", bdf + ": unbind", err));
+        }
+    }
+    if (fs::is_symlink(dir / "driver")) {
+        return std::unexpected(failure("release", bdf + ": still bound after unbind"));
+    }
+    return {};
 }
 
 }  // namespace ak::hull

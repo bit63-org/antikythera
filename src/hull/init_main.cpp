@@ -14,7 +14,8 @@
 //   3. find the mailbox and every slot's functions, bind each to vfio-pci
 //      and check the binding took;
 //   4. check every one is alone in its IOMMU group;
-//   5. read the server ID from where the allow-list says;
+//   5. read the server ID from where the allow-list says; from helm's boot
+//      function, then unbind that function (measured_boot.hpp);
 //   6. write /run/hull/inventory and exec the agent with the mailbox
 //      address, the inventory and the server ID.
 //
@@ -206,6 +207,7 @@ auto main(int argc, char** argv) -> int {
     // the sequence floor (.kiro/specs/cold-start/ Requirement 6). A server
     // ID from the command line comes with neither.
     std::optional<ak::proto::Provisioning> provisioning;
+    std::string boot_function;  // the released boot function, if read from one
     if (config->server_id_source == ServerIdSource::cmdline) {
         if (const auto id = server_id_from_cmdline(slurp(opt.cmdline))) {
             provisioning = ak::proto::Provisioning{.server_id = *id};
@@ -220,6 +222,22 @@ auto main(int argc, char** argv) -> int {
                                           : std::string{}));
         }
         provisioning = *p;
+        // Done with the boot function: unbind it so nothing on the host
+        // holds it, and tell the agent, which tells helm (Requirement 4.2).
+        const auto part = find_partition(opt.sysfs, provisioning_partition);
+        if (!part) {
+            die(part.error().step + ": " + part.error().detail);
+        }
+        const auto fn = block_device_function(opt.sysfs, *part);
+        if (!fn) {
+            die(fn.error().step + ": " + fn.error().detail);
+        }
+        if (auto r = release_boot_function(opt.sysfs, *fn); !r) {
+            die(r.error().step + ": " + r.error().detail +
+                (r.error().sys_errno != 0 ? std::string{": "} + std::strerror(r.error().sys_errno)
+                                          : std::string{}));
+        }
+        boot_function = *fn;
     } else {
         const auto text = slurp(config->server_id_file);
         provisioning = provisioning_from_file(std::as_bytes(std::span{text}));
@@ -260,6 +278,9 @@ auto main(int argc, char** argv) -> int {
                                   std::to_string(provisioning->boot_epoch),
                                   "--sequence-floor",
                                   std::to_string(provisioning->sequence_floor)};
+    if (!boot_function.empty()) {
+        args.insert(args.end(), {"--boot-function", boot_function});
+    }
     args.insert(args.end(), opt.agent_args.begin(), opt.agent_args.end());
     std::vector<char*> cargs;
     for (auto& a : args) {

@@ -82,7 +82,7 @@ auto status_for(AuthFailure f) -> mb::Status {
 
 auto is_event(mb::Type t) -> bool {
     return t == mb::Type::vm_exited || t == mb::Type::device_released ||
-           t == mb::Type::host_fault || t == mb::Type::scrub_done;
+           t == mb::Type::host_fault || t == mb::Type::scrub_done || t == mb::Type::boot_released;
 }
 
 }  // namespace

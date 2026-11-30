@@ -73,4 +73,22 @@ using Sha256Digest = std::array<std::byte, 32>;
                                               const std::filesystem::path& tpm)
     -> std::expected<proto::Provisioning, SetupFailure>;
 
+// Releasing the boot function (server-provisioning Requirement 4.2, design
+// "Releasing the boot function"). Once the frame is read the host has no
+// further use for the function: hull-init unbinds it from its driver and
+// pins its driver_override to "none" (no driver has that name), so nothing
+// on the host binds it again this boot, and the agent tells helm with
+// BOOT_RELEASED. It is never in the inventory, so never passed to a guest.
+
+// The PCI function (its address) the block device `devname` belongs to:
+// the deepest PCI address on <sysfs>/class/block/<devname>'s real path.
+[[nodiscard]] auto block_device_function(const std::filesystem::path& sysfs,
+                                         std::string_view devname)
+    -> std::expected<std::string, SetupFailure>;
+
+// Pins `bdf`'s driver_override to "none" and unbinds it from its driver,
+// then checks it has none.
+[[nodiscard]] auto release_boot_function(const std::filesystem::path& sysfs, const std::string& bdf)
+    -> std::expected<void, SetupFailure>;
+
 }  // namespace ak::hull

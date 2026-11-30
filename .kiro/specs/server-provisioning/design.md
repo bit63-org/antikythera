@@ -48,6 +48,38 @@ After start-up the agent releases the function, which never enters the
 device pool. In harbor, OVMF HTTP Boot from the metal boot layer stands
 in, with the provisioning file passed as an extra initrd.
 
+### Releasing the boot function
+
+Requirement 4.2 is met by an explicit hand-off, so "the agent is up" and
+"the host is done with the boot disk" stay two separate, audited facts:
+
+1. hull-init reads and measures the provisioning frame, finds the PCI
+   function under the partition, pins its `driver_override` to `none`
+   and unbinds it from its driver, then passes its address to the agent
+   (`--boot-function`). A function that cannot be unbound stops the
+   boot, like every other init failure.
+2. The agent sends `HOST_FAULT agent_restarted` and then
+   `BOOT_RELEASED` (mailbox event 0x0204, body: the frame's boot epoch,
+   never 0). A restarted agent sends it again; helm takes a repeat as a
+   no-op.
+3. helm audits the event (`boot_released`, count = epoch) and, if the
+   epoch is the one it filled the function with and the host is still
+   released, hides the function through `BootFunctionControl`. A release
+   for another epoch is counted as stale and changes nothing.
+4. helm shows the function before every release it orders (each goes
+   through filling it first), and also whenever the function has seen a
+   host reset since helm last looked: a host that panics or reboots on
+   its own is back in its firmware, which must find the function again.
+   On a board the control slot's function sees the host's link reset or
+   PERST#, which is where the count comes from; helm polls it every loop
+   pass, well inside a host's firmware start-up time.
+
+harbor attaches the boot disk to L1 as a plain read-only file, so ak-helm
+has no `BootFunctionControl` there: it records the release and hides
+nothing. The bytes on the function are not secret (the UKI and a frame
+the TPM quote already covers), so hiding is about a clean hand-off and an
+audit trail rather than confidentiality.
+
 ### Records
 
 Numbers taken elsewhere: link types 17-18 (khold), 19 (`security_policy`,

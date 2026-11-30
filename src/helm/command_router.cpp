@@ -1752,6 +1752,11 @@ auto CommandRouter::on_event(const mailbox::Body& body) -> void {
             proto::VmExitedReport{.vm_id = e->vm_id,
                                   .exit_status = e->exit_status,
                                   .reason = static_cast<proto::ExitReason>(e->reason)});
+    } else if (const auto* b = std::get_if<mailbox::BootReleased>(&body)) {
+        // The daemon decides whether it is this boot's (helm_daemon.hpp).
+        ++_stats.boot_releases;
+        _stats.last_boot_release = b->boot_epoch;
+        audit(AuditRecord::of(AuditEvent::boot_released).with_count(b->boot_epoch));
     } else if (const auto* f = std::get_if<mailbox::HostFault>(&body)) {
         _reports->report(proto::HostFaultReport{
             .code = static_cast<proto::FaultCode>(f->code), .slot = f->slot, .detail = f->detail});

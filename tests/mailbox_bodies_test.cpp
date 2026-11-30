@@ -202,6 +202,7 @@ auto every_body() -> std::vector<mb::Body> {
             .code = mb::FaultCode::iommu_fault, .slot = fault_slot, .detail = fault_detail},
         mb::HostFault{.code = mb::FaultCode::agent_restarted},
         mb::ScrubDone{.device = gpu, .result = mb::ScrubResult::ok},
+        mb::BootReleased{.boot_epoch = 0x0102030405060708},
     };
 }
 
@@ -226,6 +227,7 @@ BOOST_AUTO_TEST_CASE(commands_and_events_classify,
     BOOST_TEST(mb::is_command(mb::type_of(mb::DeleteNetwork{})));
     BOOST_TEST(!mb::is_command(mb::type_of(mb::Response{})));
     BOOST_TEST(!mb::is_command(mb::type_of(mb::ScrubDone{})));
+    BOOST_TEST(!mb::is_command(mb::type_of(mb::BootReleased{})));
 }
 
 // Pins the byte layout documented in mailbox.hpp, so a refactor of the
@@ -239,6 +241,8 @@ BOOST_AUTO_TEST_CASE(wire_layouts_are_fixed, *boost::unit_test::timeout(unit_tim
                          2, 1, 0x02, 0x01,        // slot, nic_vf, function 0x0102
                          30, 0,                   // timeout_s
                          2, 0)));                 // destroy_vm, rsvd
+    BOOST_TEST((mb::encode_body(mb::BootReleased{.boot_epoch = 0x0102}) ==
+                bytes_of(0x02, 0x01, 0, 0, 0, 0, 0, 0)));  // boot_epoch, little-endian
     BOOST_TEST((mb::encode_body(ok_response()) == bytes_of(9, 0, 0, 0, 0, 0, 0, 0,  // in_reply_to
                                                            0x10, 0x00,              // attach_device
                                                            1, 0)));                 // accepted
@@ -416,6 +420,7 @@ BOOST_AUTO_TEST_CASE(device_types_match_the_command,
     rejects(mb::DetachVolume{.volume_id = volume, .vm_id = vm_a, .device = gpu, .timeout_s = 1});
     rejects(mb::WithdrawDetach{.volume_id = volume, .vm_id = vm_a, .device = nic});
     rejects(mb::ScrubDone{.device = nic});
+    rejects(mb::BootReleased{});  // boot epoch 0: no boot function was read
 
     expect_invalid(nic_attach(), after_vm_id + device_type_in_ref, zero);
     expect_invalid(nic_attach(), after_vm_id + device_type_in_ref, bad_device_type);

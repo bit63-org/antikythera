@@ -113,6 +113,48 @@ BOOST_AUTO_TEST_CASE(carries_the_mailbox_transport) {
              .error() == DecodeError::unknown_value));
 }
 
+// kythira fleet-cells task 3c: version 2 adds the cell, and only a frame
+// with a cell uses it.
+BOOST_AUTO_TEST_CASE(a_cell_makes_version_2) {
+    const proto::Provisioning p{
+        .server_id = 7, .boot_epoch = 3, .sequence_floor = 9, .cell_id = 0x0A0B0C0D};
+    const auto bytes = proto::encode_provisioning(p);
+    BOOST_TEST_REQUIRE(bytes.has_value());
+    BOOST_TEST(bytes->size() == proto::provisioning_cell_size);
+    BOOST_TEST((bytes->at(4) == std::byte{2}));
+    BOOST_TEST(proto::provisioning_frame_size(*bytes) == proto::provisioning_cell_size);
+    const auto tail = std::span{*bytes}.subspan(proto::provisioning_size);
+    BOOST_TEST((std::vector<std::byte>(tail.begin(), tail.end()) ==
+                frame_bytes({0x0D, 0x0C, 0x0B, 0x0A, 0, 0, 0, 0})));
+    const auto back = proto::decode_provisioning(*bytes);
+    BOOST_TEST_REQUIRE(back.has_value());
+    BOOST_TEST((*back == p));
+
+    // Cell 0 (a deployment with no cells) is still a cell.
+    const auto zero = proto::encode_provisioning({.server_id = 7, .boot_epoch = 3, .cell_id = 0});
+    BOOST_TEST_REQUIRE(zero.has_value());
+    BOOST_TEST(zero->size() == proto::provisioning_cell_size);
+    BOOST_TEST(proto::decode_provisioning(*zero)->cell_id.value_or(1) == 0U);
+    // Without one the frame is version 1, exactly as before cells.
+    const auto none = proto::encode_provisioning({.server_id = 7, .boot_epoch = 3});
+    BOOST_TEST_REQUIRE(none.has_value());
+    BOOST_TEST(none->size() == proto::provisioning_size);
+    BOOST_TEST(!proto::decode_provisioning(*none)->cell_id.has_value());
+
+    const auto error = [](std::vector<std::byte> b) {
+        const auto r = proto::decode_provisioning(b);
+        BOOST_REQUIRE(!r.has_value());
+        return r.error();
+    };
+    auto b = *bytes;
+    b.back() = std::byte{1};
+    BOOST_TEST((error(b) == DecodeError::reserved_not_zero));
+    BOOST_TEST((error({bytes->begin(), bytes->end() - 1}) == DecodeError::truncated));
+    b = *bytes;
+    b.push_back(std::byte{0});
+    BOOST_TEST((error(b) == DecodeError::trailing_bytes));
+}
+
 BOOST_AUTO_TEST_CASE(a_zero_floor_is_valid) {
     const auto bytes = proto::encode_provisioning({.server_id = 1, .boot_epoch = 1});
     BOOST_TEST_REQUIRE(bytes.has_value());
@@ -136,8 +178,11 @@ BOOST_AUTO_TEST_CASE(refuses_bad_frames) {
     BOOST_TEST((error(b) == DecodeError::bad_magic));
     BOOST_TEST(!proto::is_provisioning_frame(b));
     b = good;
-    b.at(4) = std::byte{2};
+    b.at(4) = std::byte{3};
     BOOST_TEST((error(b) == DecodeError::bad_version));
+    b = good;
+    b.at(4) = std::byte{2};  // version 2 is longer
+    BOOST_TEST((error(b) == DecodeError::truncated));
     b = good;
     b.at(7) = std::byte{1};
     BOOST_TEST((error(b) == DecodeError::reserved_not_zero));

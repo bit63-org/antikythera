@@ -217,10 +217,19 @@ auto read_measured_provisioning(const fs::path& sysfs, const fs::path& dev, cons
         return std::unexpected(name.error());
     }
     const auto path = dev / *name;
+    // The version-1 head says how long the frame is (version 2 carries
+    // the cell); the partition is larger than either, so exactly that
+    // many bytes are read and measured.
     std::vector<std::byte> frame(proto::provisioning_size);
     {
         std::ifstream in{path, std::ios::binary};
         in.read(reinterpret_cast<char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+        if (in) {
+            frame.resize(proto::provisioning_frame_size(frame));
+            const auto rest = std::span{frame}.subspan(proto::provisioning_size);
+            in.read(reinterpret_cast<char*>(rest.data()),
+                    static_cast<std::streamsize>(rest.size()));
+        }
         if (!in) {
             return std::unexpected(failure("provisioning", "cannot read " + path.string()));
         }

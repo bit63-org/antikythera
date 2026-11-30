@@ -43,6 +43,7 @@
 #include <string_view>
 #include <vector>
 
+#include "hull/cell_keys.hpp"
 #include "hull/host_setup.hpp"
 #include "hull/measured_boot.hpp"
 
@@ -288,6 +289,10 @@ auto main(int argc, char** argv) -> int {
                                   std::to_string(provisioning->sequence_floor)};
     if (!boot_function.empty()) {
         args.insert(args.end(), {"--boot-function", boot_function});
+    }
+    if (provisioning->cell_id) {
+        args.emplace_back(ak::hull::cell_id_option);
+        args.push_back(std::to_string(*provisioning->cell_id));
     }
     args.insert(args.end(), opt.agent_args.begin(), opt.agent_args.end());
     std::vector<char*> cargs;

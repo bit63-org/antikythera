@@ -15,6 +15,7 @@ namespace {
 auto slot_kind(oar::Role role) noexcept -> proto::SlotKind {
     switch (role) {
         case oar::Role::net:
+        case oar::Role::edge:
             return proto::SlotKind::network;
         case oar::Role::gpu:
             return proto::SlotKind::gpu;

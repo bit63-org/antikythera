@@ -55,6 +55,8 @@ constexpr auto frame_limit(mctp::VendorType type) noexcept -> std::size_t {
             return oar::max_instance_secrets_frame;
         case mctp::VendorType::security_policy:
             return oar::max_security_policy_frame;
+        case mctp::VendorType::edge_mapping:
+            return oar::max_edge_mapping_frame;
         default:
             return oar::max_cert_chain;
     }
@@ -538,6 +540,53 @@ auto OarLink::security_usage() -> std::expected<std::vector<oar::SecurityUsageEn
         });
 }
 
+auto OarLink::edge_mapping(std::span<const std::byte> frame) -> std::expected<void, LinkError> {
+    if (frame.empty() || frame.size() > oar::max_edge_mapping_frame) {
+        return std::unexpected(bad_request());
+    }
+    return send_chunked(mctp::VendorType::edge_mapping, frame);
+}
+
+auto OarLink::edge_status() -> std::expected<oar::EdgeStatus, LinkError> {
+    std::vector<std::byte> body;
+    auto response = transact(mctp::VendorType::edge_status, body);
+    if (!response) {
+        return std::unexpected(response.error());
+    }
+    auto st = oar::decode_edge_status(*response);
+    if (!st) {
+        return std::unexpected(bad_response());
+    }
+    return *st;
+}
+
+auto OarLink::edge_usage() -> std::expected<std::vector<proto::EdgeUsageEntry>, LinkError> {
+    std::vector<proto::EdgeUsageEntry> out;
+    std::uint32_t total = 0;
+    std::uint32_t cursor = 0;
+    do {
+        auto body = oar::encode_edge_usage_request(cursor);
+        auto response = transact(mctp::VendorType::edge_usage, body);
+        if (!response) {
+            return std::unexpected(response.error());
+        }
+        auto page = oar::decode_edge_usage_page(*response, cursor);
+        if (!page || (cursor != 0 && page->total != total)) {
+            return std::unexpected(bad_response());
+        }
+        total = page->total;
+        // Each page continues the order of the last.
+        if (!out.empty() && !page->entries.empty() &&
+            std::pair{page->entries.front().family, page->entries.front().address} <=
+                std::pair{out.back().family, out.back().address}) {
+            return std::unexpected(bad_response());
+        }
+        out.insert(out.end(), page->entries.begin(), page->entries.end());
+        cursor = static_cast<std::uint32_t>(out.size());
+    } while (cursor < total);
+    return out;
+}
+
 auto OarLink::vpc_config(std::span<const std::byte> frame) -> std::expected<void, LinkError> {
     if (frame.size() < oar::min_vpc_config_frame || frame.size() > oar::max_vpc_config_frame) {
         return std::unexpected(bad_request());
@@ -888,7 +937,31 @@ auto OarEndpoint::dispatch(OarHandler& handler, mctp::VendorType type,
         case mctp::VendorType::role_certificate:
         case mctp::VendorType::instance_secrets:
         case mctp::VendorType::security_policy:
+        case mctp::VendorType::edge_mapping:
             return status_only(frame_chunk(handler, type, body));
+        case mctp::VendorType::edge_status: {
+            if (!oar::decode_empty(body)) {
+                return status_only(oar::Status::bad_request);
+            }
+            auto st = handler.edge_status();
+            if (!st) {
+                return status_only(st.error() == oar::Status::ok ? oar::Status::failed
+                                                                 : st.error());
+            }
+            return with_body(oar::encode_edge_status(*st));
+        }
+        case mctp::VendorType::edge_usage: {
+            auto cursor = oar::decode_edge_usage_request(body);
+            if (!cursor) {
+                return status_only(oar::Status::bad_request);
+            }
+            auto page = handler.edge_usage(*cursor);
+            if (!page) {
+                return status_only(page.error() == oar::Status::ok ? oar::Status::failed
+                                                                   : page.error());
+            }
+            return with_body(oar::encode_edge_usage_page(*page, *cursor));
+        }
         case mctp::VendorType::group_membership: {
             auto req = oar::decode_membership_request(body);
             if (!req) {
@@ -1084,6 +1157,9 @@ auto OarEndpoint::frame_chunk(OarHandler& handler, mctp::VendorType type,
             break;
         case mctp::VendorType::security_policy:
             status = handler.security_policy(_frame);
+            break;
+        case mctp::VendorType::edge_mapping:
+            status = handler.edge_mapping(_frame);
             break;
         case mctp::VendorType::instance_secrets: {
             auto secrets = oar::decode_instance_secrets(_frame);

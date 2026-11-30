@@ -1500,6 +1500,8 @@ constexpr std::array kind_names{
     std::pair{"hardware_identity", proto::ReportKind::hardware_identity},
     std::pair{"decommission_progress", proto::ReportKind::decommission_progress},
     std::pair{"credential_request", proto::ReportKind::credential_request},
+    std::pair{"edge_applied", proto::ReportKind::edge_applied},
+    std::pair{"edge_usage", proto::ReportKind::edge_usage},
 };
 
 template<typename T, std::size_t N>
@@ -2100,6 +2102,14 @@ auto to_string(const proto::Report& report) -> std::string {
                     os << " result=" << static_cast<int>(*b.result) << " slot=" << int{b.slot}
                        << " drive=" << proto::identity_text_view(b.drive_serial);
                 }
+            } else if constexpr (std::is_same_v<T, proto::EdgeApplied>) {
+                os << " slot=" << int{b.slot} << " epoch=" << b.epoch
+                   << " snapshot=" << b.snapshot_id << " applied=" << b.applied_sequence
+                   << " entries=" << b.entries << "/" << b.capacity << " gap=" << b.gap
+                   << " overflow=" << b.overflow;
+            } else if constexpr (std::is_same_v<T, proto::EdgeUsage>) {
+                os << " slot=" << int{b.slot} << " epoch=" << b.epoch
+                   << " entries=" << b.entries.size();
             } else {
                 static_assert(std::is_same_v<T, proto::SnapshotProgress>);
                 os << " volume=" << b.volume_id << " cut=" << b.cut_id

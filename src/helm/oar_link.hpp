@@ -189,6 +189,17 @@ public:
     // to a network role; fails without sending if it is shorter than
     // oar::min_vpc_config_frame or longer than oar::max_vpc_config_frame.
     auto vpc_config(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
+    // Edge servers (vpc-internet-gateways design "helm on an edge
+    // server"), to an edge role: one controller EdgeMapping frame (a
+    // snapshot part or a delta) in chunks like tunnel_peers, failing
+    // without sending if it is empty or larger than
+    // oar::max_edge_mapping_frame; the role's table state; and every page
+    // of its per-public-address meters, one snapshot in (family, address)
+    // order (pages that disagree on the total or break the order are a
+    // bad_response).
+    auto edge_mapping(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
+    auto edge_status() -> std::expected<oar::EdgeStatus, LinkError>;
+    auto edge_usage() -> std::expected<std::vector<proto::EdgeUsageEntry>, LinkError>;
     // Block volumes, to a hold role: one controller ReplicaConfig or
     // VolumeOp frame unmodified, and a lease acknowledgement.
     auto replica_config(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
@@ -389,6 +400,21 @@ public:
     virtual auto vpc_config(std::span<const std::byte> /*frame*/) -> oar::Status {
         return oar::Status::unsupported;
     }
+    // The edge table and meters, which only an edge role keeps
+    // (vpc-internet-gateways task 6): a whole, reassembled EdgeMapping
+    // frame, not yet decoded or verified and valid only during the call;
+    // the table's state; and one page of the meter snapshot (an
+    // oar::EdgeUsagePager serves them).
+    virtual auto edge_mapping(std::span<const std::byte> /*frame*/) -> oar::Status {
+        return oar::Status::unsupported;
+    }
+    virtual auto edge_status() -> std::expected<oar::EdgeStatus, oar::Status> {
+        return std::unexpected(oar::Status::unsupported);
+    }
+    virtual auto edge_usage(std::uint32_t /*cursor*/)
+        -> std::expected<oar::EdgeUsagePage, oar::Status> {
+        return std::unexpected(oar::Status::unsupported);
+    }
     // Block volumes, which only the hold role keeps. The frames are not yet
     // decoded or verified and are valid only during the call; a role
     // answers hold_reports through an oar::ReportQueue.
@@ -468,8 +494,8 @@ public:
 private:
     auto dispatch(OarHandler& handler, mctp::VendorType type, std::span<const std::byte> body)
         -> std::vector<std::byte>;
-    // One chunk of a map_update, tunnel_peers, group_members,
-    // instance_metadata or role_certificate transfer.
+    // One chunk of a chunked transfer (map_update, tunnel_peers,
+    // edge_mapping, role_certificate and the other frame forwards).
     auto frame_chunk(OarHandler& handler, mctp::VendorType type, std::span<const std::byte> body)
         -> oar::Status;
     auto reset_frame() noexcept -> void;

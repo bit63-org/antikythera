@@ -72,7 +72,6 @@
 #include "proto/hold_wire.hpp"
 #include "proto/replica_config.hpp"
 #include "proto/report.hpp"
-#include "test_support.hpp"
 
 namespace {
 
@@ -84,6 +83,12 @@ using namespace std::chrono_literals;
 using Clock = ak::hold::Clock;
 using Bytes = std::vector<std::byte>;
 using ak::hold::SessionId;
+
+// Each case runs on the simulated clock, so its wall time is CPU time: a
+// guard against a hang, not a deadline. Under the sanitizers on a 4-CPU
+// GitHub-hosted runner shared with other ctest entries, a movement case
+// took over the unit-test 30 s (PR #192, 2026-12-01).
+constexpr unsigned sim_case_timeout_seconds = 120;
 
 constexpr std::uint64_t compute = 100;  // the first guest's server; guests' are this and above
 constexpr std::uint64_t vol = 7;
@@ -1182,7 +1187,7 @@ auto run_seeds(std::uint64_t first, std::uint64_t count, Params p) -> void {
 
 }  // namespace
 
-BOOST_AUTO_TEST_CASE(runs_without_faults, *utf::timeout(ak::test::unit_timeout_seconds)) {
+BOOST_AUTO_TEST_CASE(runs_without_faults, *utf::timeout(sim_case_timeout_seconds)) {
     run_seeds(1, 1,
               {.workload = 5s,
                .settle = 30s,
@@ -1194,7 +1199,7 @@ BOOST_AUTO_TEST_CASE(runs_without_faults, *utf::timeout(ak::test::unit_timeout_s
                .corrupt_every = {}});
 }
 
-BOOST_AUTO_TEST_CASE(survives_crashes_and_cuts, *utf::timeout(ak::test::unit_timeout_seconds)) {
+BOOST_AUTO_TEST_CASE(survives_crashes_and_cuts, *utf::timeout(sim_case_timeout_seconds)) {
     run_seeds(100, 4,
               {.workload = 5s,
                .settle = 60s,
@@ -1206,8 +1211,7 @@ BOOST_AUTO_TEST_CASE(survives_crashes_and_cuts, *utf::timeout(ak::test::unit_tim
                .corrupt_every = {}});
 }
 
-BOOST_AUTO_TEST_CASE(grows_and_changes_class_under_load,
-                     *utf::timeout(ak::test::unit_timeout_seconds)) {
+BOOST_AUTO_TEST_CASE(grows_and_changes_class_under_load, *utf::timeout(sim_case_timeout_seconds)) {
     // The resize reaches the members first and the initiator after; the
     // guest's writes past the old end start only then, and every one
     // lands on every replica. The class change drops a replica and
@@ -1230,7 +1234,7 @@ BOOST_AUTO_TEST_CASE(grows_and_changes_class_under_load,
     BOOST_TEST(w.ops_past(capacity) > 0U);
 }
 
-BOOST_AUTO_TEST_CASE(grows_while_holds_crash, *utf::timeout(ak::test::unit_timeout_seconds)) {
+BOOST_AUTO_TEST_CASE(grows_while_holds_crash, *utf::timeout(sim_case_timeout_seconds)) {
     run_seeds(200, 3,
               {.workload = 5s,
                .settle = 60s,
@@ -1242,7 +1246,7 @@ BOOST_AUTO_TEST_CASE(grows_while_holds_crash, *utf::timeout(ak::test::unit_timeo
                .corrupt_every = {}});
 }
 
-BOOST_AUTO_TEST_CASE(scrubs_mend_latent_errors, *utf::timeout(ak::test::unit_timeout_seconds)) {
+BOOST_AUTO_TEST_CASE(scrubs_mend_latent_errors, *utf::timeout(sim_case_timeout_seconds)) {
     // Blocks go bad behind the stores' backs while the guest runs; the
     // controller's scrubs (every 2 s here) find each one and mend it from
     // a good copy, so every replica ends whole (Requirements 5.4-5.5).
@@ -1263,7 +1267,7 @@ BOOST_AUTO_TEST_CASE(scrubs_mend_latent_errors, *utf::timeout(ak::test::unit_tim
     BOOST_TEST(w.master.pending_ops() == 0U);
 }
 
-BOOST_AUTO_TEST_CASE(fails_over_a_lost_primary, *utf::timeout(ak::test::unit_timeout_seconds)) {
+BOOST_AUTO_TEST_CASE(fails_over_a_lost_primary, *utf::timeout(sim_case_timeout_seconds)) {
     // No other faults: a clean failover, then the old primary comes back
     // as a joining member and is resynced into the set.
     // The workload outlasts the old primary's lease, so the controller
@@ -1310,7 +1314,7 @@ auto check_moves(World& w) -> void {
 BOOST_AUTO_TEST_SUITE(movement)
 
 BOOST_AUTO_TEST_CASE(moves_the_primary_and_a_secondary_under_load,
-                     *utf::timeout(ak::test::unit_timeout_seconds)) {
+                     *utf::timeout(sim_case_timeout_seconds)) {
     // Four servers, three replicas: the primary hands over to a fresh
     // replica on the fourth (Requirement 8.2), then a secondary moves to
     // the server the primary left (8.1). Each source's replica is deleted.
@@ -1341,7 +1345,7 @@ BOOST_AUTO_TEST_CASE(moves_the_primary_and_a_secondary_under_load,
                   << " ms, epoch " << w.epoch());
 }
 
-BOOST_AUTO_TEST_CASE(moves_on_many_seeds, *utf::timeout(ak::test::unit_timeout_seconds)) {
+BOOST_AUTO_TEST_CASE(moves_on_many_seeds, *utf::timeout(sim_case_timeout_seconds)) {
     for (std::uint64_t seed = 300; seed < 300 + env_number("AK_SIM_SEEDS").value_or(2); ++seed) {
         BOOST_TEST_CONTEXT("seed " << seed) {
             World w{
@@ -1364,7 +1368,7 @@ BOOST_AUTO_TEST_CASE(moves_on_many_seeds, *utf::timeout(ak::test::unit_timeout_s
     }
 }
 
-BOOST_AUTO_TEST_CASE(drains_two_servers_under_load, *utf::timeout(ak::test::unit_timeout_seconds)) {
+BOOST_AUTO_TEST_CASE(drains_two_servers_under_load, *utf::timeout(sim_case_timeout_seconds)) {
     // Five servers: drain the primary's and a secondary's (Requirement
     // 8.4). The controller moves each replica off, one at a time, keeps
     // three in sync throughout, and reports both servers empty once their
@@ -1389,7 +1393,7 @@ BOOST_AUTO_TEST_CASE(drains_two_servers_under_load, *utf::timeout(ak::test::unit
     }
 }
 
-BOOST_AUTO_TEST_CASE(moves_while_unattached, *utf::timeout(ak::test::unit_timeout_seconds)) {
+BOOST_AUTO_TEST_CASE(moves_while_unattached, *utf::timeout(sim_case_timeout_seconds)) {
     // Requirement 8.3: the same mechanism with no guest attached.
     World w{51,
             quiet_params(4s),
@@ -1417,7 +1421,7 @@ auto three_guests() -> std::vector<GuestSpec> {
 }
 
 BOOST_AUTO_TEST_CASE(guests_on_three_servers_share_a_volume,
-                     *utf::timeout(ak::test::unit_timeout_seconds)) {
+                     *utf::timeout(sim_case_timeout_seconds)) {
     // Overlapping reads and writes from every guest are linearizable per
     // block (4.2); the read-only guest's writes fail and leave nothing
     // (4.3); each attachment got the key on its own server (4.4); and a
@@ -1447,7 +1451,7 @@ BOOST_AUTO_TEST_CASE(guests_on_three_servers_share_a_volume,
 }
 
 BOOST_AUTO_TEST_CASE(guests_share_a_volume_through_crashes_and_moves,
-                     *utf::timeout(ak::test::unit_timeout_seconds)) {
+                     *utf::timeout(sim_case_timeout_seconds)) {
     // The same three guests while holds crash and sessions are cut, and
     // the primary moves: still one order of writes per block.
     for (std::uint64_t seed = 400; seed < 400 + env_number("AK_SIM_SEEDS").value_or(3); ++seed) {

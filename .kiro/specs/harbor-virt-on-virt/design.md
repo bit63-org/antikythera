@@ -110,6 +110,56 @@ Two board-process defects surfaced on the way, both fixed:
   socket. `ak-testdev` now writes through a local mapping (`vfu_sgl_get`),
   as a DMA engine would.
 
+## Topologies and placements (task 6)
+
+A topology file (`harbor/topologies/*.topo`, format in `harbor/topology.py`)
+names 1-3 servers, the boards in each server's slots, and the functions on
+each board (`mailbox`, `nic`, `blk`), under one placement:
+
+| Placement | Control board (carries the mailbox) | Network roles |
+|---|---|---|
+| combined | also carries every NIC of the server | one `ak-oar-net`, one VTEP, on the control board |
+| split | the mailbox only | one board each, each its own `ak-oar-net` and VTEP |
+
+In both, helm and each data-plane role are separate processes joined only
+by helm's sideband (helm-control-plane Requirement 7.2): a combined board
+is one slot whose function 0 is helm's mailbox and whose other functions
+are served by the network role's process. `topology.py render` writes one
+server's run: `helm.conf` (a `slot` per data-plane board, the mailbox, and
+`l1/run.sh --rendered` as the host), the QEMU devices, hull's allow-list
+and the expected PCI tree. Slot N's root port is fixed at L1 address
+`00:(0x10+N).0`, so hull.conf can name the port before L1 boots; a board's
+functions are device 0, functions 0-7, the mailbox first.
+
+`harbor/placement.sh` runs `ak-helm` on each render. helm powers the board
+processes, serves the mailbox and releases L1 (QEMU in the foreground, so
+holding the host stops it). The run checks that helm booted every slot
+with none faulted, that there is one process per board and one VTEP per
+network role, and, inside L1 (`l1/topology-check.sh`), that every
+function sits at its port and number with its ID, alone in its IOMMU
+group, and that `hull-init` accepts the rendered allow-list and
+inventories exactly those functions.
+
+Two defects surfaced on the first runs, both fixed:
+
+- **Multi-function boards share an IOMMU group.** Linux groups every
+  function of a multi-function endpoint unless each function carries ACS,
+  and libvfio-user v0.8 could not add an ACS capability. On the combined
+  board, the mailbox and both NICs landed in one group, and `hull-init`
+  refused them, as it should. `vcpkg-overlays/libvfio-user` patch 0002
+  adds ACS. Every vfio-user function (`src/oar/vfu/acs.hpp`: the mailbox,
+  the virtio functions and `ak-testdev`) now carries an ACS capability
+  that advertises no features: the board has no peer-to-peer path between
+  functions, and Linux reads features a function does not advertise as
+  hard-wired enabled.
+- **Two network roles showed the host the same MAC.** Every role gave its
+  function *n* the placeholder MAC `02:ff:ff:ff:00:n`. In the split
+  placement, L1's cloud-init found `02:ff:ff:ff:00:00` on two NICs, refused
+  to configure any network, and L1 never came up on SSH. hull never binds
+  a NIC driver, so it would not have noticed, but any host with one does.
+  Byte 3 of a placeholder MAC is now the board's sideband EID, which is
+  unique on a server (`NetRoleConfig::placeholder_board`).
+
 ## Scripts
 
 | Script | Purpose |
@@ -121,6 +171,8 @@ Two board-process defects surfaced on the way, both fixed:
 | `harbor/l1/phase2-check.sh` | runs inside L1: vfio-pci binding, L2 boot, guest checks, hot-plug and unplug |
 | `harbor/l1/l2-image.sh` | runs inside L1: builds the L2 kernel and initramfs from L1's own |
 | `harbor/phaseN.sh` | set up, check, tear down for phase N |
+| `harbor/topology.py`, `harbor/topologies/` | topology files: parse, placement rules, render a server's helm.conf, QEMU devices, hull.conf and expected tree |
+| `harbor/placement.sh` | the placement run: `ak-helm` on each render, the L0 checks, then `l1/topology-check.sh` inside L1 |
 
 ## Risks to retire early
 

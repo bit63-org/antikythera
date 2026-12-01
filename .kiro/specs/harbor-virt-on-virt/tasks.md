@@ -1,6 +1,6 @@
 # Implementation Plan — harbor: the virt-on-virt prototype
 
-## Status: 5/10 tasks complete
+## Status: 6/10 tasks complete
 
 ## Tasks
 
@@ -46,7 +46,25 @@
   second slot under Cloud Hypervisor v54.0. Fixed on the way: the 64-region
   DMA cap in `ak-testdev` and `VirtioBinding`, and `ak-testdev`'s DMA by
   vfio-user command. _Requirements: 5.2_
-- [ ] 6. Topology file format; combined vs split placement.
+- [x] 6. Topology file format; combined vs split placement.
+  `harbor/topology.py` parses topology files (1-3 servers, boards in
+  slots, mailbox/nic/blk functions) and enforces the placement rules:
+  combined puts every NIC on the control board, beside helm's mailbox;
+  split gives each network role a board, process and VTEP of its own. It
+  renders each server's `helm.conf`, QEMU devices, hull allow-list and
+  expected PCI tree. `harbor/placement.sh` runs `ak-helm` on each render
+  and checks L0 (slots booted, one process per board, one VTEP per network
+  role) and L1 (`l1/topology-check.sh`: every function at its port and
+  number, alone in its IOMMU group, and inventoried by `hull-init` from the
+  rendered allow-list). Both `topologies/combined.topo` and
+  `topologies/split.topo` pass on reliant (2026-12-01): 42 checks, 0
+  failures. Two fixes were needed on the way (design "Topologies and
+  placements"): an ACS extended capability on every vfio-user function
+  (libvfio-user patch 0002), without which a multi-function board's
+  functions share an IOMMU group, and per-board placeholder MACs in
+  oar-net. One server per run until task 7. `tests/topology_test.py`
+  covers the parser and render. Requirement 4.1 was reworded to match
+  helm-control-plane Requirement 7.2.
   _Requirements: 4.1_
 - [ ] 7. Multi-server network namespaces and the datacenter bridge.
   _Requirements: 4.2_

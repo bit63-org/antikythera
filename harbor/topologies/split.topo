@@ -1,0 +1,21 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# Split placement (.kiro/specs/harbor-virt-on-virt/ Requirement 4.1;
+# helm-control-plane Requirement 7; oar-net-data-plane Requirement 7.2): a
+# control board carrying only the mailbox, and each network role on a board
+# of its own, with its own process and VTEP. Slot 1 has two NICs, slot 2
+# one, slot 3 is a storage board. Format: harbor/topology.py.
+
+placement split
+
+server srv1 cpus 4 mem 4G ssh-port 2241
+board ctl slot 0
+function mailbox ctl
+board net0 slot 1
+function nic net0
+function nic net0
+board net1 slot 2
+function nic net1
+board blk0 slot 3
+function blk blk0

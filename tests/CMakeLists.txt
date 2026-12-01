@@ -228,6 +228,10 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME kernel_config_test
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/kernel_config_test.py -v)
   set_tests_properties(kernel_config_test PROPERTIES TIMEOUT 60)
+  # harbor topology files and their render (harbor-virt-on-virt task 6).
+  add_test(NAME topology_test
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/topology_test.py -v)
+  set_tests_properties(topology_test PROPERTIES TIMEOUT 60)
 endif()
 
 # Kernel Geneve interop (oar-net task 4): the codec against the Linux geneve

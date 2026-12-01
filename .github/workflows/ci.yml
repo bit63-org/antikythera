@@ -324,3 +324,11 @@ jobs:
           harbor/check-host.sh --report-only
           harbor/check-host.sh --servers 3 --report-only >/dev/null
           harbor/deps.sh --help >/dev/null
+
+      # Task 6: the topology parser and render, and the shipped topology
+      # files. The placement run itself needs nested KVM and is run by
+      # hand on a harbor host (harbor/placement.sh).
+      - name: topology files
+        run: |
+          python3 -I tests/topology_test.py -v
+          for t in harbor/topologies/*.topo; do python3 -I harbor/topology.py check "$t"; done

@@ -33,6 +33,15 @@
 #   switch     root port -> x3130 upstream -> one xio3130 downstream per slot
 #              (opt-in: QEMU 10.2's emulated xio3130 downstream ports have no
 #              ACS, so each endpoint shares an IOMMU group with its port)
+#
+# Rendered mode (Requirement 4.1): harbor/l1/run.sh --rendered DIR
+#   boots the server harbor/topology.py rendered into DIR, as ak-helm's
+#   `host` process: the board processes are helm's slots, already running,
+#   so this starts none and only waits for each function's socket; the PCIe
+#   devices come from DIR/qemu.args, and name, CPUs, memory and SSH port
+#   from DIR/placement. QEMU runs in the foreground (exec, no -daemonize),
+#   so holding the host, which signals this process, stops L1. Disk, seed
+#   and console log live in DIR. The other options do not apply.
 
 set -euo pipefail
 # shellcheck source=harbor/lib.sh
@@ -47,9 +56,11 @@ ssh_port=2222
 overlay_size="20G"
 boot_function=""
 mailbox=""
+rendered=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --rendered) rendered="$2"; shift 2 ;;
         --name) name="$2"; shift 2 ;;
         --slots) slots="$2"; shift 2 ;;
         --topology) topology="$2"; shift 2 ;;
@@ -63,13 +74,33 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "${topology}" == "switch" || "${topology}" == "rootports" ]] || die "unknown topology: ${topology}"
 
+# Reads KEY from DIR/placement (KEY=VALUE lines written by topology.py).
+placement_value() {
+    local v
+    v="$(sed -n "s/^$1=//p" "${rendered}/placement")"
+    [[ -n "${v}" ]] || die "${rendered}/placement has no $1"
+    printf '%s\n' "${v}"
+}
+
 qemu="$(qemu_bin)"; qemu_img="$(qemu_img_bin)"; testdev="$(testdev_bin)"
 [[ -n "${qemu}" && -n "${qemu_img}" ]] || die "QEMU not found (harbor/check-host.sh)"
-[[ -x "${testdev}" ]] || die "ak-testdev not built at ${testdev}"
+[[ -n "${rendered}" || -x "${testdev}" ]] || die "ak-testdev not built at ${testdev}"
 [[ -f "${L1_IMAGE}" ]] || die "L1 image missing (harbor/deps.sh image)"
 
-dir="${RUN_DIR}/${name}"
-[[ -e "${dir}/qemu.pid" ]] && die "${name} looks like it is running; harbor/l1/stop.sh --name ${name}"
+if [[ -n "${rendered}" ]]; then
+    [[ -f "${rendered}/qemu.args" && -f "${rendered}/placement" ]] ||
+        die "${rendered} is not a topology render (harbor/topology.py render)"
+    dir="$(cd "${rendered}" && pwd)"
+    name="$(placement_value server)"
+    cpus="$(placement_value cpus)"
+    mem="$(placement_value mem)"
+    ssh_port="$(placement_value ssh_port)"
+    slots=0
+else
+    dir="${RUN_DIR}/${name}"
+fi
+[[ -e "${dir}/qemu.pid" ]] && kill -0 "$(cat "${dir}/qemu.pid")" 2>/dev/null &&
+    die "${name} looks like it is running; harbor/l1/stop.sh --name ${name}"
 mkdir -p "${dir}"
 
 # --- SSH key and cloud-init seed (phases 1-5 only; the strict hull image
@@ -162,6 +193,31 @@ for ((i = 0; i < slots; i++)); do
     fi
     args+=(-device "{\"driver\":\"vfio-user-pci\",\"id\":\"ep${i}\",\"bus\":\"slot${i}\",\"socket\":{\"type\":\"unix\",\"path\":\"${dir}/slot${i}.sock\"}}")
 done
+
+if [[ -n "${rendered}" ]]; then
+    # helm reported its slots link-ready before releasing the host, but wait
+    # briefly for every function socket anyway: a missing one is a render
+    # or board-process bug, and QEMU's own error for it is unhelpful.
+    mapfile -d '' -t devices <"${dir}/qemu.args"
+    while read -r sock; do
+        for ((t = 0; t < board_socket_timeout_s * 10; t++)); do
+            [[ -S "${sock}" ]] && break
+            sleep 0.1
+        done
+        [[ -S "${sock}" ]] || die "function socket ${sock} does not exist (is its board process running?)"
+    done < <(grep -oE '"path":"[^"]+"' "${dir}/qemu.args" | cut -d'"' -f4)
+    args+=("${devices[@]}")
+    # Foreground: helm is this process's parent and holds the host by
+    # signalling it, so QEMU must be this process, not a daemon.
+    for ((i = 0; i < ${#args[@]}; i++)); do
+        [[ "${args[i]}" == "-daemonize" ]] && unset 'args[i]'
+    done
+    args=("${args[@]}")
+    printf '%q ' "${qemu}" "${args[@]}" >"${dir}/qemu.cmdline"
+    echo "${ssh_port}" >"${dir}/ssh-port"
+    log "${name} starting in the foreground ($(placement_value placement) placement); console: ${dir}/console.log"
+    exec "${qemu}" "${args[@]}"
+fi
 
 printf '%q ' "${qemu}" "${args[@]}" >"${dir}/qemu.cmdline"
 "${qemu}" "${args[@]}"

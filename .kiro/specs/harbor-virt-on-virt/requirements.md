@@ -66,9 +66,11 @@ designed, and so the same role code later runs on real boards unchanged.
 
 #### Acceptance Criteria
 
-1. harbor SHALL support the combined placement (one board process serving
-   the mailbox and NIC functions) and the split placement (separate board
-   processes) from a topology file.
+1. harbor SHALL support the combined placement (one board carrying the
+   mailbox and the NIC functions, served by helm and the network role as
+   separate processes, as helm-control-plane Requirement 7.2 requires)
+   and the split placement (a control board carrying the mailbox, and a
+   board of its own per network role) from a topology file.
 2. harbor SHALL support 1 to 3 servers, each in its own network namespace
    with a ULA IPv6 address, joined by a bridge acting as the datacenter
    network.

@@ -37,8 +37,9 @@ commands ("Who starts the manager and scrubber VMs" below).
 ## Resolved questions
 
 Task 4 resolved the open questions below. The GPU family is a purchase
-and vendor choice, so it is recorded as a recommendation for Clark to
-confirm rather than a decision ("Needs Clark's choice").
+and vendor choice, so it was recorded as a recommendation for Clark to
+confirm rather than a decision. Clark confirmed it on December 1, 2026
+("Clark's choices").
 
 ### Q1. Which GPU families
 
@@ -52,7 +53,14 @@ assume their PF driver runs in the hypervisor host:
   working on Linux 6.17 or later, with current GuC/HuC/DMC firmware,
   SR-IOV, ARI and Above-4G/ReBAR enabled in firmware, and 12 VFs reported
   on a B50. The B50 has 16 GiB and a 70 W card power cap, so it runs on slot
-  power alone. The driver is GPL and upstream, so we can carry a patch.
+  power alone. The B60 is the same Battlemage family on the same `xe` PF
+  path, with 24 GiB, a dual-width card and an 8-pin auxiliary connector
+  (board power roughly 120-200 W depending on the board maker). That is
+  within Requirement 5's budget but needs a PCIe power lead on whatever
+  host runs tasks 6-7. Its VF count has not been checked on a B60. The
+  dual-B60 boards (two GPUs on one card, x8+x8 bifurcation) do not fit
+  per-slot power control: one slot power-cycle would reset two devices.
+  The driver is GPL and upstream, so we can carry a patch.
 - **AMD MxGPU.** The GIM driver is the host PF driver (`modprobe gim`,
   host `amdgpu` blacklisted) and creates VFs itself at load (`vf_num`
   parameter). It supports Instinct MI210X, MI300X, MI325X, MI350X/MI355X and
@@ -80,6 +88,13 @@ protocol vendor-neutral (VF profiles carry sizes, not vendor fields) so AMD
 can follow once GIM supports a guest PF or a cheaper part. The whole-GPU
 path (task 6) is family-neutral: any card with a reliable reset qualifies
 (Requirement 4), and the B50 serves both paths.
+
+**Confirmed December 1, 2026**, with one addition: once task 7 works on the
+B50, a B60 is the second card. Its 24 GiB VF slices and larger BAR check
+that nothing assumes the B50's 16 GiB (Requirement 5.2-5.3), and it is the
+closer stand-in for a production card. The B60 is not the first card
+because none of the provision-only patch or scrub work depends on memory
+size, and the B50 needs no auxiliary power on the test host.
 
 If the provision-only patch proves unworkable, the fallback is whole-GPU
 only. It needs no vendor PF driver anywhere and keeps Requirement 1.
@@ -222,11 +237,12 @@ The alternative, having the controller send a signed `CREATE_VM` per
 scrub, would make GPU cleaning depend on the controller being reachable.
 NIC and storage cleaning do not depend on it.
 
-## Needs Clark's choice
+## Clark's choices
 
-| Choice | Options | Recommendation |
-|---|---|---|
-| First SR-IOV GPU family (a hardware purchase when tasks 6–7 start) | (a) Intel Arc Pro B-series (B50: about $350 at launch, 16 GiB, 70 W slot power); (b) AMD MxGPU (Instinct MI210+ or Radeon PRO V710: much higher cost, out-of-tree GIM); (c) whole-GPU only, no SR-IOV for now | **(a)**: upstream-patchable PF driver, cheapest, fits slot power. (c) is the fallback if the provision-only patch fails. |
+| Choice | Options | Recommendation | Decision |
+|---|---|---|---|
+| First SR-IOV GPU family (a hardware purchase when tasks 6–7 start) | (a) Intel Arc Pro B-series: B50 (about $350 at launch, 16 GiB, 70 W slot power) or B60 (24 GiB, dual-width, 8-pin auxiliary power, a few hundred dollars more; check listings at purchase); (b) AMD MxGPU (Instinct MI210+ or Radeon PRO V710: much higher cost, out-of-tree GIM); (c) whole-GPU only, no SR-IOV for now | **(a)**: upstream-patchable PF driver, cheapest, fits slot power. B50 as the first test card, B60 as the second once task 7 works. Not the dual-B60 boards. (c) is the fallback if the provision-only patch fails. | **(a)**, as recommended (Clark, December 1, 2026). |
 
-Until Clark confirms, the spec builds the vendor-neutral parts (task 5,
-the VM channel, the scrub protocol) and buys nothing.
+The vendor-neutral parts (task 5, the VM channel, the scrub protocol) need
+no hardware. The B50 is bought when tasks 6–7 start, and the B60 once task 7
+works on the B50.

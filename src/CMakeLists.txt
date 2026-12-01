@@ -81,12 +81,14 @@ target_link_libraries(ak_tls
 
 # helm: control-plane mailbox protocol and register file, device pool, MCTP sideband framing,
 # OarLink (sideband protocol and its transport bindings), key store, the
-# BMC host power (Redfish and IPMI, dpu-profiles task 4), the
+# BMC host power (Redfish and IPMI, dpu-profiles task 4), HTTP Boot of
+# the host from helm (task 5), the
 # ControllerLink, the CommandRouter, the audit log, the PowerSequencer
 # (with harbor's process backplane), the VTEP WireGuard keyring and the
 # daemon that wires them (HelmDaemon, ak-helm's configuration).
 add_library(ak_helm
   helm/audit_log.cpp
+  helm/boot_dhcp.cpp
   helm/boot_function.cpp
   helm/command_router.cpp
   helm/group_usage.cpp
@@ -98,6 +100,7 @@ add_library(ak_helm
   helm/helm_daemon.cpp
   helm/host_boot.cpp
   helm/host_power.cpp
+  helm/http_boot.cpp
   helm/hardware_identity.cpp
   helm/decommission.cpp
   helm/media_sanitize.cpp

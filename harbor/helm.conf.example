@@ -40,6 +40,11 @@ power-on-policy skip
 # ak-helm is built with libvfio-user; pass the same path to
 # harbor/l1/run.sh --mailbox. Without it, commands are refused.
 # mailbox /run/antikythera/mailbox.sock
+# Or the BlueField-2's Ethernet mailbox (dpu-profiles task 3) on an
+# interface standing in for the host port's representor, such as one end
+# of a veth pair; hull then drives its end with the virtio-net driver.
+# Not with mailbox.
+# mailbox-link akmb-helm
 
 command-timeout-ms 30000
 link-timeout-ms 30000

@@ -10,7 +10,11 @@
 //   - the inventory file; the CPU topology, isolated CPUs and free 1 GiB
 //     pages from sysfs;
 //   - the parent cgroup for VMs (<cgroup>/hull, controllers enabled);
-//   - the mailbox through VFIO (BAR0 mapped, MSI-X on an eventfd, no DMA).
+//   - the mailbox through VFIO: BAR0 mapped, MSI-X on an eventfd, no DMA;
+//     or, with --mailbox-transport ethernet (a BlueField-2, dpu-profiles
+//     task 3), the virtio-net function under hull's userspace driver, its
+//     rings the only memory the function can reach, carrying the Ethernet
+//     mailbox numbered with this boot's epoch.
 // Then it drops every capability it does not need (capabilities.hpp,
 // Requirement 9.1), tells helm it (re)started with HOST_FAULT
 // agent_restarted (followed by BOOT_RELEASED when hull-init read its
@@ -22,7 +26,8 @@
 //   - send the events those produced, after the responses they follow.
 //
 // Usage:
-//   hull-agent --mailbox <bdf> --inventory <file> --server-id <n>
+//   hull-agent --mailbox <bdf> [--mailbox-transport bar0|ethernet]
+//              --inventory <file> --server-id <n>
 //              [--boot-epoch <n>] [--sequence-floor <n>] [--boot-function <bdf>]
 //              [--cloud-hypervisor <path>] (--firmware <path> |
 //              --kernel <path> [--cmdline <text>] [--initramfs <path>])
@@ -48,18 +53,23 @@
 #include <string_view>
 #include <vector>
 
+#include "helm/mailbox_frame.hpp"
 #include "hull/agent_handler.hpp"
 #include "hull/capabilities.hpp"
 #include "hull/controller_keys.hpp"
 #include "hull/cpu_topology.hpp"
+#include "hull/ethernet_transport.hpp"
 #include "hull/host_setup.hpp"
 #include "hull/jail.hpp"
 #include "hull/mailbox_client.hpp"
+#include "hull/mailbox_transport.hpp"
 #include "hull/resource_allocator.hpp"
 #include "hull/sequence_tracker.hpp"
 #include "hull/standing_starts.hpp"
 #include "hull/signature_verifier.hpp"
 #include "hull/vfio_mailbox.hpp"
+#include "hull/vfio_pci_function.hpp"
+#include "hull/virtio_net_driver.hpp"
 #include "hull/vm_cgroup.hpp"
 #include "hull/vm_supervisor.hpp"
 #include "hull/vmm_launcher.hpp"
@@ -72,6 +82,7 @@ namespace {
 
 struct Options {
     std::string mailbox;
+    bool ethernet{false};  // --mailbox-transport ethernet
     fs::path inventory;
     mb::ServerId server_id{mb::no_server_id};
     // From helm's provisioning file (.kiro/specs/cold-start/ Requirement 6):
@@ -120,6 +131,12 @@ auto parse_args(int argc, char** argv) -> Options {
         };
         if (a == "--mailbox") {
             o.mailbox = value();
+        } else if (a == "--mailbox-transport") {
+            const auto t = value();
+            if (t != "bar0" && t != "ethernet") {
+                die("--mailbox-transport is bar0 or ethernet");
+            }
+            o.ethernet = t == "ethernet";
         } else if (a == "--inventory") {
             o.inventory = value();
         } else if (a == "--server-id") {
@@ -237,9 +254,37 @@ auto main(int argc, char** argv) -> int {
     std::error_code ec;
     fs::create_directories(opt.run_dir, ec);
 
-    auto mailbox = VfioMailbox::open(opt.mailbox, opt.sysfs.string());
-    if (!mailbox) {
-        die("mailbox " + opt.mailbox + ": " + to_string(mailbox.error()));
+    // The mailbox and the fd that wakes the loop for it.
+    std::unique_ptr<VfioMailbox> bar0;
+    std::optional<MmioTransport> mmio;
+    std::unique_ptr<VfioPciFunction> function;
+    std::unique_ptr<VirtioNetDriver> driver;
+    std::optional<EthernetTransport> ethernet;
+    MailboxTransport* transport = nullptr;
+    int mailbox_fd = -1;
+    if (opt.ethernet) {
+        auto opened = VfioPciFunction::open(opt.mailbox, opt.sysfs.string());
+        if (!opened) {
+            die("mailbox " + opt.mailbox + ": " + to_string(opened.error()));
+        }
+        function = std::move(*opened);
+        auto created = VirtioNetDriver::create(*function, ak::helm::mailbox_frame::ethertype);
+        if (!created) {
+            die("mailbox " + opt.mailbox + ": virtio-net: " + to_string(created.error()));
+        }
+        driver = std::move(*created);
+        ethernet.emplace(*driver, opt.boot_epoch);
+        transport = &*ethernet;
+        mailbox_fd = driver->fd();
+    } else {
+        auto opened = VfioMailbox::open(opt.mailbox, opt.sysfs.string());
+        if (!opened) {
+            die("mailbox " + opt.mailbox + ": " + to_string(opened.error()));
+        }
+        bar0 = std::move(*opened);
+        mmio.emplace(*bar0);
+        transport = &*mmio;
+        mailbox_fd = bar0->irq_fd();
     }
 
     UidPool uids{opt.uid_base, opt.uid_count};
@@ -256,7 +301,7 @@ auto main(int argc, char** argv) -> int {
     // A command at or below the floor was relayed before this boot (or is
     // a replay of one), so it is refused (cold-start Requirement 6.2).
     SequenceTracker sequence{opt.sequence_floor};
-    MailboxClient client{**mailbox, opt.server_id, *verifier, sequence, handler};
+    MailboxClient client{*transport, opt.server_id, *verifier, sequence, handler};
     // Standing starts (cold-start Requirement 4.5) are for the first run
     // of the agent in a boot only. The run directory is a tmpfs that a
     // boot clears, so a marker left there says this run is a restart and
@@ -299,11 +344,16 @@ auto main(int argc, char** argv) -> int {
     }
 
     for (;;) {
-        std::vector<pollfd> fds{{.fd = (*mailbox)->irq_fd(), .events = POLLIN, .revents = 0}};
+        std::vector<pollfd> fds{{.fd = mailbox_fd, .events = POLLIN, .revents = 0}};
         for (const int fd : supervisor.exit_fds()) {
             fds.push_back({.fd = fd, .events = POLLIN, .revents = 0});
         }
-        const int timeout_ms = supervisor.has_pending_detaches() ? 250 : 1000;
+        // The Ethernet mailbox resends what helm has not acknowledged, so
+        // its loop wakes at the resend interval.
+        const int timeout_ms = ethernet
+                                   ? static_cast<int>(EthernetTransport::default_resend.count())
+                               : supervisor.has_pending_detaches() ? 250
+                                                                   : 1000;
         const int r = ::poll(fds.data(), fds.size(), timeout_ms);
         if (r < 0 && errno != EINTR) {
             die(std::string{"poll: "} + std::strerror(errno));
@@ -311,6 +361,11 @@ auto main(int argc, char** argv) -> int {
         if ((fds[0].revents & POLLIN) != 0) {
             std::uint64_t count = 0;
             static_cast<void>(::eventfd_read(fds[0].fd, &count));
+        }
+        // A card that broke the link leaves hull deaf: stop, and let helm's
+        // start timeout reboot the host, as for an agent that never came up.
+        if (driver && !driver->healthy()) {
+            die("mailbox link failed (virtio-net function reset or broken ring)");
         }
         // The doorbell is the truth; a lost or merged interrupt only delays.
         while (client.service()) {

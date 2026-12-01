@@ -9,6 +9,8 @@
 #include <set>
 #include <system_error>
 
+#include <net/if.h>
+
 #include "helm/mctp.hpp"
 #include "helm/profile.hpp"
 #include "helm/sealed_store.hpp"
@@ -169,6 +171,19 @@ public:
                                    std::string{profile_name(_config.profile)} +
                                    " (the vfio-user mailbox is harbor's)");
         }
+        // The Ethernet mailbox is a BlueField-2's (dpu-profiles Requirement
+        // 2.1) and harbor's stand-in for it on a veth pair.
+        if (_config.mailbox_link) {
+            if (_config.mailbox) {
+                return std::unexpected("mailbox and mailbox-link together");
+            }
+            if (_config.profile != proto::Profile::harbor &&
+                _config.profile != proto::Profile::bluefield2) {
+                return std::unexpected("mailbox-link with profile " +
+                                       std::string{profile_name(_config.profile)} +
+                                       " (its mailbox is BAR0)");
+            }
+        }
         if (_config.controller_name.empty()) {
             _config.controller_name = _config.controller_host;
         }
@@ -286,6 +301,13 @@ private:
             _config.profile = *p;
         } else if (name == "mailbox") {
             _config.mailbox = std::filesystem::path{value};
+        } else if (name == "mailbox-link") {
+            // A Linux interface name: 1 to 15 bytes, no '/' or whitespace.
+            if (value.empty() || value.size() >= IF_NAMESIZE || value == "." || value == ".." ||
+                value.find('/') != std::string_view::npos) {
+                return fail("mailbox-link needs an interface name");
+            }
+            _config.mailbox_link = std::string{value};
         } else if (name == "host-start-timeout-ms") {
             return millis(value, _config.host_start_timeout);
         } else if (name == "board-serial" || name == "board-firmware") {
@@ -381,6 +403,11 @@ auto parse_helm_config(std::string_view text) -> std::expected<HelmConfig, std::
         }
     }
     return parser.finish();
+}
+
+auto mailbox_transport(const HelmConfig& config) -> proto::MailboxTransport {
+    return config.mailbox_link ? proto::MailboxTransport::ethernet
+                               : mailbox_transport(config.profile);
 }
 
 }  // namespace ak::helm

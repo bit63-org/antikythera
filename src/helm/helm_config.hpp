@@ -80,6 +80,12 @@
 //                               libvfio-user. Profile harbor only.
 //                               Optional: without, every command the
 //                               router relays fails to post
+//   mailbox-link IFNAME         carry the mailbox as Ethernet frames on
+//                               IFNAME, the representor of the host's
+//                               mailbox function (dpu-profiles Requirement
+//                               2; harbor: a veth or tap end). hull is told
+//                               to use the Ethernet mailbox. Profiles
+//                               harbor and bluefield2; not with mailbox
 //   power-marker PATH           a file in a tmpfs whose absence means helm's
 //                               own power returned (default
 //                               /run/ak-helm/powered; cold-start Requirement 3.6)
@@ -130,6 +136,7 @@
 
 #include "helm/oar_link.hpp"
 #include "helm/power_sequencer.hpp"
+#include "proto/provisioning.hpp"
 #include "proto/report.hpp"
 
 namespace ak::helm {
@@ -164,6 +171,7 @@ struct HelmConfig {
     std::optional<std::chrono::milliseconds> host_start_timeout;
     proto::Profile profile{proto::Profile::harbor};
     std::optional<std::filesystem::path> mailbox;  // nullopt: no mailbox function
+    std::optional<std::string> mailbox_link;       // nullopt: not the Ethernet mailbox
     std::string board_serial;                      // empty: no hardware identity reported
     std::string board_firmware;                    // empty: none given
     std::filesystem::path power_marker{"/run/ak-helm/powered"};
@@ -183,5 +191,9 @@ struct HelmConfig {
 // Errors name the line ("line 4: ...") or the missing directive.
 [[nodiscard]] auto parse_helm_config(std::string_view text)
     -> std::expected<HelmConfig, std::string>;
+
+// The mailbox transport hull is told to open: Ethernet with mailbox-link,
+// otherwise the profile's.
+[[nodiscard]] auto mailbox_transport(const HelmConfig& config) -> proto::MailboxTransport;
 
 }  // namespace ak::helm

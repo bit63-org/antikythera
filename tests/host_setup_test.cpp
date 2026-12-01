@@ -621,10 +621,11 @@ BOOST_AUTO_TEST_CASE(writes_the_inventory_and_execs_the_agent) {
     BOOST_TEST(slurp(dir / "run/inventory") ==
                "0 nic_vf 0 0000:01:01.0 4 flr\n0 nic_vf 1 0000:01:01.1 5 flr\n1 blk_fn 0 "
                "0000:02:00.0 7 bus\n");
-    BOOST_TEST(slurp(dir / "args") == "--mailbox\n0000:00:1f.0\n--inventory\n" +
-                                          (dir / "run/inventory").string() +
-                                          "\n--server-id\n77\n--boot-epoch\n0\n"
-                                          "--sequence-floor\n0\n--vmm-stderr\n");
+    BOOST_TEST(slurp(dir / "args") ==
+               "--mailbox\n0000:00:1f.0\n--mailbox-transport\nbar0\n--inventory\n" +
+                   (dir / "run/inventory").string() +
+                   "\n--server-id\n77\n--boot-epoch\n0\n"
+                   "--sequence-floor\n0\n--vmm-stderr\n");
 }
 
 // cold-start Requirement 6.1-6.2: helm's provisioning frame gives the
@@ -645,10 +646,11 @@ BOOST_AUTO_TEST_CASE(passes_the_boot_epoch_and_sequence_floor_to_the_agent) {
     config.replace(config.find("server-id cmdline"), 17, "server-id file " + file.string());
     BOOST_TEST_REQUIRE(run_init(sys, config, "ro\n") == 0);
     const auto dir = sys.root() / "init";
-    BOOST_TEST(slurp(dir / "args") == "--mailbox\n0000:00:1f.0\n--inventory\n" +
-                                          (dir / "run/inventory").string() +
-                                          "\n--server-id\n77\n--boot-epoch\n5\n"
-                                          "--sequence-floor\n4242\n--vmm-stderr\n");
+    BOOST_TEST(slurp(dir / "args") ==
+               "--mailbox\n0000:00:1f.0\n--mailbox-transport\nbar0\n--inventory\n" +
+                   (dir / "run/inventory").string() +
+                   "\n--server-id\n77\n--boot-epoch\n5\n"
+                   "--sequence-floor\n4242\n--vmm-stderr\n");
 
     // A frame that does not decode is not a server ID: init fails closed.
     auto bad = *frame;

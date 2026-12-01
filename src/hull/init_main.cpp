@@ -245,13 +245,12 @@ auto main(int argc, char** argv) -> int {
     if (!provisioning) {
         die("no valid server ID");
     }
-    // The transport helm's profile uses for the mailbox (dpu-profiles
-    // task 1). Only BAR0 is built so far; a BlueField-2's Ethernet mailbox
-    // is task 3, and starting the agent on the wrong one would leave helm
-    // waiting for a host that never answers.
-    if (provisioning->mailbox != ak::proto::MailboxTransport::bar0) {
-        die("provisioning asks for the Ethernet mailbox, which this hull does not have");
-    }
+    // The transport helm uses for the mailbox (dpu-profiles task 1). The
+    // host configuration's mailbox ID names the function either way: the
+    // BAR0 mailbox, or on a BlueField-2 the virtio-net function the
+    // Ethernet mailbox runs on (task 3); both are vfio-pci's by now.
+    const char* const transport =
+        provisioning->mailbox == ak::proto::MailboxTransport::ethernet ? "ethernet" : "bar0";
     const auto server_id = provisioning->server_id;
 
     std::error_code ec;
@@ -266,9 +265,9 @@ auto main(int argc, char** argv) -> int {
         }
     }
     std::printf(
-        "hull-init: mailbox %s, %zu function(s), server %llu, boot epoch %llu, "
+        "hull-init: mailbox %s (%s), %zu function(s), server %llu, boot epoch %llu, "
         "sequence floor %llu\n",
-        found->mailbox_bdf.c_str(), found->functions.size(),
+        found->mailbox_bdf.c_str(), transport, found->functions.size(),
         static_cast<unsigned long long>(server_id),
         static_cast<unsigned long long>(provisioning->boot_epoch),
         static_cast<unsigned long long>(provisioning->sequence_floor));
@@ -277,6 +276,8 @@ auto main(int argc, char** argv) -> int {
     std::vector<std::string> args{opt.agent.string(),
                                   "--mailbox",
                                   found->mailbox_bdf,
+                                  "--mailbox-transport",
+                                  transport,
                                   "--inventory",
                                   inventory.string(),
                                   "--server-id",

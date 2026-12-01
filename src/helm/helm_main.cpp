@@ -29,6 +29,7 @@
 // Exit status: 0 after a clean stop, 1 for a runtime failure, 2 for a usage
 // or configuration error.
 
+#include <poll.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 
@@ -65,7 +66,9 @@
 #include "helm/enrollment.hpp"
 #include "helm/enrollment_client.hpp"
 #include "helm/enrollment_flow.hpp"
+#include "helm/ethernet_mailbox.hpp"
 #include "helm/flash.hpp"
+#include "helm/frame_link.hpp"
 #include "helm/hardware_identity.hpp"
 #include "helm/helm_config.hpp"
 #include "helm/helm_daemon.hpp"
@@ -73,6 +76,7 @@
 #include "helm/image_cache.hpp"
 #include "helm/image_keys.hpp"
 #include "helm/key_store.hpp"
+#include "helm/mailbox_transport.hpp"
 #if AK_HAS_LIBVFIO_USER
 #include "helm/mailbox_vfu_server.hpp"
 #endif
@@ -516,10 +520,15 @@ auto run(const helm::HelmConfig& cfg) -> int {
         boot_layer = std::move(loaded->first);
         boot_layer_prefix = std::move(loaded->second);
     }
+    // The Ethernet mailbox (mailbox-link), created with the other mailbox
+    // below; the boot callback renumbers its frames for each host boot.
+    std::unique_ptr<helm::PacketLink> mailbox_link;
+    std::unique_ptr<helm::Mailbox> link_mailbox;
+    std::unique_ptr<helm::EthernetMailbox> ethernet_mailbox;
     std::optional<helm::HostBooter> host_booter;
     if (cfg.boot_function && images) {
         host_booter.emplace(helm::HostBootConfig{.server_id = cfg.server_id,
-                                                 .mailbox = helm::mailbox_transport(cfg.profile)},
+                                                 .mailbox = helm::mailbox_transport(cfg)},
                             *images, boot_images, *store, *anchor,
                             boot_layer ? helm::object_store_fetch(*boot_layer, boot_layer_prefix)
                                        : helm::ImageFetch{},
@@ -533,11 +542,11 @@ auto run(const helm::HelmConfig& cfg) -> int {
         // default (cold-start Requirement 2.4) applies.
         if (cfg.host_start_timeout) {
             daemon_config.host_start_timeout = *cfg.host_start_timeout;
-        } else if (!cfg.mailbox) {
+        } else if (!cfg.mailbox && !cfg.mailbox_link) {
             daemon_config.host_start_timeout = std::chrono::milliseconds{0};
         }
         daemon_config.on_host_boot =
-            [](const std::expected<helm::HostBoot, helm::HostBootFailure>& b) {
+            [&ethernet_mailbox](const std::expected<helm::HostBoot, helm::HostBootFailure>& b) {
                 if (!b) {
                     std::println(stderr, "{}: boot function: {}; the host stays held", log_name,
                                  helm::to_string(b.error().error));
@@ -547,6 +556,13 @@ auto run(const helm::HelmConfig& cfg) -> int {
                              log_name, ak::proto::digest_hex(b->digest).substr(0, 16),
                              b->image_version, helm::to_string(b->slot), b->provisioning.boot_epoch,
                              b->assigned_unavailable ? "; the assigned image was unavailable" : "");
+                // Frames carry the low 32 bits of the boot epoch, so
+                // nothing from the previous boot's hull is taken for this
+                // one's (dpu-profiles task 3).
+                if (ethernet_mailbox) {
+                    ethernet_mailbox->set_epoch(
+                        static_cast<std::uint32_t>(b->provisioning.boot_epoch));
+                }
             };
     } else if (cfg.boot_function) {
         std::println(stderr, "{}: boot-function: no image cache; the host boots as configured",
@@ -748,6 +764,28 @@ auto run(const helm::HelmConfig& cfg) -> int {
         host = &mailbox->host_port();
     }
 #endif
+    if (cfg.mailbox_link) {
+        auto opened = helm::PacketLink::open(*cfg.mailbox_link);
+        if (!opened) {
+            std::println(stderr, "{}: mailbox-link {}: {}", log_name, *cfg.mailbox_link,
+                         helm::to_string(opened.error()));
+            return exit_failed;
+        }
+        mailbox_link = std::move(*opened);
+        link_mailbox = std::make_unique<helm::Mailbox>(
+            [&daemon_ptr](helm::HostSlotKind /*kind*/, const helm::mailbox::Slot& slot) {
+                daemon_ptr->post_host_slot(slot);
+            });
+        // Epoch 0 until helm boots the host: what hull reads from a
+        // provisioning file without a frame.
+        ethernet_mailbox = std::make_unique<helm::EthernetMailbox>(
+            *mailbox_link, 0,
+            [mb = link_mailbox.get()](helm::HostSlotKind kind, const helm::mailbox::Slot& slot) {
+                mb->host_slot(kind, slot);
+            });
+        link_mailbox->set_transport(*ethernet_mailbox);
+        host = link_mailbox.get();
+    }
     if (host == &detached) {
         std::println(stderr, "{}: no mailbox: commands are refused", log_name);
     }
@@ -906,9 +944,28 @@ auto run(const helm::HelmConfig& cfg) -> int {
         }};
     }
 #endif
+    // Frames from hull, and resends of an unacknowledged command, on a
+    // thread of their own; slots go to the daemon as from the vfu server.
+    std::jthread link_mailbox_runner;
+    if (ethernet_mailbox) {
+        std::println(stderr, "{}: mailbox: Ethernet on {}", log_name, *cfg.mailbox_link);
+        link_mailbox_runner = std::jthread{[&ethernet_mailbox](const std::stop_token& st) {
+            constexpr int tick_ms = 20;
+            while (!st.stop_requested()) {
+                pollfd p{.fd = ethernet_mailbox->fd(), .events = POLLIN, .revents = 0};
+                (void)::poll(&p, 1, tick_ms);
+                ethernet_mailbox->pump();
+                ethernet_mailbox->tick();
+            }
+        }};
+    }
     daemon.run(stop.get_token());
 
     std::println(stderr, "{}: stopping", log_name);
+    if (link_mailbox_runner.joinable()) {
+        link_mailbox_runner.request_stop();
+        link_mailbox_runner.join();
+    }
 #if AK_HAS_LIBVFIO_USER
     if (mailbox_runner.joinable()) {
         mailbox->stop();

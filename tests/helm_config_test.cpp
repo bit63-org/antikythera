@@ -12,9 +12,11 @@
 #include <string_view>
 
 #include "helm/helm_config.hpp"
+#include "helm/profile.hpp"
 #include "test_support.hpp"
 
 namespace helm = ak::helm;
+namespace proto = ak::proto;
 using ak::test::unit_timeout_seconds;
 using namespace std::chrono_literals;
 
@@ -192,6 +194,46 @@ BOOST_AUTO_TEST_CASE(mailbox_directive_parses) {
     BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
     BOOST_TEST(c->mailbox->string() == "/run/helm/mailbox.sock");
     BOOST_TEST(contains(error_of(base + "mailbox /a\nmailbox /b\n"), "duplicate mailbox"));
+}
+
+// dpu-profiles Requirement 1.1: the profile comes from the configuration,
+// and one that is unknown or not built is refused.
+BOOST_AUTO_TEST_CASE(profile_directive_parses) {
+    auto plain = helm::parse_helm_config(base);
+    BOOST_REQUIRE(plain.has_value());
+    BOOST_TEST((plain->profile == proto::Profile::harbor));
+
+    auto c = helm::parse_helm_config(base + "profile backplane\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST((c->profile == proto::Profile::backplane));
+    BOOST_TEST(
+        (helm::parse_helm_config(base + "profile harbor\n")->profile == proto::Profile::harbor));
+
+    BOOST_TEST(contains(error_of(base + "profile bluefield1\n"), "unknown profile 'bluefield1'"));
+    for (const auto* dpu : {"bluefield2", "bluefield3"}) {
+        BOOST_TEST(contains(error_of(base + "profile " + dpu + "\n"),
+                            std::string{"profile "} + dpu + " is not supported by this build"));
+    }
+    BOOST_TEST(contains(error_of(base + "profile harbor\nprofile harbor\n"), "duplicate profile"));
+    // The vfio-user mailbox is harbor's transport.
+    BOOST_TEST(contains(error_of(base + "profile backplane\nmailbox /m\n"),
+                        "mailbox with profile backplane"));
+    BOOST_TEST(helm::parse_helm_config(base + "profile harbor\nmailbox /m\n").has_value());
+}
+
+BOOST_AUTO_TEST_CASE(profile_names_and_transports) {
+    for (const auto p : {proto::Profile::harbor, proto::Profile::backplane,
+                         proto::Profile::bluefield2, proto::Profile::bluefield3}) {
+        BOOST_TEST((helm::parse_profile(helm::profile_name(p)) == p));
+    }
+    BOOST_TEST(!helm::parse_profile("").has_value());
+    BOOST_TEST(!helm::parse_profile("Harbor").has_value());
+    BOOST_TEST(
+        (helm::mailbox_transport(proto::Profile::bluefield2) == proto::MailboxTransport::ethernet));
+    for (const auto p :
+         {proto::Profile::harbor, proto::Profile::backplane, proto::Profile::bluefield3}) {
+        BOOST_TEST((helm::mailbox_transport(p) == proto::MailboxTransport::bar0));
+    }
 }
 
 // server-provisioning Requirement 2: helm enrolls itself.

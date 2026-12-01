@@ -10,6 +10,7 @@
 #include <system_error>
 
 #include "helm/mctp.hpp"
+#include "helm/profile.hpp"
 #include "helm/sealed_store.hpp"
 #include "proto/report.hpp"
 
@@ -161,6 +162,13 @@ public:
         if (_config.boot_layer && !_config.boot_function) {
             return std::unexpected("boot-layer without boot-function");
         }
+        // The vfio-user mailbox is harbor's transport; the backplane's is
+        // its own BAR0 and the DPUs' come with their profiles.
+        if (_config.mailbox && _config.profile != proto::Profile::harbor) {
+            return std::unexpected("mailbox with profile " +
+                                   std::string{profile_name(_config.profile)} +
+                                   " (the vfio-user mailbox is harbor's)");
+        }
         if (_config.controller_name.empty()) {
             _config.controller_name = _config.controller_host;
         }
@@ -266,6 +274,16 @@ private:
             _config.boot_function = std::filesystem::path{value};
         } else if (name == "boot-layer") {
             _config.boot_layer = std::filesystem::path{value};
+        } else if (name == "profile") {
+            const auto p = parse_profile(value);
+            if (!p) {
+                return fail("unknown profile '" + std::string{value} +
+                            "' (harbor, backplane, bluefield2 or bluefield3)");
+            }
+            if (!profile_supported(*p)) {
+                return fail("profile " + std::string{value} + " is not supported by this build");
+            }
+            _config.profile = *p;
         } else if (name == "mailbox") {
             _config.mailbox = std::filesystem::path{value};
         } else if (name == "host-start-timeout-ms") {

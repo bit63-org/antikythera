@@ -80,6 +80,7 @@ auto HardwareIdentityTracker::current() const -> proto::HardwareIdentity {
     id.ek_hash = _helm.ek_hash;
     id.board_serial = _helm.board_serial;
     id.firmware = _helm.firmware;
+    id.profile = _helm.profile;
     if (_host) {
         id.memory_bytes = _host->memory_bytes;
         id.cpu_count = _host->cpu_count;

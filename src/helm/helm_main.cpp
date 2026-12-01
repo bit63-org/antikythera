@@ -80,6 +80,7 @@
 #include "helm/standing_frames.hpp"
 #include "helm/standing_set_keeper.hpp"
 #include "helm/power_sequencer.hpp"
+#include "helm/profile.hpp"
 #include "helm/sealed_store.hpp"
 #include "helm/secure_element.hpp"
 #include "helm/sideband_binding.hpp"
@@ -498,7 +499,8 @@ auto run(const helm::HelmConfig& cfg) -> int {
             cfg.server_id,
             helm::HelmIdentity{.ek_hash = *ek,
                                .board_serial = ak::proto::identity_text(cfg.board_serial),
-                               .firmware = ak::proto::identity_text(cfg.board_firmware)},
+                               .firmware = ak::proto::identity_text(cfg.board_firmware),
+                               .profile = cfg.profile},
             store ? &*store : nullptr);
         identity->load();
         daemon_config.identity = &*identity;
@@ -516,8 +518,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
     }
     std::optional<helm::HostBooter> host_booter;
     if (cfg.boot_function && images) {
-        host_booter.emplace(helm::HostBootConfig{.server_id = cfg.server_id}, *images, boot_images,
-                            *store, *anchor,
+        host_booter.emplace(helm::HostBootConfig{.server_id = cfg.server_id,
+                                                 .mailbox = helm::mailbox_transport(cfg.profile)},
+                            *images, boot_images, *store, *anchor,
                             boot_layer ? helm::object_store_fetch(*boot_layer, boot_layer_prefix)
                                        : helm::ImageFetch{},
                             [path = *cfg.boot_function](std::span<const std::byte> uki,

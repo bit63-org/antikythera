@@ -1737,9 +1737,9 @@ auto to_string(const proto::Report& report) -> std::string {
             } else if constexpr (std::is_same_v<T, proto::HardwareIdentity>) {
                 os << " board=" << proto::identity_text_view(b.board_serial)
                    << " firmware=" << proto::identity_text_view(b.firmware)
-                   << " flags=" << int{b.flags} << " cpus=" << b.cpu_count
-                   << " memory=" << b.memory_bytes << " slots=" << b.slots.size()
-                   << " drives=" << b.drives.size();
+                   << " profile=" << static_cast<int>(b.profile) << " flags=" << int{b.flags}
+                   << " cpus=" << b.cpu_count << " memory=" << b.memory_bytes
+                   << " slots=" << b.slots.size() << " drives=" << b.drives.size();
             } else if constexpr (std::is_same_v<T, proto::DecommissionProgress>) {
                 os << " step=" << static_cast<int>(b.step);
                 if (b.result) {

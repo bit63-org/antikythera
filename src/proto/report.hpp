@@ -162,7 +162,8 @@
 //     memory_bytes u64 | cpu_count u32 (both 0 while helm cannot read them)
 //     flags u8 (bit 0: Secure Boot on; bit 1: IOMMU on; bit 2: hull
 //     reported bits 0-1, which are zero without it) | slot_count u8
-//     drive_count u16
+//     drive_count u16 | profile u8 (Profile; dpu-profiles Requirement 1.3)
+//     rsvd [7]
 //     slots   slot_count x 72, strictly increasing slot, at most
 //             max_identity_slots:
 //       slot u8 | kind u8 (SlotKind) | rsvd [6] | serial [32] (text,
@@ -339,7 +340,7 @@ inline constexpr std::uint8_t cold_start_assigned_unavailable = 0x04;
 inline constexpr std::uint8_t known_cold_start_flags =
     cold_start_rollback | cold_start_rtc_below_floor | cold_start_assigned_unavailable;
 inline constexpr std::size_t identity_text_size = 32;
-inline constexpr std::size_t hardware_identity_fixed_size = (3 * identity_text_size) + 16;
+inline constexpr std::size_t hardware_identity_fixed_size = (3 * identity_text_size) + 24;
 inline constexpr std::size_t identity_slot_size = 8 + (2 * identity_text_size);
 inline constexpr std::size_t identity_drive_size = 16 + identity_text_size;
 inline constexpr std::size_t max_identity_slots = 16;
@@ -396,6 +397,18 @@ enum class SlotKind : std::uint8_t {
     blk = 3,      // oar-blk with no drives of its own
     gpu = 4,      // oar-gpu
     control = 5,  // the control slot (helm's own board)
+};
+
+// The board helm runs on (.kiro/specs/dpu-profiles/ Requirement 1). It
+// picks the implementation behind every board-dependent interface and is
+// reported in hardware_identity, so the controller places only what the
+// profile supports. A server changes profile only by decommission and
+// re-enrollment, so a different profile is a hardware change.
+enum class Profile : std::uint8_t {
+    harbor = 1,      // the virtual rig: vfio-user mailbox, L1 QEMU as the host
+    backplane = 2,   // the custom backplane: BAR0 mailbox, PERST# and power lines
+    bluefield2 = 3,  // a BlueField-2 DPU: Ethernet mailbox, BMC power, HTTP boot
+    bluefield3 = 4,  // a BlueField-3 DPU
 };
 
 // One step of a decommission (decommission_progress), in the order helm
@@ -961,7 +974,8 @@ struct HardwareIdentity {
     IdentityText firmware{};
     std::uint64_t memory_bytes{0};
     std::uint32_t cpu_count{0};
-    std::uint8_t flags{0};              // identity_* bits
+    std::uint8_t flags{0};  // identity_* bits
+    Profile profile{Profile::harbor};
     std::vector<IdentitySlot> slots;    // strictly increasing slot
     std::vector<IdentityDrive> drives;  // strictly increasing (slot, serial)
     friend auto operator==(const HardwareIdentity&, const HardwareIdentity&) -> bool = default;
@@ -1452,6 +1466,9 @@ namespace detail {
 [[nodiscard]] constexpr auto known(SlotKind k) noexcept -> bool {
     return k >= SlotKind::network && k <= SlotKind::control;
 }
+[[nodiscard]] constexpr auto known(Profile p) noexcept -> bool {
+    return p >= Profile::harbor && p <= Profile::bluefield3;
+}
 [[nodiscard]] constexpr auto known(DecommissionStep s) noexcept -> bool {
     return s >= DecommissionStep::keys_destroyed && s <= DecommissionStep::identity_cleared;
 }
@@ -1485,7 +1502,8 @@ namespace detail {
     }
     if ((h.flags & ~known_identity_flags) != 0 ||
         ((h.flags & identity_host_reported) == 0 &&
-         (h.flags & (identity_secure_boot | identity_iommu)) != 0)) {
+         (h.flags & (identity_secure_boot | identity_iommu)) != 0) ||
+        !known(h.profile)) {
         return std::unexpected(DecodeError::unknown_value);
     }
     if (h.slots.size() > max_identity_slots || h.drives.size() > max_identity_drives) {
@@ -2565,6 +2583,8 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
     h.flags = in.u8();
     const std::size_t slots = in.u8();
     const std::size_t drives = in.le16();
+    h.profile = static_cast<Profile>(in.u8());
+    bool zero = in.zeros(7);
     if (!in.ok) {
         return std::unexpected(DecodeError::truncated);
     }
@@ -2579,7 +2599,6 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
     if (body.size() > size) {
         return std::unexpected(DecodeError::trailing_bytes);
     }
-    bool zero = true;
     h.slots.reserve(slots);
     for (std::size_t i = 0; i < slots; ++i) {
         IdentitySlot& s = h.slots.emplace_back();
@@ -2641,6 +2660,8 @@ inline auto write_provisioning_body(wire::Writer& w, const HardwareIdentity& h) 
     w.u8(h.flags);
     w.u8(static_cast<std::uint8_t>(h.slots.size()));
     w.le16(static_cast<std::uint16_t>(h.drives.size()));
+    w.u8(static_cast<std::uint8_t>(h.profile));
+    w.bytes(std::array<std::byte, 7>{});
     for (const auto& s : h.slots) {
         w.u8(s.slot);
         w.u8(static_cast<std::uint8_t>(s.kind));

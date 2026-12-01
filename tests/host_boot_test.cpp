@@ -173,8 +173,8 @@ struct Fixture {
         keeper = std::make_unique<helm::BootImageKeeper>(server, store.get(), &keys, &keys);
         (void)keeper->load();
         booter = std::make_unique<helm::HostBooter>(
-            helm::HostBootConfig{.server_id = server}, *cache, *keeper, *store, *anchor,
-            helm::object_store_fetch(layer),
+            helm::HostBootConfig{.server_id = server, .mailbox = transport}, *cache, *keeper,
+            *store, *anchor, helm::object_store_fetch(layer),
             [this](std::span<const std::byte> uki,
                    const proto::Provisioning& p) -> std::expected<void, helm::BootDiskError> {
                 if (write_fails) {
@@ -214,6 +214,7 @@ struct Fixture {
     std::unique_ptr<helm::HostBooter> booter;
     Clock::time_point now{Clock::time_point{} + std::chrono::hours{1}};
     bool write_fails{false};
+    proto::MailboxTransport transport{proto::MailboxTransport::bar0};
     std::vector<std::byte> written;
     proto::Provisioning provisioning{};
 };
@@ -273,6 +274,17 @@ BOOST_FIXTURE_TEST_CASE(with_nothing_assigned_the_lkg_boots, Fixture) {
     BOOST_TEST(layer.gets == 0);
     // Each boot takes a new epoch.
     BOOST_TEST(boot().provisioning.boot_epoch == 2U);
+}
+
+// dpu-profiles task 1: hull learns its mailbox transport from the frame.
+BOOST_FIXTURE_TEST_CASE(the_frame_names_the_profiles_mailbox_transport, Fixture) {
+    make_lkg(image(1), 5);
+    BOOST_TEST((boot().provisioning.mailbox == proto::MailboxTransport::bar0));
+    transport = proto::MailboxTransport::ethernet;
+    reopen();
+    const auto b = boot();
+    BOOST_TEST((b.provisioning.mailbox == proto::MailboxTransport::ethernet));
+    BOOST_TEST((provisioning == b.provisioning));
 }
 
 BOOST_FIXTURE_TEST_CASE(an_assigned_image_is_fetched_once_within_the_limit, Fixture) {

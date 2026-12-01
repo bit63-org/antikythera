@@ -199,6 +199,7 @@ auto HostBooter::prepare(const std::optional<proto::ImageDigest>& failed)
         return std::unexpected(HostBootFailure{.error = HostBootError::boot_state,
                                                .boot_state = provisioning.error()});
     }
+    provisioning->mailbox = _config.mailbox;
     if (auto ok = _write(choice->uki, *provisioning); !ok) {
         return std::unexpected(
             HostBootFailure{.error = HostBootError::boot_disk, .boot_disk = ok.error()});

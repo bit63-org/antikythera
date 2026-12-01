@@ -95,7 +95,7 @@ draft). This spec takes link types 21-22 and 25 and report kinds 25-26.
 
 | Report | Kind | Body |
 |---|---|---|
-| `hardware_identity` | 25 | endorsement key hash, board serial, per-slot serials and firmware, per-drive serial and size, Secure Boot and IOMMU flags |
+| `hardware_identity` | 25 | endorsement key hash, board serial, per-slot serials and firmware, per-drive serial and size, Secure Boot and IOMMU flags, hardware profile (dpu-profiles Requirement 1.3) |
 | `decommission_progress` | 26 | step (`keys_destroyed`, `media`, `identity_cleared`), per-drive result (`sanitized_crypto`, `sanitized_block`, `failed`), drive serial |
 
 The magic and version lead each frame, as on every other frame the

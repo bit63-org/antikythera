@@ -245,6 +245,13 @@ auto main(int argc, char** argv) -> int {
     if (!provisioning) {
         die("no valid server ID");
     }
+    // The transport helm's profile uses for the mailbox (dpu-profiles
+    // task 1). Only BAR0 is built so far; a BlueField-2's Ethernet mailbox
+    // is task 3, and starting the agent on the wrong one would leave helm
+    // waiting for a host that never answers.
+    if (provisioning->mailbox != ak::proto::MailboxTransport::bar0) {
+        die("provisioning asks for the Ethernet mailbox, which this hull does not have");
+    }
     const auto server_id = provisioning->server_id;
 
     std::error_code ec;

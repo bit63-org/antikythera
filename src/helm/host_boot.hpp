@@ -155,6 +155,8 @@ struct HostBoot {
 struct HostBootConfig {
     std::uint64_t server_id{0};
     BootArch arch{BootArch::x86_64};
+    // Written into every provisioning frame (dpu-profiles task 1).
+    proto::MailboxTransport mailbox{proto::MailboxTransport::bar0};
     std::chrono::milliseconds fetch_limit{default_image_fetch_limit};
 };
 

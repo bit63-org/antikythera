@@ -86,6 +86,8 @@ ak_add_test(signature_verifier_test SOURCES signature_verifier_test.cpp LIBS ak:
 ak_add_test(command_auth_test       SOURCES command_auth_test.cpp       LIBS ak::hull)
 ak_add_test(mailbox_client_test     SOURCES mailbox_client_test.cpp     LIBS ak::hull)
 ak_add_test(mailbox_transport_test SOURCES mailbox_transport_test.cpp LIBS ak::hull ak::helm)
+ak_add_test(mailbox_frame_test SOURCES mailbox_frame_test.cpp LIBS ak::helm)
+ak_add_test(ethernet_mailbox_test SOURCES ethernet_mailbox_test.cpp LIBS ak::hull ak::helm)
 ak_add_test(standing_starts_test    SOURCES standing_starts_test.cpp    LIBS ak::hull)
 ak_add_test(vfio_mailbox_test       SOURCES vfio_mailbox_test.cpp       LIBS ak::hull)
 ak_add_test(cpu_topology_test       SOURCES cpu_topology_test.cpp       LIBS ak::hull)
@@ -274,6 +276,15 @@ set_tests_properties(vpc_netns PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 add_test(NAME certified_netns
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/certified_netns.sh $<TARGET_FILE:vpc_netns_role>)
 set_tests_properties(certified_netns PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+# dpu-profiles task 3: the Ethernet mailbox through AF_PACKET on a veth
+# pair. Root only, like vpc_netns; CI runs tests/ethernet_mailbox_netns.sh
+# under sudo.
+add_executable(ethernet_mailbox_peer ethernet_mailbox_peer.cpp)
+target_link_libraries(ethernet_mailbox_peer PRIVATE ak::hull ak::warnings)
+add_test(NAME ethernet_mailbox_netns
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/ethernet_mailbox_netns.sh
+                 $<TARGET_FILE:ethernet_mailbox_peer>)
+set_tests_properties(ethernet_mailbox_netns PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 
 # The guest's cooperative-detach helper, against a fake sysfs and procfs
 # (block-volume-service task 13, Requirement 3.4).

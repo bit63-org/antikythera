@@ -50,10 +50,11 @@ auto errno_text(std::string_view what) -> std::string {
 
 }  // namespace
 
-// Lock order: _ctx_mutex, then the MailboxDevice's own lock. libvfio-user is
-// not thread-safe, so every call into the context (running it, and raising
-// the interrupt from post_command) holds _ctx_mutex; BAR0 callbacks run
-// inside vfu_run_ctx and take only the device lock. The mutex is recursive
+// Lock order: _ctx_mutex, then the MailboxDevice's Mailbox lock, then its
+// register file's. libvfio-user is not thread-safe, so every call into the
+// context (running it, and raising the interrupt from post_command) holds
+// _ctx_mutex; BAR0 callbacks run inside vfu_run_ctx and take only the
+// register file's lock. The mutex is recursive
 // so a host-slot handler may post the next command from inside the callback.
 struct MailboxVfuServer::Impl {
     class Port final : public HostPort {
@@ -192,12 +193,12 @@ auto setup(vfu_ctx_t* ctx) -> std::expected<void, std::string> {
 }  // namespace
 
 MailboxVfuServer::MailboxVfuServer(MailboxDevice::HostSlotHandler on_host_slot)
-    : _impl{std::make_unique<Impl>(*this)},
-      _device{[this] {
+    : _device{[this] {
                   // Called by post_command with _ctx_mutex held (Impl::Port).
                   return _impl->ctx && vfu_irq_trigger(_impl->ctx.get(), command_vector) == 0;
               },
-              std::move(on_host_slot)} {}
+              std::move(on_host_slot)},
+      _impl{std::make_unique<Impl>(*this)} {}
 
 MailboxVfuServer::~MailboxVfuServer() = default;
 

@@ -162,6 +162,7 @@ add_library(ak_hull
   hull/jail.cpp
   hull/json.cpp
   hull/mailbox_client.cpp
+  hull/mailbox_transport.cpp
   hull/measured_boot.cpp
   hull/resource_allocator.cpp
   hull/sequence_tracker.cpp

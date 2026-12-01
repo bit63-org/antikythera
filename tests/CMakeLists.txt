@@ -205,6 +205,8 @@ ak_add_test(boot_function_test SOURCES boot_function_test.cpp LIBS ak::helm)
 ak_add_test(measured_boot_test SOURCES measured_boot_test.cpp LIBS ak::hull)
 ak_add_test(boot_state_test SOURCES boot_state_test.cpp LIBS ak::helm)
 ak_add_test(power_on_test SOURCES power_on_test.cpp LIBS ak::helm)
+ak_add_test(redfish_test SOURCES redfish_test.cpp LIBS ak::helm)
+ak_add_test(host_power_test SOURCES host_power_test.cpp LIBS ak::helm)
 ak_add_test(standing_set_keeper_test SOURCES standing_set_keeper_test.cpp LIBS ak::helm)
 ak_add_test(standing_frames_test SOURCES standing_frames_test.cpp LIBS ak::helm)
 ak_add_test(time_floor_test SOURCES time_floor_test.cpp LIBS ak::helm)
@@ -277,6 +279,18 @@ add_test(NAME guest_eject_test
          COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/guest_eject_test.sh
                  ${PROJECT_SOURCE_DIR}/guest/ak-guest-eject)
 set_tests_properties(guest_eject_test PROPERTIES TIMEOUT 60)
+
+# harbor's Redfish case (dpu-profiles task 4): ak-bmc-power, helm's own
+# RedfishPower over TLS, against harbor/redfish_mock.py on loopback.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+find_program(AK_OPENSSL_CLI openssl)
+if(Python3_Interpreter_FOUND AND AK_OPENSSL_CLI)
+  add_test(NAME redfish_harbor
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/redfish_harbor.sh
+                   $<TARGET_FILE:ak-bmc-power> ${Python3_EXECUTABLE}
+                   ${PROJECT_SOURCE_DIR}/harbor/redfish_mock.py)
+  set_tests_properties(redfish_harbor PROPERTIES TIMEOUT 120)
+endif()
 
 # harbor's sample ak-helm configuration must keep parsing.
 add_test(NAME ak_helm_check

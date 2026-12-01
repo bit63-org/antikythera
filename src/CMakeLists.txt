@@ -81,6 +81,7 @@ target_link_libraries(ak_tls
 
 # helm: control-plane mailbox protocol and register file, device pool, MCTP sideband framing,
 # OarLink (sideband protocol and its transport bindings), key store, the
+# BMC host power (Redfish and IPMI, dpu-profiles task 4), the
 # ControllerLink, the CommandRouter, the audit log, the PowerSequencer
 # (with harbor's process backplane), the VTEP WireGuard keyring and the
 # daemon that wires them (HelmDaemon, ak-helm's configuration).
@@ -95,6 +96,7 @@ add_library(ak_helm
   helm/helm_config.cpp
   helm/helm_daemon.cpp
   helm/host_boot.cpp
+  helm/host_power.cpp
   helm/hardware_identity.cpp
   helm/decommission.cpp
   helm/media_sanitize.cpp
@@ -113,6 +115,7 @@ add_library(ak_helm
   helm/oar_link.cpp
   helm/oar_protocol.cpp
   helm/power_sequencer.cpp
+  helm/redfish.cpp
   helm/scoped_key.cpp
   helm/sealed_store.cpp
   helm/boot_state.cpp
@@ -129,7 +132,7 @@ add_library(ak_helm
 add_library(ak::helm ALIAS ak_helm)
 target_link_libraries(ak_helm
   PUBLIC ak::common ak::proto ak::tls ak::objstore ak::objstore_s3
-  PRIVATE OpenSSL::Crypto ak::warnings ak::hardening)
+  PRIVATE OpenSSL::SSL OpenSSL::Crypto ak::warnings ak::hardening)
 
 # ak-helm: the helm daemon as harbor runs it (board processes, socket
 # sidebands, the ControllerLink).
@@ -146,6 +149,11 @@ target_include_directories(ak-helm PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated
 target_link_libraries(ak-helm
   PRIVATE ak::helm ak::hull ak::objstore_s3 ak::warnings ak::hardening)
 install(TARGETS ak-helm RUNTIME DESTINATION bin)
+
+# ak-bmc-power: helm's HostPower (Redfish or IPMI) from the command line,
+# for harbor's Redfish case and for checking a BMC on the bench.
+add_executable(ak-bmc-power helm/bmc_power_main.cpp)
+target_link_libraries(ak-bmc-power PRIVATE ak::helm ak::warnings ak::hardening)
 
 # hull: host-agent command authentication (Ed25519 signatures and sequence
 # numbers), the mailbox client and its VFIO mapping, the core / huge-page

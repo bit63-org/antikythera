@@ -169,8 +169,10 @@ jobs:
     name: lint
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AK_SELF_HOSTED_RUNNER || 'ubuntu-24.04' }}
     # clang-tidy over the whole tree took 18.6 min on main at 5b76a07 and
-    # timed out at 20 on PR #33; give it room to grow.
-    timeout-minutes: 40
+    # timed out at 20 on PR #33. By 2026-12-01 a passing run took 38-40
+    # min on the 4-CPU runners and runs started timing out at 40; give it
+    # room to grow again.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 

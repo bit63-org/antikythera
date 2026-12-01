@@ -114,8 +114,8 @@ Two board-process defects surfaced on the way, both fixed:
 
 | Script | Purpose |
 |---|---|
-| `harbor/check-host.sh` | KVM, nested, QEMU version, `vfio-user-pci`, tools, image, `ak-testdev`, RAM/cores |
-| `harbor/deps.sh` | builds pinned QEMU and fetches the verified L1 image into `harbor/.prefix` (libvfio-user comes from vcpkg) |
+| `harbor/check-host.sh` | read-only preflight, printed as a PASS/WARN/FAIL table with fixes: `svm`/`vmx`, nested KVM, `/dev/kvm`, host IOMMU, hugepages, vhost/vfio/tun/bridge modules, free RAM and disk, cores not requested by k3s pods (read from the pod cgroups, no sudo), QEMU and `vfio-user-pci`, tools, image, `ak-testdev`; `--report-only` for CI |
+| `harbor/deps.sh` | idempotent steps: `system` apt packages (Debian 13, Ubuntu 24.04), pinned QEMU 10.2.4 built from the SHA-256-checked tarball, the verified L1 image and Cloud Hypervisor, all but `system` into `harbor/.prefix` (libvfio-user comes from vcpkg) |
 | `harbor/l1/run.sh`, `stop.sh` | start/stop one server: board processes first, then QEMU |
 | `harbor/l1/phase1-check.sh` | runs inside L1: groups, ATS, ACS, MMIO, reset |
 | `harbor/l1/phase2-check.sh` | runs inside L1: vfio-pci binding, L2 boot, guest checks, hot-plug and unplug |

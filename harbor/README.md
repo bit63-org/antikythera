@@ -4,18 +4,50 @@ The virt-on-virt prototype: the whole antikythera system as nested VMs and
 processes on one Linux workstation with nested KVM. See
 [`.kiro/specs/harbor-virt-on-virt/`](../.kiro/specs/harbor-virt-on-virt/).
 
-## Phase 1: the emulated backplane
+## Setting up a fresh host
 
-Prerequisites (one time):
+harbor runs on Debian 13 or Ubuntu 24.04, x86-64, with KVM and nested
+virtualization. Two scripts get a host ready:
+
+- `harbor/check-host.sh` is a read-only preflight. It checks:
+  - the CPU's `svm`/`vmx` flag, nested KVM and access to `/dev/kvm`
+  - the host IOMMU, hugepages, and the vhost, vfio, tun and bridge modules
+  - free RAM and disk
+  - the cores that k3s pods have not requested
+  - QEMU, the L1 image and the test binaries
+
+  It prints a PASS/WARN/FAIL table with a fix under it for each problem,
+  and exits non-zero on any FAIL. It changes nothing on the host.
+  `--servers 3` sizes the checks for the three-server run, and
+  `--report-only` always exits 0 (CI uses it).
+- `harbor/deps.sh` installs everything else. Each step is idempotent, so it
+  is safe to re-run:
+  - `system`: the apt packages, with sudo, only those missing
+  - `qemu`: QEMU 10.2.4, built from the upstream tarball after its pinned
+    SHA-256 is checked
+  - `image`: the Ubuntu 24.04 L1 image, checked against `SHA256SUMS`
+  - `ch`: Cloud Hypervisor v54.0, pinned by SHA-256
+
+  Everything except `system` goes into `harbor/.prefix` (or
+  `$HARBOR_PREFIX`), so the system's own QEMU is never replaced.
 
 ```bash
-sudo apt-get install cloud-image-utils openssh-client ninja-build meson pkg-config \
-    libglib2.0-dev libpixman-1-dev libslirp-dev python3-venv flex bison
-harbor/deps.sh            # pinned QEMU 10.2.4, verified Ubuntu 24.04 image, Cloud Hypervisor into harbor/.prefix
+harbor/check-host.sh                  # see what is missing; fix any host FAILs it lists
+HARBOR_JOBS=8 harbor/deps.sh          # system packages, QEMU, L1 image, Cloud Hypervisor
 vcpkg install --x-feature=vfio-user
-cmake -B build -G Ninja -DAK_VFIO_USER=ON && cmake --build build   # builds build/src/ak-testdev
-harbor/check-host.sh
+cmake -B build -G Ninja -DAK_VFIO_USER=ON && cmake --build build   # build/src/ak-testdev, ak-guest-testdev
+harbor/check-host.sh                  # every row should now be PASS
 ```
+
+The QEMU build runs under `nice`. `HARBOR_JOBS` defaults to `nproc`; on a
+host shared with CI runners, such as reliant, set it to the free-core
+count that `check-host.sh` reports. Fixes that need root, such as
+joining the `kvm` group or turning on nested KVM, are printed by
+`check-host.sh` but never applied by either script.
+
+## Phase 1: the emulated backplane
+
+Prerequisites: a host set up as above.
 
 Run:
 

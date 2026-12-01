@@ -36,6 +36,7 @@ constexpr std::size_t metadata_budget = 64;
 constexpr std::byte placeholder_mac_head{0x02};  // locally administered unicast
 constexpr std::byte placeholder_mac_fill{0xFF};
 constexpr unsigned byte_bits = 8;
+constexpr std::size_t mac_board = 3;
 constexpr std::size_t mac_fn_high = 4;
 constexpr std::size_t mac_fn_low = 5;
 
@@ -153,10 +154,12 @@ auto to_group_members(const proto::GroupMembers& m) -> GroupMembers {
 
 }  // namespace
 
-auto placeholder_identity(oar::FunctionNumber fn, std::uint16_t mtu) -> NicIdentity {
+auto placeholder_identity(oar::FunctionNumber fn, std::uint16_t mtu, std::uint8_t board)
+    -> NicIdentity {
     MacAddress mac{};
     mac.fill(placeholder_mac_fill);
     mac[0] = placeholder_mac_head;
+    mac[mac_board] = static_cast<std::byte>(board);
     mac[mac_fn_high] = static_cast<std::byte>(fn >> byte_bits);
     mac[mac_fn_low] = static_cast<std::byte>(fn & 0xFFU);
     return {.nic_id = geneve::NicId{placeholder_nic_base | fn}, .mac = mac, .mtu = mtu};
@@ -253,7 +256,8 @@ auto NetRole::create(NetRoleConfig config, const std::vector<NetTransport*>& tra
         }
         const auto fn = static_cast<oar::FunctionNumber>(i);
         auto f = VirtioNetFunction::create(
-            {.identity = placeholder_identity(fn, role->_config.mtu.guest_mtu),
+            {.identity = placeholder_identity(fn, role->_config.mtu.guest_mtu,
+                                              role->_config.placeholder_board),
              .queue_size = role->_config.queue_size,
              .tx_budget = role->_config.tx_budget},
             t->memory(), t->interrupts(), *role->_vswitch);
@@ -315,8 +319,8 @@ auto NetRole::prepare_function(const oar::PrepareFunction& request) -> oar::Stat
         return oar::Status::failed;
     }
     if (!_vswitch->attach(nic, *s->function, _config.mtu.guest_mtu)) {
-        static_cast<void>(
-            s->function->reassign(placeholder_identity(request.fn, _config.mtu.guest_mtu)));
+        static_cast<void>(s->function->reassign(
+            placeholder_identity(request.fn, _config.mtu.guest_mtu, _config.placeholder_board)));
         return oar::Status::failed;
     }
     s->nic = nic;
@@ -419,7 +423,9 @@ auto NetRole::release(oar::FunctionNumber fn, Slot& s) -> bool {
     }
     // Resets the function (queues, interrupts, driver state) even if it was
     // never attached: cleaning is how helm gets a known-empty function.
-    return s.function->reassign(placeholder_identity(fn, _config.mtu.guest_mtu)).has_value();
+    return s.function
+        ->reassign(placeholder_identity(fn, _config.mtu.guest_mtu, _config.placeholder_board))
+        .has_value();
 }
 
 auto NetRole::clean_function(const oar::CleanFunction& request) -> oar::Status {

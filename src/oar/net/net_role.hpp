@@ -212,7 +212,13 @@ struct NetRoleConfig {
 
     Ipv6Address vtep{};          // this VTEP's underlay address
     std::uint64_t server_id{0};  // map_updates must name this server; non-zero
-    MtuPlan mtu{};               // from plan_mtu(); sets every guest MTU and the Vtep's limit
+    // This board's byte in its functions' placeholder MACs: ak-oar-net
+    // passes its sideband EID, which is unique among a server's boards, so
+    // two network roles in one server never show the host the same MAC
+    // (a host with a NIC driver, harbor's L1 among them, refuses
+    // duplicates). 0xFF, never an EID, is the single-board default.
+    std::uint8_t placeholder_board{0xFF};
+    MtuPlan mtu{};  // from plan_mtu(); sets every guest MTU and the Vtep's limit
     std::uint16_t queue_size{256};
     std::size_t tx_budget{256};
     // Keepalive and probe timing. max_payload is taken from `mtu`.
@@ -297,9 +303,10 @@ struct RoleCounters {
 };
 
 // The identity a function carries between attachments: never in any
-// mapping, never connected to the VSwitch.
-[[nodiscard]] auto placeholder_identity(helm::oar::FunctionNumber fn, std::uint16_t mtu)
-    -> NicIdentity;
+// mapping, never connected to the VSwitch. MAC 02:ff:ff:BB:FF:FF with BB
+// the board (NetRoleConfig::placeholder_board) and FFFF the function.
+[[nodiscard]] auto placeholder_identity(helm::oar::FunctionNumber fn, std::uint16_t mtu,
+                                        std::uint8_t board = 0xFF) -> NicIdentity;
 
 class NetRole final : public helm::OarHandler {
 public:

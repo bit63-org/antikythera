@@ -196,6 +196,67 @@ Volumes are files in `--volumes`, created, rewrapped and erased only on
 helm's request; between attachments each function is an empty disk with
 no key. Booting an L2 guest from a volume is oar-blk task 7.
 
+## Placements: topology files
+
+A topology file (`topologies/*.topo`, format in `topology.py`) names the
+servers, the boards in each server's slots, the functions each board
+carries (`mailbox`, `nic`, `blk`), and the placement:
+
+- **combined:** one board carries the mailbox and the server's NICs. helm
+  serves the mailbox; one `ak-oar-net` serves the NICs, with one VTEP.
+- **split:** a control board carries only the mailbox, and each network
+  role has a board of its own, with its own process and VTEP.
+
+```text
+# topologies/split.topo
+placement split
+server srv1 cpus 4 mem 4G ssh-port 2241
+board ctl slot 0
+function mailbox ctl
+board net0 slot 1
+function nic net0
+function nic net0
+board net1 slot 2
+function nic net1
+```
+
+`topology.py check FILE` validates a file and prints its layout.
+`topology.py render` writes one server's run files:
+
+- `helm.conf` for `ak-helm`: a `slot` per data-plane board, the mailbox,
+  and `l1/run.sh --rendered DIR` as the host
+- `qemu.args`: slot N's root port at L1 address `00:(0x10+N).0`, and a
+  board's functions at device 0, functions 0-7, with the mailbox first
+- `hull.conf`: hull's allow-list for that layout
+- `expect`: what the in-L1 check looks for
+
+```bash
+harbor/placement.sh                               # combined.topo, then split.topo
+harbor/placement.sh harbor/topologies/split.topo  # one file
+harbor/placement.sh --keep my.topo                # leave it running afterwards
+```
+
+For each file, `placement.sh` renders the server, makes throwaway TLS and
+controller keys, and runs `ak-helm --check` and then `ak-helm`. helm powers
+the board processes, serves the mailbox and releases L1. The run then
+checks:
+
+- **L0:** helm booted every data-plane slot with none faulted, and there
+  is one board process per board, with one VTEP per network role
+- **L1** (`l1/topology-check.sh`): every function is at the port and
+  function number the topology gives, with its PCI ID, alone in its IOMMU
+  group; `hull-init` accepts the rendered `hull.conf` and inventories
+  exactly those functions
+
+Stopping helm stops L1 and the boards, and the run fails if anything helm
+started is still running. Every vfio-user function carries an ACS
+capability (libvfio-user patch 0002), so the functions of a multi-function
+board get IOMMU groups of their own. Without it, hull refuses a combined
+board. The host needs `ak-helm`, `ak-oar-net`,
+`ak-oar-blk` and `hull-init` built with `-DAK_VFIO_USER=ON`. Until task 7
+adds network namespaces, each topology runs one server, and every VTEP is
+`::1` on a port of its own.
+
 ## Layout
 
 | Path | Purpose |
@@ -209,6 +270,8 @@ no key. Booting an L2 guest from a volume is oar-blk task 7.
 | `l1/phase2-check.sh` | runs inside L1: vfio-pci binding, L2 boot, guest checks, hot-plug and unplug |
 | `l1/l2-image.sh`, `l1/l2-init.sh` | build the L2 guest inside L1 (kernel + busybox initramfs) and its `/init` |
 | `phase2.sh` | phase 2 end to end |
+| `topology.py`, `topologies/` | topology files: parse, check placement rules, render a server's helm.conf, QEMU devices and hull.conf |
+| `placement.sh`, `l1/topology-check.sh` | the placement run: ak-helm on a render, then the L0 checks and the in-L1 PCIe and hull-init checks |
 | `helm.conf.example` | sample `ak-helm` configuration (ctest parses it) |
 | `oar_net_smoke.py` | drives a running `ak-oar-net` over vfio-user without QEMU (see below) |
 | `mailbox_smoke.py` | drives helm's mailbox function (`tests/mailbox_vfu_probe`) over vfio-user; runs in ctest when libvfio-user is built |

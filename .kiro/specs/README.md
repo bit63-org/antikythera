@@ -12,7 +12,7 @@ Steering that applies to all of them is in `../steering/`.
 | [oar-blk-data-plane](oar-blk-data-plane/) | virtio-blk with transparent per-VM AES-XTS, crypto-erase, lazy S3 image volumes | 13/16 |
 | [block-volume-service](block-volume-service/) | hold: replicated network volumes for VM guests (EBS-like), failover, rebuild, live moves, snapshots | 17/24 |
 | [oar-gpu-data-plane](oar-gpu-data-plane/) | GPUs: designed now, built after network and storage | designed |
-| [harbor-virt-on-virt](harbor-virt-on-virt/) | Nested-KVM prototype of the whole system | 5/10 |
+| [harbor-virt-on-virt](harbor-virt-on-virt/) | Nested-KVM prototype of the whole system | 6/10 |
 | [controller-interface](controller-interface/) | Signed commands, mappings, inventory; kythira EC2 mapping | 14/16 |
 | [vpc-subnets-routing](vpc-subnets-routing/) | VPC CIDR blocks, subnets, the distributed implicit router, route tables (`local` and NIC targets) | 0/12 |
 | [vpc-security-groups](vpc-security-groups/) | Stateful security groups: per-NIC connection tracking and rules in oar-net, the signed `SecurityPolicy` frame | 0/13 |

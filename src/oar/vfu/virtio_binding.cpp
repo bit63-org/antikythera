@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "oar/vfu/acs.hpp"
 #include "oar/vfu/libvfio_user.hpp"
 
 namespace ak::oar::vfu {
@@ -128,6 +129,11 @@ auto VirtioBinding::bind(virtio::PciFunction& function) -> std::expected<void, s
     px.pxdcap.flrc = 1;
     if (vfu_pci_add_capability(_ctx, 0, 0, &px) < 0) {
         return failed("add PCIe capability");
+    }
+    // ACS, so this function gets an IOMMU group of its own when it shares
+    // a slot with others (oar/vfu/acs.hpp).
+    if (add_isolating_acs(_ctx) < 0) {
+        return failed("add ACS capability");
     }
     msixcap msix{};
     msix.hdr.id = PCI_CAP_ID_MSIX;

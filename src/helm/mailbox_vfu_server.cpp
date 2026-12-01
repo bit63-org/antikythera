@@ -15,6 +15,7 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include "oar/vfu/acs.hpp"
 #include "oar/vfu/libvfio_user.hpp"
 
 namespace ak::helm {
@@ -167,6 +168,12 @@ auto setup(vfu_ctx_t* ctx) -> std::expected<void, std::string> {
         .and_then([&] {
             return check(static_cast<int>(vfu_pci_add_capability(ctx, 0, 0, &msix)),
                          "add MSI-X capability");
+        })
+        .and_then([&] {
+            // A combined control board carries the mailbox beside its NICs;
+            // ACS keeps it in an IOMMU group of its own (oar/vfu/acs.hpp).
+            return check(static_cast<int>(ak::oar::vfu::add_isolating_acs(ctx)),
+                         "add ACS capability");
         })
         .and_then([&] {
             return check(

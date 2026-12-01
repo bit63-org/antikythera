@@ -77,6 +77,12 @@ while p:
     p = nxt
 print("virtio caps", vcaps)
 assert set(vcaps) == {1, 2, 3, 4}
+# ACS heads the extended capabilities, advertising no features: the NIC
+# gets an IOMMU group of its own beside other functions in its slot
+# (src/oar/vfu/acs.hpp).
+acs = rdi(CFG, 0x100, 4)
+assert acs & 0xFFFF == 0x0D and rdi(CFG, 0x104, 2) == 0, f"no isolating ACS at 0x100: {acs:#010x}"
+print("acs ok")
 
 # Guest RAM: 1 MiB memfd mapped at IOVA 0x100000.
 RAM, BASE = 1 << 20, 0x100000

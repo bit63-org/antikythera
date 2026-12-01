@@ -221,6 +221,32 @@ BOOST_AUTO_TEST_CASE(profile_directive_parses) {
     BOOST_TEST(helm::parse_helm_config(base + "profile harbor\nmailbox /m\n").has_value());
 }
 
+// dpu-profiles task 3: the Ethernet mailbox on a representor, or a veth
+// end in harbor, and hull told to open it.
+BOOST_AUTO_TEST_CASE(mailbox_link_directive_parses) {
+    auto plain = helm::parse_helm_config(base);
+    BOOST_REQUIRE(plain.has_value());
+    BOOST_TEST(!plain->mailbox_link.has_value());
+    BOOST_TEST((helm::mailbox_transport(*plain) == proto::MailboxTransport::bar0));
+
+    auto c = helm::parse_helm_config(base + "mailbox-link akmb-helm\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST(*c->mailbox_link == "akmb-helm");
+    BOOST_TEST((helm::mailbox_transport(*c) == proto::MailboxTransport::ethernet));
+
+    BOOST_TEST(
+        contains(error_of(base + "mailbox-link a\nmailbox-link b\n"), "duplicate mailbox-link"));
+    BOOST_TEST(contains(error_of(base + "mailbox /m\nmailbox-link eth1\n"),
+                        "mailbox and mailbox-link together"));
+    BOOST_TEST(contains(error_of(base + "profile backplane\nmailbox-link eth1\n"),
+                        "mailbox-link with profile backplane"));
+    for (const auto* bad : {"a/b", "..", "sixteen-chars-xx"}) {
+        BOOST_TEST(contains(error_of(base + "mailbox-link " + bad + "\n"),
+                            "mailbox-link needs an interface name"));
+    }
+    BOOST_TEST(helm::parse_helm_config(base + "mailbox-link fifteen-chars-x\n").has_value());
+}
+
 BOOST_AUTO_TEST_CASE(profile_names_and_transports) {
     for (const auto p : {proto::Profile::harbor, proto::Profile::backplane,
                          proto::Profile::bluefield2, proto::Profile::bluefield3}) {

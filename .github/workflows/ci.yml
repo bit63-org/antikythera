@@ -30,6 +30,9 @@
 #                      against a real kernel tree, checks the result and
 #                      builds the strict kernel (about two minutes; not
 #                      yet a required check)
+#   harbor-host        shellcheck over harbor/ and harbor/check-host.sh
+#                      in report-only mode, on a hosted runner (not
+#                      required)
 #   arm64              in arm64.yml: GCC 14 cross-build on a hosted VM,
 #                      path-filtered on pull requests, not required
 
@@ -267,3 +270,28 @@ jobs:
 
       - name: l1-debug
         run: harbor/kernel/build.sh --src "$RUNNER_TEMP/linux" --variant l1-debug
+
+  harbor-host:
+    name: harbor-host
+    # Always GitHub-hosted: it runs no build, and the self-hosted runner's
+    # host (reliant) is checked by hand, not from a pod that sees a
+    # container's view of /dev/kvm and the cgroups.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      # Also covered by lint's whole-tree shellcheck; repeated here so a
+      # harbor script change gets a lint answer in seconds, not after
+      # clang-tidy.
+      - name: shellcheck harbor scripts
+        run: git ls-files -z 'harbor/*.sh' 'harbor/**/*.sh' | xargs -0 shellcheck
+
+      # Report-only: a hosted runner is not a harbor host (no nested KVM,
+      # no pinned QEMU), so the table is printed and the job passes. A
+      # crash or a bash error in the script still fails it.
+      - name: check-host.sh --report-only
+        run: |
+          harbor/check-host.sh --report-only
+          harbor/check-host.sh --servers 3 --report-only >/dev/null
+          harbor/deps.sh --help >/dev/null

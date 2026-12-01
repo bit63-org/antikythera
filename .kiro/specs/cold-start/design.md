@@ -59,6 +59,25 @@ be replayed after it. The provisioning file is measured by hull, so
 passing the last accepted sequence number there closes the gap without
 giving hull a disk.
 
+**Accepted risk: the floor of a rolled-back store** (Clark, December 1,
+2026). The boot epoch lives in a secure-element counter, but the sequence
+floor lives in the sealed store, because recording it per relay in a
+counter would cost a counter write on every command. A store restored
+from an older copy therefore yields that copy's floor, which may be below
+the true one, and a command captured between the two could be replayed
+until the controller's next command passes the true floor
+(`src/helm/boot_state.hpp`). This is accepted as it stands, because:
+
+- the attack needs physical access to the flash;
+- the rollback is detected (Requirement 1.5) and reported in `cold_start`
+  (task 9); and
+- the window closes at the controller's next command.
+
+Revisit it when a hardware secure element is chosen. Its counter
+endurance decides whether the floor can move into a counter. A cheaper
+narrowing, if wanted earlier: the controller answers a reported rollback
+by sending a command at once, so the window lasts one round trip.
+
 ### Frames for standing NICs
 
 Pinned instances talk to one another across tier-0 servers over VPC

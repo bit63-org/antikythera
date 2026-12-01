@@ -21,6 +21,15 @@ upstream at tag `v0.8` (commit `37491ed9af828fc161238dacd82e83ea35a09f87`).
   patch, stale regions make the next map of a reused IOVA fail and QEMU
   drops the device. It touches upstream's unit and Python tests too; drop
   it once upstream behaves the same.
+- **Patch `0002`:** adds the ACS extended capability, which v0.8 cannot
+  add (only DSN and Vendor-Specific). Linux puts every function of a
+  multi-function endpoint without ACS into one IOMMU group, which hull
+  refuses, so harbor's multi-function boards (harbor-virt-on-virt task 6)
+  need it on every function. It is 8 bytes with no Egress Control Vector:
+  the capability register is read-only, and only the control bits it
+  advertises are writable. A function with no internal peer-to-peer path
+  advertises none, which Linux reads as isolated. Drop it once upstream
+  supports ACS.
 
 This is third-party content, so per the copyright-header rules the portfile
 carries no antikythera copyright notice.

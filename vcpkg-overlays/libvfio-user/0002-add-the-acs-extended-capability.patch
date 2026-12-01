@@ -1,0 +1,110 @@
+pci_caps: add the ACS extended capability
+
+libvfio-user v0.8 can add only two extended capabilities, Device Serial
+Number and Vendor-Specific; any other ID aborts in cap_size() or is
+refused with ENOTSUP. A multi-function device served over vfio-user
+therefore cannot carry Access Control Services, and Linux puts every
+function of a multi-function endpoint without ACS into one IOMMU group:
+none of them can then be assigned to a VM on its own.
+
+This adds ACS (PCI_EXT_CAP_ID_ACS) without the Egress Control Vector:
+8 bytes, capability register read-only, and in the control register
+only the bits the capability register advertises are writable, the rest
+hardwired to zero. A write to a hardwired bit is accepted and has no
+effect, as on hardware: Linux writes the control register back while
+enabling ACS even when nothing is advertised. Adding the capability
+refuses one that advertises Egress Control (its vector is not
+supported) or whose control register enables an unadvertised feature.
+
+A function with no internal peer-to-peer path advertises no ACS
+features: Linux treats an unadvertised feature as hard-wired enabled
+(pci_acs_flags_enabled), so the function counts as isolated. Not
+upstream.
+
+diff --git a/lib/pci_caps.c b/lib/pci_caps.c
+index a6f400f..e4755b4 100644
+--- a/lib/pci_caps.c
++++ b/lib/pci_caps.c
+@@ -70,6 +70,12 @@
+ /* All capabilities must be dword-aligned. */
+ #define CAP_ROUND (4)
+ 
++/*
++ * ACS without the Egress Control Vector: header, capability register and
++ * control register (PCIe Base 6.0 section 7.7.11).
++ */
++#define PCI_EXT_CAP_ACS_SIZEOF (8)
++
+ static void *
+ cap_data(vfu_ctx_t *vfu_ctx, struct pci_cap *cap)
+ {
+@@ -85,6 +91,8 @@ cap_size(vfu_ctx_t *vfu_ctx, void *data, bool extended)
+         switch (id) {
+         case PCI_EXT_CAP_ID_DSN:
+             return PCI_EXT_CAP_DSN_SIZEOF;
++        case PCI_EXT_CAP_ID_ACS:
++            return PCI_EXT_CAP_ACS_SIZEOF;
+         case PCI_EXT_CAP_ID_VNDR:
+             return ((struct pcie_ext_cap_vsc_hdr *)data)->len;
+         default:
+@@ -462,6 +470,34 @@ ext_cap_write_vendor(vfu_ctx_t *vfu_ctx, struct pci_cap *cap UNUSED, char *buf,
+     return count;
+ }
+ 
++/*
++ * The ACS capability register is read-only. In the control register only
++ * the bits of features the capability register advertises are writable;
++ * the rest are hardwired to zero, so writing them is accepted and has no
++ * effect, as on hardware. (Linux writes the control register back while
++ * enabling ACS, whatever the function advertises.)
++ */
++static ssize_t
++ext_cap_write_acs(vfu_ctx_t *vfu_ctx, struct pci_cap *cap, char *buf,
++                  size_t count, loff_t offset)
++{
++    uint8_t *base = cap_data(vfu_ctx, cap);
++    uint16_t avail;
++    size_t i;
++
++    memcpy(&avail, base + PCI_ACS_CAP, sizeof(avail));
++    for (i = 0; i < count; i++) {
++        size_t at = (size_t)offset + i - cap->off;
++
++        if (at == PCI_ACS_CTRL) {
++            base[at] = (uint8_t)buf[i] & (avail & 0xff);
++        } else if (at == PCI_ACS_CTRL + 1) {
++            base[at] = (uint8_t)buf[i] & (avail >> 8);
++        }
++    }
++    return count;
++}
++
+ static bool
+ ranges_intersect(size_t off1, size_t size1, size_t off2, size_t size2)
+ {
+@@ -709,6 +745,25 @@ vfu_pci_add_capability(vfu_ctx_t *vfu_ctx, size_t pos, int flags, void *data)
+             cap.name = "Device Serial Number";
+             cap.cb = ext_cap_write_dsn;
+             break;
++        case PCI_EXT_CAP_ID_ACS: {
++            uint16_t avail, ctrl;
++
++            memcpy(&avail, (uint8_t *)data + PCI_ACS_CAP, sizeof(avail));
++            memcpy(&ctrl, (uint8_t *)data + PCI_ACS_CTRL, sizeof(ctrl));
++            /* The Egress Control Vector that would follow is not supported. */
++            if (avail & PCI_ACS_EC) {
++                vfu_log(vfu_ctx, LOG_DEBUG, "ACS egress control unsupported");
++                return ERROR_INT(ENOTSUP);
++            }
++            if (ctrl & ~avail) {
++                vfu_log(vfu_ctx, LOG_DEBUG,
++                        "ACS control enables unadvertised features");
++                return ERROR_INT(EINVAL);
++            }
++            cap.name = "Access Control Services";
++            cap.cb = ext_cap_write_acs;
++            break;
++        }
+         case PCI_EXT_CAP_ID_VNDR:
+             cap.name = "Vendor-Specific";
+             cap.cb = ext_cap_write_vendor;

@@ -42,6 +42,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include "oar/vfu/acs.hpp"
 #include "oar/vfu/libvfio_user.hpp"
 
 namespace {
@@ -312,6 +313,8 @@ auto add_capabilities(vfu_ctx_t* ctx) -> void {
     msix.mpba.pbir = msix_table_bar;
     msix.mpba.pbao = msix_pba_offset >> msix_offset_shift;
     check(vfu_pci_add_capability(ctx, 0, 0, &msix), "add MSI-X capability");
+    // ACS, as every board function carries (oar/vfu/acs.hpp).
+    check(ak::oar::vfu::add_isolating_acs(ctx), "add ACS capability");
 }
 
 auto setup_device(vfu_ctx_t* ctx) -> void {

@@ -9,12 +9,13 @@
 
 Speaks the vfio-user protocol directly against mailbox_vfu_probe, which
 posts every event slot back as a command. Checks the PCI identity and
-capabilities, the BAR0 identity registers, that a DMA map is accepted and
-ignored, that a command posted before MSI-X is wired is withdrawn (the
-doorbell does not move), that a posted command raises MSI-X vector 0 with
-the slot already complete, that bad access widths fail, that a device
-reset clears the register file, and that a response ends the run. Needs no
-root. Exits non-zero on the first failed check.
+capabilities (including the ACS extended capability), the BAR0 identity
+registers, that a DMA map is accepted and ignored, that a command posted
+before MSI-X is wired is withdrawn (the doorbell does not move), that a
+posted command raises MSI-X vector 0 with the slot already complete, that
+bad access widths fail, that a device reset clears the register file, and
+that a response ends the run. Needs no root. Exits non-zero on the first
+failed check.
 """
 
 import array
@@ -92,6 +93,25 @@ while p:
 assert 0x10 in found and 0x11 in found, f"caps {found}"
 msix_table_size = (struct.unpack_from("H", cfg, found[0x11] + 2)[0] & 0x7FF) + 1
 assert msix_table_size == 1, msix_table_size
+
+# ACS heads the extended capabilities (vcpkg-overlays/libvfio-user patch
+# 0002, src/oar/vfu/acs.hpp): it keeps the mailbox in an IOMMU group of its
+# own when it shares a slot with NICs. It advertises no features, which
+# Linux reads as isolated. The capability register is read-only and every
+# control bit is hardwired to zero: a write is accepted and has no effect.
+PCI_EXT_CAP_ID_ACS = 0x0D
+acs_hdr = rdi(CFG, 0x100)
+assert acs_hdr & 0xFFFF == PCI_EXT_CAP_ID_ACS, f"extended cap at 0x100: {acs_hdr:#010x}"
+assert (acs_hdr >> 16) & 0xF == 1, f"ACS version {(acs_hdr >> 16) & 0xF}"
+assert rdi(CFG, 0x104, 2) == 0, "ACS advertises features"
+assert rdi(CFG, 0x106, 2) == 0, "ACS control not zero"
+wr(CFG, 0x106, 2, 0x001D)  # SV | RR | CR | UF, what Linux tries to enable
+assert rdi(CFG, 0x106, 2) == 0, "unadvertised ACS control bits took a write"
+wr(CFG, 0x104, 2, 0xFFFF)
+assert rdi(CFG, 0x104, 2) == 0, "ACS capability register took a write"
+assert send(REGION_WRITE, struct.pack("QII", 0x100, CFG, 4) + b"\0\0\0\0", ok=False)[0] != 0, \
+    "ACS header took a write"
+print("acs ok")
 
 assert rdi(BAR0, MAGIC) == 0x424D4B41
 assert rdi(BAR0, VER) == 3  # mailbox protocol v3

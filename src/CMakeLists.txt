@@ -180,7 +180,10 @@ add_library(ak_hull
   hull/sequence_tracker.cpp
   hull/signature_verifier.cpp
   hull/standing_starts.cpp
+  hull/vfio_device.cpp
   hull/vfio_mailbox.cpp
+  hull/vfio_pci_function.cpp
+  hull/virtio_net_driver.cpp
   hull/vm_cgroup.cpp
   hull/vm_supervisor.cpp
   hull/vmm_api.cpp

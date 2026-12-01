@@ -23,17 +23,14 @@
 #include <expected>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "hull/mailbox_client.hpp"
+#include "hull/vfio_device.hpp"
 
 namespace ak::hull {
 
-struct VfioMailboxError {
-    std::string step;  // what failed, e.g. "VFIO_GROUP_GET_DEVICE_FD"
-    int error{0};      // errno, or 0 for a check that failed without one
-};
-
-[[nodiscard]] auto to_string(const VfioMailboxError& e) -> std::string;
+using VfioMailboxError = VfioError;
 
 class VfioMailbox final : public MmioWindow {
 public:
@@ -54,21 +51,14 @@ public:
 
     // Readable when MSI-X vector 0 fired; read 8 bytes to clear it, then
     // call MailboxClient::service().
-    [[nodiscard]] auto irq_fd() const noexcept -> int { return _irq; }
+    [[nodiscard]] auto irq_fd() const noexcept -> int { return _vfio.irq(); }
 
 private:
-    VfioMailbox() = default;
+    explicit VfioMailbox(VfioDevice vfio) : _vfio{std::move(vfio)} {}
 
-    int _container{-1};
-    int _group{-1};
-    int _device{-1};
-    int _irq{-1};
+    VfioDevice _vfio;
     void* _bar0{nullptr};           // mmap of BAR0, or null to use pread/pwrite
     std::uint64_t _bar0_offset{0};  // region offset in the device fd
 };
-
-// The IOMMU group number of `bdf`, from its sysfs iommu_group link.
-[[nodiscard]] auto iommu_group_of(const std::string& bdf, const std::string& sysfs = "/sys")
-    -> std::expected<std::string, VfioMailboxError>;
 
 }  // namespace ak::hull

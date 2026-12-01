@@ -41,7 +41,8 @@ What a BlueField-2 cannot do, from NVIDIA's documentation:
 
 ## Glossary
 
-- **Profile**: one of `harbor`, `backplane`, `bluefield2`, `bluefield3`;
+- **Profile**: one of `harbor`, `backplane`, `bluefield2`, `bluefield3`
+  (and `kvm`, from `helm-kvm-guests`);
   fixed per server, reported to the controller, chosen in helm's
   configuration.
 - **Host port**: the DPU's host-facing physical function (PF0 of the
@@ -77,6 +78,11 @@ fleet can move to newer cards without a rewrite.
    link records, MCTP requests) SHALL be the same in every profile.
 5. A server's profile SHALL change only through a decommission and
    re-enrollment.
+
+`helm-kvm-guests` adds a fifth profile, `kvm`, for servers with no
+supported card: helm runs in KVM guests on the host and the oar roles as
+software boards beside them, with its own implementation of every
+interface above.
 
 ### Requirement 2: Mailbox over the host port (BlueField-2)
 

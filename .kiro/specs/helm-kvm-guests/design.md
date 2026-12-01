@@ -1,0 +1,380 @@
+# Design Document — helm on KVM guests (cardless hosts)
+
+## Overview
+
+```
+ bare-metal host (x86-64, no supported helm card)                control VLAN
+ ┌──────────────────────────────────────────────────────────────┐     │
+ │ UEFI ── helm disk ESP: slot A|B = hull UKI + helm guest image │     │
+ │                                                              │     │
+ │ hull (no IP stack, no NIC driver)                            │     │
+ │  ├─ helm supervisor                                          │     │
+ │  │   ├─ CH: helm guest 1 (active)  vCPU pinned, 2 GiB locked  │     │
+ │  │   │     vsock ─ mailbox.sock, sideband-net.sock, -blk.sock │     │
+ │  │   │     vTPM ── host TPM proxy ── /dev/tpmrm0              │     │
+ │  │   │     VFIO: control port ───────────────────────────────┼─────┤ controller link
+ │  │   │     VFIO: helm disk                                   │     │
+ │  │   └─ CH: helm guest 2 (standby, optional), guest 3         │     │
+ │  ├─ software board: oar-net  (jail, cores 2-5)               │     │
+ │  │     VFIO: uplink NIC (userspace driver) ──────────────────┼─────┤ VPC, storage
+ │  │     vfio-user: tenant virtio-net functions                │     │
+ │  ├─ software board: oar-blk  (jail, cores 6-7)               │     │
+ │  │     vfio-user: tenant virtio-blk functions                │     │
+ │  └─ CH: tenant guests (vfio-user NICs and disks, VFIO GPUs)   │     │
+ │ BMC (optional) ◄── Redfish from kythira metal and helm ──────┼─────┘
+ └──────────────────────────────────────────────────────────────┘
+```
+
+This is harbor with the levels shifted down by one. In harbor, L0 runs
+helm and the board processes and L1 is the host. On `kvm`, the host runs
+hull directly, hull runs helm in guests and the board processes beside
+them, and the tenants are hull's ordinary guests. The role code is the
+code harbor already runs; what is new is the supervisor in hull that
+starts and fences helm guests, the boot path through a disk helm writes,
+the TPM proxy, the uplink driver, and the profile's interface
+implementations.
+
+## Profile interfaces
+
+The `dpu-profiles` table gains a column:
+
+| Interface | `kvm` |
+|---|---|
+| `MailboxTransport` | `EthernetMailbox` frames over `VsockLink` (Cloud Hypervisor hybrid vsock: `AF_VSOCK` in the guest, `AF_UNIX` on the host) |
+| `HostPower` | `HullPower`: controller-signed `host_power` relayed to hull for `cycle` and `off`; `RedfishPower` as fallback; `on` refused (`use_redfish_driver`) |
+| `BootDelivery` | `BootDiskWriter`: helm writes slot A or B of the helm disk's ESP; installer by HTTP boot from the metal boot layer |
+| `SecureElement` + attestation | TPM 2.0 through the host TPM proxy; software secure element with an enrollment window where there is no TPM |
+| Guest NIC | virtio-net over vfio-user from the oar-net software board |
+| Guest block | virtio-blk over vfio-user from the oar-blk software board |
+
+Profile value `kvm = 5` (`ak::proto::Profile`, after `bluefield3 = 4`).
+
+## Trust boundary
+
+| Property | backplane / BlueField | `kvm` |
+|---|---|---|
+| helm memory hidden from the host | yes | no: the host is the hypervisor |
+| keys in use (VM keys, volume keys) hidden from the host | yes | no: they are in helm guest and oar-blk memory |
+| master, attestation and TLS keys non-exportable | TPM (backplane) or no (`bluefield2`) | yes with a host TPM, no without |
+| hull acts only on controller signatures | yes | yes |
+| a compromised helm reaches host memory | no (no DMA / IOMMU strict) | only through a Cloud Hypervisor or KVM bug |
+| a compromised host reaches other servers | no | no |
+| tenants share a channel with helm | no | no |
+| what a compromised host gains on its own server | denial of service | the server's control plane: its guests' data and keys in use |
+
+The design does not pretend otherwise. What it keeps is blast radius: a
+compromised `kvm` host owns that server and the tenants on it (which it
+already could, being their hypervisor) and nothing else, because every
+credential helm holds is per server, and every command still carries the
+controller's per-server signature. With a TPM, even the server's own
+long-lived keys cannot be copied off and replayed after the compromise is
+cleaned up by a decommission.
+
+The controller records `trust = hosted-tpm` or `hosted-software` and
+placement treats them as it treats `trust = window` from kythira metal:
+a tenant or volume can require card-backed servers.
+
+A confidential helm guest (SEV-SNP on the EPYC 7003 series in reliant,
+TDX on newer Xeons) would hide helm's memory from the host again, though
+not oar-blk's, since software boards must share memory with tenants. It
+depends on Cloud Hypervisor's KVM support for it, so it is a paper check
+(task 13), not a requirement.
+
+## hull's helm supervisor
+
+hull-init already reads `hull.conf` and the provisioning file. On `kvm`
+it starts a supervisor, before the agent opens the mailbox:
+
+```
+# hull.conf additions (inside the signed UKI)
+profile kvm
+helm-guest cpus 0,48 standby-cpus 1,49 memory 2048 standby-memory 1024 max 3
+helm-control-port pci 0000:19:00.1          # or: helm-control-port oar-net vlan 10
+helm-disk pci 0000:3b:00.0                  # whole device, alone in its IOMMU group
+board oar-net cpus 2-5 memory 4096 uplink pci 0000:19:00.0 driver vfio
+board oar-blk cpus 6-7 memory 6144
+tpm-proxy /dev/tpmrm0 nv-range 0x01c10000-0x01c100ff
+```
+
+- A helm guest is a Cloud Hypervisor VM with: the helm guest UKI as its
+  kernel (direct kernel boot, so no guest firmware), huge-page memory
+  with `prefault=on`, pinned vCPUs, a vsock with a hybrid Unix socket, a
+  virtual TPM whose socket is the proxy, and, on the active guest only,
+  the control port and helm disk by VFIO. The guest's own root is the
+  read-only image in the UKI; it has no disk until it is active.
+- hull's jail for Cloud Hypervisor (seccomp, namespaces, no filesystem
+  but its sockets) is reused unchanged.
+- The supervisor owns a small state machine per guest:
+  `starting → standby → active → fenced`, and grants (mailbox socket,
+  sideband sockets, control port, helm disk) move only to an `active`
+  guest after the previous active is `fenced`.
+
+### Active, standby and fencing
+
+```
+   active fails (CH exits, or 3 heartbeats missed)
+        │
+        ▼
+   kill CH of failed guest  ──►  fenced (process gone, devices free)
+        │
+        ├─ standby running? ──yes──► add-device control port, helm disk;
+        │                            connect its vsock ports to mailbox and
+        │                            sideband sockets; send hello (new epoch)
+        └─ no ─────────────────────► start a guest, then as above
+        │
+        ▼
+   start a replacement standby (up to the configured count)
+```
+
+hull is the hypervisor, so fencing is certain: a killed Cloud Hypervisor
+process can no longer touch a device or socket. That is the property a
+group of cards would need a lease or STONITH for; here it comes free.
+
+The heartbeat is a new frame kind (`heartbeat = 6`) that the active helm
+guest sends every 5 s on the mailbox socket. It carries no slot, so the
+slot state machine is untouched; a hung guest whose kernel still answers
+vsock is still caught because helm sends it from its main loop.
+
+Standbys are booted, hold no key and no disk, and reach nothing: their
+vsock ports are not connected to any socket until promotion. On
+promotion helm in the new guest opens the helm disk, unseals the store
+(through the TPM, or the software secure element's file), opens the
+controller link and the sidebands, and resumes as a helm restart does.
+Measured cost: the guest is already booted, so failover is the time to
+attach two devices and unseal, a second or two. Restart in place adds a
+guest boot (direct kernel boot of a small UKI, a few seconds).
+
+### Planned handover (image update in place)
+
+1. The controller assigns helm guest image `D` (`boot_image`, kind
+   `helm_guest`); helm fetches and verifies it and writes it to the
+   inactive slot. The controller then sends `helm_group` asking for a
+   standby on `D`. hull cannot read the helm disk, so the active guest
+   streams `D` over the mailbox socket as an opaque blob, and hull
+   verifies its signature against the helm image keys as at boot.
+2. hull starts the standby on `D`, tells the active guest to hand over;
+   it flushes the store, closes its links and acknowledges.
+3. hull stops the old guest cleanly (then kills it if it does not stop
+   within 10 s), and promotes the standby.
+
+Tenants and software boards see a sideband reopen, as on any helm
+restart. An image started this way is not in the boot measurements until
+the next host power cycle, so hull reports its digest in
+`helm_group_status` and the controller treats the server's attestation
+as covering the boot image only until then. A failed new image is rolled back the same way to the old one.
+
+### Software boards
+
+oar-net and oar-blk run exactly as harbor's board processes do: vfio-user
+servers (libvfio-user, already a dependency behind `AK_VFIO_USER`), one
+socket per function, with tenant guest memory shared through memfd.
+Cloud Hypervisor attaches them to a tenant with `--user-device`. hull's
+inventory grows a function kind `vfio-user <board> <function>` beside
+PCI BDFs, so `attach_device` can name either.
+
+When a board exits, hull restarts it in its jail; its functions have
+vanished under the tenants, so hull removes and re-adds each tenant's
+`--user-device` once the board's sockets are back, and the board gets its
+mappings and keys again from helm over its reopened sideband. The tenant
+sees a NIC or disk hot-unplug and re-plug. That matches a card reset
+(`bluefield2-control-card` design, power table).
+
+## Mailbox and sidebands
+
+The `dpu-profiles` task 3 code already splits the Ethernet mailbox into
+a frame codec (`helm/mailbox_frame.hpp`) and a `FrameLink`. `kvm` adds
+one `FrameLink`:
+
+- `VsockLink`: Cloud Hypervisor's hybrid vsock gives the guest an
+  `AF_VSOCK` stream and hull an `AF_UNIX` stream on the host. The link
+  puts a 16-bit length before each frame payload; hull's side checks the
+  length against `max_frame_size` before reading the body, and closes the
+  link on a bad length. One frame per length, no other reassembly.
+- The frame bytes, doorbell semantics, epochs and the `hello` at attach
+  are those of the Ethernet mailbox, so helm and hull mailbox code is
+  shared and its tests run on this link too.
+- Sidebands: one vsock port per software board, connected by hull to that
+  board's Unix socket, carrying `SocketBinding` packets as harbor does.
+  The guest cannot connect to any port hull has not wired.
+
+## Networking
+
+### Uplink
+
+`UplinkPort` is the interface oar-net forwards on (its uplink today is a
+socket or `AF_XDP` in harbor and on cards):
+
+| Implementation | Used when | hull kernel |
+|---|---|---|
+| `VfioVirtioUplink` | harbor `kvm` mode, and hosts whose NIC is virtio (cloud metal, nested runs) | unchanged |
+| `VfioPmdUplink` | NICs with a DPDK poll-mode driver that runs on `vfio-pci` alone (Intel X710/E810, ixgbe) | unchanged |
+| `XdpUplink` (fallback) | NICs that need a kernel driver (ConnectX under `mlx5_core`) | adds that driver: no address, IPv6 autoconf off, IP frames dropped |
+
+`VfioPmdUplink` uses DPDK as a QUIET optional dependency (`AK_HAS_DPDK`,
+vcpkg port, listed in `DEPENDENCIES.md`). The first host's NIC decides
+which implementation is built first (open question 1).
+
+### Control port
+
+By preference the active helm guest gets a NIC function of its own: a
+spare onboard port (most rack servers have two to four), passed by VFIO
+and moved on failover. The function must be alone in its IOMMU group;
+the installer checks, and hull refuses the config otherwise.
+
+On a host with one usable port, the control port is a virtio-net
+function of oar-net that oar-net bridges onto the uplink's control VLAN.
+oar-net reads that one rule from the provisioning file, so it works
+before helm has programmed anything, and helm can neither remove it nor
+give it to a tenant.
+
+### Alternatives not taken
+
+- **Tenant NICs as SR-IOV VFs.** The PF would need a driver on the host
+  (hull has none), or would have to be passed to a guest with its VFs
+  left on the host under a VF token; the guest's PF driver cannot then
+  manage VFs it never enabled. It works on neither common NIC family.
+- **OVS or a Linux bridge on the host.** Needs `CONFIG_INET`-adjacent
+  networking in hull and a second switch beside oar-net; oar-net already
+  is the switch.
+- **oar roles inside a guest.** A device served from inside a guest
+  cannot reach a tenant's memory without virtio-vhost-user, which Cloud
+  Hypervisor lacks. vhost-user from a host process remains an option for
+  performance later; it changes the transport, not the device.
+
+## Boot
+
+```
+helm disk (dedicated drive, e.g. a Dell BOSS or an M.2 NVMe; >= 32 GB)
+├── ESP     loader entries A and B (boot counters)
+│           A: hull.efi (UKI)  hull.efi.extra.d/helm-guest.img
+│           B: same, other versions
+├── store   helm sealed store (>= 2 GiB, cold-start Requirement 1)
+└── cache   image cache (hull UKIs, helm guest images, AKIMAGE chunks)
+```
+
+- The host's UEFI loads the boot loader from the ESP under Secure Boot.
+  systemd-stub loads the UKI and passes the slot's `helm-guest.img` into
+  the initrd as an extra file, measuring it into PCR 13; the UKI itself
+  is measured into PCR 11 and the provisioning file into PCR 15 by
+  hull-init as today. hull's UKI build (`hull-host-agent` task 10) is not
+  written yet; if it does not use systemd-stub, the loader passes the
+  file as a second initrd and hull-init extends PCR 13 with its digest
+  before using it. hull-init verifies the helm guest image's signature
+  before the supervisor starts a guest from it.
+- hull keeps no driver for the helm disk: by the time hull runs, all it
+  needs is in its initrd, and the disk goes whole to the active helm
+  guest by VFIO. Where the only disk controller also holds tenant drives
+  (a single AHCI controller), the fallback passes one partition through
+  virtio-blk instead, which needs the controller's driver in hull's
+  kernel but no filesystem. That variant is recorded as weaker.
+- helm writes a new hull UKI or helm guest image to the inactive slot
+  and sets the loader's one-shot next entry with three tries. The new
+  slot runs at the next host power cycle; a slot whose helm group does
+  not reach the controller in 300 s falls back. `keep_image` names both
+  digests of the slot to promote it.
+- `boot_image` (link 25) carries the hull UKI as kind `hull` and the
+  helm guest image as new `HostImageKind::helm_guest = 6`.
+- Factory install and recovery follow `bluefield2-control-card`
+  Requirement 5, with the host instead of the card: the host's UEFI
+  HTTP-boots the installer over the control port's NIC from kythira
+  metal's boot layer (proxyDHCP), only when the controller marked the
+  host for install. The installer writes the layout and both slots, sets
+  the boot order (Redfish `Bios` where there is a BMC, `efivars`
+  otherwise), checks IOMMU groups for the configured devices, and powers
+  off. Secure Boot key enrollment stays an operator step.
+
+## Power
+
+| Action | `kvm` |
+|---|---|
+| `on` | refused, `use_redfish_driver`; kythira metal powers on by `redfish`, `ipmi` or `manual` |
+| `hold` | host keeps running hull and helm; helm sends no tenant commands |
+| `cycle` | helm reports, flushes the store, relays the signed `host_power` command (mailbox 0x0060); hull stops guests (or refuses without `force`), boards and the helm group, then reboots |
+| `off` | as `cycle`, then power off; BMC `GracefulShutdown` if hull does not answer within the command timeout |
+
+hull verifies the relayed `host_power` command against the controller's
+key exactly as any command, so a compromised helm guest cannot power the
+host off by itself.
+
+Cold start: the stagger is the BMC's AC recovery delay, written by helm
+from each `power_policy` record (as `bluefield2-control-card` design
+"Cold start"), or the host firmware's own AC recovery delay. LKG boot
+is the helm disk's promoted slot.
+
+## Migration
+
+Within `kvm`, the helm group grows and shrinks live: `helm_group`
+(mailbox 0x0061, from the signed `helm_group` record, link 41) sets the
+standby count and their images, and hull starts or stops standbys.
+
+Between profiles, tenant functions are vfio-user sockets on one side and
+card PCIe functions on the other, so no tenant keeps its devices across
+the move, and helm's per-server credentials are bound to the profile's
+hardware identity. The move is therefore a drain, as between
+`bluefield2` placements:
+
+1. The controller drains the server (live moves, `evacuate`, or stopping
+   guests), refusing while a guest runs.
+2. It decommissions the server (sealed store erased, certificate
+   revoked, server ID retired).
+3. The operator installs or removes the card. To `kvm`: the host is
+   marked for install and gets a helm disk. From `kvm`: the helm disk
+   is wiped by decommission and becomes a spare drive.
+4. The server enrolls under its new profile and a new server ID; the
+   controller may place the drained guests back.
+
+Guests keep MAC, NIC ID, addresses, volumes and keys throughout, because
+those are controller state carried by the drain.
+
+## harbor `kvm` mode
+
+```
+L0 (workstation, reliant)
+└── QEMU L1 (x86-64, q35, intel-iommu, swtpm as TPM, NIC for uplink, NIC for control)
+     hull on profile kvm
+     ├── CH L2: helm guest(s)          (nested KVM)
+     ├── oar-net, oar-blk processes    (VfioVirtioUplink on L1's virtio NIC)
+     └── CH L2: tenant guests
+```
+
+- The topology file gets `profile: kvm`; `harbor/l1/run.sh` gives L1 two
+  virtio NICs (control, uplink) bound to `vfio-pci` by hull-init, a
+  virtio-blk helm disk, swtpm, and enough memory for two helm guests and
+  two tenants.
+- Two `kvm` servers on harbor's datacenter bridge exercise VPC traffic
+  and volumes across servers.
+- Migration cases reuse harbor's existing profile (`harbor`) and, once
+  built, its `bluefield2` mode, running the same guest checks before and
+  after each move.
+- The per-change job runs on the nested-KVM runner (harbor task 9). L2
+  is nested inside L1, so this is three levels on a CI runner VM; if that
+  is too slow, the per-change job runs unit tests and the scheduled job
+  runs the scenarios.
+
+## Number reservations
+
+Checked against `main` and open drafts on 2026-12-01:
+
+| Space | Numbers |
+|---|---|
+| Profiles | 5 `kvm` |
+| Host image kinds | 6 `helm_guest` (5 is `card`) |
+| Link records | 41 `helm_group` (40 is `card_placement`) |
+| Report kinds | 41 `helm_group_status` (40 is `card_status`) |
+| Mailbox commands | 0x0060 `host_power`, 0x0061 `helm_group` |
+| Mailbox frame kinds | 6 `heartbeat` |
+| Trust levels (kythira metal) | `hosted-tpm`, `hosted-software` |
+
+The first task re-checks them against `main`.
+
+## Open questions
+
+1. What NIC is in the first cardless host? It decides whether
+   `VfioPmdUplink` (Intel) or `XdpUplink` (ConnectX) comes first.
+2. Does Cloud Hypervisor's KVM backend run SEV-SNP guests well enough for
+   a confidential helm guest? (Task 13.)
+3. Does every candidate host have a disk device alone in its IOMMU group
+   for the helm disk (BOSS, spare M.2)? If not, the partition fallback
+   ships first.
+4. Is three-level nesting fast enough for a per-change harbor `kvm` job
+   on the CI runners?

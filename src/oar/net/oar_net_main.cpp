@@ -610,6 +610,9 @@ auto run_role(const RoleOptions& opts) -> int {
     auto role = net::NetRole::create(
         {.vtep = *opts.vtep,
          .server_id = *opts.server_id,
+         // The sideband EID is unique among this server's boards, so
+         // placeholder MACs are too (net_role.hpp).
+         .placeholder_board = static_cast<std::uint8_t>(*opts.eid),
          .mtu = *plan,
          .queue_size = net::NetParams{}.queue_size,
          .tx_budget = net::NetParams{}.tx_budget,

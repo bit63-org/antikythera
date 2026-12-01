@@ -665,6 +665,36 @@ BOOST_FIXTURE_TEST_CASE(placeholder_advertises_the_plan_and_reaches_nothing, One
     BOOST_TEST(role->vswitch().counters().tx_local == 0U);
 }
 
+BOOST_AUTO_TEST_CASE(placeholder_macs_differ_between_boards,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // Two network roles in one server (split placement) must not show the
+    // host the same MAC: byte 3 is the board, bytes 4-5 the function.
+    using Mac = net::MacAddress;
+    const auto mac = [](std::initializer_list<unsigned> b) {
+        Mac m{};
+        std::ranges::transform(b, m.begin(), [](unsigned v) { return static_cast<std::byte>(v); });
+        return m;
+    };
+    constexpr std::uint16_t mtu = 1500;
+    BOOST_TEST(
+        (net::placeholder_identity(0, mtu).mac == mac({0x02, 0xFF, 0xFF, 0xFF, 0x00, 0x00})));
+    BOOST_TEST(
+        (net::placeholder_identity(1, mtu, 0x11).mac == mac({0x02, 0xFF, 0xFF, 0x11, 0x00, 0x01})));
+    BOOST_TEST((net::placeholder_identity(0x0102, mtu, 0x12).mac ==
+                mac({0x02, 0xFF, 0xFF, 0x12, 0x01, 0x02})));
+    BOOST_TEST((net::placeholder_identity(0, mtu, 0x11).mac !=
+                net::placeholder_identity(0, mtu, 0x12).mac));
+    // Locally administered unicast, whatever the board.
+    BOOST_TEST((std::to_integer<unsigned>(net::placeholder_identity(0, mtu, 0x00).mac[0]) &
+                0x03U) == 0x02U);
+}
+
+BOOST_FIXTURE_TEST_CASE(placeholder_uses_the_configured_board, One,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // The fixture's role leaves placeholder_board at its default.
+    BOOST_TEST(std::to_integer<unsigned>(role->function(fn0)->identity().mac[3]) == 0xFFU);
+}
+
 BOOST_FIXTURE_TEST_CASE(prepare_checks_requests, One,
                         *boost::unit_test::timeout(unit_timeout_seconds)) {
     BOOST_TEST((prepare(5, nic_a) == Status::unknown_function));

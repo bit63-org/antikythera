@@ -133,6 +133,12 @@ reset.
    peer, start nothing, and report through the mailbox once helm
    returns, as after any helm restart.
 
+On `bluefield2` the card is powered by the host's slot, so helm cannot
+run while the host is off. `bluefield2-control-card` Requirement 3
+replaces 3.2 with a parked host, moves power-on from off to kythira
+metal's `redfish` driver, and moves cold start's stagger into the BMC's
+AC power recovery delay.
+
 ### Requirement 4: Boot delivery
 
 **User Story:** As an operator, I want a BlueField-2 server to boot the

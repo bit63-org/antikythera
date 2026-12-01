@@ -8,6 +8,10 @@
 // decimal or 0x-prefixed hex. Words cannot contain spaces (no quoting).
 //
 //   server-id N                 this server's controller-assigned ID (non-zero)
+//   profile NAME                the board helm runs on: harbor (default),
+//                               backplane, bluefield2 or bluefield3
+//                               (dpu-profiles Requirement 1). A profile
+//                               this build cannot run is refused
 //   controller HOST:PORT        the controller, over helm's management NIC
 //   controller-name NAME        its certificate's DNS name or IP (default HOST)
 //   ca PATH                     PEM trust anchor for the controller's chain
@@ -73,8 +77,9 @@
 //                               vfio-user on SOCKET (harbor: the L1 QEMU's
 //                               vfio-user-pci client connects to it; helm
 //                               task 8). Needs ak-helm built with
-//                               libvfio-user. Optional: without, every
-//                               command the router relays fails to post
+//                               libvfio-user. Profile harbor only.
+//                               Optional: without, every command the
+//                               router relays fails to post
 //   power-marker PATH           a file in a tmpfs whose absence means helm's
 //                               own power returned (default
 //                               /run/ak-helm/powered; cold-start Requirement 3.6)
@@ -125,6 +130,7 @@
 
 #include "helm/oar_link.hpp"
 #include "helm/power_sequencer.hpp"
+#include "proto/report.hpp"
 
 namespace ak::helm {
 
@@ -156,6 +162,7 @@ struct HelmConfig {
     std::optional<std::filesystem::path> boot_function;  // nullopt: helm does not fill it
     std::optional<std::filesystem::path> boot_layer;     // nullopt: no fetches
     std::optional<std::chrono::milliseconds> host_start_timeout;
+    proto::Profile profile{proto::Profile::harbor};
     std::optional<std::filesystem::path> mailbox;  // nullopt: no mailbox function
     std::string board_serial;                      // empty: no hardware identity reported
     std::string board_firmware;                    // empty: none given

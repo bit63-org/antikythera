@@ -11,8 +11,9 @@
 //
 // The pieces come from three places:
 //
-//   helm itself   the secure element's key hash and the board's serial and
-//                 firmware (HelmIdentity, from ak-helm's configuration)
+//   helm itself   the secure element's key hash, the board's serial and
+//                 firmware, and the profile (HelmIdentity, from ak-helm's
+//                 configuration)
 //   each slot     its board's serial, firmware and drives, which helm asks
 //                 the role for over the sideband (oar role_identity) when
 //                 the sideband opens
@@ -51,6 +52,7 @@ struct HelmIdentity {
     proto::ImageDigest ek_hash{};  // SHA-256 of the secure element's key; never all zero
     proto::IdentityText board_serial{};
     proto::IdentityText firmware{};
+    proto::Profile profile{proto::Profile::harbor};  // from the `profile` directive
 };
 
 struct HostIdentity {

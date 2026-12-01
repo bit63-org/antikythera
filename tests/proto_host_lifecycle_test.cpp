@@ -84,6 +84,7 @@ auto identity() -> proto::HardwareIdentity {
             .cpu_count = 64,
             .flags =
                 proto::identity_host_reported | proto::identity_secure_boot | proto::identity_iommu,
+            .profile = proto::Profile::backplane,
             .slots = {{.slot = 1,
                        .kind = proto::SlotKind::network,
                        .serial = identity_text("OAR-N-11"),
@@ -318,6 +319,11 @@ BOOST_AUTO_TEST_CASE(refuses_broken_bodies) {
     h = identity();
     h.flags = 0x08;
     BOOST_TEST((report_error(h) == DecodeError::unknown_value));
+    for (const int p : {0, 5}) {  // dpu-profiles task 1
+        h = identity();
+        h.profile = static_cast<proto::Profile>(p);
+        BOOST_TEST((report_error(h) == DecodeError::unknown_value));
+    }
     h = identity();
     h.slots[1].slot = 1;
     BOOST_TEST((report_error(h) == DecodeError::not_ascending));
@@ -358,6 +364,14 @@ BOOST_AUTO_TEST_CASE(decode_is_strict) {
     b = good;
     b[body + 96 + 13] = std::byte{3};  // slot count 3: truncated
     BOOST_TEST((decoded_error(b) == DecodeError::truncated));
+    b = good;
+    BOOST_TEST((b[body + 96 + 16] == std::byte{2}));  // profile backplane
+    b[body + 96 + 16] = std::byte{3};
+    BOOST_TEST((std::get<proto::HardwareIdentity>(proto::decode_report(b)->body).profile ==
+                proto::Profile::bluefield2));
+    b = good;
+    b[body + 96 + 23] = std::byte{1};  // fixed part reserved
+    BOOST_TEST((decoded_error(b) == DecodeError::reserved_not_zero));
     b = good;
     b[body + 96 + 13] = std::byte{17};
     BOOST_TEST((decoded_error(b) == DecodeError::too_many_entries));

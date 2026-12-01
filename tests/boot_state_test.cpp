@@ -88,6 +88,31 @@ BOOST_AUTO_TEST_CASE(encodes_to_the_documented_layout) {
     BOOST_TEST((*back == p));
 }
 
+// dpu-profiles task 1: byte 0x06 names the mailbox transport, and 0
+// (BAR0) is what every frame written before the field meant.
+BOOST_AUTO_TEST_CASE(carries_the_mailbox_transport) {
+    const proto::Provisioning p{.server_id = 7,
+                                .boot_epoch = 2,
+                                .sequence_floor = 9,
+                                .mailbox = proto::MailboxTransport::ethernet};
+    auto bytes = proto::encode_provisioning(p);
+    BOOST_TEST_REQUIRE(bytes.has_value());
+    BOOST_TEST((bytes->at(6) == std::byte{1}));
+    BOOST_TEST((bytes->at(7) == std::byte{0}));
+    BOOST_TEST((*proto::decode_provisioning(*bytes) == p));
+
+    const auto bar0 = *proto::encode_provisioning({.server_id = 7, .boot_epoch = 2});
+    BOOST_TEST((bar0.at(6) == std::byte{0}));
+    BOOST_TEST((proto::decode_provisioning(bar0)->mailbox == proto::MailboxTransport::bar0));
+
+    bytes->at(6) = std::byte{2};
+    BOOST_TEST((proto::decode_provisioning(*bytes).error() == DecodeError::unknown_value));
+    BOOST_TEST(
+        (proto::encode_provisioning(
+             {.server_id = 7, .boot_epoch = 2, .mailbox = static_cast<proto::MailboxTransport>(2)})
+             .error() == DecodeError::unknown_value));
+}
+
 BOOST_AUTO_TEST_CASE(a_zero_floor_is_valid) {
     const auto bytes = proto::encode_provisioning({.server_id = 1, .boot_epoch = 1});
     BOOST_TEST_REQUIRE(bytes.has_value());

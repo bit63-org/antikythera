@@ -79,6 +79,7 @@ BOOST_AUTO_TEST_CASE(the_report_carries_helm_slots_and_storage_drives) {
     const auto id = t.current();
     BOOST_TEST((id.ek_hash == helm_identity().ek_hash));
     BOOST_TEST(proto::identity_text_view(id.board_serial) == "HELM-1");
+    BOOST_TEST((id.profile == proto::Profile::harbor));
     BOOST_TEST(id.flags == 0);  // hull has not reported the host
     BOOST_REQUIRE(id.slots.size() == 2U);
     BOOST_TEST(id.slots[0].slot == 0);
@@ -200,6 +201,34 @@ BOOST_AUTO_TEST_CASE(the_baseline_survives_a_restart_and_catches_a_swap) {
     helm::HardwareIdentityTracker other{server + 1, helm_identity(), &store};
     other.load();
     BOOST_TEST(!other.baseline().has_value());
+}
+
+// dpu-profiles Requirement 1.5: a server changes profile only through
+// decommission and re-enrollment, so the same boards under another profile
+// differ from the baseline.
+BOOST_AUTO_TEST_CASE(another_profile_is_a_hardware_change) {
+    helm::MemoryFlash flash{flash_size};
+    auto anchor = ephemeral_anchor();
+    {
+        auto store = open_store(flash, *anchor);
+        helm::HardwareIdentityTracker t{server, helm_identity(), &store};
+        t.load();
+        t.set_slot(1, oar::Role::net, board("NET-1"));
+        const auto first = t.poll();
+        BOOST_REQUIRE(first.has_value());
+        BOOST_TEST((first->report.profile == proto::Profile::harbor));
+    }
+    auto store = open_store(flash, *anchor);
+    auto moved = helm_identity();
+    moved.profile = proto::Profile::bluefield2;
+    helm::HardwareIdentityTracker t{server, moved, &store};
+    t.load();
+    BOOST_REQUIRE(t.baseline().has_value());
+    t.set_slot(1, oar::Role::net, board("NET-1"));
+    const auto u = t.poll();
+    BOOST_REQUIRE(u.has_value());
+    BOOST_TEST((u->report.profile == proto::Profile::bluefield2));
+    BOOST_TEST(u->changed);
 }
 
 BOOST_AUTO_TEST_CASE(clearing_the_baseline_takes_the_next_report_as_it) {

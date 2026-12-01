@@ -148,16 +148,17 @@ ak_add_test(khold_launch_test     SOURCES khold_launch_test.cpp     LIBS ak::kho
 ak_add_test(hold_sim_test SOURCES hold_sim_test.cpp
             LIBS ak::hold_server ak::hold_master ak::oar_blk_volume
             ARGS --run_test=!long_sweep,movement,multi_attach)
-# Under the sanitizers on a 4-CPU runner, sharing it with the other
-# entries, the base sweep takes about 90 s and the movement suite about
-# 60 s; each case keeps its own 30 s limit against a hang, so these are
-# only ceilings for a slow runner.
-set_tests_properties(hold_sim_test PROPERTIES TIMEOUT 180)
+# Under the sanitizers on a 4-CPU self-hosted runner, sharing it with the
+# other entries, the base sweep takes about 90 s and the movement suite
+# about 60 s; a GitHub-hosted runner is slower still. Each case keeps its
+# own limit against a hang (sim_case_timeout_seconds), so these are only
+# ceilings for a slow runner.
+set_tests_properties(hold_sim_test PROPERTIES TIMEOUT 600)
 # Tasks 17-18's suites as entries of their own.
 foreach(_suite movement multi_attach)
   add_test(NAME hold_sim_${_suite}
            COMMAND hold_sim_test --log_level=test_suite --run_test=${_suite})
-  set_tests_properties(hold_sim_${_suite} PROPERTIES TIMEOUT 180)
+  set_tests_properties(hold_sim_${_suite} PROPERTIES TIMEOUT 600)
 endforeach()
 add_test(NAME hold_sim_nightly COMMAND hold_sim_test --run_test=long_sweep CONFIGURATIONS Nightly)
 set_tests_properties(hold_sim_nightly PROPERTIES LABELS nightly TIMEOUT 7200)

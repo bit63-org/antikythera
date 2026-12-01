@@ -30,7 +30,8 @@ build also works against system packages. See
 
 ### OpenSSL
 - **Status**: Required. `ak_tls` links `OpenSSL::SSL` for the mutually
-  authenticated TLS 1.3 ControllerLink. `ak_hull` links `OpenSSL::Crypto`
+  authenticated TLS 1.3 ControllerLink, and `ak_helm` for TLS 1.2+ to the
+  server's BMC (Redfish host power on DPU profiles). `ak_hull` links `OpenSSL::Crypto`
   for command signature verification, `ak_helm` for the key store (AES-256-GCM
   key wrapping, `RAND_bytes`, `OPENSSL_cleanse`), HPKE for network volume
   keys (X25519, HMAC-SHA256, AES-256-GCM; built from these primitives
@@ -75,6 +76,19 @@ build also works against system packages. See
   configure fails. C++ code includes it
   only through `src/oar/vfu/libvfio_user.hpp`, which maps the headers' C11
   `_Static_assert` to `static_assert` for the include.
+
+### ipmitool — BMC power fallback
+- **Status**: Optional, runtime only, on the DPU card that runs helm.
+  `IpmiPower` (`src/helm/host_power.hpp`, dpu-profiles task 4) runs it
+  for BMCs without Redfish; Redfish needs nothing beyond OpenSSL.
+- **Purpose**: IPMI 2.0 lanplus `chassis power` and `chassis bootdev`.
+  The password is passed in `IPMI_PASSWORD` (`ipmitool -E`), never on the
+  command line. Any 1.8.x release works; nothing links against it.
+
+### Python 3 and the openssl CLI — harbor's Redfish case
+- **Status**: Optional, test only. `redfish_harbor` (ctest) runs
+  `harbor/redfish_mock.py` (standard library only) as the BMC and makes
+  its certificates with `openssl`; it is skipped when either is missing.
 
 ## Development tools
 

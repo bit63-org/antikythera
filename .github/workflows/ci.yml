@@ -151,15 +151,34 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure --parallel 4
 
+      # Each target runs for 20 s. Run serially, sixty-odd targets took
+      # over 20 minutes and pushed the job past its timeout whenever
+      # apt was slow, so they run AK_JOBS at a time (one core each).
+      # Every log is printed afterwards, in name order, one group per
+      # target; xargs exits non-zero if any target failed.
       - name: Fuzz smoke
         if: matrix.compiler == 'clang-19'
         run: |
-          for f in build/fuzz/fuzz_*; do
-            [ -x "$f" ] || continue
-            echo "::group::$(basename "$f")"
-            "$f" -max_total_time=20 -print_final_stats=1
+          logs="$RUNNER_TEMP/fuzz-logs"
+          mkdir -p "$logs"
+          status=0
+          find build/fuzz -maxdepth 1 -type f -name 'fuzz_*' -perm -u+x -print0 \
+            | sort -z \
+            | xargs -0 -r -P "$AK_JOBS" -n 1 sh -c '
+                n=$(basename "$1")
+                if "$1" -max_total_time=20 -print_final_stats=1 >"$0/$n.log" 2>&1; then
+                  echo "ok   $n"
+                else
+                  echo "FAIL $n"
+                  exit 1
+                fi' "$logs" || status=$?
+          for l in "$logs"/*.log; do
+            [ -e "$l" ] || continue
+            echo "::group::$(basename "$l" .log)"
+            cat "$l"
             echo "::endgroup::"
           done
+          exit "$status"
 
       - name: sccache statistics
         if: always() && steps.sccache.outputs.launcher == 'sccache'

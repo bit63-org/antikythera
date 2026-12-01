@@ -1,0 +1,314 @@
+# Design Document — BlueField-2 as the control-plane card
+
+## Overview
+
+```
+ Dell R640 (bench)                                     control VLAN
+ ┌────────────────────────────────────────────────┐        │
+ │ host (x86-64): parked firmware, or hull         │        │
+ │    │ host port (PF0)   mailbox fn   guest fns   │        │
+ │    ▼                                            │        │
+ │ BlueField-2, Arm side (card image, slot A|B)    │        │
+ │   cgroup helm  [cores 0-1, >=2 GiB]  ───────────┼─ OOB ──┤ controller link
+ │   cgroup oar-net [cores 2-5]   eswitch, reps ───┼─ 25G ──┤ VPC, storage
+ │   cgroup oar-blk [cores 6-7]                    │        │
+ │   host restriction: no rshim, no NV writes      │        │
+ │ iDRAC9 ◄── Redfish from helm and kythira metal ─┼────────┘
+ │   (power, boot override, BIOS policy, AC recovery)
+ └────────────────────────────────────────────────┘
+```
+
+`dpu-profiles` fixes the interfaces; this design fixes the computer they
+run on. Everything above the profile interfaces is unchanged. What is
+new: the card image and its install path, host restriction, the parked
+host and host firmware policy that replace "held in reset", the BMC
+standing in for helm's own power-on wait, the card's CPU and memory
+budget, and the split placement over a direct cable.
+
+## Power: what changes when helm dies with the host
+
+The card is powered from the slot's main rails (NVIDIA documents no
+auxiliary-power operation for this card; task 13 confirms it on the
+R640). So the card's power states follow the host's:
+
+| Host event | Card | helm's behaviour |
+|---|---|---|
+| AC returns | off until the BMC powers the host | none: the BMC's AC recovery policy (On, with delay) is the stagger |
+| BMC powers host on | boots with the host | parks the host until it has checked restriction, host firmware policy and enrollment, then serves boot |
+| host warm reboot | expected to keep running (task 13) | mailbox epoch bumps, as after any host reboot; HTTP boot answered again |
+| host powered off | off | `off` was accepted: outcome reported and store flushed first |
+| card watchdog or reset | reboots; host functions vanish | hull sees surprise removal; guests lose NICs and volumes until the card is back; reported as a host fault |
+
+### Parked host
+
+On the backplane an unenrolled or held host has PERST# asserted and runs
+nothing. On `bluefield2` the host runs its own firmware. That firmware is
+the R640's UEFI, which would happily boot a local disk, so parking is only
+as safe as the firmware's settings. helm therefore treats the host
+firmware policy as a precondition of everything, checked through
+Redfish's `Bios` resource at enrollment and on every card boot:
+
+| Policy | Expected R640 attribute (task 13 confirms names) |
+|---|---|
+| UEFI boot only | `BootMode = Uefi` |
+| HTTP boot on the host port only | `HttpDev1EnDis = Enabled`, `HttpDev1Interface` = the card's PF0; `PxeDev1..4EnDis = Disabled`; no other entry in `UefiBootSeq` |
+| no local or removable boot | local disks and USB removed from the boot sequence; front USB ports off |
+| Secure Boot with our keys | `SecureBoot = Enabled`, `SecureBootPolicy = Custom`, db holding only our image signing certificate |
+| setup locked | `SetupPassword` set (stored in helm's sealed store and kythira metal) |
+| AC recovery | `AcPwrRcvry = On`, `AcPwrRcvryDelay = User`, `AcPwrRcvryUserDelay` from the power policy |
+| BMC port | iDRAC on its dedicated port, NIC sharing off |
+
+Differences make helm keep the host parked and report a host fault with
+the attribute names; helm does not silently rewrite them, because a
+change needs a host reboot and may be an attack. At enrollment the
+controller can send a signed apply, and helm stages the attributes as a
+pending BIOS job for the next boot.
+
+While parked, helm answers nothing on the host port. The host's UEFI
+retries HTTP boot and then sits in its boot menu, behind the setup
+password, until helm serves boot.
+
+### Power-on from off and `host_power`
+
+When the host is off, helm is off. Kythira metal already has a `redfish`
+power driver (metal-host-lifecycle Requirement 5.2), so BlueField-2
+servers are registered with it for power-on, and with the `helm` driver
+for everything done while the host runs. helm's `host_power` record on
+`bluefield2`:
+
+| Action | What helm does |
+|---|---|
+| `on` | refused, reason `use_redfish_driver` |
+| `hold` | parks: sets the boot override to HTTP and stops answering the host port, then `ForceRestart` |
+| `cycle` | `ForceRestart` through the BMC; helm keeps running if the card survives warm resets |
+| `off` | reports the outcome, flushes the sealed store, then `GracefulShutdown` (`ForceOff` with `force`); helm stops with the card |
+
+### Cold start
+
+`cold-start` Requirement 3 has helm wait `tier_delay + slot ×
+slot_interval + jitter` after its own power returns. On a BlueField-2,
+helm's power returns only after the host's does, so the wait has to
+happen in the BMC. helm writes the BMC's AC recovery delay from each new
+`power_policy` record, with the jitter drawn once per record so the BMC
+holds a fixed number. If the BMC's range cannot express the delay (the
+R640's user delay has a minimum and maximum, task 13), helm sets the
+nearest value and waits the remainder with the host parked. The
+`cold_start` report's boot source gains `bmc_delay`. Requirement 3.6 of
+`cold-start` (the policy applies only after helm lost power) becomes:
+the policy applies on a card boot that followed an AC loss, which helm
+reads from the BMC's power-on reason.
+
+## Isolation from the host
+
+What the host can reach on a default card, and how each is closed:
+
+| Path | Closed by |
+|---|---|
+| rshim (console, BFB push, card reset) | host restriction `--disable_rshim` |
+| firmware settings and flashing (mlxconfig, flint) | host restriction (restricted host) |
+| tracer, counters, port ownership | host restriction `--disable_tracer --disable_counter_rd --disable_port_owner` |
+| NIC sharing with the BMC (NC-SI) | host firmware policy: BMC on its dedicated port |
+| Arm-side memory | no host-visible function maps it in DPU mode; checked by listing the host's BARs on the bench |
+| card console | UART header only; production image runs no login |
+
+Host restriction may or may not persist across card power cycles on a
+given firmware (task 13). helm applies it on every card boot from an
+early unit that runs before helm's own start and before it answers DHCP,
+reads it back, and reports it in `hardware_identity`. The window between
+card power-on and that unit is a race with the host's firmware; the
+host's own firmware is the R640's UEFI under the setup password, so the
+window needs a compromised host firmware, which is outside what this
+design defends.
+
+What remains, all denial of service: the host can reset its functions
+or the slot (a secondary bus reset reaches the card), and it can stop
+answering the mailbox. A compromised host cannot read helm's keys,
+change the card image or change the card's firmware.
+
+## The card image
+
+```
+eMMC (64 GB class)
+├── ESP           card UEFI's boot entries; signed UKIs A and B
+├── slot A        erofs root + dm-verity tree (roothash in UKI A's cmdline)
+├── slot B        same, for the other image
+├── store         helm sealed store (>= 2 GiB, cold-start Req 1)
+└── cache         image cache (hull UKIs, card images, AKIMAGE chunks)
+```
+
+- Built in this repository like hull's UKI, for aarch64: our kernel
+  config (mlx5_core with switchdev and representors, devlink, vfio for
+  the virtio-net controller, AF_XDP, dm-verity, erofs, cgroup v2, the
+  SBSA watchdog), a minimal init that sets up cgroups and host
+  restriction and starts helm, oar-net, oar-blk and the virtio-net
+  controller.
+- NVIDIA's virtio-net controller and its libraries come from the BFB
+  release task 13 identifies as the newest with BlueField-2 emulation.
+  They are vendored as files with SHA-256 digests (not built), listed in
+  `DEPENDENCIES.md` with their licence, and copied into the image.
+- The debug variant adds a console shell and is marked in the image
+  header; kythira metal enrolls it only in a cell flagged `bench`.
+- The bench may first run on NVIDIA's stock BlueField OS to answer task
+  13's questions; that card is never enrolled outside the bench.
+
+### Updates
+
+The controller assigns a card image with `boot_image` (link 25) and
+`HostImageKind::card = 5`. helm fetches it from the boot layer (or a
+fleet-cells boot cache), verifies it against the compiled-in image keys,
+writes the UKI and root to the inactive slot, and sets that slot as the
+card UEFI's next boot with a three-try boot counter. Nothing happens
+until the next host power cycle, which the controller schedules after
+draining or with `force`. After the card boots the new slot, helm marks
+it good only on the next `keep_image` naming its digest; a slot that
+never reaches the controller falls back by the boot counter.
+
+### Factory install and recovery
+
+1. Operator racks the card and connects the out-of-band port to the
+   control VLAN.
+2. The card's UEFI HTTP-boots the installer from kythira metal's boot
+   layer (proxyDHCP names it, as for hosts).
+3. The installer writes the eMMC layout and both slots, sets DPU mode
+   (`INTERNAL_CPU_MODEL=EMBEDDED_CPU`) and host restriction, and powers
+   down.
+4. The operator enrolls our Secure Boot keys on the card's UEFI (UART
+   or the card UEFI's menu) and sets its boot order to the ESP, then the
+   out-of-band HTTP boot.
+5. On the next host power-on the card boots slot A; helm enrolls inside
+   an operator-opened window (`dpu-profiles` Requirement 5.2).
+
+With both slots bad, the card falls through to step 2; the boot layer
+answers only if the controller marked the server for reinstall.
+
+## Sharing eight cores and 16 GB
+
+Starting budget for the combined placement, to be replaced by bench
+measurements (task 14):
+
+| cgroup | CPU set | Memory | Notes |
+|---|---|---|---|
+| system + helm | 0-1 | >= 2 GiB reserved | controller link, mailbox, boot server, image fetch, card watchdog |
+| virtio-net controller | 1 (shared, low weight) | 512 MiB | NVIDIA daemon |
+| oar-net | 2-5 | 4 GiB | AF_XDP on representors, busy poll |
+| oar-blk | 6-7 | 6 GiB | XTS with Arm crypto extensions, NVMe/TCP and iSCSI targets |
+| headroom | | ~3 GiB | page cache, kernel |
+
+helm runs with a higher CPU weight than everything sharing its cores.
+The data roles cannot schedule on cores 0-1. A role that dies is
+restarted by init and re-enrolls over its sideband, which already
+re-sends its keys and frames. The card's SBSA watchdog is petted from
+helm's main loop with a 30 s timeout.
+
+Software forwarding on four A72 cores will not reach 25 Gb/s with small
+packets. The card's capacity report carries the measured budgets, the
+controller places against them, and eswitch offload of established flows
+(`dpu-profiles` design) raises them later without a format change.
+
+## Combined and split placement
+
+```
+ combined                         split
+ ┌───────────── card ──────────┐  ┌─ control card ─┐  DAC  ┌─ data card ──────┐
+ │ helm ─ AF_UNIX ─ oar-net    │  │ helm           │◄─────►│ oar-net, oar-blk │
+ │      └ AF_UNIX ─ oar-blk    │  │ host port, OOB │ p1─p1 │ guest fns, 25G   │
+ └─────────────────────────────┘  └────────────────┘       └──────────────────┘
+```
+
+- Combined: `SocketBinding` between processes, as harbor runs today.
+- Split: `EthernetSidebandBinding`, a new binding. Each frame is
+  `ethertype 0x88B6 | magic 'AKSB' | version u8 | slot u8 | seq u32 |
+  packet (the SMBus packet with PEC that SocketBinding carries) | tag
+  [16]`, the tag an AES-GCM tag under a key both ends derive from the
+  data role's enrollment with helm. A dedicated cable keeps the
+  backplane's property that the sideband is a link nobody else is on;
+  the tag guards against the cable being moved or tapped. Sequence
+  numbers reject replays; a gap closes and reopens the sideband.
+- The data card runs the same card image with no helm: its init starts
+  only the data roles named in its configuration, which it receives
+  from helm over the sideband at role enrollment.
+- On the R640 both cards fit (three x16/x8 slots). The second card is a
+  purchase decision, so the split placement is tested in harbor first.
+- The data card can later be a BlueField-3 under its own profile; the
+  control card does not care what the data card is, only that its roles
+  enroll.
+
+### Migration between placements
+
+Guest functions are PCIe functions of a particular card, so a guest
+cannot keep its NIC while it moves between cards. Migration is therefore
+a drain, not a live move, and needs no new state transfer: everything a
+role holds is re-sent by helm and the controller when its sideband
+opens.
+
+1. The controller drains the server (khold/ec2 `evacuate`, live moves
+   for volumes, or stops guests).
+2. It powers the host off through the `redfish` driver.
+3. The operator adds or removes the data card and cable, or, with both
+   already installed, the controller sends a signed `card_placement`
+   record (link type 40: `combined` or `split`, with the data card's
+   serial), which helm keeps in its sealed store and applies at the
+   next card boot (task 9).
+4. Power on, roles enroll, the controller records the new placement and
+   re-opens the server for placement.
+
+harbor runs both directions with guests whose disks and addresses are
+checked before and after (task 12).
+
+## harbor `bluefield2` mode
+
+```
+L0
+├── QEMU card VM (aarch64 TCG, or native KVM)   8 vCPU, 16 GiB, AAVMF Secure Boot
+│     disk: emmc.img (real layout)   nic0 ── br-dc (OOB)
+│     nic1..n ═══ socket pairs ═══╗
+├── QEMU host L1 (x86-64, q35, intel-iommu)
+│     nic: host port (OVMF HTTP boot)   nic: mailbox fn (vfio-pci, hull's userspace driver)
+│     nics: guest fns (passed to L2 by hull)
+└── ak-bmc-sim: Redfish subset, couples power of both VMs, BIOS attributes, AC recovery
+```
+
+- Each host-side function is a QEMU virtio-net device in L1 whose
+  backend is a socket connected to a NIC in the card VM; inside the card
+  VM that NIC stands in for the function's representor. Guest NIC
+  hot-plug is a QMP `device_add` on both VMs.
+- The mailbox function is bound to `vfio-pci` in L1, so hull's userspace
+  virtio-net driver runs against a real virtio device under an IOMMU.
+- `ak-bmc-sim` implements `ComputerSystem` power and reset, boot
+  override, `Bios` attributes with pending jobs, and AC recovery. It
+  starts and stops the card VM with the host VM, and offers
+  `--warm-reset=keep|reset` for the card.
+- `HostRestriction` has a harbor implementation that reads a file the
+  test controls, so the refusal path runs.
+- The per-change job runs the card VM natively under KVM with an
+  x86-64 build of the card image, which tests everything but the
+  architecture. A scheduled job runs the real aarch64 image under TCG;
+  it is slow and checks function, never performance.
+
+## Number reservations
+
+Checked against `main` and open drafts on 2026-12-01:
+
+| Space | Numbers |
+|---|---|
+| Link records | 40 `card_placement` |
+| Report kinds | 40 `card_status` |
+| Host image kinds | 5 `card` |
+| Ethertypes | 0x88B6 sideband between cards (0x88B5 is the mailbox) |
+| `host_power` refusal reasons | `use_redfish_driver` |
+
+The first task re-checks them against `main`.
+
+## Open questions
+
+1. Does the MBF2H332A lose power in host S5 on the R640, and does its
+   Arm side survive a host warm reboot? (Task 13.)
+2. Does host restriction persist across card power cycles on the pinned
+   firmware, or only until the next card boot? (Task 13; helm reapplies
+   it either way.)
+3. What is the iDRAC9's AC recovery user-delay range? (Task 13.)
+4. Which BFB release is the newest with BlueField-2 virtio-net
+   emulation, and is its controller's licence compatible with shipping
+   it inside our image? (Task 13; if not, the VF fallback in
+   `dpu-profiles` becomes the default.)
+5. Is a second card bought for the split-placement bench run? (Clark.)

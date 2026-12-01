@@ -1,0 +1,132 @@
+# Implementation Plan — BlueField-2 as the control-plane card
+
+Each task is one PR unless noted. Tasks 1-12 run in the cloud and in
+harbor. Tasks 13-15 need the bench R640 and Clark's typed go; task 15
+also needs a second card. This spec builds on `dpu-profiles` tasks 1-5
+(profiles, mailbox transport split, Ethernet mailbox, Redfish power,
+HTTP boot), and task 13 should run before tasks 3-6 are finished,
+because its answers decide details in them.
+
+- [ ] 1. Numbers and formats
+  - re-check the reservations in the design against `main`;
+    `HostImageKind::card = 5`; `card_status` report (kind 40) and
+    `card_placement` record (link 40) codecs with vectors and fuzz
+    targets; card fields in `hardware_identity` (model, PSID, serial,
+    firmware versions, image digest and slot, emulation version, DPU
+    mode, restriction state); `use_redfish_driver` refusal reason
+  - _Requirements: 1.3, 4.5, 6.5, 7.6_
+
+- [ ] 2. Card checks and host restriction
+  - `CardChecks` (DPU mode, Arm crypto extensions) and a
+    `HostRestriction` interface with a `bluefield2` implementation
+    (apply and read back through `mlxprivhost` / `mlxconfig`) and a
+    harbor implementation backed by a test-controlled file; helm keeps
+    the host parked and raises a host fault when either fails; oar-blk
+    refused without crypto extensions; re-check on every card boot
+  - _Requirements: 1.1, 1.2, 1.4, 2.1, 2.2_
+
+- [ ] 3. Parked host and host firmware policy
+  - Redfish `Bios` reads and pending-job writes in `RedfishPower`'s
+    client; `HostFirmwarePolicy` (expected attributes per BMC model,
+    R640 first) checked at enrollment and every card boot; differences
+    reported by attribute name; signed apply at enrollment only; parked
+    host replaces hold-in-reset on `bluefield2`
+  - _Requirements: 3.1, 3.2_
+
+- [ ] 4. `host_power` and cold start on `bluefield2`
+  - `on` refused with `use_redfish_driver`; `hold` parks; `cycle` and
+    `off` (report, flush store, then BMC); `power_policy` written into
+    the BMC's AC recovery policy and delay, remainder waited with the
+    host parked; `bmc_delay` boot source in `cold_start`; AC-loss
+    detection from the BMC's power-on reason
+  - _Requirements: 3.3-3.6_
+
+- [ ] 5. Card image build
+  - aarch64 kernel config, minimal init (cgroups, host restriction
+    unit before helm, role start-up), erofs root with dm-verity, signed
+    UKI; native-architecture variant for harbor's per-change job; debug
+    variant marked in the image header; vendored NVIDIA virtio-net
+    controller with digests and `DEPENDENCIES.md` entry; built in the
+    arm64 CI job
+  - _Requirements: 2.3-2.5, 4.1-4.3_
+
+- [ ] 6. eMMC layout, slots and updates
+  - partitioning, ESP entries, A/B slots with boot counter and fallback;
+    card images assigned by `boot_image` kind `card`, written to the
+    inactive slot, applied at the next host power cycle only, promoted
+    on `keep_image`; no card reboot while the host runs except by
+    watchdog
+  - _Requirements: 4.4-4.7_
+
+- [ ] 7. Factory installer and recovery
+  - installer image served by kythira metal's boot layer over the
+    card's out-of-band HTTP Boot; writes layout and slots, sets DPU mode
+    and restriction; operator runbook for Secure Boot key enrollment
+    (`docs/`); Secure Boot state reported and enforced by enrollment;
+    reinstall only when marked; harbor case boots the card VM from the
+    installer
+  - _Requirements: 5.1-5.5_
+
+- [ ] 8. Sharing the card
+  - cgroup v2 CPU sets, weights and memory limits per role from helm's
+    configuration (default budget from the design); per-role restart
+    and report; SBSA watchdog petted from helm's main loop;
+    `card_status` reporting; card capacity in the capacity report;
+    harbor load test showing mailbox round trip and controller link
+    within their timeouts while the data roles are saturated
+  - _Requirements: 6.1-6.7_
+
+- [ ] 9. Split placement
+  - `EthernetSidebandBinding` (frame codec with vectors and fuzz
+    target, AES-GCM tag keyed from role enrollment, sequence numbers,
+    gap closes the sideband); data-card init that starts only data
+    roles; `card_placement` applied at the next card boot; unit tests
+    over a veth pair
+  - _Requirements: 7.1-7.6_
+
+- [ ] 10. harbor `bluefield2` mode
+  - card VM (native KVM and aarch64 TCG), eMMC image, OOB on `br-dc`,
+    host port, mailbox function and guest functions as socket-backed
+    NIC pairs with QMP hot-plug on both VMs; `ak-bmc-sim` (Redfish
+    subset, BIOS attributes, AC recovery, coupled power,
+    `--warm-reset=keep|reset`); per-change job on the nested-KVM runner
+    (harbor task 9), scheduled aarch64 job
+  - _Requirements: 9.1-9.4_
+
+- [ ] 11. harbor scenarios and faults
+  - full life in both placements: install, enrollment window, parked
+    host, HTTP boot, guests with NICs and volumes, image update, cold
+    start by simulated AC loss, decommission; faults: card reboot under
+    a running host, helm crash, data role killed for memory, BMC
+    unreachable, host firmware policy drift, both slots bad, sideband
+    cable pulled
+  - _Requirements: 9.5, 3.1-3.6, 4.6, 4.7_
+
+- [ ] 12. Migration paths
+  - harbor tests combined to split and split to combined, with guests
+    whose disks and addresses are checked before and after; drain
+    refuses while a guest runs; helm restart in place with guests
+    running in both placements, with no interruption of guest traffic
+  - _Requirements: 8.1-8.5_
+
+- [ ] 13. Bench run 1: hardware facts (needs Clark's typed go)
+  - on the R640 with the card on NVIDIA's stock BlueField OS: card power
+    in host S5, card across a host warm reboot, host restriction
+    persistence, virtio-net emulation version and controller licence,
+    Arm crypto extensions, iDRAC9 AC recovery delay range and BIOS
+    attribute names, host BAR listing; results written into this design
+  - _Requirements: 10.1, 10.4_
+
+- [ ] 14. Bench run 2: the card image, end to end (needs Clark's typed go)
+  - install the card image; `dpu-profiles` task 10 lifecycle plus
+    host-side isolation checks (no rshim device, mlxconfig and flint
+    writes refused), card reboot handling, cold start by AC loss (a
+    switched PDU or a pulled cord), control-plane latency and data-plane
+    budgets under full load; the measured budget replaces the design's
+    starting table
+  - _Requirements: 2.3, 10.2, 10.4, 6.6, 6.7_
+
+- [ ] 15. Bench run 3: split placement (needs a second card and Clark's typed go)
+  - two cards and a DAC cable in the R640; migration both ways with a
+    guest
+  - _Requirements: 10.3, 10.4, 8.3_

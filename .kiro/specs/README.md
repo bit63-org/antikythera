@@ -21,6 +21,7 @@ Steering that applies to all of them is in `../steering/`.
 | [fleet-scale-networking](fleet-scale-networking/) | Certified VTEP credentials instead of peer lists, stable tunnel keys, VPC delta streams, bulk frames over Ethernet, mapping lookups, edge groups, reusable VNIs and MACs | 0/18 |
 | [server-provisioning](server-provisioning/) | helm's side of the kythira metal host lifecycle: enrollment, host power and boot, decommission | 0/7 |
 | [dpu-profiles](dpu-profiles/) | Hardware profiles: BlueField-2 first (Ethernet mailbox, BMC power, HTTP boot, virtio-net guest NICs (VF fallback), NVMe/TCP volumes), BlueField-3 later behind the same interfaces | 0/10 |
+| [bluefield2-control-card](bluefield2-control-card/) | The BlueField-2 as the server's control-plane computer: our signed card image on its Arm cores, host restriction, a parked host and BMC-driven power and cold start, the 8-core budget, combined or split (two-card) placement, harbor's card VM | 0/15 |
 | [backplane-hardware](backplane-hardware/) | Physical PCIe backplane requirements | deferred |
 | [build-and-ci](build-and-ci/) | Toolchain, vcpkg, caching and CI, following kythira | 9/11 |
 

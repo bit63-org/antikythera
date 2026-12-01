@@ -109,6 +109,8 @@ add_library(ak_helm
   helm/key_store.cpp
   helm/mailbox.cpp
   helm/mailbox_device.cpp
+  helm/ethernet_mailbox.cpp
+  helm/frame_link.cpp
   helm/mctp.cpp
   helm/oar_link.cpp
   helm/oar_protocol.cpp
@@ -163,6 +165,7 @@ add_library(ak_hull
   hull/json.cpp
   hull/mailbox_client.cpp
   hull/mailbox_transport.cpp
+  hull/ethernet_transport.cpp
   hull/measured_boot.cpp
   hull/resource_allocator.cpp
   hull/sequence_tracker.cpp

@@ -1,0 +1,353 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// .kiro/specs/dpu-profiles/ Requirement 2, task 3: helm's EthernetMailbox
+// and hull's EthernetTransport joined by an in-memory link that can lose
+// frames, with the Mailbox and MailboxClient above them as ak-helm and
+// hull-agent use them. Each command is taken once and answered once even
+// when frames or their acknowledgements are lost, responses and events
+// arrive once and in order, a new agent never acts on a command meant for
+// the last one, and frames from another boot are dropped.
+
+#define BOOST_TEST_MODULE ethernet_mailbox_test
+#include <boost/test/unit_test.hpp>
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "ed25519_test_support.hpp"
+#include "helm/ethernet_mailbox.hpp"
+#include "helm/frame_link.hpp"
+#include "helm/mailbox.hpp"
+#include "helm/mailbox_frame.hpp"
+#include "helm/mailbox_transport.hpp"
+#include "hull/ethernet_transport.hpp"
+#include "hull/mailbox_client.hpp"
+#include "test_support.hpp"
+
+namespace mb = ak::helm::mailbox;
+namespace mf = ak::helm::mailbox_frame;
+using ak::helm::EthernetMailbox;
+using ak::helm::HostSlotKind;
+using ak::helm::Mailbox;
+using ak::hull::CommandOutcome;
+using ak::hull::EthernetTransport;
+using ak::hull::KeyId;
+using ak::hull::MailboxClient;
+using ak::hull::SequenceTracker;
+using ak::hull::SignatureVerifier;
+using ak::test::controller_key;
+using ak::test::TestSigner;
+using ak::test::unit_timeout_seconds;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr KeyId controller = 1;
+constexpr mb::ServerId this_server = 7;
+constexpr std::uint64_t epoch = 0x1'0000'0005;  // only the low 32 bits travel
+constexpr std::uint64_t sample_vm = 42;
+
+// One end of a point-to-point link. `drop` decides, per frame sent, whether
+// it is lost on the way.
+class Wire final : public ak::helm::FrameLink {
+public:
+    auto send(std::span<const std::byte> payload) -> bool override {
+        sent.emplace_back(payload.begin(), payload.end());
+        if (refuse) {
+            return false;
+        }
+        if (drop && drop(payload)) {
+            return true;  // gone on the wire
+        }
+        peer->inbox.emplace_back(payload.begin(), payload.end());
+        return true;
+    }
+    auto receive(std::span<std::byte> buffer) -> std::optional<std::size_t> override {
+        if (inbox.empty()) {
+            return std::nullopt;
+        }
+        const auto frame = std::move(inbox.front());
+        inbox.pop_front();
+        std::ranges::copy(
+            frame.begin(),
+            frame.begin() + static_cast<std::ptrdiff_t>(std::min(frame.size(), buffer.size())),
+            buffer.begin());
+        return frame.size();
+    }
+    [[nodiscard]] auto fd() const noexcept -> int override { return -1; }
+
+    Wire* peer{nullptr};
+    std::deque<std::vector<std::byte>> inbox;
+    std::vector<std::vector<std::byte>> sent;
+    std::function<bool(std::span<const std::byte>)> drop;
+    bool refuse{false};
+};
+
+auto kind_of(std::span<const std::byte> frame) -> mf::FrameKind {
+    return static_cast<mf::FrameKind>(frame[5]);
+}
+
+// Drops the next `n` frames of `kind` (for acks, of acks of `acked`).
+auto drop_next(int n, mf::FrameKind kind, std::optional<mf::FrameKind> acked = std::nullopt)
+    -> std::function<bool(std::span<const std::byte>)> {
+    return [n, kind, acked](std::span<const std::byte> f) mutable {
+        if (n == 0 || kind_of(f) != kind) {
+            return false;
+        }
+        if (acked && static_cast<mf::FrameKind>(f[mf::header_size]) != *acked) {
+            return false;
+        }
+        --n;
+        return true;
+    };
+}
+
+struct RecordingHandler final : ak::hull::CommandHandler {
+    auto handle(const mb::Message& msg, const mb::Body& /*body*/) -> CommandOutcome override {
+        seen.push_back(msg.header.seq);
+        return {};
+    }
+    std::vector<std::uint64_t> seen;
+};
+
+auto make_verifier() -> SignatureVerifier {
+    const std::array keys{controller_key(controller, ak::test::rfc_test1_public)};
+    auto v = SignatureVerifier::create(keys);
+    if (!v) {
+        throw std::runtime_error("key table");
+    }
+    return std::move(*v);
+}
+
+struct Rig {
+    TestSigner signer{ak::test::rfc_test1_secret};
+    SignatureVerifier verifier = make_verifier();
+    SequenceTracker sequence;
+    RecordingHandler handler;
+
+    Wire helm_wire;
+    Wire hull_wire;
+    EthernetMailbox::Clock::time_point now{EthernetMailbox::Clock::time_point{} + 1h};
+
+    std::vector<std::pair<HostSlotKind, mb::Slot>> to_helm;
+    Mailbox mailbox{
+        [this](HostSlotKind kind, const mb::Slot& slot) { to_helm.emplace_back(kind, slot); }};
+    EthernetMailbox helm{
+        helm_wire, static_cast<std::uint32_t>(epoch),
+        [this](HostSlotKind kind, const mb::Slot& slot) { mailbox.host_slot(kind, slot); },
+        EthernetMailbox::default_resend, [this] { return now; }};
+    EthernetTransport hull{hull_wire, epoch, EthernetTransport::default_resend,
+                           [this] { return now; }};
+    MailboxClient client{hull, this_server, verifier, sequence, handler};
+
+    Rig() {
+        helm_wire.peer = &hull_wire;
+        hull_wire.peer = &helm_wire;
+        mailbox.set_transport(helm);
+        BOOST_REQUIRE(client.attach().has_value());
+        settle();
+        BOOST_REQUIRE(hull.hello_acknowledged());
+    }
+
+    // Lets both ends handle what they have been sent, resending what is
+    // due, until the link is quiet.
+    auto settle() -> void {
+        for (int round = 0; round < 50; ++round) {
+            const bool quiet = helm_wire.inbox.empty() && hull_wire.inbox.empty();
+            helm.pump();
+            helm.tick();
+            (void)client.service();
+            if (quiet && helm_wire.inbox.empty() && hull_wire.inbox.empty()) {
+                return;
+            }
+        }
+    }
+
+    // Moves time on past the resend interval, then settles.
+    auto later() -> void {
+        now += 100ms;
+        settle();
+    }
+
+    [[nodiscard]] auto destroy(std::uint64_t seq) const -> mb::Slot {
+        const auto bytes = mb::encode_body(mb::DestroyVm{.vm_id = sample_vm});
+        return signer.signed_slot({.type = mb::Type::destroy_vm,
+                                   .seq = seq,
+                                   .body_len = static_cast<std::uint16_t>(bytes.size()),
+                                   .key_id = controller,
+                                   .server_id = this_server},
+                                  bytes);
+    }
+
+    [[nodiscard]] auto responses_to() const -> std::vector<std::uint64_t> {
+        std::vector<std::uint64_t> out;
+        for (const auto& [kind, slot] : to_helm) {
+            if (kind != HostSlotKind::response) {
+                continue;
+            }
+            const auto msg = mb::decode(slot);
+            BOOST_REQUIRE(msg.has_value());
+            out.push_back(std::get<mb::Response>(*mb::decode_body(*msg)).in_reply_to);
+        }
+        return out;
+    }
+};
+
+}  // namespace
+
+BOOST_FIXTURE_TEST_SUITE(ethernet_mailbox, Rig, *boost::unit_test::timeout(unit_timeout_seconds))
+
+BOOST_AUTO_TEST_CASE(a_command_is_taken_and_answered) {
+    BOOST_TEST(mailbox.post_command(destroy(1)));
+    settle();
+    BOOST_TEST(handler.seen == std::vector<std::uint64_t>{1});
+    BOOST_TEST(responses_to() == std::vector<std::uint64_t>{1});
+    BOOST_TEST(hull.stats().commands == 1U);
+    // Nothing is left to resend on either side.
+    const auto sent = helm_wire.sent.size() + hull_wire.sent.size();
+    later();
+    BOOST_TEST(helm_wire.sent.size() + hull_wire.sent.size() == sent);
+}
+
+BOOST_AUTO_TEST_CASE(a_lost_command_is_resent) {
+    helm_wire.drop = drop_next(1, mf::FrameKind::command);
+    BOOST_TEST(mailbox.post_command(destroy(1)));
+    settle();
+    BOOST_TEST(handler.seen.empty());
+    later();
+    BOOST_TEST(handler.seen == std::vector<std::uint64_t>{1});
+    BOOST_TEST(helm.stats().resends == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_lost_command_ack_does_not_run_it_twice) {
+    hull_wire.drop = drop_next(1, mf::FrameKind::ack, mf::FrameKind::command);
+    BOOST_TEST(mailbox.post_command(destroy(1)));
+    settle();
+    later();  // helm resends; hull sees the same doorbell and only acks
+    BOOST_TEST(handler.seen == std::vector<std::uint64_t>{1});
+    BOOST_TEST(responses_to() == std::vector<std::uint64_t>{1});
+    BOOST_TEST(hull.stats().commands == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_lost_response_is_resent_and_a_lost_ack_is_not_repeated) {
+    hull_wire.drop = drop_next(1, mf::FrameKind::response);
+    BOOST_TEST(mailbox.post_command(destroy(1)));
+    settle();
+    BOOST_TEST(responses_to().empty());
+    later();
+    BOOST_TEST(responses_to() == std::vector<std::uint64_t>{1});
+
+    helm_wire.drop = drop_next(1, mf::FrameKind::ack, mf::FrameKind::response);
+    BOOST_TEST(mailbox.post_command(destroy(2)));
+    settle();
+    later();  // hull resends response 2; helm acks it again but hands it on once
+    BOOST_TEST(responses_to() == (std::vector<std::uint64_t>{1, 2}));
+    BOOST_TEST(helm.stats().duplicates == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(events_arrive_once_and_in_order) {
+    // The second of three is lost: helm drops the third until the second
+    // comes again, and hull resends both.
+    int n = 0;
+    hull_wire.drop = [&n](std::span<const std::byte> f) {
+        return kind_of(f) == mf::FrameKind::event && ++n == 2;
+    };
+    for (std::uint64_t vm = 1; vm <= 3; ++vm) {
+        BOOST_TEST(client.send_event(mb::VmExited{.vm_id = vm}));
+    }
+    settle();
+    later();
+    std::vector<std::uint64_t> vms;
+    for (const auto& [kind, slot] : to_helm) {
+        BOOST_REQUIRE((kind == HostSlotKind::event));
+        const auto msg = mb::decode(slot);
+        vms.push_back(std::get<mb::VmExited>(*mb::decode_body(*msg)).vm_id);
+    }
+    BOOST_TEST(vms == (std::vector<std::uint64_t>{1, 2, 3}));
+    BOOST_TEST(helm.stats().out_of_order == 1U);
+    BOOST_TEST(mailbox.stats().events == 3U);
+}
+
+BOOST_AUTO_TEST_CASE(a_new_agent_never_runs_the_last_ones_command) {
+    // The command is lost, and the agent restarts before helm resends it.
+    helm_wire.drop = drop_next(1, mf::FrameKind::command);
+    BOOST_TEST(mailbox.post_command(destroy(1)));
+    settle();
+    BOOST_TEST(client.attach().has_value());
+    settle();
+    later();
+    BOOST_TEST(handler.seen.empty());
+    BOOST_TEST(helm.stats().hellos == 2U);
+
+    // The next command reaches the new agent.
+    BOOST_TEST(mailbox.post_command(destroy(2)));
+    settle();
+    BOOST_TEST(handler.seen == std::vector<std::uint64_t>{2});
+}
+
+BOOST_AUTO_TEST_CASE(no_command_is_taken_before_hello_is_acknowledged) {
+    helm_wire.drop = drop_next(1, mf::FrameKind::ack, mf::FrameKind::hello);
+    BOOST_TEST(client.attach().has_value());
+    settle();
+    BOOST_TEST(!hull.hello_acknowledged());
+    // A command helm sent before it saw the new hello is not taken.
+    helm_wire.inbox.clear();
+    hull_wire.inbox.push_back(mf::encode({.kind = mf::FrameKind::command,
+                                          .epoch = static_cast<std::uint32_t>(epoch),
+                                          .doorbell = 9,
+                                          .slot = destroy(5)}));
+    (void)client.service();
+    BOOST_TEST(hull.stats().before_hello == 1U);
+    later();  // the hello is resent and acknowledged
+    BOOST_TEST(hull.hello_acknowledged());
+    BOOST_TEST(handler.seen.empty());
+}
+
+BOOST_AUTO_TEST_CASE(frames_of_another_boot_are_dropped) {
+    helm.set_epoch(6);
+    BOOST_TEST(mailbox.post_command(destroy(1)));
+    settle();
+    BOOST_TEST(handler.seen.empty());
+    BOOST_TEST(hull.stats().wrong_epoch >= 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_refused_send_fails_the_post) {
+    helm_wire.refuse = true;
+    BOOST_TEST(!mailbox.post_command(destroy(1)));
+    BOOST_TEST(mailbox.stats().commands_unposted == 1U);
+    BOOST_TEST(helm.stats().send_failures == 1U);
+    helm_wire.refuse = false;
+    later();  // nothing pending to resend
+    BOOST_TEST(handler.seen.empty());
+}
+
+BOOST_AUTO_TEST_CASE(garbage_is_counted_and_ignored) {
+    hull_wire.inbox.push_back(std::vector<std::byte>(10, std::byte{0xFF}));
+    hull_wire.inbox.push_back(std::vector<std::byte>(mf::max_frame_size + 1, std::byte{0}));
+    helm_wire.inbox.push_back(mf::encode({.kind = mf::FrameKind::command,
+                                          .epoch = static_cast<std::uint32_t>(epoch),
+                                          .doorbell = 1}));
+    settle();
+    BOOST_TEST(hull.stats().bad_frames == 2U);
+    BOOST_TEST(helm.stats().unexpected == 1U);  // helm receives no commands
+    BOOST_TEST(handler.seen.empty());
+}
+
+BOOST_AUTO_TEST_CASE(a_full_queue_drops_the_oldest) {
+    hull_wire.drop = [](std::span<const std::byte> f) {
+        return kind_of(f) == mf::FrameKind::event;
+    };
+    for (std::uint64_t vm = 1; vm <= EthernetTransport::max_unacked + 2; ++vm) {
+        BOOST_TEST(client.send_event(mb::VmExited{.vm_id = vm}));
+    }
+    BOOST_TEST(hull.stats().dropped_unacked == 2U);
+}
+
+BOOST_AUTO_TEST_SUITE_END()

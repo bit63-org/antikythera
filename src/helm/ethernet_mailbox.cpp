@@ -1,0 +1,158 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#include "helm/ethernet_mailbox.hpp"
+
+#include <array>
+#include <utility>
+
+namespace ak::helm {
+
+namespace mf = mailbox_frame;
+
+EthernetMailbox::EthernetMailbox(FrameLink& link, std::uint32_t epoch, HostSlotHandler on_host_slot,
+                                 std::chrono::milliseconds resend,
+                                 std::function<Clock::time_point()> clock)
+    : _link{&link},
+      _on_host_slot{std::move(on_host_slot)},
+      _resend{resend},
+      _clock{std::move(clock)},
+      _epoch{epoch} {}
+
+auto EthernetMailbox::now() const -> Clock::time_point {
+    return _clock ? _clock() : Clock::now();
+}
+
+auto EthernetMailbox::send_locked(const mf::Frame& f) -> bool {
+    if (!_link->send(mf::encode(f))) {
+        ++_stats.send_failures;
+        return false;
+    }
+    return true;
+}
+
+auto EthernetMailbox::ack_locked(mf::FrameKind kind, std::uint32_t doorbell) -> void {
+    (void)send_locked(
+        {.kind = mf::FrameKind::ack, .epoch = _epoch, .doorbell = doorbell, .acked = kind});
+}
+
+auto EthernetMailbox::restart_locked() -> void {
+    _pending.reset();
+    _responses_seen = 0;
+    _events_seen = 0;
+}
+
+auto EthernetMailbox::post_command(const mailbox::Slot& slot, std::uint32_t doorbell) -> bool {
+    const std::scoped_lock lock{_mutex};
+    if (!send_locked({.kind = mf::FrameKind::command,
+                      .epoch = _epoch,
+                      .doorbell = doorbell,
+                      .slot = slot})) {
+        return false;
+    }
+    _pending = Pending{.slot = slot, .doorbell = doorbell, .sent = now()};
+    return true;
+}
+
+auto EthernetMailbox::reset() -> void {
+    const std::scoped_lock lock{_mutex};
+    restart_locked();
+}
+
+auto EthernetMailbox::set_epoch(std::uint32_t epoch) -> void {
+    const std::scoped_lock lock{_mutex};
+    _epoch = epoch;
+    restart_locked();
+}
+
+auto EthernetMailbox::handle_locked(const mf::Frame& f) -> std::optional<Delivery> {
+    if (f.epoch != _epoch) {
+        ++_stats.wrong_epoch;
+        return std::nullopt;
+    }
+    switch (f.kind) {
+        case mf::FrameKind::ack:
+            if (f.acked == mf::FrameKind::command && _pending && _pending->doorbell == f.doorbell) {
+                _pending.reset();
+            } else if (f.acked != mf::FrameKind::command) {
+                ++_stats.unexpected;
+            }
+            return std::nullopt;
+        case mf::FrameKind::hello:
+            ++_stats.hellos;
+            restart_locked();
+            ack_locked(mf::FrameKind::hello, 0);
+            return std::nullopt;
+        case mf::FrameKind::response:
+        case mf::FrameKind::event: {
+            const bool response = f.kind == mf::FrameKind::response;
+            std::uint32_t& seen = response ? _responses_seen : _events_seen;
+            if (f.doorbell == seen + 1) {
+                seen = f.doorbell;
+                ack_locked(f.kind, f.doorbell);
+                return Delivery{.kind = response ? HostSlotKind::response : HostSlotKind::event,
+                                .slot = f.slot};
+            }
+            if (!mf::after(f.doorbell, seen)) {
+                ++_stats.duplicates;  // its ack was lost: acknowledge again
+                ack_locked(f.kind, f.doorbell);
+            } else {
+                ++_stats.out_of_order;
+            }
+            return std::nullopt;
+        }
+        case mf::FrameKind::command:
+            break;
+    }
+    ++_stats.unexpected;
+    return std::nullopt;
+}
+
+auto EthernetMailbox::pump() -> void {
+    std::array<std::byte, mf::max_frame_size> buffer{};
+    for (;;) {
+        std::optional<Delivery> delivery;
+        {
+            const std::scoped_lock lock{_mutex};
+            const auto n = _link->receive(buffer);
+            if (!n) {
+                return;
+            }
+            ++_stats.frames_in;
+            if (*n > buffer.size()) {
+                ++_stats.bad_frames;
+                continue;
+            }
+            const auto frame = mf::decode(std::span{buffer}.first(*n));
+            if (!frame) {
+                ++_stats.bad_frames;
+                continue;
+            }
+            delivery = handle_locked(*frame);
+        }
+        if (delivery && _on_host_slot) {
+            _on_host_slot(delivery->kind, delivery->slot);
+        }
+    }
+}
+
+auto EthernetMailbox::tick() -> void {
+    const std::scoped_lock lock{_mutex};
+    const auto t = now();
+    if (!_pending || t - _pending->sent < _resend) {
+        return;
+    }
+    ++_stats.resends;
+    (void)send_locked({.kind = mf::FrameKind::command,
+                       .epoch = _epoch,
+                       .doorbell = _pending->doorbell,
+                       .slot = _pending->slot});
+    _pending->sent = t;
+}
+
+auto EthernetMailbox::stats() const -> EthernetMailboxStats {
+    const std::scoped_lock lock{_mutex};
+    return _stats;
+}
+
+}  // namespace ak::helm

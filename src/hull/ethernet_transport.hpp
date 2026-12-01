@@ -1,0 +1,123 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// EthernetTransport: hull's MailboxTransport for a BlueField-2, mailbox
+// frames (helm/mailbox_frame.hpp) on the host-facing function
+// (.kiro/specs/dpu-profiles/ Requirement 2, task 3). The FrameLink under
+// it is hull's userspace virtio-net driver or, as the fallback, an
+// AF_PACKET socket on the ConnectX host port.
+//
+// attach() throws away whatever the link already holds and sends hello.
+// Until helm acknowledges the hello no command is taken, so a command
+// helm posted to an earlier agent is never acted on by this one (the BAR0
+// rule; helm's EthernetMailbox drops it on hello). The hello is resent on
+// poll() until it is acknowledged.
+//
+// Commands: a command frame with a doorbell other than the last one taken
+// becomes the command slot and doorbell MailboxClient reads; every command
+// frame is acknowledged, so helm stops resending. Only frames of the
+// mailbox ethertype reach the link at all, and anything that does not
+// decode, or carries another epoch, is dropped and counted
+// (Requirement 2.3). Commands are still verified against the controller's
+// signature above this transport (Requirement 2.5).
+//
+// Responses and events: each kind is numbered from 1 and kept until helm
+// acknowledges its number; poll() resends every unacknowledged one of a
+// kind, oldest first, once the oldest has waited the resend interval.
+// helm takes them only in order. At most `max_unacked` of each kind wait;
+// beyond that the oldest is dropped and counted (helm's router times out
+// a lost response as it would on BAR0).
+//
+// MailboxClient calls command_doorbell() on every service(), which polls
+// the link first (except the baseline read right after attach), so the
+// agent only has to call service() when fd() is readable and on a timer
+// for resends.
+//
+// Not thread-safe: the agent's loop owns it.
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+
+#include "helm/frame_link.hpp"
+#include "helm/mailbox.hpp"
+#include "helm/mailbox_frame.hpp"
+#include "hull/mailbox_transport.hpp"
+
+namespace ak::hull {
+
+struct EthernetTransportStats {
+    std::uint64_t frames_in{0};
+    std::uint64_t bad_frames{0};
+    std::uint64_t wrong_epoch{0};
+    std::uint64_t unexpected{0};       // a kind hull does not receive
+    std::uint64_t before_hello{0};     // a command before helm acknowledged hello
+    std::uint64_t commands{0};         // new command doorbells taken
+    std::uint64_t resends{0};          // responses, events and hellos sent again
+    std::uint64_t dropped_unacked{0};  // pushed out of a full queue
+    std::uint64_t send_failures{0};
+};
+
+class EthernetTransport final : public MailboxTransport {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::milliseconds default_resend{50};
+    static constexpr std::size_t max_unacked = 32;
+
+    // `link` outlives the transport. `epoch` is the boot epoch from the
+    // provisioning frame (its low 32 bits travel in each frame).
+    EthernetTransport(helm::FrameLink& link, std::uint64_t epoch,
+                      std::chrono::milliseconds resend = default_resend,
+                      std::function<Clock::time_point()> clock = {});
+
+    // MailboxTransport.
+    [[nodiscard]] auto attach() -> std::expected<void, AttachError> override;
+    [[nodiscard]] auto command_doorbell() -> std::uint32_t override;
+    [[nodiscard]] auto read_command() -> helm::mailbox::Slot override { return _command; }
+    auto send(HullSlot which, const helm::mailbox::Slot& slot) -> void override;
+
+    // Handles every frame waiting and resends what is due.
+    auto poll() -> void;
+
+    [[nodiscard]] auto fd() const noexcept -> int { return _link->fd(); }
+    [[nodiscard]] auto hello_acknowledged() const noexcept -> bool { return _hello_acked; }
+    [[nodiscard]] auto stats() const noexcept -> const EthernetTransportStats& { return _stats; }
+
+private:
+    struct Unacked {
+        std::uint32_t number{0};
+        helm::mailbox::Slot slot{};
+    };
+    struct Outbox {
+        std::deque<Unacked> waiting;
+        std::uint32_t last_number{0};
+        Clock::time_point oldest_sent{};
+    };
+
+    auto handle(const helm::mailbox_frame::Frame& f) -> void;
+    auto send_frame(const helm::mailbox_frame::Frame& f) -> void;
+    auto send_hello() -> void;
+    auto outbox(helm::mailbox_frame::FrameKind kind) -> Outbox&;
+    auto resend(helm::mailbox_frame::FrameKind kind, Outbox& box, Clock::time_point t) -> void;
+    [[nodiscard]] auto now() const -> Clock::time_point;
+
+    helm::FrameLink* _link;
+    std::uint32_t _epoch;
+    std::chrono::milliseconds _resend;
+    std::function<Clock::time_point()> _clock;
+
+    bool _hello_acked{false};
+    bool _baseline_pending{false};  // the next command_doorbell() is the baseline
+    Clock::time_point _hello_sent{};
+    std::uint32_t _doorbell{0};
+    helm::mailbox::Slot _command{};
+    Outbox _responses;
+    Outbox _events;
+    EthernetTransportStats _stats;
+};
+
+}  // namespace ak::hull

@@ -377,13 +377,16 @@ inline constexpr std::uint8_t usage_detached = 0x01;
 // members and sixteen attachments); tests/oar_protocol_test.cpp pins them.
 inline constexpr std::size_t min_replica_config_frame = 0x88 + 0x20 + 64;
 inline constexpr std::size_t max_replica_config_frame = 0x88 + (5 * 0x20) + (16 * 0x18) + 64;
-// proto::VpcConfigFrame version 2 sizes, mirrored (one block, subnet,
+// proto::VpcConfigFrame version 3 sizes, mirrored (one block, subnet,
 // table and local route; five blocks, four DNS servers per family, 200
-// subnets, 200 tables, 4,096 routes and a 253-byte domain);
-// tests/oar_protocol_test.cpp pins them.
+// subnets, 200 tables, 4,096 routes, a 253-byte domain, an internet and an
+// egress-only gateway of 24 bytes and 16 NAT gateways of 24 bytes, eight
+// addresses and sixteen 2-byte blocks); tests/oar_protocol_test.cpp pins
+// them.
 inline constexpr std::size_t min_vpc_config_frame = 0x48 + 0x08 + 0x20 + 0x08 + 0x20 + 64;
 inline constexpr std::size_t max_vpc_config_frame =
-    0x48 + (5 * 0x08) + (4 * 4) + (4 * 16) + (200 * 0x20) + (200 * 0x08) + (4096 * 0x20) + 253 + 64;
+    0x48 + (5 * 0x08) + (4 * 4) + (4 * 16) + (200 * 0x20) + (200 * 0x08) + (4096 * 0x20) + 253 +
+    (2 * 0x18) + (16 * (0x18 + (8 * 4) + (16 * 2))) + 64;
 static_assert(max_vpc_config_frame <= max_map_frame);
 // Largest GroupMembers frame (proto::max_group_members_size: 32-byte
 // header, 512 groups of 24 bytes, 4096 VTEPs of 16, 64-byte signature),

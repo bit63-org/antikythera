@@ -460,22 +460,120 @@ auto prefix(std::string_view s) -> std::expected<Prefix, std::string> {
     return std::unexpected("bad prefix address " + text);
 }
 
-// vpc-config VNI VERSION then key=value options (VpcConfig version 2,
-// vpc-subnets-routing design "Test controller and harbor"):
+// vpc-config VNI VERSION then key=value options (VpcConfig version 3,
+// vpc-subnets-routing and vpc-internet-gateways designs "Test controller
+// and harbor"):
 //   gateway=MAC                       the VPC's gateway MAC (required)
+//   gateway=ID,igw|eigw               an internet or egress-only gateway
+//   gateway=ID,nat,SUBNET,ADDR[,ADDR...][,blocks=I:B[,I:B...]]
+//                                     a NAT gateway, its private addresses
+//                                     and the port blocks this server owns
+//                                     (address index : block 0..62)
 //   block=PREFIX/LEN                  an IPv4 block; the first is the primary
 //   block6=PREFIX/56                  the IPv6 block
 //   subnet=ID,PREFIX/LEN[,PREFIX/64],TABLE
 //   table=N[,main]                    exactly one main table
-//   route=TABLE,PREFIX/LEN,local|NIC  local routes are added for every
+//   route=TABLE,PREFIX/LEN,local|NIC|igw:ID|eigw:ID|nat:ID
+//                                     local routes are added for every
 //                                     block in every table when left out
 //   dns=ADDRESS (repeatable, either family), domain=NAME,
 //   lease=SECONDS (default 3600)
+// A route target: local, a NIC ID, or KIND:GATEWAY_ID.
+auto vpc_route_target(std::string_view text, proto::VpcRoute& r)
+    -> std::expected<void, std::string> {
+    if (text == "local") {
+        return {};
+    }
+    constexpr std::array<std::pair<std::string_view, proto::RouteKind>, 3> gateways{{
+        {"igw:", proto::RouteKind::igw},
+        {"eigw:", proto::RouteKind::eigw},
+        {"nat:", proto::RouteKind::nat},
+    }};
+    r.kind = proto::RouteKind::nic;
+    for (const auto& [tag, kind] : gateways) {
+        if (text.starts_with(tag)) {
+            r.kind = kind;
+            text.remove_prefix(tag.size());
+            break;
+        }
+    }
+    auto id = number<std::uint64_t>(text, "route target");
+    if (!id) {
+        return std::unexpected(id.error());
+    }
+    r.target_nic = *id;
+    return {};
+}
+
+// gateway=ID,igw|eigw or gateway=ID,nat,SUBNET,ADDR[,ADDR...][,blocks=I:B,...]
+auto vpc_gateway_option(std::string_view value, proto::VpcConfigFrame& c)
+    -> std::expected<void, std::string> {
+    const auto fields = split(value, ',');
+    auto id = number<std::uint64_t>(fields[0], "gateway id");
+    if (!id) {
+        return std::unexpected(id.error());
+    }
+    proto::VpcGateway g{.gateway_id = *id,
+                        .kind = proto::GatewayKind::igw,
+                        .subnet_id = 0,
+                        .addresses = {},
+                        .blocks = {}};
+    if (fields.size() == 2 && (fields[1] == "igw" || fields[1] == "eigw")) {
+        g.kind = fields[1] == "igw" ? proto::GatewayKind::igw : proto::GatewayKind::eigw;
+        c.gateways.push_back(std::move(g));
+        return {};
+    }
+    if (fields.size() < 4 || fields[1] != "nat") {
+        return std::unexpected(
+            "vpc-config: gateway wants MAC, ID,igw|eigw or ID,nat,SUBNET,ADDR[,ADDR...]"
+            "[,blocks=I:B,...]");
+    }
+    g.kind = proto::GatewayKind::nat;
+    auto subnet = number<std::uint64_t>(fields[2], "NAT gateway subnet");
+    if (!subnet) {
+        return std::unexpected(subnet.error());
+    }
+    g.subnet_id = *subnet;
+    bool blocks = false;
+    for (auto field : std::span{fields}.subspan(3)) {
+        if (field.starts_with("blocks=")) {
+            blocks = true;
+            field.remove_prefix(std::string_view{"blocks="}.size());
+        }
+        if (!blocks) {
+            const std::string text{field};
+            proto::Ipv4Address a{};
+            if (inet_pton(AF_INET, text.c_str(), a.data()) != 1) {
+                return std::unexpected("vpc-config: bad NAT gateway address " + text);
+            }
+            g.addresses.push_back(a);
+            continue;
+        }
+        const auto colon = field.find(':');
+        if (colon == std::string_view::npos) {
+            return std::unexpected("vpc-config: a NAT block wants ADDRESS_INDEX:BLOCK");
+        }
+        auto index = number<std::uint8_t>(field.substr(0, colon), "NAT block address index");
+        auto block = number<std::uint8_t>(field.substr(colon + 1), "NAT block");
+        if (!index) {
+            return std::unexpected(index.error());
+        }
+        if (!block) {
+            return std::unexpected(block.error());
+        }
+        g.blocks.push_back({.address_index = *index, .block = *block});
+    }
+    std::ranges::sort(g.blocks);
+    c.gateways.push_back(std::move(g));
+    return {};
+}
+
 auto vpc_route_option(std::string_view value, proto::VpcConfigFrame& c)
     -> std::expected<void, std::string> {
     const auto fields = split(value, ',');
     if (fields.size() != 3) {
-        return std::unexpected("vpc-config: route wants TABLE,PREFIX/LEN,local|NIC");
+        return std::unexpected(
+            "vpc-config: route wants TABLE,PREFIX/LEN,local|NIC|igw:ID|eigw:ID|nat:ID");
     }
     auto table = number<std::uint16_t>(fields[0], "route table");
     auto p = prefix(fields[1]);
@@ -490,13 +588,8 @@ auto vpc_route_option(std::string_view value, proto::VpcConfigFrame& c)
                       .length = p->length,
                       .prefix = p->address,
                       .target_nic = 0};
-    if (fields[2] != "local") {
-        auto nic = number<std::uint64_t>(fields[2], "route target NIC");
-        if (!nic) {
-            return std::unexpected(nic.error());
-        }
-        r.kind = proto::RouteKind::nic;
-        r.target_nic = *nic;
+    if (auto ok = vpc_route_target(fields[2], r); !ok) {
+        return ok;
     }
     const auto t = std::ranges::find(c.tables, *table, &proto::VpcRouteTable::table);
     if (t == c.tables.end()) {
@@ -550,8 +643,9 @@ auto vpc_config(std::span<const std::string_view> args)
         return std::unexpected(
             "vpc-config: want VNI VERSION gateway=MAC block=PREFIX/LEN [block6=PREFIX/56] "
             "subnet=ID,PREFIX/LEN[,PREFIX/64],TABLE ... table=N[,main] ... "
-            "[route=TABLE,PREFIX/LEN,local|NIC ...] [dns=ADDRESS ...] [domain=NAME] "
-            "[lease=SECONDS]");
+            "[gateway=ID,igw|eigw ...] [gateway=ID,nat,SUBNET,ADDR...[,blocks=I:B,...] ...] "
+            "[route=TABLE,PREFIX/LEN,local|NIC|igw:ID|eigw:ID|nat:ID ...] [dns=ADDRESS ...] "
+            "[domain=NAME] [lease=SECONDS]");
     }
     auto vni = number<std::uint32_t>(args[0], "VNI");
     auto version = number<std::uint64_t>(args[1], "config version");
@@ -571,7 +665,11 @@ auto vpc_config(std::span<const std::string_view> args)
         const auto eq = opt.find('=');
         const auto key = opt.substr(0, eq);
         const auto value = eq == std::string_view::npos ? std::string_view{} : opt.substr(eq + 1);
-        if (key == "gateway") {
+        if (key == "gateway" && value.find(',') != std::string_view::npos) {
+            if (auto ok = vpc_gateway_option(value, c); !ok) {
+                return std::unexpected(ok.error());
+            }
+        } else if (key == "gateway") {
             auto m = mac(value);
             if (!m) {
                 return std::unexpected(m.error());
@@ -674,6 +772,7 @@ auto vpc_config(std::span<const std::string_view> args)
     }
     std::ranges::sort(c.subnets, {}, &proto::VpcSubnet::subnet_id);
     std::ranges::sort(c.tables, {}, &proto::VpcRouteTable::table);
+    std::ranges::sort(c.gateways, {}, &proto::VpcGateway::gateway_id);
     // Check now with placeholder IDs, so a typo fails at parse time.
     auto check = c;
     check.server_id = 1;

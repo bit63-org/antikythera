@@ -1,11 +1,12 @@
 // Copyright (c) 2026 Clark Rawlins
 // SPDX-License-Identifier: Apache-2.0
 
-// Fuzzes the VpcConfig version 2 decoder: an accepted frame must re-encode
+// Fuzzes the VpcConfig version 3 decoder: an accepted frame must re-encode
 // to identical bytes (the encoding is canonical), stay within the bounds
 // helm reassembles it into, and satisfy the rules the network role relies
-// on when it builds subnets and route tables from it
-// (.kiro/specs/vpc-subnets-routing/ design "VpcConfig version 2").
+// on when it builds subnets, route tables and gateways from it
+// (.kiro/specs/vpc-subnets-routing/ design "VpcConfig version 2",
+// .kiro/specs/vpc-internet-gateways/ design "VpcConfig version 3").
 
 #include <algorithm>
 #include <cstddef>
@@ -48,12 +49,26 @@ auto check_tables(const proto::VpcConfigFrame& c) -> bool {
                 ++locals;
             } else if (r.kind == proto::RouteKind::nic) {
                 if (r.target_nic == 0 || r.target_nic == proto::vpc_route_nic_broadcast ||
-                    proto::detail::vpc_is_block_route(c, r)) {
+                    proto::detail::vpc_is_block_route(c, r) || c.gateway(r.target_nic) != nullptr) {
                     return false;
                 }
                 ++nics;
             } else {
-                return false;
+                // A gateway route names a listed gateway of its own kind,
+                // in the family that kind allows (the role routes to it
+                // without checking again).
+                const proto::VpcGateway* g = c.gateway(r.target_nic);
+                const bool kind_ok =
+                    g != nullptr &&
+                    ((r.kind == proto::RouteKind::igw && g->kind == proto::GatewayKind::igw) ||
+                     (r.kind == proto::RouteKind::eigw && g->kind == proto::GatewayKind::eigw &&
+                      r.family == proto::RouteFamily::ipv6) ||
+                     (r.kind == proto::RouteKind::nat && g->kind == proto::GatewayKind::nat &&
+                      r.family == proto::RouteFamily::ipv4));
+                if (!kind_ok || proto::detail::vpc_is_block_route(c, r)) {
+                    return false;
+                }
+                ++nics;
             }
         }
         if (locals != blocks || nics > proto::max_vpc_nic_routes) {
@@ -84,6 +99,47 @@ auto check_subnets(const proto::VpcConfigFrame& c) -> bool {
     return true;
 }
 
+// At most one igw and one eigw; NAT gateways' addresses inside their
+// subnet and their blocks inside 0..62 naming a listed address, so the
+// NAT engine indexes without checking.
+auto check_gateways(const proto::VpcConfigFrame& c) -> bool {
+    std::size_t igws = 0;
+    std::size_t eigws = 0;
+    std::size_t nats = 0;
+    for (std::size_t i = 0; i < c.gateways.size(); ++i) {
+        const auto& g = c.gateways[i];
+        if (g.gateway_id == 0 || (i > 0 && c.gateways[i - 1].gateway_id >= g.gateway_id)) {
+            return false;
+        }
+        if (g.kind != proto::GatewayKind::nat) {
+            igws += g.kind == proto::GatewayKind::igw ? 1 : 0;
+            eigws += g.kind == proto::GatewayKind::eigw ? 1 : 0;
+            if (!g.addresses.empty() || !g.blocks.empty() || g.subnet_id != 0) {
+                return false;
+            }
+            continue;
+        }
+        ++nats;
+        const auto s = std::ranges::find(c.subnets, g.subnet_id, &proto::VpcSubnet::subnet_id);
+        if (s == c.subnets.end() || g.addresses.empty() ||
+            g.addresses.size() > proto::max_vpc_nat_addresses ||
+            g.blocks.size() > proto::max_vpc_nat_blocks) {
+            return false;
+        }
+        for (const auto& a : g.addresses) {
+            if (!proto::detail::vpc_inside4(a, 32, s->ipv4_prefix, s->ipv4_length)) {
+                return false;
+            }
+        }
+        for (const auto& b : g.blocks) {
+            if (b.address_index >= g.addresses.size() || b.block > proto::max_nat_block) {
+                return false;
+            }
+        }
+    }
+    return igws <= 1 && eigws <= 1 && nats <= proto::max_vpc_nat_gateways;
+}
+
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
@@ -102,7 +158,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         c->tables.size() > proto::max_vpc_tables || c->dns4.size() > proto::max_vpc_dns ||
         c->dns6.size() > proto::max_vpc_dns || c->domain.size() > proto::max_vpc_domain_size ||
         c->lease_seconds < proto::min_vpc_lease_seconds || !check_tables(*c) ||
-        !check_subnets(*c)) {
+        !check_subnets(*c) || !check_gateways(*c)) {
         std::abort();
     }
     // A decoded frame decodes again to the same value.

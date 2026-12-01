@@ -1,0 +1,132 @@
+# Implementation Plan — helm on KVM guests (cardless hosts)
+
+Each task is one PR unless noted. Tasks 1-12 run in the cloud and in
+harbor. Task 14 runs harbor on reliant and task 15 needs a spare
+cardless host; both need Clark's typed go. This spec builds on
+`dpu-profiles` tasks 1-3 (profiles, the mailbox transport split, the
+Ethernet mailbox frame codec and `FrameLink`) and on harbor's board
+processes.
+
+- [ ] 1. Numbers and formats
+  - re-check the reservations in the design against `main`;
+    `Profile::kvm = 5`; `HostImageKind::helm_guest = 6`; `helm_group`
+    record (link 41) and `helm_group_status` report (kind 41) codecs with
+    vectors and fuzz targets; mailbox commands `host_power` (0x0060) and
+    `helm_group` (0x0061); frame kind `heartbeat = 6`; trust fields in
+    `hardware_identity`
+  - _Requirements: 1.1, 1.4, 2.6, 10.8_
+
+- [ ] 2. `VsockLink`
+  - length-prefixed `FrameLink` over a Unix stream socket (host) and
+    `AF_VSOCK` (guest); hull-side length check before the body; the
+    existing Ethernet mailbox tests run over it; fuzz target for the
+    length framing; heartbeat frames sent from helm's main loop
+  - _Requirements: 5.1-5.3, 10.3_
+
+- [ ] 3. hull's helm supervisor
+  - `hull.conf` directives (`profile kvm`, `helm-guest`, `helm-control-port`,
+    `helm-disk`, `board`, `tpm-proxy`) with parser tests; starts helm
+    guests under the existing Cloud Hypervisor jail (direct kernel boot,
+    pinned vCPUs, locked huge pages, hybrid vsock); verifies the helm
+    guest image signature; `starting/standby/active/fenced` state
+    machine; grants move only to an active guest after the old one is
+    fenced; tenant cores exclude helm and board cores; capacity report
+    subtracts them; no tenant start before the first signed command
+  - _Requirements: 1.3, 3.1, 3.2, 3.4, 3.5, 4.1, 4.2, 4.4, 4.5, 10.1, 10.2_
+
+- [ ] 4. Software boards under hull
+  - hull starts oar-net and oar-blk as jailed vfio-user servers with
+    cgroup CPU sets and memory limits; inventory function kind
+    `vfio-user <board> <function>`; `attach_device` passes them with
+    `--user-device`; sideband sockets wired to the helm guest's vsock
+    ports; board restart with tenant re-attach; host fault on restart
+  - _Requirements: 3.3, 4.3, 5.4, 6.1, 10.7_
+
+- [ ] 5. Failover and the helm group
+  - heartbeat loss and CH exit detection; fence by kill; hot-plug of the
+    control port and helm disk into a standby; hello with a new epoch;
+    restart in place without a standby; replacement standbys;
+    `helm_group` command (count, images) within the compiled maximum;
+    planned handover with the image streamed from the active guest;
+    `helm_group_status` reports
+  - _Requirements: 10.1-10.9, 11.1_
+
+- [ ] 6. Host TPM proxy
+  - TPM 2.0 command filter (allow-list from the design; NV index range;
+    PCR extend, clear, hierarchy control, startup and shutdown refused)
+    behind Cloud Hypervisor's vTPM socket; unit tests per command class
+    against swtpm; fuzz target for command parsing; helm's TPM secure
+    element and attestation run unchanged against it; enrollment quote
+    covers PCRs 0-7, 11, 13, 15
+  - _Requirements: 2.5, 7.1-7.3, 7.5_
+
+- [ ] 7. Software secure element on `kvm`
+  - software secure element files in the sealed store on the helm disk;
+    enrollment window only; trust level `hosted-software` reported and
+    recorded; kythira metal placement can require card-backed servers
+    (a kythira-side note or PR as needed)
+  - _Requirements: 2.6, 7.4_
+
+- [ ] 8. Uplinks
+  - `UplinkPort` interface in oar-net; `VfioVirtioUplink` (userspace
+    virtio 1.x driver over VFIO, sharing code with hull's virtio-net
+    mailbox driver); `XdpUplink` and its hull kernel fragment; the
+    `VfioPmdUplink` scaffold behind QUIET `AK_HAS_DPDK` with its
+    `DEPENDENCIES.md` entry; the first real NIC's implementation follows
+    open question 1
+  - _Requirements: 6.2, 6.3_
+
+- [ ] 9. Control port
+  - VFIO control port on the active guest, moved on failover; IOMMU-group
+    check; oar-net's fixed control-VLAN function from the provisioning
+    file for single-port hosts, which helm cannot remove or give away
+  - _Requirements: 6.4, 6.5_
+
+- [ ] 10. Helm disk, boot slots and installer
+  - `BootDiskWriter`: ESP layout, slots A and B with hull UKI plus
+    `helm-guest.img` extra file, loader one-shot entry with boot counter,
+    fallback, promotion on `keep_image` naming both digests; hull-init
+    verifies the extra file and hands the disk whole to the active guest;
+    partition fallback through virtio-blk; installer image served by the
+    metal boot layer to marked hosts only, setting boot order by Redfish
+    `Bios` or `efivars`
+  - _Requirements: 8.1-8.7_
+
+- [ ] 11. `HullPower`
+  - `host_power` relayed as a signed mailbox command; hull stops tenants
+    (or refuses without `force`), boards and the helm group, then reboots
+    or powers off; `on` refused with `use_redfish_driver`; BMC fallback
+    for `off` and `cycle`; `hold` on `kvm`; AC recovery delay from
+    `power_policy`
+  - _Requirements: 9.1-9.5_
+
+- [ ] 12. harbor `kvm` mode, scenarios, faults and migration paths
+  - topology `profile: kvm`; L1 with control and uplink NICs, a helm disk
+    and swtpm; two `kvm` servers; full lifecycle (install, enrollment by
+    TPM and by window, boot from the helm disk, tenants with NICs and
+    volumes across servers, image updates at power cycle and in place,
+    decommission); faults (active guest killed, hung, killed during
+    failover; board killed; forbidden TPM command; both slots bad; BMC
+    unreachable); helm group grown and shrunk with traffic checked;
+    migration `kvm` to `harbor` and back, and to `bluefield2` mode and
+    back once `bluefield2-control-card` task 10 exists, with guest
+    checks before and after and the drain refusing while a guest runs;
+    load test of Requirement 4.6. May split into several PRs.
+  - _Requirements: 4.6, 11.2-11.6, 12.1-12.4_
+
+- [ ] 13. Confidential helm guest check (paper)
+  - whether Cloud Hypervisor's KVM backend runs SEV-SNP (EPYC 7003, as
+    in reliant) or TDX guests with direct kernel boot and vsock; what the
+    attestation report would add to enrollment; results written into
+    this design
+  - _Requirements: 2.6_
+
+- [ ] 14. harbor `kvm` mode on reliant (needs Clark's typed go)
+  - task 12's scenarios on reliant's nested KVM, reliant staying L0
+  - _Requirements: 12.5_
+
+- [ ] 15. Bare-metal run (needs a spare cardless host and Clark's typed go)
+  - install, enrollment with the host TPM, tenants with NICs and volumes,
+    failover, image update in place, power cycle, decommission; measured
+    core and memory cost of the profile written into the design
+  - _Requirements: 12.6_

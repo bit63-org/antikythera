@@ -42,10 +42,22 @@
   - [ ] 8.5 Every job a required check on main. `build (gcc-14)`,
     `build (clang-19)`, `lint` and `kernel-interop` are required;
     `kernel-config` is not yet. _Requirements: 5.6_
-- [ ] 9. OCI L2 cache: port kythira's `oci-build-cache` composite action,
+- [x] 9. OCI L2 cache: port kythira's `oci-build-cache` composite action,
   wire `scripts/oci-build-cache/start-sccache.sh`, add antikythera's three
   credentials. **Needs Clark's go (real-cloud spend).**
   _Requirements: 4.2–4.4_
+  - Built: `.github/actions/oci-build-cache` (sccache only; no vcpkg tree
+    here), used by the GitHub-hosted build jobs in `ci.yml` and by
+    `arm64.yml`; the read-write key comes from the main-only
+    `build-cache-write` environment. `scripts/oci-build-cache/provision.sh`
+    creates the three `antikythera-build-cache-*` users, their groups and
+    policy against kythira's existing bucket, and stores the keys straight
+    into the repository's secrets (`--apply --set-secrets`). Provisioned
+    2026-11-30 on Clark's go (users, groups, policy, secrets, variables
+    and the main-only environment). Verified 2026-12-01 on this PR's
+    arm64 job: the pr-writer key was chosen, the probe compile
+    round-tripped through the bucket, and 277 misses were written with
+    no read or write errors.
 - [x] 10. arm64 cross-build job: `.github/workflows/arm64.yml`, GCC 14
   cross on a hosted VM, build only, path-filtered on pull requests and
   not a required check (see design); `-fcf-protection=full` becomes

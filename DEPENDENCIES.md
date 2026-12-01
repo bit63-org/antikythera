@@ -93,8 +93,11 @@ build also works against system packages. See
 
 ### ccache / sccache
 - **Status**: Optional accelerants, selected by `AK_COMPILER_LAUNCHER`
-  (see `cmake/CompilerLauncher.cmake`). CI uses sccache against kythira's
-  shared OCI bucket. A missing cache never fails a build.
+  (see `cmake/CompilerLauncher.cmake`). CI uses sccache: on the
+  self-hosted runner against the kythira-cache cluster, on GitHub-hosted
+  runners against kythira's shared OCI bucket with antikythera's own keys
+  (`.github/actions/oci-build-cache`, sccache 0.17.0 pinned by checksum).
+  A missing cache never fails a build.
 
 ## Claude Code cloud sessions
 

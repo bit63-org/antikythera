@@ -11,7 +11,8 @@
 - [ ] 3. Backplane provisions captured in `backplane-hardware`.
   _Requirements: 5_
 - [x] 4. Resolve the open questions in design.md (design "Resolved
-  questions"; GPU family awaits Clark under "Needs Clark's choice").
+  questions"; GPU family confirmed December 1, 2026 under "Clark's
+  choices": Intel Arc Pro B-series, B50 first, then B60).
 - [ ] 4a. Append `vm_channel` (5) to `helm::FunctionType` /
   `proto::FunctionType`, keep it out of the tenant pool, and add the OarLink
   operations `vm_channel_send` / `vm_channel_poll`. _Requirements: 6_
@@ -31,5 +32,7 @@
 - [ ] 6. Whole-GPU passthrough on real hardware with a scrubber VM.
   _Requirements: 1, 3, 4_
 - [ ] 7. SR-IOV GPU with a manager VM, including the PF driver's
-  provision-only patch. Needs Clark's GPU family choice and purchase first.
+  provision-only patch, on a B50 (family chosen December 1, 2026; buy it
+  when this task starts). Then repeat on a B60 to check that VF profiles
+  carry no 16 GiB assumption.
   _Requirements: 1.2, 1.3, 3.2_

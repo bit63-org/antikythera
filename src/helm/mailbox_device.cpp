@@ -51,28 +51,26 @@ auto valid_bar0_access(std::size_t offset, std::size_t size) noexcept -> bool {
            offset < mb::reg::bar0_size && size <= mb::reg::bar0_size - offset;
 }
 
-MailboxDevice::MailboxDevice(RaiseCommandIrq raise, HostSlotHandler on_host_slot)
+Bar0Transport::Bar0Transport(RaiseCommandIrq raise, HostSlotHandler on_host_slot)
     : _raise{std::move(raise)}, _on_host_slot{std::move(on_host_slot)} {}
 
-auto MailboxDevice::post_command(const mb::Slot& slot) -> bool {
+auto Bar0Transport::post_command(const mb::Slot& slot, std::uint32_t doorbell) -> bool {
     const std::scoped_lock lock{_mutex};
     const auto previous_slot = _cmd_slot;
     const auto previous_doorbell = _cmd_doorbell;
     _cmd_slot = slot;
-    ++_cmd_doorbell;  // wraps; the host compares for change, not order
+    _cmd_doorbell = doorbell;
     // The interrupt is raised under the lock so the host cannot read the
     // doorbell between a failed raise and the rollback.
     if (!_raise || !_raise()) {
         _cmd_slot = previous_slot;
         _cmd_doorbell = previous_doorbell;
-        ++_stats.commands_unposted;
         return false;
     }
-    ++_stats.commands_posted;
     return true;
 }
 
-auto MailboxDevice::read_locked(std::size_t offset, std::span<std::byte> out) const -> void {
+auto Bar0Transport::read_locked(std::size_t offset, std::span<std::byte> out) const -> void {
     std::ranges::fill(out, std::byte{0});
     overlay(mb::reg::magic, le32_bytes(mb::magic), offset, out);
     overlay(mb::reg::version, le32_bytes(mb::protocol_version), offset, out);
@@ -82,7 +80,7 @@ auto MailboxDevice::read_locked(std::size_t offset, std::span<std::byte> out) co
     overlay(mb::reg::evt_slot, _evt_slot, offset, out);
 }
 
-auto MailboxDevice::read(std::size_t offset, std::span<std::byte> out) -> bool {
+auto Bar0Transport::read(std::size_t offset, std::span<std::byte> out) -> bool {
     const std::scoped_lock lock{_mutex};
     if (!valid_bar0_access(offset, out.size())) {
         ++_stats.bad_accesses;
@@ -92,7 +90,7 @@ auto MailboxDevice::read(std::size_t offset, std::span<std::byte> out) -> bool {
     return true;
 }
 
-auto MailboxDevice::write(std::size_t offset, std::span<const std::byte> in) -> bool {
+auto Bar0Transport::write(std::size_t offset, std::span<const std::byte> in) -> bool {
     std::optional<std::pair<HostSlotKind, mb::Slot>> rang;
     {
         const std::scoped_lock lock{_mutex};
@@ -109,10 +107,8 @@ auto MailboxDevice::write(std::size_t offset, std::span<const std::byte> in) -> 
             std::ranges::copy(in, std::next(_evt_slot.begin(), static_cast<std::ptrdiff_t>(
                                                                    offset - mb::reg::evt_slot)));
         } else if (offset == mb::reg::rsp_doorbell && in.size() == reg_size) {
-            ++_stats.responses;
             rang.emplace(HostSlotKind::response, _rsp_slot);
         } else if (offset == mb::reg::evt_doorbell && in.size() == reg_size) {
-            ++_stats.events;
             rang.emplace(HostSlotKind::event, _evt_slot);
         } else {
             ++_stats.dropped_writes;
@@ -124,7 +120,7 @@ auto MailboxDevice::write(std::size_t offset, std::span<const std::byte> in) -> 
     return true;
 }
 
-auto MailboxDevice::reset() -> void {
+auto Bar0Transport::reset() -> void {
     const std::scoped_lock lock{_mutex};
     _cmd_doorbell = 0;
     _cmd_slot = {};
@@ -133,9 +129,28 @@ auto MailboxDevice::reset() -> void {
     ++_stats.resets;
 }
 
-auto MailboxDevice::stats() const -> MailboxDeviceStats {
+auto Bar0Transport::stats() const -> Bar0Stats {
     const std::scoped_lock lock{_mutex};
     return _stats;
+}
+
+MailboxDevice::MailboxDevice(RaiseCommandIrq raise, HostSlotHandler on_host_slot)
+    : _mailbox{std::move(on_host_slot)},
+      _bar0{std::move(raise),
+            [this](HostSlotKind kind, const mb::Slot& slot) { _mailbox.host_slot(kind, slot); }} {
+    _mailbox.set_transport(_bar0);
+}
+
+auto MailboxDevice::stats() const -> MailboxDeviceStats {
+    const auto m = _mailbox.stats();
+    const auto b = _bar0.stats();
+    return {.commands_posted = m.commands_posted,
+            .commands_unposted = m.commands_unposted,
+            .responses = m.responses,
+            .events = m.events,
+            .dropped_writes = b.dropped_writes,
+            .bad_accesses = b.bad_accesses,
+            .resets = b.resets};
 }
 
 }  // namespace ak::helm

@@ -17,7 +17,6 @@ namespace {
 
 namespace mb = helm::mailbox;
 
-constexpr std::size_t word = sizeof(std::uint32_t);
 constexpr std::size_t header_type_offset = 0x06;
 constexpr std::size_t header_seq_offset = 0x08;
 
@@ -87,45 +86,22 @@ auto is_event(mb::Type t) -> bool {
 
 }  // namespace
 
-auto to_string(AttachError e) noexcept -> const char* {
-    switch (e) {
-        case AttachError::bad_magic:
-            return "bad_magic";
-        case AttachError::bad_version:
-            return "bad_version";
-    }
-    return "unknown";
-}
-
 auto MailboxClient::attach() -> std::expected<void, AttachError> {
-    if (_mmio->read32(mb::reg::magic) != mb::magic) {
-        return std::unexpected(AttachError::bad_magic);
+    if (auto ok = _transport->attach(); !ok) {
+        return ok;
     }
-    if (_mmio->read32(mb::reg::version) != mb::protocol_version) {
-        return std::unexpected(AttachError::bad_version);
-    }
-    _last_doorbell = _mmio->read32(mb::reg::cmd_doorbell);
+    _last_doorbell = _transport->command_doorbell();
     return {};
 }
 
-auto MailboxClient::copy_command_slot() -> mb::Slot {
-    mb::Slot slot{};
-    for (std::size_t off = 0; off < mb::slot_size; off += word) {
-        const std::uint32_t v = _mmio->read32(mb::reg::cmd_slot + off);
-        wire::SpanWriter w{std::span{slot}.subspan(off, word)};
-        (void)w.write(v, wire::Order::little);
-    }
-    return slot;
-}
-
 auto MailboxClient::service() -> bool {
-    const std::uint32_t doorbell = _mmio->read32(mb::reg::cmd_doorbell);
+    const std::uint32_t doorbell = _transport->command_doorbell();
     if (doorbell == _last_doorbell) {
         ++_stats.spurious;
         return false;
     }
     _last_doorbell = doorbell;
-    const mb::Slot slot = copy_command_slot();  // the only read of the slot
+    const mb::Slot slot = _transport->read_command();  // the only read of the slot
 
     if (const auto helm_msg = mb::decode(slot);
         helm_msg && mb::is_helm_command(helm_msg->header.type)) {
@@ -217,7 +193,7 @@ auto MailboxClient::respond(std::uint64_t in_reply_to, mb::Type command,
             std::ranges::copy(outcome.payload, rsp.payload.begin());
         }
     }
-    write_slot(mb::reg::rsp_slot, mb::reg::rsp_doorbell, rsp);
+    write_slot(HullSlot::response, rsp);
 }
 
 auto MailboxClient::send_event(const mb::Body& body) -> bool {
@@ -225,12 +201,11 @@ auto MailboxClient::send_event(const mb::Body& body) -> bool {
         return false;
     }
     ++_stats.events;
-    write_slot(mb::reg::evt_slot, mb::reg::evt_doorbell, body);
+    write_slot(HullSlot::event, body);
     return true;
 }
 
-auto MailboxClient::write_slot(std::size_t base, std::size_t doorbell, const mb::Body& body)
-    -> void {
+auto MailboxClient::write_slot(HullSlot which, const mb::Body& body) -> void {
     const auto bytes = mb::encode_body(body);
     const std::array<std::byte, mb::signature_size> unsigned_sig{};
     const auto slot = mb::encode({.type = mb::type_of(body),
@@ -241,13 +216,9 @@ auto MailboxClient::write_slot(std::size_t base, std::size_t doorbell, const mb:
     if (!slot) {
         return;  // unreachable: every body we build fits a slot
     }
-    // Every byte of the slot is written, so nothing from an earlier message
-    // survives past body_len (helm Requirement 1.4), then the doorbell.
-    for (std::size_t off = 0; off < mb::slot_size; off += word) {
-        wire::Reader r{std::span{*slot}.subspan(off, word)};
-        _mmio->write32(base + off, r.le32().value_or(0));
-    }
-    _mmio->write32(doorbell, 1);
+    // The transport writes every byte, so nothing from an earlier message
+    // survives past body_len (helm Requirement 1.4), then rings.
+    _transport->send(which, *slot);
 }
 
 }  // namespace ak::hull

@@ -66,8 +66,10 @@ private:
 
     explicit MailboxVfuServer(MailboxDevice::HostSlotHandler on_host_slot);
 
-    std::unique_ptr<Impl> _impl;
+    // The device outlives the context: destroying the context resets the
+    // device through libvfio-user's reset callback.
     MailboxDevice _device;
+    std::unique_ptr<Impl> _impl;
 };
 
 }  // namespace ak::helm

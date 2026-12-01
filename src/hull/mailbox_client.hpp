@@ -6,15 +6,16 @@
 // MailboxClient: the agent's end of the control mailbox
 // (.kiro/specs/hull-host-agent/ task 4, Requirements 3 and 4).
 //
-// It sees BAR0 only through an MmioWindow of aligned 32-bit accesses
-// (VfioMailbox maps the real one; tests and the fuzzer substitute memory or
-// helm's MailboxDevice). On every interrupt, or whenever the agent's loop
-// calls service(), it:
+// It reaches helm through a MailboxTransport (mailbox_transport.hpp): BAR0
+// through an MmioWindow of aligned 32-bit accesses (VfioMailbox maps the
+// real one; tests and the fuzzer substitute memory or helm's
+// MailboxDevice), or another transport a profile needs. On every
+// interrupt, or whenever the agent's loop calls service(), it:
 //
 //   1. reads CMD_DOORBELL and stops if it has not changed since the last
 //      command it took (a spurious or repeated interrupt);
-//   2. copies CMD_SLOT out once, with 64 32-bit reads, into a local Slot
-//      (3.4) -- nothing is ever parsed in place in device memory;
+//   2. copies CMD_SLOT out once (on BAR0, with 64 32-bit reads) into a
+//      local Slot (3.4) -- nothing is ever parsed in place in device memory;
 //   3. authenticates the copy (decode, signature, sequence; command_auth.hpp),
 //      or, for helm's own STANDING_CHUNK and STANDING_START, decodes it and
 //      checks the server it names (StandingStarts verifies the controller's
@@ -38,31 +39,18 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <vector>
 
 #include "helm/mailbox.hpp"
 #include "hull/command_auth.hpp"
+#include "hull/mailbox_transport.hpp"
 #include "hull/sequence_tracker.hpp"
 #include "hull/signature_verifier.hpp"
 
 namespace ak::hull {
 
 class StandingStarts;
-
-// Aligned 32-bit MMIO into the mailbox's BAR0. Offsets are byte offsets
-// that are multiples of four and inside helm::mailbox::reg::bar0_size.
-class MmioWindow {
-public:
-    MmioWindow() = default;
-    MmioWindow(const MmioWindow&) = delete;
-    auto operator=(const MmioWindow&) -> MmioWindow& = delete;
-    MmioWindow(MmioWindow&&) = delete;
-    auto operator=(MmioWindow&&) -> MmioWindow& = delete;
-    virtual ~MmioWindow() = default;
-
-    [[nodiscard]] virtual auto read32(std::size_t offset) -> std::uint32_t = 0;
-    virtual auto write32(std::size_t offset, std::uint32_t value) -> void = 0;
-};
 
 // What the agent did with an authenticated, well-formed command.
 struct CommandOutcome {
@@ -86,13 +74,6 @@ public:
         -> CommandOutcome = 0;
 };
 
-enum class AttachError : std::uint8_t {
-    bad_magic,    // BAR0 does not hold a mailbox (wrong function, or not yet up)
-    bad_version,  // the device speaks another protocol version
-};
-
-[[nodiscard]] auto to_string(AttachError e) noexcept -> const char*;
-
 struct MailboxClientStats {
     std::uint64_t commands{0};  // reached the handler
     std::uint64_t malformed{0};
@@ -109,21 +90,40 @@ class MailboxClient {
 public:
     // `server_id` is this server's provisioned identity (mailbox protocol
     // v3): commands naming another server are refused with wrong_server.
-    MailboxClient(MmioWindow& mmio, helm::mailbox::ServerId server_id,
+    MailboxClient(MailboxTransport& transport, helm::mailbox::ServerId server_id,
                   const SignatureVerifier& verifier, SequenceTracker& sequence,
                   CommandHandler& handler) noexcept
-        : _mmio{&mmio},
+        : _transport{&transport},
           _server_id{server_id},
           _verifier{&verifier},
           _sequence{&sequence},
           _handler{&handler} {}
+
+    // Over BAR0: the client keeps its own MmioTransport over `mmio`.
+    MailboxClient(MmioWindow& mmio, helm::mailbox::ServerId server_id,
+                  const SignatureVerifier& verifier, SequenceTracker& sequence,
+                  CommandHandler& handler) noexcept
+        : _mmio{std::in_place, mmio},
+          _transport{&*_mmio},
+          _server_id{server_id},
+          _verifier{&verifier},
+          _sequence{&sequence},
+          _handler{&handler} {}
+
+    // It may hold the transport it points at, so it stays where it is.
+    MailboxClient(const MailboxClient&) = delete;
+    auto operator=(const MailboxClient&) -> MailboxClient& = delete;
+    MailboxClient(MailboxClient&&) = delete;
+    auto operator=(MailboxClient&&) -> MailboxClient& = delete;
+    ~MailboxClient() = default;
 
     // Where helm's STANDING_CHUNK and STANDING_START go (not owned). With
     // none they are answered `unsupported`. The first signed command
     // accepted closes it (StandingStarts::close).
     auto set_standing_starts(StandingStarts* standing) noexcept -> void { _standing = standing; }
 
-    // Checks MAGIC and VERSION and takes the doorbell baseline.
+    // Checks the transport (on BAR0, MAGIC and VERSION) and takes the
+    // doorbell baseline.
     [[nodiscard]] auto attach() -> std::expected<void, AttachError>;
 
     // Takes at most one new command; true if there was one (answered or
@@ -131,21 +131,20 @@ public:
     // harmless.
     auto service() -> bool;
 
-    // Writes an event into EVT_SLOT and rings EVT_DOORBELL. False if `body`
+    // Sends an event (on BAR0, into EVT_SLOT and rings EVT_DOORBELL). False if `body`
     // is not an event.
     auto send_event(const helm::mailbox::Body& body) -> bool;
 
     [[nodiscard]] auto stats() const noexcept -> const MailboxClientStats& { return _stats; }
 
 private:
-    auto copy_command_slot() -> helm::mailbox::Slot;
     auto service_helm_command(const helm::mailbox::Message& msg) -> void;
     auto respond(std::uint64_t in_reply_to, helm::mailbox::Type command,
                  const CommandOutcome& outcome) -> void;
-    auto write_slot(std::size_t base, std::size_t doorbell, const helm::mailbox::Body& body)
-        -> void;
+    auto write_slot(HullSlot which, const helm::mailbox::Body& body) -> void;
 
-    MmioWindow* _mmio;
+    std::optional<MmioTransport> _mmio;  // when constructed over an MmioWindow
+    MailboxTransport* _transport;
     helm::mailbox::ServerId _server_id;
     const SignatureVerifier* _verifier;
     SequenceTracker* _sequence;

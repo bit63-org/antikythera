@@ -1,6 +1,6 @@
 # Implementation Plan — harbor: the virt-on-virt prototype
 
-## Status: 4/10 tasks complete (task 2 written; `deps.sh qemu` not yet run end to end)
+## Status: 5/10 tasks complete
 
 ## Tasks
 
@@ -9,12 +9,19 @@
   vcpkg `vfio-user` feature with `-DAK_VFIO_USER=ON` and exercised by
   harbor phase 1 on nested KVM (2026-11-18).
   _Requirements: 5.1, 5.2_
-- [ ] 2. `check-host.sh` and `deps.sh` (pinned QEMU 10.2.4 by SHA-256;
+- [x] 2. `check-host.sh` and `deps.sh` (pinned QEMU 10.2.4 by SHA-256;
   Ubuntu 24.04 image verified against `SHA256SUMS`; libvfio-user comes
-  from the vcpkg feature). **Written and shellcheck-clean; `check-host.sh`
-  and the vcpkg `vfio-user` feature verified on a nested-KVM host
-  (2026-11-18). Phase 1 there ran on QEMU 10.2.1, so `deps.sh qemu`
-  (the pinned 10.2.4 build) is still not confirmed end to end.**
+  from the vcpkg feature). `check-host.sh` is a read-only PASS/WARN/FAIL
+  preflight with a fix per failure and `--report-only` for CI. It checks
+  CPU virtualization, nested KVM, `/dev/kvm`, the host IOMMU, hugepages,
+  kernel modules, free RAM and disk, and the cores k3s pods have not
+  requested. `deps.sh` has idempotent `system` (Debian 13, Ubuntu 24.04),
+  `qemu`, `image` and `ch` steps. Both ran end to end on reliant
+  (Debian 13, EPYC 7443) on 2026-12-01: the pinned QEMU 10.2.4 built
+  from the SHA-256-checked tarball (whose upstream GPG signature was also
+  checked) with `vfio-user-pci`, and a second `deps.sh` run skipped every
+  step. CI's `harbor-host` job runs shellcheck and the report-only check.
+  This unblocks tasks 6 and 7, and the host side of task 8.
   _Requirements: 1_
 - [x] 3. `l1/run.sh` / `l1/stop.sh` with switch and root-port topologies
   and a cloud-init seed that sets the IOMMU command line. Run on nested

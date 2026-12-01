@@ -40,6 +40,16 @@ TESTDEV_VENDOR="1de5"
 TESTDEV_DEVICE="a001"
 
 log() { printf 'harbor: %s\n' "$*" >&2; }
+
+# Print a script's header comment as its --help text: the comment block
+# after the shebang, minus the copyright and SPDX lines. Matched on
+# content, not a line range, so editing the header cannot shift it.
+usage_from_header() {
+    awk 'NR == 1 && /^#!/ {next}
+         /^# (Copyright|SPDX-License-Identifier)/ {next}
+         /^#/ {sub(/^# ?/, ""); print; next}
+         {exit}' "$1" | sed '/./,$!d'
+}
 die() {
     printf 'harbor: error: %s\n' "$*" >&2
     exit 1

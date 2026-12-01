@@ -17,6 +17,11 @@
 # KYTHIRA_CACHE_RW_* secrets (ACL user ci-main) are used for pushes to
 # main and KYTHIRA_CACHE_PR_* (ci-pr) for everything else. Missing
 # settings, or a cache that does not answer, build without a launcher.
+# On GitHub-hosted runners the build jobs use the OCI L2 cache instead
+# (.github/actions/oci-build-cache, build-and-ci task 9): kythira's
+# build-cache bucket, antikythera's three keys (read-write on main from the
+# build-cache-write environment, create-only for same-repository pull
+# requests, read-only otherwise).
 #
 # Job names are the check names main's branch protection requires:
 #   build (gcc-14)     GCC 14 Debug build + ctest
@@ -70,6 +75,10 @@ jobs:
     name: build (${{ matrix.compiler }})
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AK_SELF_HOSTED_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
+    # The OCI cache's read-write key is a secret of the build-cache-write
+    # environment, which only main may deploy to, so no pull request's
+    # workflow can read it.
+    environment: ${{ github.ref == 'refs/heads/main' && 'build-cache-write' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -136,12 +145,31 @@ jobs:
           fi
           echo "launcher=$launcher" >> "$GITHUB_OUTPUT"
 
+      # GitHub-hosted runs: the OCI L2 compiler cache in kythira's build-
+      # cache bucket under antikythera's own keys (build-and-ci task 9;
+      # .github/actions/oci-build-cache). No launcher when the bucket is
+      # not configured, the event has no key, or the probe fails.
+      - name: OCI build cache
+        id: oci
+        if: env.AK_RUNNER == ''
+        uses: ./.github/actions/oci-build-cache
+        with:
+          rw-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RW_ACCESS_KEY_ID }}
+          rw-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RW_SECRET_ACCESS_KEY }}
+          pr-access-key-id: ${{ secrets.OCI_BUILD_CACHE_PR_ACCESS_KEY_ID }}
+          pr-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_PR_SECRET_ACCESS_KEY }}
+          ro-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RO_ACCESS_KEY_ID }}
+          ro-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RO_SECRET_ACCESS_KEY }}
+          bucket: ${{ vars.OCI_BUILD_CACHE_BUCKET }}
+          namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
+          region: ${{ vars.OCI_CI_REGION }}
+
       - name: Configure
         run: |
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
-            -DAK_COMPILER_LAUNCHER=${{ steps.sccache.outputs.launcher }} \
+            -DAK_COMPILER_LAUNCHER=${{ steps.oci.outputs.launcher || steps.sccache.outputs.launcher }} \
             -DAK_VFIO_USER=OFF \
             ${{ matrix.cmake_flags }}
 
@@ -181,7 +209,7 @@ jobs:
           exit "$status"
 
       - name: sccache statistics
-        if: always() && steps.sccache.outputs.launcher == 'sccache'
+        if: always() && (steps.sccache.outputs.launcher == 'sccache' || steps.oci.outputs.launcher == 'sccache')
         run: sccache --show-stats
 
   lint:

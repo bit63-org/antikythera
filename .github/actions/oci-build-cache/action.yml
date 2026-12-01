@@ -1,0 +1,193 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# The OCI L2 compiler cache for GitHub-hosted jobs (.kiro/specs/build-and-ci/
+# task 9, design "Caching"). A port of kythira's action of the same name,
+# cut down to what antikythera uses: sccache only, since antikythera's CI
+# takes its libraries from the Ubuntu archive and has no vcpkg tree. It
+# points sccache's S3 backend at kythira's build-cache bucket with one of
+# antikythera's three keys and decides, by a real compile, whether the job
+# may use it.
+#
+# Writer policy, here and nowhere else: a push (or dispatch) on main gets
+# the read-write key, a pull request from a branch of this repository the
+# create-only pr key, everything else the read-only key. IAM enforces the
+# same rule from the other side (scripts/oci-build-cache/provision.sh), so a
+# mistake below is refused by the service rather than poisoning the cache.
+# A missing writer key degrades to read-only, never to another writer.
+#
+# This action never fails a build because the cache is unavailable: with no
+# bucket configured, no key for this event (a fork's pull request), a failed
+# download or a probe that cannot compile, it outputs no launcher and the
+# job builds without one. The one hard failure is a sccache download that
+# does not match its pinned checksum, which is a wrong binary on the
+# compile path.
+
+name: OCI build cache
+description: Point sccache at the OCI build-cache bucket with this event's key, if it works
+
+inputs:
+  rw-access-key-id:
+    description: secrets.OCI_BUILD_CACHE_RW_ACCESS_KEY_ID (build-cache-write environment)
+    required: false
+    default: ""
+  rw-secret-access-key:
+    description: secrets.OCI_BUILD_CACHE_RW_SECRET_ACCESS_KEY (build-cache-write environment)
+    required: false
+    default: ""
+  pr-access-key-id:
+    description: secrets.OCI_BUILD_CACHE_PR_ACCESS_KEY_ID
+    required: false
+    default: ""
+  pr-secret-access-key:
+    description: secrets.OCI_BUILD_CACHE_PR_SECRET_ACCESS_KEY
+    required: false
+    default: ""
+  ro-access-key-id:
+    description: secrets.OCI_BUILD_CACHE_RO_ACCESS_KEY_ID
+    required: false
+    default: ""
+  ro-secret-access-key:
+    description: secrets.OCI_BUILD_CACHE_RO_SECRET_ACCESS_KEY
+    required: false
+    default: ""
+  bucket:
+    description: vars.OCI_BUILD_CACHE_BUCKET
+    required: false
+    default: ""
+  namespace:
+    description: vars.OCI_BUILD_CACHE_NAMESPACE (the Object Storage namespace in the endpoint host)
+    required: false
+    default: ""
+  region:
+    description: vars.OCI_CI_REGION
+    required: false
+    default: ""
+  sccache-version:
+    description: pinned sccache release; the checksums below belong to it
+    required: false
+    default: "0.17.0"
+
+outputs:
+  launcher:
+    description: "sccache when a probe compile round-tripped through the bucket, else empty"
+    value: ${{ steps.probe.outputs.launcher }}
+
+runs:
+  using: composite
+  steps:
+    - name: Select the build-cache key for this event
+      id: select
+      shell: bash
+      env:
+        # Through the environment, never interpolated into the script.
+        RW_ID: ${{ inputs.rw-access-key-id }}
+        RW_SECRET: ${{ inputs.rw-secret-access-key }}
+        PR_ID: ${{ inputs.pr-access-key-id }}
+        PR_SECRET: ${{ inputs.pr-secret-access-key }}
+        RO_ID: ${{ inputs.ro-access-key-id }}
+        RO_SECRET: ${{ inputs.ro-secret-access-key }}
+        BUCKET: ${{ inputs.bucket }}
+        NAMESPACE: ${{ inputs.namespace }}
+        REGION: ${{ inputs.region }}
+      run: |
+        set -euo pipefail
+        # Unlike kythira, a missing variable is not an error: the L2 cache
+        # is optional here, and the repository may simply not have it yet.
+        for v in BUCKET NAMESPACE REGION; do
+          if [ -z "${!v}" ]; then
+            echo "no OCI build cache: ${v} is not set"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        done
+
+        same_repo=false
+        if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -r "${GITHUB_EVENT_PATH:-}" ]; then
+          head_repo=$(jq -r '.pull_request.head.repo.full_name // ""' "$GITHUB_EVENT_PATH")
+          [ "$head_repo" = "${GITHUB_REPOSITORY}" ] && same_repo=true
+        fi
+        # Exact matches on main; `*` last and never a prefix match.
+        case "${GITHUB_EVENT_NAME}:${GITHUB_REF_NAME}:${same_repo}" in
+          push:main:*|workflow_dispatch:main:*)
+                     key_id="$RW_ID"; secret="$RW_SECRET"; mode=READ_WRITE; which="read-write" ;;
+          pull_request:*:true)
+                     key_id="$PR_ID"; secret="$PR_SECRET"; mode=READ_WRITE; which="pr-writer (create-only)" ;;
+          *)         key_id="$RO_ID"; secret="$RO_SECRET"; mode=READ_ONLY;  which="read-only" ;;
+        esac
+        if [ "$mode" = READ_WRITE ] && { [ -z "$key_id" ] || [ -z "$secret" ]; }; then
+          key_id="$RO_ID"; secret="$RO_SECRET"; mode=READ_ONLY; which="read-only (no ${which} key in this job)"
+        fi
+        if [ -z "$key_id" ] || [ -z "$secret" ]; then
+          echo "::warning::no OCI build-cache key for ${GITHUB_EVENT_NAME} on ${GITHUB_REF_NAME}; building without the L2 cache"
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "build cache: OCI bucket ${BUCKET}, ${which} key"
+
+        endpoint="https://${NAMESPACE}.compat.objectstorage.${REGION}.oraclecloud.com"
+        {
+          echo "AWS_ACCESS_KEY_ID=${key_id}"
+          echo "AWS_SECRET_ACCESS_KEY=${secret}"
+          echo "SCCACHE_BUCKET=${BUCKET}"
+          echo "SCCACHE_ENDPOINT=${endpoint}"
+          echo "SCCACHE_REGION=${REGION}"
+          echo "SCCACHE_S3_KEY_PREFIX=sccache/"
+          echo "SCCACHE_S3_USE_SSL=true"
+          # What the key can do: without READ_ONLY a read-only key turns
+          # every miss into a refused upload.
+          echo "SCCACHE_S3_RW_MODE=${mode}"
+          # Checkout-relative keys, so hosted (/home/runner/work) and
+          # self-hosted (/home/runner/_work) checkouts share entries.
+          echo "SCCACHE_BASEDIRS=${GITHUB_WORKSPACE}"
+        } >> "$GITHUB_ENV"
+        echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+    - name: Install the pinned sccache
+      id: install
+      if: steps.select.outputs.enabled == 'true'
+      shell: bash
+      env:
+        SCCACHE_VERSION: ${{ inputs.sccache-version }}
+      run: |
+        set -euo pipefail
+        # Release tarballs pinned by version and checksum (kythira's pins,
+        # taken by hashing each asset).
+        case "${RUNNER_ARCH}" in
+          X64)
+            target=x86_64-unknown-linux-musl
+            sha=67c4a96dd237c1f518f6b36083f270f9976d516f1e57fce891755ea782e50006 ;;
+          ARM64)
+            target=aarch64-unknown-linux-musl
+            sha=821a86343191aa1cbab74bd42f9e93c9a63bf85e4742945f40d3ae84193c1c77 ;;
+          *)
+            echo "::warning::no pinned sccache for RUNNER_ARCH=${RUNNER_ARCH}; building without the L2 cache"
+            exit 0 ;;
+        esac
+        if [ "${SCCACHE_VERSION}" != "0.17.0" ]; then
+          echo "::error::sccache-version=${SCCACHE_VERSION} but the pinned checksums are for 0.17.0"
+          exit 1
+        fi
+        tarball="sccache-v${SCCACHE_VERSION}-${target}.tar.gz"
+        url="https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${tarball}"
+        tmp=$(mktemp -d)
+        # A failed download only loses the cache; a bad checksum is fatal.
+        if ! curl --retry 3 --retry-delay 5 -sSfL -o "${tmp}/${tarball}" "$url"; then
+          echo "::warning::could not download sccache; building without the L2 cache"
+          rm -rf "$tmp"
+          exit 0
+        fi
+        echo "${sha}  ${tmp}/${tarball}" | sha256sum -c -
+        tar xzf "${tmp}/${tarball}" -C "$tmp"
+        mkdir -p "${RUNNER_TEMP}/sccache-bin"
+        install -m 0755 "${tmp}/sccache-v${SCCACHE_VERSION}-${target}/sccache" "${RUNNER_TEMP}/sccache-bin/sccache"
+        echo "${RUNNER_TEMP}/sccache-bin" >> "$GITHUB_PATH"
+        rm -rf "$tmp"
+        "${RUNNER_TEMP}/sccache-bin/sccache" --version
+        echo "installed=true" >> "$GITHUB_OUTPUT"
+
+    - name: Probe sccache against the bucket
+      id: probe
+      if: steps.install.outputs.installed == 'true'
+      shell: bash
+      run: scripts/oci-build-cache/start-sccache.sh

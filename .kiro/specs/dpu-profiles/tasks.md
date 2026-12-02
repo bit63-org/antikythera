@@ -3,13 +3,13 @@
 Each task is one PR unless noted. Tasks 1-7 run in the cloud and in
 harbor; task 10 needs a BlueField-2 server and Clark's typed go.
 
-- [ ] 1. Profiles
+- [x] 1. Profiles
   - `profile` directive in helm's configuration; profile byte in the
     `hardware_identity` report (a reserved byte, vector update); the
     provisioning file carries the mailbox transport for hull
   - _Requirements: 1.1, 1.3, 1.5_
 
-- [ ] 2. Split the mailbox from its transport
+- [x] 2. Split the mailbox from its transport
   - `MailboxTransport` under helm's `MailboxDevice` and hull's
     `MailboxClient`; the vfio-user BAR0 server becomes one transport;
     existing mailbox tests run unchanged against it
@@ -21,6 +21,9 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
     (preferred) and on `AF_PACKET` (fallback); harbor case on a veth pair;
     hull drops non-mailbox frames and configures no address
   - _Requirements: 2.1-2.5, 8.1_
+  - Done: codec, vectors and fuzz target, helm on a representor, hull
+    over VFIO, and a netns test on a veth pair (#210, #213, #214).
+    Open: hull on `AF_PACKET` and the harbor case.
 
 - [ ] 4. Host power through the BMC
   - `HostPower` interface; `RedfishPower` and `IpmiPower`; BMC

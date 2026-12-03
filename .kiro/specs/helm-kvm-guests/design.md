@@ -240,6 +240,9 @@ give it to a tenant.
   cannot reach a tenant's memory without virtio-vhost-user, which Cloud
   Hypervisor lacks. vhost-user from a host process remains an option for
   performance later; it changes the transport, not the device.
+  `storage-vm-nvme` later closes this gap for oar-blk with a host relay
+  and memory windows, as an optional placement beside the software
+  board.
 
 ## Boot
 

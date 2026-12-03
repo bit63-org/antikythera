@@ -1,0 +1,148 @@
+# Implementation Plan — Storage VM: emulated NVMe without a DPU
+
+Each task is one PR unless noted. Nothing here is built until it is
+taken from the queue: Clark's standing rule (2026-12-01) allows one
+building thread at a time. Tasks 1-13 and 17 run in the cloud and in harbor.
+Task 14 runs harbor on reliant and task 15 runs on reliant directly;
+both need Clark's typed go. Task 18's bench step needs a BlueField-2
+server and Clark's typed go. This spec builds on `helm-kvm-guests` tasks
+1-5 (the `kvm` profile, hull's supervisor and software boards) and on
+oar-blk's block layer.
+
+- [ ] 1. Numbers and formats
+  - re-check the reservations in the design against `main`;
+    `HostImageKind::storage_vm = 7`; guest block interface enum
+    (`virtio_blk`, `nvme`, `nvme_tcp`, `iscsi`) in `hardware_identity`
+    and in `prepare_function`; storage VM fields in the capacity report;
+    codec vectors and fuzz targets for every changed record
+  - _Requirements: 1.3, 1.5, 6.2, 6.4, 9.4_
+
+- [ ] 2. Cloud Hypervisor checks and patches (paper first, then overlay)
+  - confirm the release with a hot-pluggable ivshmem (shared-memory)
+    device and file-backed memory zones; if missing, carry a patch; write
+    down the phase 2 notify BAR patch (`ioeventfd` slots with supplied
+    fds) for upstream
+  - _Requirements: 4.2, 4.5_
+
+- [ ] 3. SPDK and libvfio-user overlay ports
+  - SPDK as a QUIET optional dependency (`AK_HAS_SPDK`), pinned release,
+    vcpkg overlay, `DEPENDENCIES.md`; libvfio-user overlay patches: vsock
+    transport and window DMA controller; unit tests of both against a
+    loopback pair
+  - _Requirements: 12.3, 4.3_
+
+- [ ] 4. The relay
+  - libvfio-user pass-through server per controller; message rewriting
+    (DMA map fd to window and offset, IRQ fds to notify slots, doorbell
+    sparse-mmap from hull's doorbell file); window identity by
+    `(st_dev, st_ino)`; register shadow and CSTS.CFS while the storage VM
+    is away; replay of DMA maps and IRQs on reconnect; jail; unit tests
+    and fuzz targets for the rewriter and the notify protocol
+  - _Requirements: 3.1-3.6, 4.4, 7.2, 12.1_
+
+- [ ] 5. hull: storage VM, windows and inventory
+  - `hull.conf` directives (`storage-vm`, `storage-vm-drive`,
+    `storage-vm-net`) with parser tests; start the storage VM from the
+    verified image with pinned vCPUs, locked huge pages, VFIO drives and
+    vsock; file-backed tenant RAM for tenants with storage-VM volumes;
+    window hot-add before the first controller and removal after the
+    last; function kind `vfio-user storage-vm <n>`; capacity subtraction;
+    default three-vCPU budget; more than one storage VM per host and a
+    tenant pinned to its own; storage VM given only its sideband and
+    storage role certificate
+  - _Requirements: 1.1, 1.2, 1.4, 4.1, 4.2, 6.3, 8.1, 8.2, 8.4, 9.2, 9.3_
+
+- [ ] 6. Storage VM image
+  - minimal kernel (virtio, vsock, no NVMe driver), agent that maps
+    windows and the control window, SPDK, oar-blk; signed image built
+    reproducibly; delivered in the helm disk boot slot and by
+    `boot_image` kind `storage_vm`; measured and verified by hull-init
+  - _Requirements: 1.2, 1.3, 5.6_
+
+- [ ] 7. AK bdev
+  - SPDK bdev module over oar-blk's `BlockBackend` chain with a worker
+    pool and reactor completion; owner check and XTS as in
+    `VirtioBlkFunction`; `KeySlot` rules unchanged; builds for x86-64 and
+    arm64; unit tests with a malloc backend and the existing XTS vectors
+  - _Requirements: 5.1, 11.1_
+
+- [ ] 8. Local volumes on drives
+  - `LvolBackend` (thin lvol per volume, oar-blk volume header in block
+    0); create, open, delete with crypto-erase and unmap; SMART for the
+    capacity report; Sanitize for decommission; tests against SPDK's
+    NVMe emulation and a QEMU NVMe drive
+  - _Requirements: 5.2, 5.5, 5.7, 6.4_
+
+- [ ] 9. NVMe controller per volume and helm wiring
+  - one NVMe-oF subsystem and namespace per volume with the identify data
+    of the design (volume ID serial, model, block size, write protect
+    for read-only); queue cap; shadow doorbells; virtio-blk option;
+    oar-blk sideband over vsock; `prepare_function` interface field;
+    attach and detach order with windows
+  - _Requirements: 2.1-2.7, 6.1-6.3_
+
+- [ ] 10. Network and image back ends in the storage VM
+  - storage network function (oar-net infrastructure NIC by default,
+    VFIO port or VF as an option); khold and hold initiators; image
+    volumes with the overlay on an lvol; local and network volumes side
+    by side
+  - _Requirements: 5.3, 5.4_
+
+- [ ] 11. Restart and update
+  - heartbeat and exit detection; fence and restart with the same drives
+    and windows; sideband reopen and key re-delivery before re-enable;
+    planned update on a new image; restart reported as a host fault;
+    paper check of carrying controller state with vfio-user migration
+  - _Requirements: 7.1-7.6_
+
+- [ ] 12. Phase 2 interrupts
+  - the notify BAR (task 2's patch) wired by hull to each tenant's
+    `irqfd`; relay leaves the interrupt path; same guest-visible device;
+    latency compared with phase 1 in harbor
+  - _Requirements: 4.5, 3.6_
+
+- [ ] 13. harbor `storage-vm` mode
+  - topology flag; QEMU NVMe drives in L1 with their own IOMMU groups;
+    khold cluster in containers (Docker and rootless Podman); lifecycle
+    and fault scenarios of Requirement 13.2-13.3, including hostile PRPs
+    and controller reset loops; guest moves to and from a software-board
+    server with contents checked; fuzzing of the NVMe command path in
+    harbor; scheduled nested job
+  - _Requirements: 12.2, 13.1-13.4, 11.5_
+
+- [ ] 14. harbor `storage-vm` run on reliant (needs Clark's typed go)
+  - the task 13 scenarios on reliant's nested KVM with a Linux and a
+    Windows guest; fio across a storage VM restart with no I/O errors
+  - _Requirements: 7.4, 13.1-13.3_
+
+- [ ] 15. reliant direct run (deferred: needs a PCIe NVMe adapter and
+  drive fitted to reliant, then Clark's typed go)
+  - launcher doing hull's part on reliant's Linux; spare NVMe drive by
+    VFIO; fio in a tenant against local and khold volumes vs. native fio;
+    cores used per configuration and interrupt phase; host export over
+    NVMe/TCP checked from reliant's kernel; budget table in the design
+    replaced with the measurements
+  - _Requirements: 8.2, 8.3, 10.2, 13.5_
+
+- [ ] 16. DPU binding (paper until a BlueField-3 is in budget)
+  - loopback NVMe/TCP export of the AK bdev for stock SNAP; SNAP-4 custom
+    bdev question
+  - _Requirements: 11.2, 11.3_
+
+- [ ] 17. NVMe/TCP and iSCSI targets in the storage VM
+  - SPDK NVMe-oF TCP and iSCSI targets on the AK bdev; per-attachment host
+    NQN / initiator name with DH-HMAC-CHAP / CHAP secrets from helm;
+    oar-net rule per guest NIC to the reserved target address and port;
+    secrets to the guest through launch parameters; iSCSI boot through
+    `IScsiDxe`; no memory window for network-only tenants; one interface
+    per volume at a time; harbor scenarios with a Linux initiator and
+    hostile-PDU fuzzing
+  - _Requirements: 1.5, 14.1-14.4, 14.6, 14.7_
+
+- [ ] 18. BlueField-2 NVMe front end (needs a BlueField-2 server)
+  - storage VM on a `bluefield2` host with an NVMe/TCP initiator back end
+    to the card's oar-blk over a ConnectX VF behind an eswitch rule;
+    per-server `hull.conf` choice; controller picks per attachment between
+    the front end and the card's own NVMe/TCP and iSCSI; harbor
+    `bluefield2` mode first, then the bench card with Clark's typed go
+  - _Requirements: 11.4, 14.5_

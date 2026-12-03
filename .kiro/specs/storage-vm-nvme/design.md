@@ -1,0 +1,533 @@
+# Design Document — Storage VM: emulated NVMe without a DPU
+
+## Overview
+
+```
+ bare-metal host, profile kvm                                     storage VLAN
+ ┌─────────────────────────────────────────────────────────────────┐    │
+ │ hull                                                            │    │
+ │  ├─ CH: helm guest (active) ── vsock: mailbox, sidebands         │    │
+ │  ├─ software board: oar-net ── vfio-user virtio-net ────────────┼────┤ VPC
+ │  │                                                              │    │
+ │  ├─ CH: storage VM  (vCPU 6 control, 7 reactor, 8 worker; 4 GiB)│    │
+ │  │    VFIO: nvme0, nvme1 (whole drives) ── SPDK NVMe driver      │    │
+ │  │    vfio-user: storage NIC from oar-net (or a VF/port by VFIO) ┼────┤ khold
+ │  │    BAR: memory window T1 (tenant 1 RAM), window T2, ...       │    │
+ │  │    BAR: doorbell pages, notify slots (phase 2)                │    │
+ │  │    SPDK: nvmf vfio-user transport ─► AK bdev ─► lvol | khold  │    │
+ │  │    vsock: relay control, oar-blk sideband ─► helm guest       │    │
+ │  │                                                              │    │
+ │  ├─ relay (jail, event-driven)                                  │    │
+ │  │    vfio-user server sockets: ctrl-T1-vol-a, ctrl-T2-vol-b ... │    │
+ │  │    rewrites DMA maps to window offsets, IRQs to notify slots  │    │
+ │  │                                                              │    │
+ │  └─ CH: tenant T1 ── --user-device ctrl-T1-vol-a ── nvme driver │    │
+ │     CH: tenant T2 ── --user-device ctrl-T2-vol-b                │    │
+ └─────────────────────────────────────────────────────────────────┘
+```
+
+A BlueField-3 under SNAP-4 does three things for a guest: it shows a PCIe
+NVMe function, it reads and writes the guest's queues and buffers by DMA,
+and it runs a block back end on its own cores. The storage VM does the
+same three things on host cores:
+
+| SNAP on a DPU | storage VM |
+|---|---|
+| PCIe NVMe function from the card's emulation hardware | vfio-user NVMe controller served by the relay to the tenant's Cloud Hypervisor |
+| DMA to guest memory through the host IOMMU | the tenant's RAM mapped into the storage VM as a memory window |
+| doorbell writes land in card memory | doorbell page shared between the tenant's BAR0 and the storage VM |
+| MSI-X raised by the card | notify slot: vsock to the relay (phase 1) or `ioeventfd` to `irqfd` (phase 2) |
+| SPDK-based back end on Arm cores | SPDK with the AK bdev on pinned host cores |
+
+It is oar-blk in a new placement. On `kvm` it replaces the oar-blk
+software board (`helm-kvm-guests` design, "Software boards"); helm talks
+to it over the same sideband.
+
+## Why not just a software board
+
+`helm-kvm-guests` already serves virtio-blk from a jailed oar-blk process
+on the host. That is cheaper (no VM, no windows) and stays the default.
+The storage VM is for when the host should not run the storage stack:
+
+- The storage stack parses the most untrusted input on the server:
+  guest NVMe commands, network replies from khold and hold, S3 responses,
+  and whatever a drive's firmware returns. In a jailed process a kernel
+  bug reached through any of them owns the host. In the storage VM it
+  needs a KVM or Cloud Hypervisor escape as well.
+- The host kernel needs no NVMe driver. The drives go to the storage VM
+  by VFIO, as the helm disk goes to the helm guest.
+- It is the DPU's shape: one image with its own kernel and SPDK, which is
+  the shape the back end needs on a card.
+- Guests see NVMe, as on BlueField-3, instead of virtio-blk.
+
+The cost is a few cores, a memory window per tenant, and one more hop on
+the control path. The table under "Trust and isolation" has the rest.
+
+## Data path
+
+### The problem
+
+A vfio-user server shares guest memory by receiving file descriptors in
+`VFIO_USER_DMA_MAP` and `mmap`ing them, and raises interrupts by writing
+eventfds it received in `VFIO_USER_DEVICE_SET_IRQS`. A server inside a
+VM can do neither: file descriptors do not cross into a guest. That is
+why `helm-kvm-guests` ("Alternatives not taken") ruled out oar roles in
+guests; the usual fix, virtio-vhost-user, never reached QEMU or Cloud
+Hypervisor upstream.
+
+### Windows and the relay
+
+The fix is to do on the host the two things only the host can do (hold
+the file descriptors, wire eventfds) and nothing else:
+
+1. **Tenant RAM is a file.** hull already backs tenant memory with
+   shared memory, because vfio-user devices need it. For a tenant with a
+   storage-VM volume it backs RAM with a file in `/run/hull/mem/<vm>/`
+   (huge pages where configured), opened only by hull, the tenant's
+   Cloud Hypervisor and the storage VM's.
+2. **hull hot-adds the window.** Before the first emulated controller is
+   attached, hull adds that file to the storage VM as a shared-memory PCI
+   device (Cloud Hypervisor's ivshmem device; task 2 confirms its version
+   and hot-plug, and adds them by a carried patch if missing). The
+   storage VM's agent maps the window's BAR through sysfs (`resource2`)
+   and tells SPDK the window's ID.
+3. **The relay is the tenant's vfio-user server.** It runs libvfio-user
+   with a pass-through device: every message from the tenant's Cloud
+   Hypervisor goes to the storage VM over vsock, after rewriting:
+   - `DMA_MAP (iova, size, fd, offset)` becomes `DMA_MAP (iova, size,
+     window, offset')`. The relay identifies the window by the fd's
+     `(st_dev, st_ino)` against the one file hull named for that tenant,
+     and refuses any other.
+   - `DEVICE_SET_IRQS (fds)` becomes notify slots; the relay keeps the
+     fds (the tenant's `irqfd`s).
+   - `REGION_READ/WRITE` and config space pass through, except the few
+     registers the relay shadows (below).
+   - Sparse-mmap replies for BAR0's doorbell area carry the fd of a
+     doorbell file hull created for that controller, which is also part
+     of a small control window in the storage VM.
+4. **Inside the storage VM**, libvfio-user runs with two small changes
+   carried in the overlay port: a vsock transport (libvfio-user already
+   has a transport interface beside its socket one) and a DMA controller
+   that resolves `(window, offset)` to the window's BAR mapping instead
+   of `mmap`ing an fd. SPDK's NVMe-oF vfio-user transport runs on top
+   unmodified, so SPDK's NVMe controller emulation, queue handling and
+   PRP and SGL walking are SPDK's, not ours.
+
+```
+ tenant CH ──vfio-user──► relay ──vsock (rewritten)──► libvfio-user (vsock tran,
+   │                       │                             window DMA) ─► SPDK nvmf
+   │ RAM file ──────────── hull ──hot-add window──────► storage VM BAR ◄─┘ DMA
+   │ BAR0 doorbells ◄── doorbell file ──────────────► control window ◄─ reactor polls
+   │ irqfd ◄── relay ◄── vsock notify (phase 1)
+   │ irqfd ◄────────────── ioeventfd slot (phase 2, in KVM) ◄── storage VM write
+```
+
+### Doorbells
+
+SPDK's vfio-user transport already serves BAR0's doorbells as a sparse-
+mmap area and polls them; Linux and Windows drivers also use the NVMe
+Doorbell Buffer Config (shadow doorbells with event indexes), which SPDK
+supports, so most submissions need no doorbell write at all. Here the
+doorbell page is a hull-owned file mapped into the tenant's BAR0 and into
+the storage VM, so a doorbell write is a store to shared memory the
+reactor is already polling. No host process wakes up.
+
+### Interrupts
+
+- **Phase 1.** The storage VM writes `(controller, vector)` records to a
+  notify ring on its relay vsock port; the relay writes the tenant's
+  `irqfd`. Completions are coalesced per reactor poll, so one vsock
+  wakeup can carry many interrupts. The cost is a host context switch
+  per batch, estimated at 10 to 30 µs of added completion latency; it is
+  measured in task 13.
+- **Phase 2.** A small Cloud Hypervisor patch (upstreamable) gives the
+  storage VM a "notify" BAR whose 4-byte slots are each an `ioeventfd`
+  registered with an fd hull supplies; hull supplies the tenant's
+  `irqfd` for each vector. A store to the slot exits to KVM, which
+  signals the eventfd, which injects the tenant's MSI, all in the
+  kernel. The relay leaves the interrupt path. The guest-visible device
+  does not change between phases.
+
+### What the relay knows about NVMe
+
+Only enough to keep a tenant's driver calm while the storage VM is away:
+a shadow of CAP, VS, CC, CSTS, AQA, ASQ and ACQ, kept from the register
+traffic it already forwards. When the storage VM is gone it answers
+reads from the shadow with CSTS.CFS = 1 (controller fatal status) and
+queues config writes. It never reads a queue entry or a data buffer.
+
+## Back ends
+
+```
+ emulated controller (SPDK nvmf vfio-user, one subsystem per volume)
+        │
+        ▼
+ AK bdev: owner check ─► XtsCipher(volume key from KeySlot) ─► BlockBackend
+                                                             ├─ LvolBackend  (local NVMe, SPDK lvol, thin)
+                                                             ├─ KholdBackend (oar-blk khold initiator)
+                                                             ├─ HoldBackend  (while hold exists)
+                                                             └─ LazyImageBackend (overlay on an lvol)
+```
+
+- **AK bdev** is an SPDK bdev module wrapping oar-blk's `BlockBackend`
+  chain. oar-blk's backends are synchronous; the module hands each
+  request to a worker thread pool (the "backend worker" vCPU) and
+  completes on the reactor with `spdk_thread_send_msg`, so the reactor
+  never blocks. A later task MAY make `LvolBackend` native (SPDK lvol I/O
+  straight from the reactor, XTS through SPDK's accel framework), which
+  is where most of the local-volume throughput is.
+- **Keys** stay in oar-blk's `KeySlot` and `XtsCipher`, with the same
+  rules (locked page, `MADV_DONTDUMP`, `MADV_WIPEONFORK`, wiped on
+  `drop_key`, FLR, detach and exit). SPDK never sees a key.
+- **Local volumes** are thin SPDK logical volumes on an lvol store per
+  drive. The first 4 KiB block is oar-blk's volume header, unchanged, so
+  local volumes have one format whether they sit in a file (harbor) or on
+  a drive. Delete is crypto-erase in helm, header overwrite, then lvol
+  delete with unmap.
+- **khold and hold** use oar-blk's initiators over the storage VM's
+  network function, so khold sees only ciphertext.
+- **"Both"** means local and network volumes side by side on one server,
+  each its own controller. A write-through local read cache in front of
+  khold, and running a khold node in the storage VM on the same drives
+  (hyperconverged), are later options; neither changes the guest view.
+- **Drives** are driven by SPDK's userspace NVMe driver; the storage VM
+  kernel has no NVMe driver. SMART and Sanitize come from SPDK admin
+  commands, for capacity reports and decommission.
+
+## NVMe/TCP and iSCSI to guests
+
+Clark asked (2026-12-03) that guests on a storage VM server can still
+attach volumes with their own NVMe/TCP or iSCSI initiator, as on a
+BlueField-2 server. The storage VM serves four interfaces from one AK
+bdev per volume; the controller picks one per attachment:
+
+| Interface | Guest needs | Memory window | Boot |
+|---|---|---|---|
+| `nvme` (emulated controller) | stock NVMe driver | yes | yes (OVMF NVMe) |
+| `virtio_blk` | virtio-blk driver | yes | yes |
+| `nvme_tcp` | NVMe/TCP initiator | no | no (no EDK2 driver) |
+| `iscsi` | iSCSI initiator | no | yes (`IScsiDxe`) |
+
+- **Targets.** SPDK's own NVMe-oF TCP transport and iSCSI target, with a
+  namespace or LUN on the volume's AK bdev. They come with SPDK, so the
+  storage VM adds no target code of ours. `dpu-profiles` task 8 builds
+  NVMe/TCP and iSCSI front ends for oar-blk on the card; it should use
+  the same SPDK targets over the AK bdev (SPDK builds for arm64) so the
+  card and the storage VM share one front end. That is a recommendation
+  for task 8, not a change to it here.
+- **Reachability.** The storage VM has a target address on a reserved
+  link-local service subnet, beside the instance metadata address,
+  routed by oar-net to the storage VM's infrastructure NIC and nowhere
+  else. For each attachment helm programs oar-net to let that guest's
+  NIC reach only the target address and the NVMe/TCP (4420) or iSCSI
+  (3260) port, and tells the storage VM which host NQN or initiator name
+  may log in to which volume. It is the same shape as the BlueField-2
+  eswitch rule, done in oar-net.
+- **Authentication.** helm draws a per-attachment DH-HMAC-CHAP secret
+  (NVMe/TCP) or CHAP secret (iSCSI), delivers it to the storage VM over
+  the sideband and to the guest with hull's launch parameters (cloud-init
+  metadata, or the firmware's iSCSI configuration for boot), and drops it
+  at detach. A guest that learns another attachment's address still has
+  neither its NIC rule nor its secret.
+- **Isolation.** A tenant whose attachments are all network interfaces
+  gets no memory window, so the storage VM never sees its RAM; only its
+  block traffic. That is a stronger choice than emulated NVMe for a
+  tenant that wants it, at the cost of initiator CPU in the guest.
+- **CPU.** The guest's initiator uses its own vCPUs (about one per
+  150-250k IOPS for NVMe/TCP, less for iSCSI's 100-150k); the storage
+  VM's TCP target uses about one core per 150-250k IOPS from its budget.
+  No core polls for it.
+
+### On a BlueField-2 server
+
+A `bluefield2` server MAY run a storage VM purely as an NVMe front end
+(below, "Path to a real DPU"). Its guests keep the card's own NVMe/TCP
+and iSCSI targets, reached through the eswitch rule with no host code in
+the path, and the controller picks per attachment between those and the
+storage VM's emulated NVMe. A guest image that has an initiator need not
+use the storage VM at all, and a server whose tenants never ask for NVMe
+need not run one.
+
+## Storage network
+
+The storage VM needs one network function for khold and hold:
+
+| Option | When |
+|---|---|
+| virtio-net from oar-net over vfio-user, on the storage VLAN, programmed by helm as an infrastructure NIC (never a tenant's) | default on `kvm`; one more user of oar-net's existing device |
+| a spare NIC port or SR-IOV VF by VFIO | when storage throughput matters more than a uniform path |
+| a ConnectX VF of the card, behind an eswitch rule | the `bluefield2` front-end option below |
+
+The storage VM's TCP stack is its own kernel's; hull still has none.
+
+## helm integration
+
+- The storage VM's oar-blk speaks helm's oar-blk sideband (`SocketBinding`)
+  over a vsock port hull wires to the active helm guest, like a software
+  board.
+- `prepare_function` gains an interface field (`nvme`, `virtio_blk`).
+  For `nvme` the storage VM creates an NVMe-oF subsystem with one
+  namespace on the volume's AK bdev and a vfio-user listener on the
+  control channel; the relay creates the matching tenant-side socket.
+- Attach order: hull adds the tenant's memory window to the storage VM
+  (if it is the tenant's first controller), helm prepares the function,
+  hull attaches the relay socket to the tenant with `--user-device`, the
+  tenant's VMM resets the function, helm delivers the key. Detach runs it
+  backwards, and the window goes after the last controller.
+- Identify data: serial = the volume ID (`vol-` and 17 hex digits, as
+  kythira shows it), model = `Kythira Block Volume` (fixed per release),
+  firmware revision = the oar-blk release. PCI vendor and device IDs are
+  open question 3; drivers bind by class code.
+- hull's inventory gets function kind `vfio-user storage-vm <n>`.
+- helm reports the storage VM in capacity: state, drives (model, size,
+  free, SMART critical warnings), and the measured IOPS and bandwidth
+  budget, which the controller places against.
+
+## Failure, restart and update
+
+```
+ storage VM exits / 3 heartbeats missed
+        │
+        ▼
+ hull kills its CH (fenced) ── relay: storage VM gone
+        │                        └─ tenant register reads: shadow + CSTS.CFS=1
+        ▼                           tenant driver times out, resets controller
+ hull starts a new storage VM with the same drives and windows
+        │
+        ▼
+ oar-blk reopens the sideband; helm re-prepares functions, re-delivers keys
+        │
+        ▼
+ relay replays DMA maps and IRQ set-up, then forwards the tenant's CC.EN=1
+        ▼
+ controller ready; the guest's block layer retries its I/O
+```
+
+The guest sees a controller reset, which every NVMe driver handles
+(Linux resets on timeout and requeues; Windows `stornvme` resets on CFS).
+It does not see a hot-unplug, so a mounted file system survives. A
+storage VM restart takes a guest boot of a small image (direct kernel
+boot) plus SPDK start-up, a few seconds; Linux's default I/O timeout is
+30 s.
+
+An image update is the same, started on purpose. SPDK's vfio-user
+transport also supports vfio-user live migration of controller state; a
+later task can save each controller's state from the old storage VM and
+restore it into the new one, so a planned update shows the guest no
+reset at all.
+
+## CPU and memory
+
+Starting budget, to be replaced by the reliant measurements (task 13):
+
+| vCPU | Job | Polls |
+|---|---|---|
+| 0 | control: kernel, agent, sideband, relay channel, khold TCP | no |
+| 1 | SPDK reactor: doorbells, queues, completions | yes, alone on its physical core |
+| 2 | backend worker: XTS, `BlockBackend` calls | no (sleeps on a queue) |
+
+Memory: 4 GiB, locked, huge pages, on the NUMA node of the drives: 2 GiB
+for SPDK's DMA pool and lvol metadata, the rest for the kernel, the agent
+and khold buffers. Windows do not count: they are the tenants' own RAM.
+
+Starting rules for sizing (estimates, Zen 3 class cores, 4 KiB I/O):
+
+| Work | Per core |
+|---|---|
+| SPDK reactor, NVMe emulation, local drive | ~400-600k IOPS |
+| AES-256-XTS with VAES | ~2-3 GB/s, ~500-700k IOPS |
+| khold over kernel TCP | ~150-250k IOPS |
+
+That gives the rule of thumb in the thread: one to two cores per few
+hundred thousand IOPS, more on the khold path than on local drives. The
+relay is event-driven and shares the system core (about 0.1 core at
+phase 1 interrupt rates, near zero at phase 2).
+
+On reliant (EPYC 7443, 24 cores) the `kvm` example in `helm-kvm-guests`
+puts helm on core 0, oar-net on 2-5 and the oar-blk board on 6-7; the
+storage VM takes 6-8 instead (three vCPUs on three physical cores, the
+SMT siblings left idle so the reactor is not shared).
+
+## Trust and isolation
+
+| | BlueField-3 SNAP-4 | BlueField-2 NVMe/TCP | `kvm` software board | storage VM |
+|---|---|---|---|---|
+| Guest sees | NVMe | iSCSI / NVMe/TCP disk | virtio-blk | NVMe (virtio-blk optional) |
+| Storage stack runs on | card Arm cores | card Arm cores | host, jailed process | host, in a VM |
+| Volume keys in use live in | card | card | host process memory | storage VM memory |
+| Compromised host reaches | guest RAM (it is the hypervisor), not keys | guest RAM, not keys | everything | everything |
+| Compromised storage stack reaches | guest RAM via the host IOMMU mapping | guest network traffic | host, after a kernel exploit from the jail | served tenants' RAM; the host only after a KVM/CH escape |
+| Host kernel needs | no NVMe or block driver | none | none | none |
+| Host cores used | none | none | 2 | 3 |
+| Inline crypto / RDMA | yes | no | no | no |
+
+Points the design does not soften:
+
+- The host is still the storage VM's hypervisor, so a compromised host
+  owns the volumes' keys in use, as on any `kvm` server
+  (`helm-kvm-guests` Requirement 2.1). Only a card fixes that.
+- A memory window is the tenant's whole RAM. That matches a DPU, which
+  can DMA everything the guest's IOMMU mapping covers, but it means a
+  compromised storage VM reads every tenant it serves. Where that is too
+  much, `hull.conf` can run several storage VMs and the controller can
+  give a tenant one of its own, at three cores each.
+- The relay and windows are new host code on the path of every tenant's
+  device. They are small, fuzzed and never see data, but they are new.
+
+The storage VM is "untrusted, contained" in `product.md`'s terms: it has
+its sideband and a storage role certificate (`StorageRole::initiator`),
+nothing else of helm's, and cannot reach the mailbox.
+
+## Volumes for the host itself
+
+- **hull** imports no volume. It boots from the helm disk's boot slot and
+  keeps no block or network driver.
+- **A non-hull host** (reliant running the storage VM directly for the
+  test in task 15, or a developer workstation) can mount a volume through
+  a host export: the storage VM serves an NVMe/TCP target on a network
+  function that only that host reaches (a tap device or a VF), and the
+  host's kernel `nvme-tcp` initiator connects. No new host code is
+  needed.
+- **ublk** (Linux's userspace block driver) is the alternative: a host
+  daemon serves `/dev/ublkbN` and forwards to the storage VM over vsock.
+  It avoids TCP but needs a daemon of ours on the host and the host's
+  `ublk_drv`; NVMe/TCP needs neither, so it comes first.
+- **A bare-metal instance with no hull** has no hypervisor, so there is
+  nowhere to run a storage VM and no way to show it an emulated PCIe
+  device. It can use NVMe/TCP from khold over the network, or a card:
+  SNAP on a BlueField-3, or on a BlueField-2 with a SNAP-3 licence. This
+  is the one thing a real DPU does that nothing in software can.
+
+## Path to a real DPU
+
+The parts split cleanly:
+
+| Part | storage VM | BlueField |
+|---|---|---|
+| Guest-facing NVMe function | SPDK nvmf vfio-user + relay + windows | SNAP's hardware emulation |
+| Back end | AK bdev in-process | AK bdev behind loopback NVMe/TCP |
+| Keys | `KeySlot` in the storage VM | `KeySlot` on the card |
+| Sideband to helm | vsock | in-process (combined placement) |
+
+- The AK bdev builds for arm64 (CI cross-builds it), with no tie to the
+  storage VM's kernel or the relay.
+- **Binding to stock SNAP.** SNAP attaches NVMe-oF bdevs natively. oar-blk
+  on the card exports each volume as an NVMe/TCP namespace on a loopback
+  address (the NVMe/TCP target `dpu-profiles` task 8 builds for
+  BlueField-2 guests), and SNAP's emulated controller uses it. This works
+  with any SNAP release without loading code into SNAP. Loading the AK
+  bdev into SNAP-4's SPDK directly would save the loopback hop; whether
+  SNAP-4 supports that is open question 1.
+- **bluefield3.** Volumes are SNAP-4 NVMe functions on this back end
+  (`dpu-profiles` Requirement 7.3), with the same identify data, so the
+  guest sees the same device as from a storage VM.
+- **bluefield2.** The same SNAP path needs a SNAP-3 licence per card,
+  which Clark declined on 2026-11-30 in favour of NVMe/TCP and iSCSI to
+  the guest. The storage VM gives a licence-free way to NVMe on a
+  BlueField-2 server: a storage VM on the host acts only as the NVMe
+  front end, and its back end is an NVMe/TCP initiator to the card's
+  oar-blk over a ConnectX VF that an eswitch rule lets reach only the
+  card's target. Keys and XTS stay on the card; the storage VM handles
+  plaintext the host could already read in guest RAM. It costs three host
+  cores, is chosen per server in `hull.conf`, and sits beside the card's
+  NVMe/TCP and iSCSI targets, which guests can still use directly ("NVMe/TCP
+  and iSCSI to guests").
+- **Moving a server** between the storage VM and a card is a drain,
+  decommission and re-enrollment, as for every profile change. The
+  guest's volume looks the same after: NVMe, the same serial number, the
+  same block size.
+
+## harbor `storage-vm` mode
+
+```
+L0 (reliant)
+└── QEMU L1 (q35, intel-iommu, swtpm; NVMe drives emulated by QEMU)
+     hull, profile kvm, hull.conf: storage-vm cpus 6-8 drives 0000:00:05.0,0000:00:06.0
+     ├── CH L2: helm guest
+     ├── oar-net software board
+     ├── CH L2: storage VM (VFIO: L1's emulated NVMe through the vIOMMU)
+     ├── relay
+     └── CH L2: tenants (emulated NVMe controllers)
+```
+
+- The harbor topology gets `storage_vm: true` on a `kvm` server.
+  `harbor/l1/run.sh` adds two QEMU NVMe drives, each in its own IOMMU
+  group.
+- A kythira khold cluster runs in containers on L0's datacenter bridge,
+  following kythira's container rules (no static IPs, Docker and
+  rootless Podman).
+- The scenario test runs the lifecycle and fault cases of Requirement 13
+  and checks data with a pattern written and read back through the guest
+  NVMe driver, and with the ciphertext on the drive or in khold.
+- The per-change job runs unit tests and fuzz smoke runs; the scenarios
+  run on the scheduled nested job, since L2 inside L1 on a CI runner is
+  three levels.
+
+## reliant direct run
+
+harbor proves function; it cannot measure performance through three
+levels. The reliant run starts the storage VM on reliant's own Linux:
+a launcher (`harbor/direct/storage-vm.sh`) does hull's part (backs a
+tenant's RAM with a file, starts the storage VM with a spare NVMe drive
+by VFIO, starts the relay and a tenant), and fio runs in the tenant
+against local and khold volumes, compared with fio on the same drive
+natively. It reports IOPS, bandwidth, latency percentiles and cores used
+per configuration, at phase 1 and phase 2 interrupts. It needs a spare
+drive alone in its IOMMU group and Clark's typed go. reliant has no
+spare drive or port today (Clark, 2026-12-03), so the run is deferred
+until a PCIe adapter and drive are fitted; harbor (task 14) does not
+need one.
+
+## Alternatives not taken
+
+- **A bounce buffer instead of windows.** The relay (or a host process)
+  copies data between tenant RAM and a buffer shared with the storage
+  VM, so the storage VM never sees tenant RAM. The host process must
+  then parse NVMe queues and PRP lists to know what to copy: that is the
+  NVMe emulator on the host again, plus a copy of every byte.
+- **virtio-vhost-user.** The intended fix for this exact problem, but
+  its QEMU device never merged and Cloud Hypervisor has none.
+- **QEMU as the storage VM's VMM** (it has ivshmem with doorbells).
+  `tech.md` keeps QEMU off real hosts.
+- **NVMe SR-IOV virtual functions straight to tenants.** Few drives
+  support it, keys would be the drive's, and khold could not sit behind
+  it.
+
+## Later work
+
+NVMe reservations (for multi-attach), several namespaces per controller,
+SPDK lvol snapshots as a local snapshot source, a write-through local
+read cache for khold volumes, a hyperconverged khold node in the storage
+VM, and the native-lvol fast path.
+
+## Number reservations
+
+Checked against `main` and open drafts on 2026-12-03:
+
+| Space | Numbers |
+|---|---|
+| Host image kinds | 7 `storage_vm` (5 `card`, 6 `helm_guest` are reserved by earlier specs) |
+| Guest block interfaces (new, `hardware_identity` and `prepare_function`) | 1 `virtio_blk`, 2 `nvme`, 3 `nvme_tcp`, 4 `iscsi` |
+| Inventory function kinds | `vfio-user storage-vm <n>` |
+| `hull.conf` directives | `storage-vm`, `storage-vm-drive`, `storage-vm-net` |
+| oar-net | one reserved link-local service subnet for storage targets (picked in task 1 beside the instance metadata address) |
+
+The first task re-checks them against `main`.
+
+## Open questions
+
+1. Can SNAP-4 load a custom SPDK bdev module (the AK bdev) instead of
+   using the loopback NVMe/TCP binding? Checked against the DOCA SNAP-4
+   service guide when a BlueField-3 is in budget.
+2. ~~BlueField-2 NVMe front end, or NVMe/TCP and iSCSI only?~~ Both
+   (Clark, 2026-12-03): guests can still use NVMe/TCP and iSCSI
+   themselves; the front end is a per-server option beside them.
+3. Which PCI vendor and device IDs should the emulated controller
+   report? Stock drivers bind by class, but the IDs show up in guest
+   tools.
+4. ~~Does reliant have a spare NVMe drive for the direct run?~~ No
+   (Clark, 2026-12-03): no spare drive and no free M.2 or U.2 port. The
+   direct run waits for a PCIe NVMe adapter card and a drive in one of
+   reliant's empty x16 slots, alone in its IOMMU group.
+5. Which Cloud Hypervisor release has a hot-pluggable ivshmem device, or
+   must the patch carry one? (Task 2.)

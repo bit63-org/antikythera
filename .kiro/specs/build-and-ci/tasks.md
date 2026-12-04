@@ -44,7 +44,7 @@
     `kernel-config` is not yet. _Requirements: 5.6_
 - [x] 9. OCI L2 cache: port kythira's `oci-build-cache` composite action,
   wire `scripts/oci-build-cache/start-sccache.sh`, add antikythera's three
-  credentials. **Needs Clark's go (real-cloud spend).**
+  credentials. **Clark's go given December 1, 2026 (real-cloud spend).**
   _Requirements: 4.2–4.4_
   - Built: `.github/actions/oci-build-cache` (sccache only; no vcpkg tree
     here), used by the GitHub-hosted build jobs in `ci.yml` and by

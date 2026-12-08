@@ -199,3 +199,48 @@ then emit a completion event.
 - Fuzz: whole MailboxClient path from slot bytes.
 - harbor: phase 2 (passthrough of the test device to an L2 guest), then
   full lifecycle loops; measure host overhead.
+
+## Service VMs (Requirement 11)
+
+Added 2026-12-08 for kythira metal-host-lifecycle Requirement 17. A
+service VM is the storage VM's pattern (`storage-vm-nvme`) applied to a
+Kythira storage node: hull starts it at boot from a signed image, gives it
+whole drives and a storage function by VFIO, and keeps it out of the
+controller's reach. It differs from the storage VM in three ways: it
+serves no tenant (no relay, no memory windows), its configuration is per
+host and comes from the provisioning file rather than `hull.conf` (the
+allow-list still bounds which devices it may name), and it may carry a
+vTPM for its own enrollment with kythira's metal module.
+
+```
+provisioning file (PCR 15)       hull.conf (in the UKI)
+ service-vm khold cpus 8-10 mem 8G drives nvme2,nvme3 net vf 0000:41:00.0/3
+ service-vm s3_storage cpus 11-12 mem 6G drives nvme4,nvme5 net vf .../4
+        │                                │ allow-list: which drives and VFs exist
+        ▼                                ▼
+ hull-init: match lines to the inventory, refuse unknown or shared-group devices
+        │
+        ▼
+ VmSupervisor: one jailed Cloud Hypervisor per service VM, before the mailbox
+   khold → vsock to helm's sideband (ak-khold inside)
+   s3_storage → vTPM socket on the host TPM proxy, NV range per VM
+```
+
+The khold service VM runs `ak-khold` and `khold_node` exactly as a
+storage board does (block-volume-service design, "The khold role on
+antikythera"), which answers that spec's open question on a storage
+manager VM for dense servers. Sanitize mode is a kernel command-line flag
+in the measured boot of the same image, so no second image is needed.
+
+### Number reservations
+
+Checked against `main` and open PRs on 2026-12-08:
+
+| Space | Numbers |
+|---|---|
+| Host image kinds | 8 `service_vm` (5 `card`, 6 `helm_guest`, 7 `storage_vm` reserved by earlier specs) |
+| Mailbox commands | 0x0062 `service_vm` (0x0060 `host_power`, 0x0061 `helm_group` reserved by `helm-kvm-guests`) |
+| Provisioning file keys | `service-vm` |
+
+The first task re-checks them against `main`.
+

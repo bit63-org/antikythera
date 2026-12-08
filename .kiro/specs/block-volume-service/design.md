@@ -1081,6 +1081,9 @@ C ABI) rather than re-deriving the rules from prose.
 - The vendor ID for the virtio vendor capability (antikythera has no PCI
   vendor ID; harbor can use a placeholder).
 - hold on a storage board vs a storage manager VM for dense servers
-  (board throughput, about Gen3 x2, limits the former).
+  (board throughput, about Gen3 x2, limits the former). For khold, the
+  manager VM is specified as a khold service VM (`hull-host-agent`
+  Requirement 11, kythira metal-host-lifecycle Requirement 17,
+  2026-12-08); hold is retiring and gets none.
 - How tenant `KmsKeyId` protects the per-lineage key (kythira KMS spec).
 - Cross-AZ snapshot copy and regions, once kythira has more than one.

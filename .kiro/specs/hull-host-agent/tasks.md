@@ -135,3 +135,13 @@
 - [ ] 10. UKI build, Secure Boot signing and measured boot in harbor (OVMF
   with Secure Boot at L0). _Requirements: 1_
 - [ ] 11. Host overhead measurement and documentation. _Requirements: 8.2_
+- [ ] 12. Service VMs: `service-vm` provisioning lines matched against
+  the allow-list; `HostImageKind::service_vm = 8`; start before the
+  mailbox with pinned cores, VFIO drives, the storage function, vsock
+  (khold) or vTPM on the TPM proxy (S3); held devices refused in
+  commands and subtracted from capacity; restart with backoff; mailbox
+  `service_vm` (0x0062) stop/start/sanitize with per-drive results;
+  helm reports service VMs; parser unit tests and fuzz targets; harbor
+  case with a khold and an S3 service VM. Needs kythira
+  metal-host-lifecycle task 18 for the provisioning lines and khold
+  task 32. _Requirements: 11_

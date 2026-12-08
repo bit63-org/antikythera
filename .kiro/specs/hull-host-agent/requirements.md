@@ -157,3 +157,54 @@ passthrough only, so that the host never touches device data.
 1. Architecture differences (IOMMU, interrupt posting, boot mode) SHALL be
    per-platform configuration; the agent code SHALL be identical on x86-64
    and arm64.
+
+### Requirement 11: Service VMs
+
+**User Story:** As the operator of a storage host, I want hull to run
+khold and S3 storage nodes in VMs that own some of the host's drives, so
+that one antikythera host can serve customer VMs, EBS blocks and S3 blobs
+(kythira metal-host-lifecycle Requirement 17, Clark 2026-12-08).
+
+#### Acceptance Criteria
+
+1. hull SHALL start the service VMs that the host's provisioning file
+   lists (`service-vm` lines rendered by kythira's metal registry,
+   measured into PCR 15 before use), after the helm group and boards and
+   before it opens the mailbox, with no controller command. Each line
+   SHALL name the service (`khold` or `s3_storage`), pinned cores, memory,
+   whole drives and one storage network function, and every device it
+   names SHALL also be in `hull.conf`'s allow-list.
+2. A service VM image SHALL be delivered like the storage VM image: in
+   the helm disk's boot slot, measured by the boot loader, verified by
+   hull-init against keys compiled into the hull UKI, updated by
+   `boot_image` with host image kind `service_vm`, and kept in the host's
+   LKG set (antikythera `cold-start` Requirement 2; kythira az-cold-start
+   Requirement 4.6).
+3. hull SHALL give a service VM only: its drives (each alone in its IOMMU
+   group), its storage network function (an SR-IOV VF of a board hull
+   already splits, or a whole port), for `khold` a vsock port to helm's
+   sideband, and for `s3_storage` a virtual TPM backed by the host TPM
+   proxy (`helm-kvm-guests` Requirement 7) with its own NV range. It SHALL
+   get no tenant memory window and no mailbox access.
+4. Devices, cores and memory held by a service VM SHALL be refused in
+   every controller command and kept from the storage VM and oar-blk
+   boards; hull SHALL subtract them from the capacity it reports, and
+   helm SHALL report each service VM (service, state, drives, cores,
+   memory, function, restarts) in `hardware_identity` and capacity.
+5. When a service VM's Cloud Hypervisor exits or misses three
+   heartbeats, hull SHALL kill it, reset its functions and start it again
+   with the same devices, backing off on repeated failure, and SHALL
+   report each restart as a host fault.
+6. A signed mailbox command `service_vm` SHALL stop, start or sanitize
+   one service VM. Sanitize SHALL restart it in a measured sanitize mode
+   that runs NVMe Sanitize (crypto erase, else block erase) on each of
+   its drives and reports the result per drive by serial. helm's
+   decommission (`server-provisioning` Requirement 5.3) and a service
+   layout change that frees drives SHALL use it.
+7. A service VM SHALL be an untrusted, contained role (`product.md`
+   threat model): it reaches helm only through its sideband, holds no
+   helm credential, and reaches the host only through Cloud Hypervisor.
+8. harbor SHALL run a host with a khold and an S3 service VM on emulated
+   NVMe: start with no controller, restart after a crash, refuse a
+   command naming a held drive, sanitize, and decommission.
+

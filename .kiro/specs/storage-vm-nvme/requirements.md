@@ -102,7 +102,9 @@ cardless servers look like card servers to guests.
 4. hull SHALL pass the storage VM only the devices configured for it:
    whole NVMe drives (each alone in its IOMMU group), one network
    function for storage traffic, the memory windows of tenants that have
-   one of its volumes attached, and its vsock ports.
+   one of its volumes attached, and its vsock ports. A drive or function
+   given to a service VM (`hull-host-agent` Requirement 11) SHALL never
+   be given to the storage VM.
 5. helm SHALL report the server's guest block interfaces in
    `hardware_identity` (`nvme`, `nvme_tcp`, `iscsi`, and `virtio_blk`
    where offered), and the controller SHALL choose an interface per

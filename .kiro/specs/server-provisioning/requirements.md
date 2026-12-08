@@ -130,7 +130,9 @@ no keys, no data and no identity.
    secure element, crypto-erasing every volume on the server.
 3. helm SHALL then ask every storage role to sanitize its media (NVMe
    Sanitize with crypto erase, else block erase) and report per drive,
-   including drives that could not be sanitized, by serial.
+   including drives that could not be sanitized, by serial. Drives held
+   by service VMs SHALL be sanitized through hull's `service_vm` sanitize
+   mode (`hull-host-agent` Requirement 11.6).
 4. helm SHALL report progress and the result in `decommission_progress`
    reports (kind 26), then clear its attestation and TLS keys and its
    stored server ID, close the link, and become an unenrolled helm.

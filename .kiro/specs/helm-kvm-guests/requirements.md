@@ -256,6 +256,10 @@ other TPM-less hosts do.
    metal-host-lifecycle Requirement 6.2), as `bluefield2` does.
 5. The sealed store SHALL be the `cold-start` store on the helm disk,
    sealed to the TPM where there is one.
+6. The host TPM proxy SHALL be a hull component on every profile, not
+   only `kvm`, so that S3 service VMs (`hull-host-agent` Requirement 11)
+   get a virtual TPM through it with the same allow-list and an NV range
+   of their own, disjoint from helm's.
 
 ### Requirement 8: Host boot
 

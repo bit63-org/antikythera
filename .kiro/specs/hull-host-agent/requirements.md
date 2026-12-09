@@ -207,4 +207,19 @@ that one antikythera host can serve customer VMs, EBS blocks and S3 blobs
 8. harbor SHALL run a host with a khold and an S3 service VM on emulated
    NVMe: start with no controller, restart after a crash, refuse a
    command naming a held drive, sanitize, and decommission.
+9. A host whose provisioning file lists service VMs SHALL be dedicated
+   by default (kythira metal-host-lifecycle Requirement 17.8): hull SHALL
+   refuse every `CREATE_VM` for a tenant and SHALL report zero tenant
+   capacity.
+10. Only when the provisioning file sets `service-vm-mixed` (metal's
+    per-host opt-in, Requirement 17.11) SHALL hull run tenants beside
+    service VMs, and then only with a socket split that hull-init checks
+    before it starts anything: at least two NUMA nodes; every service VM
+    pinned to the node its drives' PCIe functions report (`numa_node` in
+    sysfs), with whole physical cores (both SMT siblings) on that node
+    and locked huge-page memory from it, never overcommitted; the IOMMU
+    in strict mode (the measured kernel command line forbids lazy and
+    passthrough modes); and the tenant core pool and tenant memory taken
+    only from the other node. A host that fails any check SHALL boot
+    dedicated and report which check failed in `hardware_identity`.
 

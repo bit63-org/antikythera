@@ -232,6 +232,16 @@ antikythera"), which answers that spec's open question on a storage
 manager VM for dense servers. Sanitize mode is a kernel command-line flag
 in the measured boot of the same image, so no second image is needed.
 
+**Dedicated by default (Requirement 11.9-11.10, Clark 2026-12-09).** With
+drives passed 1:1 by VFIO from the host's own PCIe (for example an
+R740xd with a BF2 for network and helm), no card separates the storage
+stack from tenants; only Cloud Hypervisor does. So a host with service
+VMs takes no tenants unless metal marks it mixed, and a mixed host must
+give the service VMs the socket that owns the drives' lanes, with whole
+cores, node-local locked memory and a strict IOMMU, leaving tenants the
+other socket. That removes shared-core, SMT and L3 side channels and the
+IOMMU's lazy-flush window; the hypervisor remains the boundary.
+
 ### Number reservations
 
 Checked against `main` and open PRs on 2026-12-08:
@@ -240,7 +250,7 @@ Checked against `main` and open PRs on 2026-12-08:
 |---|---|
 | Host image kinds | 8 `service_vm` (5 `card`, 6 `helm_guest`, 7 `storage_vm` reserved by earlier specs) |
 | Mailbox commands | 0x0062 `service_vm` (0x0060 `host_power`, 0x0061 `helm_group` reserved by `helm-kvm-guests`) |
-| Provisioning file keys | `service-vm` |
+| Provisioning file keys | `service-vm`, `service-vm-mixed` |
 
 The first task re-checks them against `main`.
 

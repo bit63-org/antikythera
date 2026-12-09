@@ -141,7 +141,11 @@
   (khold) or vTPM on the TPM proxy (S3); held devices refused in
   commands and subtracted from capacity; restart with backoff; mailbox
   `service_vm` (0x0062) stop/start/sanitize with per-drive results;
-  helm reports service VMs; parser unit tests and fuzz targets; harbor
+  helm reports service VMs; dedicated by default (tenant `CREATE_VM`
+  refused, zero tenant capacity); `service-vm-mixed` socket-split checks
+  in hull-init (NUMA locality of drives, whole cores, node-local locked
+  memory, strict IOMMU, tenant pool on the other node), falling back to
+  dedicated with the failed check reported; parser unit tests and fuzz targets; harbor
   case with a khold and an S3 service VM. Needs kythira
   metal-host-lifecycle task 18 for the provisioning lines and khold
   task 32. _Requirements: 11_

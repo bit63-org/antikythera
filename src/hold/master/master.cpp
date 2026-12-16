@@ -140,6 +140,8 @@ auto to_string(Error e) noexcept -> const char* {
             return "unknown_snapshot";
         case Error::duplicate_snapshot:
             return "duplicate_snapshot";
+        case Error::not_empty:
+            return "not_empty";
     }
     return "unknown";
 }
@@ -1474,6 +1476,140 @@ auto Master::maybe_erase(std::uint64_t lineage) -> void {
     _lineages.erase(lineage);
     _erased.insert(lineage);
     _transport->destroy_lineage_key(lineage);
+}
+
+// ---- replication -----------------------------------------------------------
+
+namespace {
+
+template<typename T, typename Key>
+auto strictly_ascending(const std::vector<T>& items, Key key) -> bool {
+    return std::ranges::adjacent_find(items, [&](const T& a, const T& b) {
+               return std::invoke(key, a) >= std::invoke(key, b);
+           }) == items.end();
+}
+
+}  // namespace
+
+auto Master::export_state(Time now) const -> MasterState {
+    MasterState out;
+    out.taken = now;
+    out.next_op = _next_op;
+    for (const auto& [id, s] : _servers) {
+        out.servers.push_back({.info = s.info, .up = s.up, .draining = s.draining});
+    }
+    for (const auto& [id, v] : _volumes) {
+        Volume c = v;
+        for (auto& m : c.members) {
+            m.applied_epoch = 0;
+            m.last_seq = 0;
+        }
+        c.lease_acked.reset();
+        c.primary_suspects.clear();
+        c.suspected_at.reset();
+        c.published = Time{0};
+        out.volumes.push_back(std::move(c));
+    }
+    for (const auto& [id, s] : _snapshots) {
+        out.snapshots.push_back(s);
+    }
+    for (const auto& [id, l] : _lineages) {
+        out.lineages.push_back(
+            {.lineage_id = id, .gc_wanted = l.gc_wanted, .gc_running = l.gc_running});
+    }
+    out.erased.assign(_erased.begin(), _erased.end());
+    for (const auto& [id, p] : _ops) {
+        out.ops.push_back(p.op);
+    }
+    return out;
+}
+
+auto Master::restore(const MasterState& state, Time now) -> std::expected<void, Error> {
+    if (!_servers.empty() || !_volumes.empty() || !_snapshots.empty() || !_lineages.empty() ||
+        !_erased.empty() || !_ops.empty() || _next_op != 1) {
+        return std::unexpected(Error::not_empty);
+    }
+    const auto known = [&](std::uint64_t server) {
+        return std::ranges::binary_search(state.servers, server, {},
+                                          [](const ServerRecord& r) { return r.info.server_id; });
+    };
+    const auto server_id = [](const ServerRecord& r) { return r.info.server_id; };
+    const auto volume_id = [](const Volume& v) { return v.spec.volume_id; };
+    const bool sorted = strictly_ascending(state.servers, server_id) &&
+                        strictly_ascending(state.volumes, volume_id) &&
+                        strictly_ascending(state.snapshots, &Snapshot::snapshot_id) &&
+                        strictly_ascending(state.lineages, &LineageRecord::lineage_id) &&
+                        strictly_ascending(state.erased, std::identity{}) &&
+                        strictly_ascending(state.ops, &proto::VolumeOp::op_id);
+    if (!sorted || state.next_op == 0) {
+        return std::unexpected(Error::bad_spec);
+    }
+    for (const auto& v : state.volumes) {
+        const bool members_ok =
+            v.spec.volume_id != 0 && strictly_ascending(v.members, &Member::server_id) &&
+            strictly_ascending(v.attachments, &proto::VolumeAttachment::attachment_id) &&
+            std::ranges::all_of(v.members, [&](const Member& m) { return known(m.server_id); }) &&
+            std::ranges::all_of(v.away, [&](const AwayReplica& a) { return known(a.server_id); }) &&
+            std::ranges::count(v.members, ReplicaRole::primary, &Member::role) <= 1;
+        if (!members_ok) {
+            return std::unexpected(Error::bad_spec);
+        }
+    }
+    for (const auto& op : state.ops) {
+        if (op.op_id == 0 || op.op_id >= state.next_op || !known(op.server_id)) {
+            return std::unexpected(Error::bad_spec);
+        }
+    }
+
+    // Times were on the exporter's clock; move them onto ours.
+    const Time shift = now - state.taken;
+    for (const auto& r : state.servers) {
+        _servers.emplace(
+            r.info.server_id,
+            Server{.info = r.info, .last_seen = now, .up = r.up, .draining = r.draining});
+    }
+    for (const auto& v : state.volumes) {
+        Volume c = v;
+        for (auto& m : c.members) {
+            m.applied_epoch = 0;  // unknown until the member reports
+            m.last_seq = 0;
+        }
+        for (auto& a : c.away) {
+            a.since += shift;
+        }
+        for (auto& [key, plan] : c.scrubs) {
+            plan.due += shift;
+        }
+        // The previous leader may have acknowledged the primary just now:
+        // count its lease from here (Requirement 9.5 in kythira's EC2 spec).
+        c.lease_acked = now;
+        c.primary_suspects.clear();
+        c.suspected_at.reset();
+        c.published = now;
+        _volumes.emplace(c.spec.volume_id, std::move(c));
+    }
+    for (const auto& s : state.snapshots) {
+        Snapshot c = s;
+        c.started += shift;
+        _snapshots.emplace(c.snapshot_id, std::move(c));
+    }
+    for (const auto& l : state.lineages) {
+        _lineages.emplace(l.lineage_id,
+                          Lineage{.gc_wanted = l.gc_wanted, .gc_running = l.gc_running});
+    }
+    _erased.insert(state.erased.begin(), state.erased.end());
+    for (const auto& op : state.ops) {
+        _ops.emplace(op.op_id, PendingOp{.op = op, .sent = now});
+    }
+    _next_op = state.next_op;
+    return {};
+}
+
+auto Master::reconnecting(std::uint64_t server, Time deadline) -> void {
+    const auto it = _servers.find(server);
+    if (it != _servers.end() && it->second.up) {
+        it->second.last_seen = std::max(it->second.last_seen, deadline);
+    }
 }
 
 // ---- time ------------------------------------------------------------------

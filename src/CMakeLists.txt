@@ -224,9 +224,10 @@ install(TARGETS hull-init hull-agent RUNTIME DESTINATION sbin)
 
 # The controller's volume state machine (.kiro/specs/block-volume-service/
 # task 4): placement, epochs, leases, failover, rebuild, moves, snapshots
-# and GC over an abstract transport. The simulation and harbor drive it;
-# kythira's EC2 module ports it.
-add_library(ak_hold_master hold/master/master.cpp)
+# and GC over an abstract transport, and its committed state's encoding
+# (master_state.cpp). The simulation and harbor drive it; kythira's EC2
+# module compiles both sources from its overlay port.
+add_library(ak_hold_master hold/master/master.cpp hold/master/master_state.cpp)
 add_library(ak::hold_master ALIAS ak_hold_master)
 target_link_libraries(ak_hold_master
   PUBLIC ak::proto

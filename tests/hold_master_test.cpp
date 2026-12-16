@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "hold/master/master.hpp"
+#include "hold/master/master_state.hpp"
 #include "proto/replica_config.hpp"
 #include "proto/report.hpp"
 #include "proto/volume_op.hpp"
@@ -41,6 +42,9 @@ auto operator<<(std::ostream& os, Error e) -> std::ostream& {
 }
 auto operator<<(std::ostream& os, SnapshotStatus s) -> std::ostream& {
     return os << static_cast<int>(s);
+}
+auto operator<<(std::ostream& os, StateError e) -> std::ostream& {
+    return os << to_string(e);
 }
 }  // namespace ak::hold::master
 
@@ -149,7 +153,7 @@ struct Rig {
 
     explicit Rig(std::vector<std::uint32_t> racks, m::Limits limits = {},
                  std::uint64_t capacity = 100 * gib)
-        : master{t, {}, limits}, servers{racks.size()} {
+        : master{t, {}, limits}, servers{racks.size()}, master_limits{limits} {
         for (std::size_t i = 0; i < racks.size(); ++i) {
             const std::uint64_t id = i + 1;
             BOOST_REQUIRE(master
@@ -273,6 +277,21 @@ struct Rig {
         heartbeat(silent);
         master.tick(now);
     }
+    // A controller leader change (kythira EC2 task 9): the committed state
+    // goes through its byte encoding into a new master, which must export
+    // the same state again.
+    auto change_leader() -> void {
+        const auto state = master.export_state(now);
+        const auto bytes = m::encode_master_state(state);
+        BOOST_REQUIRE(bytes.has_value());
+        const auto back = m::decode_master_state(*bytes);
+        BOOST_REQUIRE(back.has_value());
+        BOOST_REQUIRE((*back == state));
+        master = m::Master{t, {}, master_limits};
+        BOOST_REQUIRE(master.restore(*back, now).has_value());
+        BOOST_REQUIRE((master.export_state(now) == state));
+    }
+    m::Limits master_limits;
 };
 
 auto lease_wait() -> Time {
@@ -1306,6 +1325,8 @@ BOOST_AUTO_TEST_CASE(random_events_keep_the_invariants,
                                                            rig.now));
                     break;
                 default:
+                    // A new controller leader from the committed state.
+                    rig.change_leader();
                     break;
             }
             // Time passes; members not silenced report status.
@@ -1348,6 +1369,245 @@ BOOST_AUTO_TEST_CASE(random_events_keep_the_invariants,
             }
         }
     }
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// kythira EC2 task 9: a replicated controller commits the master's
+// decisions and rebuilds the master from them on a leader change.
+BOOST_AUTO_TEST_SUITE(replication)
+
+namespace {
+
+// A master with something of every kind in it: attachments and a retired
+// generation, a replica away, a move, a snapshot uploading, ops pending,
+// a lineage being swept and one erased.
+auto make_busy(Rig& rig) -> void {
+    rig.create(10);
+    rig.create(20, m::provisioned_class());
+    rig.create(30);
+    rig.all_status(10);
+    rig.all_status(20);
+    rig.all_status(30);
+    BOOST_REQUIRE(rig.master.attach(10, 501, compute, proto::AttachMode::rw, rig.now));
+    BOOST_REQUIRE(rig.master.detach(10, 501, rig.now));
+    BOOST_REQUIRE(rig.master.attach(10, 502, compute, proto::AttachMode::rw, rig.now));
+    BOOST_REQUIRE(rig.master.create_snapshot(900, std::vector<std::uint64_t>{20}, 3, rig.now));
+    for (const auto& op : std::vector(rig.t.ops)) {
+        rig.outcome(op);  // prepared: the upload goes out next
+    }
+    const auto s20 = rig.with_role(20, ReplicaRole::secondary).front();
+    BOOST_REQUIRE(rig.master.move_replica(20, s20, 0, rig.now));
+    BOOST_REQUIRE(rig.master.delete_volume(30, rig.now));
+    rig.advance(Time{1000});
+    const auto s10 = rig.with_role(10, ReplicaRole::secondary).front();
+    rig.fault(rig.primary(10), 10, proto::VolumeFaultKind::member_timeout, s10);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_committed_state_round_trips,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Rig rig{{1, 2, 3, 4, 5}};
+    make_busy(rig);
+    const auto state = rig.master.export_state(rig.now);
+    BOOST_TEST(state.taken == rig.now);
+    BOOST_TEST(state.servers.size() == 5U);
+    BOOST_REQUIRE(state.volumes.size() == 2U);  // 30 is gone
+    BOOST_TEST(state.volumes[0].attachments.size() == 1U);
+    BOOST_TEST(state.volumes[0].retired.size() == 1U);
+    BOOST_TEST(state.volumes[0].away.size() == 1U);
+    BOOST_TEST(state.volumes[1].move.has_value());
+    BOOST_TEST(state.snapshots.size() == 1U);
+    BOOST_TEST(!state.ops.empty());
+    BOOST_TEST(state.erased == std::vector<std::uint64_t>{30});
+    // Leader-only fields stay out.
+    for (const auto& v : state.volumes) {
+        BOOST_TEST(!v.lease_acked.has_value());
+        BOOST_TEST(v.published == Time{0});
+        for (const auto& mem : v.members) {
+            BOOST_TEST(mem.applied_epoch == 0U);
+            BOOST_TEST(mem.last_seq == 0U);
+        }
+    }
+
+    // The whole state and each record encode canonically.
+    const auto bytes = m::encode_master_state(state);
+    BOOST_REQUIRE(bytes.has_value());
+    const auto back = m::decode_master_state(*bytes);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((*back == state));
+    BOOST_TEST((m::encode_master_state(*back) == bytes));
+    for (const auto& r : state.servers) {
+        BOOST_TEST((m::decode_server_record(m::encode_server_record(r)) == r));
+    }
+    for (const auto& v : state.volumes) {
+        BOOST_TEST((m::decode_volume_record(m::encode_volume_record(v)) == v));
+    }
+    for (const auto& snap : state.snapshots) {
+        BOOST_TEST((m::decode_snapshot_record(m::encode_snapshot_record(snap)) == snap));
+    }
+    for (const auto& op : state.ops) {
+        const auto record = m::encode_op_record(op);
+        BOOST_REQUIRE(record.has_value());
+        BOOST_TEST((m::decode_op_record(*record) == op));
+    }
+
+    // A new master restored from it exports the same state.
+    Recorder t2;
+    m::Master next{t2};
+    BOOST_REQUIRE(next.restore(*back, rig.now).has_value());
+    BOOST_TEST((next.export_state(rig.now) == state));
+    BOOST_TEST(next.pending_ops() == state.ops.size());
+    BOOST_TEST(next.lineage_erased(30));
+    BOOST_TEST(next.key_allowed(compute, 10, 502, state.volumes[0].attachments[0].generation));
+}
+
+BOOST_AUTO_TEST_CASE(restore_moves_times_onto_the_new_clock,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Rig rig{{1, 2, 3, 4, 5}};
+    make_busy(rig);
+    const auto state = rig.master.export_state(rig.now);
+    // The new leader's clock started elsewhere.
+    const Time there = rig.now - Time{500'000};
+    Recorder t2;
+    m::Master next{t2};
+    BOOST_REQUIRE(next.restore(state, there).has_value());
+    const auto moved = next.export_state(there);
+    const Time shift = there - rig.now;
+    BOOST_TEST(moved.volumes[0].away[0].since == state.volumes[0].away[0].since + shift);
+    BOOST_TEST(moved.snapshots[0].started == state.snapshots[0].started + shift);
+    for (std::size_t i = 0; i < state.volumes.size(); ++i) {
+        for (const auto& [key, plan] : state.volumes[i].scrubs) {
+            BOOST_TEST((moved.volumes[i].scrubs.at(key).due == plan.due + shift));
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_new_leader_waits_out_the_lease_from_its_takeover,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Rig rig{{1, 2, 3, 4}};
+    rig.create(10, m::provisioned_class());
+    const std::uint64_t p = rig.primary(10);
+    const auto secs = rig.with_role(10, ReplicaRole::secondary);
+    rig.all_status(10);  // p's lease acknowledged now
+    rig.fault(secs[0], 10, proto::VolumeFaultKind::primary_timeout, p);
+    BOOST_REQUIRE(rig.vol(10).failover);
+    // The old leader would promote at now + lease_wait(). Its successor
+    // takes over 3 s later and knows nothing of when it acknowledged p.
+    rig.now += Time{3000};
+    rig.change_leader();
+    BOOST_TEST(rig.vol(10).failover);  // committed: no more grants for p
+    rig.status(p, 10);
+    const std::size_t granted = rig.t.leases.size();
+    rig.status(p, 10);
+    BOOST_TEST(rig.t.leases.size() == granted);
+    rig.advance(lease_wait() - Time{1});
+    BOOST_TEST(rig.primary(10) == p);
+    rig.advance(Time{1});
+    BOOST_TEST(rig.primary(10) != p);
+    BOOST_TEST(rig.primary(10) != 0U);
+}
+
+BOOST_AUTO_TEST_CASE(a_new_leader_grants_the_next_request,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Rig rig{{1, 2, 3}};
+    rig.create(10);
+    const std::uint64_t p = rig.primary(10);
+    rig.all_status(10);
+    rig.change_leader();
+    rig.t.clear();
+    rig.status(p, 10);
+    BOOST_REQUIRE(rig.t.leases.size() == 1U);
+    BOOST_TEST(std::get<0>(rig.t.leases[0]) == p);
+    // Members that have not reported to this leader are sent their config
+    // again; p, which has, is not.
+    rig.t.clear();
+    rig.advance(Time{1000});
+    BOOST_TEST(!rig.t.configs.empty());
+    BOOST_TEST(std::ranges::none_of(
+        rig.t.configs, [&](const proto::ReplicaConfig& c) { return c.server_id == p; }));
+}
+
+BOOST_AUTO_TEST_CASE(restore_refuses_a_master_in_use_or_a_bad_state,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Rig rig{{1, 2, 3, 4, 5}};
+    make_busy(rig);
+    const auto state = rig.master.export_state(rig.now);
+    BOOST_TEST(rig.master.restore(state, rig.now).error() == m::Error::not_empty);
+
+    const auto refused = [&](auto edit) {
+        auto bad = state;
+        edit(bad);
+        Recorder t2;
+        m::Master next{t2};
+        const auto r = next.restore(bad, rig.now);
+        return !r && r.error() == m::Error::bad_spec;
+    };
+    BOOST_TEST(refused([](m::MasterState& s) { std::swap(s.servers[0], s.servers[1]); }));
+    BOOST_TEST(refused([](m::MasterState& s) { s.volumes.push_back(s.volumes.front()); }));
+    BOOST_TEST(refused([](m::MasterState& s) { s.volumes[0].members[0].server_id = 99; }));
+    BOOST_TEST(refused([](m::MasterState& s) { s.ops[0].server_id = 99; }));
+    BOOST_TEST(refused([](m::MasterState& s) { s.next_op = s.ops.back().op_id; }));
+    BOOST_TEST(refused([](m::MasterState& s) {
+        for (auto& mem : s.volumes[1].members) {
+            mem.role = ReplicaRole::primary;
+        }
+    }));
+}
+
+BOOST_AUTO_TEST_CASE(a_planned_reconnect_defers_the_silence,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // A fleet node drains (kythira Requirement 16.2): helm on p's server
+    // reconnects elsewhere within 15 s, longer than server_silence.
+    Rig rig{{1, 2, 3}};
+    rig.create(10);
+    const std::uint64_t p = rig.primary(10);
+    rig.all_status(10);
+    const auto epoch = rig.vol(10).epoch;
+    rig.master.reconnecting(p, rig.now + Time{15'000});
+    rig.master.reconnecting(p, rig.now);  // never moves the clock back
+    rig.advance(Time{15'000 + 10'000}, p);
+    BOOST_TEST(rig.master.server_up(p));
+    BOOST_TEST(rig.vol(10).epoch == epoch);
+    BOOST_TEST(rig.primary(10) == p);
+    // Without it the same silence loses the server.
+    rig.advance(Time{1}, p);
+    BOOST_TEST(!rig.master.server_up(p));
+}
+
+BOOST_AUTO_TEST_CASE(the_state_codec_is_strict, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Rig rig{{1, 2, 3, 4, 5}};
+    make_busy(rig);
+    const auto bytes = m::encode_master_state(rig.master.export_state(rig.now));
+    BOOST_REQUIRE(bytes.has_value());
+    for (std::size_t n = 0; n < bytes->size(); ++n) {
+        const auto r = m::decode_master_state(std::span{*bytes}.first(n));
+        BOOST_TEST_REQUIRE(!r.has_value(), "prefix " << n);
+    }
+    auto longer = *bytes;
+    longer.push_back(std::byte{0});
+    BOOST_TEST(m::decode_master_state(longer).error() == m::StateError::trailing);
+    auto version = *bytes;
+    version[0] = std::byte{2};
+    BOOST_TEST(m::decode_master_state(version).error() == m::StateError::bad_value);
+
+    const m::LineageRecord lineage{.lineage_id = 7, .gc_wanted = true, .gc_running = false};
+    auto record = m::encode_lineage_record(lineage);
+    BOOST_TEST((m::decode_lineage_record(record) == lineage));
+    record[9] = std::byte{2};  // gc_wanted is a boolean
+    BOOST_TEST(m::decode_lineage_record(record).error() == m::StateError::bad_value);
+
+    // An op that already carries a key is not the master's.
+    proto::VolumeOp op{};
+    op.server_id = 1;
+    op.volume_id = 10;
+    op.epoch = 1;
+    op.op_id = 1;
+    op.args = proto::ScrubVolume{.mib_per_s = 50};
+    BOOST_TEST(m::encode_op_record(op).has_value());
+    op.key_id = 1;
+    BOOST_TEST(!m::encode_op_record(op).has_value());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -5,8 +5,8 @@
 
 // The controller's volume state machine, specified by code
 // (.kiro/specs/block-volume-service/ design "Controller reference model",
-// task 4). The kythira EC2 module ports it (or links it); the simulation
-// and harbor's test controller drive it. It owns every network volume's
+// task 4). The kythira EC2 module links it; the simulation and harbor's
+// test controller drive it. It owns every network volume's
 // replica set (Requirement 6.1) and decides, and only it decides:
 //
 //   placement     replicas on distinct servers, and distinct racks and
@@ -169,6 +169,7 @@ struct VolumeClass {
     proto::VolumeQos qos{};
     bool multi_attach_allowed{false};
     std::uint8_t priority{0};  // rebuild order among equals: higher first
+    friend auto operator==(const VolumeClass&, const VolumeClass&) -> bool = default;
 };
 
 [[nodiscard]] auto general_class() noexcept -> VolumeClass;      // gp3-like
@@ -181,6 +182,7 @@ struct StorageServer {
     std::uint32_t rack{0};   // 0: not reported
     std::uint32_t power{0};  // 0: not reported
     std::uint64_t capacity_bytes{0};
+    friend auto operator==(const StorageServer&, const StorageServer&) -> bool = default;
 };
 
 struct VolumeSpec {
@@ -191,6 +193,7 @@ struct VolumeSpec {
     VolumeClass volume_class{general_class()};
     bool multi_attach{false};
     proto::VolumeSource source{};
+    friend auto operator==(const VolumeSpec&, const VolumeSpec&) -> bool = default;
 };
 
 enum class Error : std::uint8_t {
@@ -214,6 +217,7 @@ enum class Error : std::uint8_t {
     no_candidate,  // enable_io: no surviving replica reachable
     unknown_snapshot,
     duplicate_snapshot,
+    not_empty,  // restore() into a master that already holds state
 };
 
 [[nodiscard]] auto to_string(Error e) noexcept -> const char*;
@@ -225,6 +229,7 @@ struct Member {
     std::uint64_t applied_epoch{0};  // from replica_status
     std::uint64_t last_seq{0};
     bool replacement{false};  // a rebuild target a returning replica may displace
+    friend auto operator==(const Member&, const Member&) -> bool = default;
 };
 
 // A replica out of the in-sync set, kept for partial resync.
@@ -233,12 +238,14 @@ struct AwayReplica {
     std::uint32_t replica_gen{0};
     std::uint64_t last_seq{0};
     Time since{0};
+    friend auto operator==(const AwayReplica&, const AwayReplica&) -> bool = default;
 };
 
 // A replica's next scrub.
 struct ScrubPlan {
     Time due{0};
     std::uint64_t op_id{0};  // the scrub running, if any
+    friend auto operator==(const ScrubPlan&, const ScrubPlan&) -> bool = default;
 };
 
 struct Move {
@@ -246,6 +253,7 @@ struct Move {
     std::uint64_t to{0};
     bool handing_over{false};  // the source is primary and now leaving
     bool demotion_confirmed{false};
+    friend auto operator==(const Move&, const Move&) -> bool = default;
 };
 
 struct Volume {
@@ -269,6 +277,7 @@ struct Volume {
     Time published{0};
     // By (server, replica_gen), for the in-sync members.
     std::map<std::pair<std::uint64_t, std::uint32_t>, ScrubPlan> scrubs;
+    friend auto operator==(const Volume&, const Volume&) -> bool = default;
 };
 
 enum class SnapshotStatus : std::uint8_t {
@@ -286,6 +295,7 @@ struct SnapshotPart {
     std::uint64_t uploader{0};
     bool upload_sent{false};
     std::optional<proto::ManifestName> manifest;
+    friend auto operator==(const SnapshotPart&, const SnapshotPart&) -> bool = default;
 };
 
 struct Snapshot {
@@ -294,6 +304,51 @@ struct Snapshot {
     SnapshotStatus status{SnapshotStatus::preparing};
     Time started{0};
     std::vector<SnapshotPart> parts;
+    friend auto operator==(const Snapshot&, const Snapshot&) -> bool = default;
+};
+
+// ---- committed state (kythira EC2 task 9) ------------------------------
+//
+// A replicated controller runs the master on one leader and commits its
+// decisions before they take effect (kythira .kiro/specs/ec2-compatible-api/
+// design "The volume master runs on the volume group's leader"). The
+// committed part is what export_state() returns: every field a decision
+// writes. What only the current leader needs is left out and rebuilt by
+// restore(): replica reports (applied epochs, sequence numbers), lease
+// acknowledgement times, unconfirmed primary suspicions, server silence
+// clocks and resend times. A caller compares two exports to learn whether
+// a call decided anything; if it did, it commits the export (or the
+// records that changed) before releasing what the call sent.
+
+struct ServerRecord {
+    StorageServer info;
+    bool up{true};
+    bool draining{false};
+    friend auto operator==(const ServerRecord&, const ServerRecord&) -> bool = default;
+};
+
+struct LineageRecord {
+    std::uint64_t lineage_id{0};
+    bool gc_wanted{false};
+    bool gc_running{false};
+    friend auto operator==(const LineageRecord&, const LineageRecord&) -> bool = default;
+};
+
+struct MasterState {
+    // The exporting master's clock when it exported. Every Time below is on
+    // that clock; restore() moves them onto its own.
+    Time taken{0};
+    std::vector<ServerRecord> servers;  // ascending server_id
+    // Without the leader-only fields: members' applied_epoch and last_seq
+    // are 0, lease_acked and suspected_at empty, primary_suspects empty,
+    // published 0.
+    std::vector<Volume> volumes;          // ascending volume_id
+    std::vector<Snapshot> snapshots;      // ascending snapshot_id
+    std::vector<LineageRecord> lineages;  // ascending lineage_id
+    std::vector<std::uint64_t> erased;    // ascending
+    std::vector<proto::VolumeOp> ops;     // ascending op_id, unsigned
+    std::uint64_t next_op{1};
+    friend auto operator==(const MasterState&, const MasterState&) -> bool = default;
 };
 
 class Master {
@@ -369,6 +424,24 @@ public:
     // ---- inputs --------------------------------------------------------
     auto on_report(const proto::Report& report, Time now) -> void;
     auto tick(Time now) -> void;
+
+    // ---- replication ---------------------------------------------------
+    // The committed state, taken at `now` (see MasterState).
+    [[nodiscard]] auto export_state(Time now) const -> MasterState;
+    // Rebuilds an empty master from `state` at `now`, as a new leader does.
+    // Every primary is treated as holding a lease acknowledged at `now`, so
+    // no other replica is promoted before lease_ms x (1 + margin) from now
+    // (kythira Requirement 9.5); every server's silence counts from `now`;
+    // ops and configs not yet applied go out again on tick(). Refused:
+    // not_empty when this master holds anything, bad_spec when `state` is
+    // inconsistent (unsorted or duplicate records, a member, attachment or
+    // op naming an unknown server or volume).
+    [[nodiscard]] auto restore(const MasterState& state, Time now) -> std::expected<void, Error>;
+    // A planned disconnection (a fleet node draining, kythira Requirement
+    // 16.2): `server` is about to go silent and should reconnect by
+    // `deadline`, so its silence counts from then, not from its last
+    // report. Never moves the clock back; unknown servers are ignored.
+    auto reconnecting(std::uint64_t server, Time deadline) -> void;
 
     // ---- queries -------------------------------------------------------
     [[nodiscard]] auto volume(std::uint64_t id) const -> const Volume*;

@@ -134,7 +134,14 @@ struct Params {
     // Corrupt a written block on one replica this often (latent errors),
     // with replicas scrubbed every scrub_interval.
     std::optional<Clock::duration> corrupt_every;
+    // Change controller leaders this often (kythira EC2 task 9): the
+    // master's committed state is exported, the old master stops, and after
+    // an election gap in which reports go nowhere and nothing ticks, a new
+    // master restored from that state takes over.
+    std::optional<Clock::duration> leader_change_every;
 };
+
+constexpr std::chrono::milliseconds election_gap{700};
 
 constexpr std::chrono::seconds scrub_interval{2};
 
@@ -351,9 +358,14 @@ public:
         int reclass = 0;
         auto next_op = t0;
         auto next_corrupt = t0 + _p.corrupt_every.value_or(0s);
+        auto next_leader = t0 + _p.leader_change_every.value_or(0s);
         while (now < stop + _p.settle) {
             const bool working = now < stop;
-            if (now >= next_tick) {
+            if (working && _p.leader_change_every && now >= next_leader) {
+                change_leader();
+                next_leader = now + *_p.leader_change_every;
+            }
+            if (now >= next_tick && now >= _leaderless_until) {
                 master.tick(mnow());
                 next_tick = now + 100ms;
             }
@@ -401,7 +413,9 @@ public:
             }
             settle();
             // The next moment anything wants to happen.
-            auto wake = next_tick;
+            // A tick waits out an election gap; without the max the loop
+            // would step 1 us at a time through it.
+            auto wake = std::max(next_tick, _leaderless_until);
             if (working) {
                 if (!_guests.empty()) {
                     wake = std::min(wake, next_op);  // with no guest it never moves on
@@ -541,6 +555,8 @@ public:
         return n;
     }
 
+    [[nodiscard]] auto leader_changes() const -> std::uint64_t { return _leader_changes; }
+
     m::Master master;
     Clock::time_point now{t0};
 
@@ -590,6 +606,21 @@ private:
     }
 
     // Dropped members come back within the run.
+    // A new controller leader: what the old one committed is all it has
+    // (its lease acknowledgements, report state and silence clocks die with
+    // it), and it may not promote another replica until lease_ms x 1.1
+    // after it took over. Restoring at the start of the election gap
+    // rather than its end is the less conservative choice: the old leader
+    // granted nothing after now.
+    auto change_leader() -> void {
+        const auto state = master.export_state(mnow());
+        master = m::Master{*this, timing(_p)};
+        BOOST_TEST_REQUIRE(master.restore(state, mnow()).has_value());
+        BOOST_TEST((master.export_state(mnow()) == state));
+        _leaderless_until = now + election_gap;
+        ++_leader_changes;
+    }
+
     static auto timing(const Params& p) -> m::Timing {
         m::Timing t;
         t.rejoin_after = m::Time{3000};
@@ -796,6 +827,9 @@ private:
             unlink(c->end);
             closed(c->end);
         } else if (auto* up = std::get_if<Up>(&e)) {
+            if (now < _leaderless_until) {
+                return;  // the old leader is gone and no new one is elected yet
+            }
             master.on_report(
                 {.server_id = up->server, .report_seq = 0, .body = std::move(up->body)}, mnow());
         } else if (auto* o = std::get_if<DeliverOp>(&e)) {
@@ -1150,6 +1184,8 @@ private:
     std::size_t _primary_crashes{0};
     std::size_t _cuts{0};
     std::set<std::uint64_t> _corrupted;  // LBAs
+    Clock::time_point _leaderless_until{};
+    std::uint64_t _leader_changes{0};
 };
 
 auto HoldSink::send(SessionId session, Bytes frame) -> void {
@@ -1180,7 +1216,8 @@ auto run_seeds(std::uint64_t first, std::uint64_t count, Params p) -> void {
             BOOST_TEST_MESSAGE("seed " << seed << ": " << w.ops() << " ops, " << w.crashes()
                                        << " crashes (" << w.primary_crashes()
                                        << " of the primary), " << w.cuts() << " cuts, "
-                                       << w.copied() << " regions copied, epoch " << w.epoch());
+                                       << w.copied() << " regions copied, " << w.leader_changes()
+                                       << " leader changes, epoch " << w.epoch());
         }
     }
 }
@@ -1196,7 +1233,8 @@ BOOST_AUTO_TEST_CASE(runs_without_faults, *utf::timeout(sim_case_timeout_seconds
                .crash_primary = {},
                .grow_at = {},
                .reclass_at = {},
-               .corrupt_every = {}});
+               .corrupt_every = {},
+               .leader_change_every = {}});
 }
 
 BOOST_AUTO_TEST_CASE(survives_crashes_and_cuts, *utf::timeout(sim_case_timeout_seconds)) {
@@ -1208,7 +1246,26 @@ BOOST_AUTO_TEST_CASE(survives_crashes_and_cuts, *utf::timeout(sim_case_timeout_s
                .crash_primary = {},
                .grow_at = {},
                .reclass_at = {},
-               .corrupt_every = {}});
+               .corrupt_every = {},
+               .leader_change_every = {}});
+}
+
+// kythira EC2 task 9: the controller's leader changes every 1.3 s while
+// holds crash, sessions are cut and the primary is lost, and each new
+// leader starts from the committed state alone. The run's checks (one
+// lease holder at a time, linearizable reads, replicas back in sync) must
+// hold as before.
+BOOST_AUTO_TEST_CASE(survives_leader_changes, *utf::timeout(sim_case_timeout_seconds)) {
+    run_seeds(300, 4,
+              {.workload = 6s,
+               .settle = 60s,
+               .max_latency = 2ms,
+               .faults = true,
+               .crash_primary = 2s,
+               .grow_at = {},
+               .reclass_at = {},
+               .corrupt_every = {},
+               .leader_change_every = 1300ms});
 }
 
 BOOST_AUTO_TEST_CASE(grows_and_changes_class_under_load, *utf::timeout(sim_case_timeout_seconds)) {
@@ -1224,7 +1281,8 @@ BOOST_AUTO_TEST_CASE(grows_and_changes_class_under_load, *utf::timeout(sim_case_
              .crash_primary = {},
              .grow_at = 1s,
              .reclass_at = 2s,
-             .corrupt_every = {}}};
+             .corrupt_every = {},
+             .leader_change_every = {}}};
     w.run();
     w.check();
     BOOST_TEST(w.master.volume(vol)->spec.capacity_blocks == grown_capacity);
@@ -1243,7 +1301,8 @@ BOOST_AUTO_TEST_CASE(grows_while_holds_crash, *utf::timeout(sim_case_timeout_sec
                .crash_primary = {},
                .grow_at = 1500ms,
                .reclass_at = {},
-               .corrupt_every = {}});
+               .corrupt_every = {},
+               .leader_change_every = {}});
 }
 
 BOOST_AUTO_TEST_CASE(scrubs_mend_latent_errors, *utf::timeout(sim_case_timeout_seconds)) {
@@ -1258,7 +1317,8 @@ BOOST_AUTO_TEST_CASE(scrubs_mend_latent_errors, *utf::timeout(sim_case_timeout_s
              .crash_primary = {},
              .grow_at = {},
              .reclass_at = {},
-             .corrupt_every = 200ms}};
+             .corrupt_every = 200ms,
+             .leader_change_every = {}}};
     w.run();
     w.check();
     BOOST_TEST(w.corrupted() > 10U);
@@ -1280,7 +1340,8 @@ BOOST_AUTO_TEST_CASE(fails_over_a_lost_primary, *utf::timeout(sim_case_timeout_s
              .crash_primary = 2s,
              .grow_at = {},
              .reclass_at = {},
-             .corrupt_every = {}}};
+             .corrupt_every = {},
+             .leader_change_every = {}}};
     const auto first = w.primary_now();
     w.run();
     w.check();
@@ -1299,7 +1360,8 @@ auto quiet_params(Clock::duration workload) -> Params {
             .crash_primary = {},
             .grow_at = {},
             .reclass_at = {},
-            .corrupt_every = {}};
+            .corrupt_every = {},
+            .leader_change_every = {}};
 }
 
 // What every live move must keep (Requirements 8.1, 8.2, 8.5).
@@ -1482,5 +1544,6 @@ BOOST_AUTO_TEST_CASE(long_sweep, *utf::disabled()) {
                .crash_primary = {},
                .grow_at = {},
                .reclass_at = {},
-               .corrupt_every = {}});
+               .corrupt_every = {},
+               .leader_change_every = {}});
 }

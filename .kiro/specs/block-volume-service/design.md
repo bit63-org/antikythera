@@ -1055,8 +1055,24 @@ The controller's volume state machine is specified by code: `src/hold/master/`
 (`ak_hold_master`) implements placement, epoch and lease rules, failure
 handling, rebuild queueing, moves, snapshot coordination and GC over an
 abstract transport. It drives the simulation and harbor's test controller
-(`ak-volctl`), and the kythira EC2 module ports it (or links it through a
-C ABI) rather than re-deriving the rules from prose.
+(`ak-volctl`), and the kythira EC2 module links it (compiled from source
+through kythira's `antikythera-proto` overlay port) rather than
+re-deriving the rules from prose.
+
+A replicated controller runs the master on one leader and commits its
+decisions before they take effect (kythira's ec2-compatible-api design,
+"The volume master runs on the volume group's leader"). For that the
+master exports its committed state (`export_state`: every field a
+decision writes, leaving out replica reports, lease acknowledgement
+times, unconfirmed suspicions, silence clocks and resend times) and a new
+leader rebuilds it with `restore`, which treats every primary as holding a
+lease acknowledged at the takeover, so no other replica is promoted until
+`lease_ms × (1 + margin)` later. `master_state.hpp` encodes the state as
+one record per server, volume, snapshot, lineage and pending op, so a
+decision commits only what it changed. `reconnecting(server, deadline)`
+lets a planned fleet disconnection count a server's silence from its
+reconnection deadline. The simulation changes leaders mid-run
+(`survives_leader_changes`).
 
 ## Testing strategy
 

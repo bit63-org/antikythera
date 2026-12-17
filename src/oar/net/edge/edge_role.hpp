@@ -149,7 +149,7 @@ public:
                  VtepClock::time_point now) -> bool;
     // Reads up to `budget` datagrams from `endpoint` as receive() does;
     // returns how many were read.
-    auto pump(UdpEndpoint& endpoint, std::span<std::byte> buffer, std::size_t budget,
+    auto pump(DatagramEndpoint& endpoint, std::span<std::byte> buffer, std::size_t budget,
               VtepClock::time_point now) -> std::size_t;
     // One frame from the outside port (rewritten in place when forwarded).
     auto outside(std::span<std::byte> frame, VtepClock::time_point now) -> void;

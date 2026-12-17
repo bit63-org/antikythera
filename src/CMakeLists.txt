@@ -41,6 +41,7 @@ add_library(ak_oar_net
   oar/net/edge/xdp_port.cpp
   oar/net/edge/frame_port.cpp
   oar/net/xdp.cpp
+  oar/net/xdp_endpoint.cpp
   oar/net/security_rules.cpp
   oar/net/flow_table.cpp
   oar/net/security_engine.cpp

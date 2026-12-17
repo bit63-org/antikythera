@@ -351,6 +351,7 @@ auto put16(std::vector<std::byte>& out, std::size_t at, std::uint16_t v) noexcep
 }
 
 constexpr std::size_t udp_checksum_offset = 6;
+constexpr std::size_t tcp_checksum_offset = 16;
 constexpr std::size_t icmp_checksum_offset = 2;
 constexpr std::size_t ipv4_checksum_offset = 10;
 constexpr std::uint8_t ipv4_vihl = 0x45;
@@ -546,6 +547,82 @@ auto parse_quoted(const ParsedPacket& error) -> std::expected<ParsedPacket, Pack
     const auto quoted = error.l4_data.subspan(icmp_error_header_size);
     return error.family == IpFamily::ipv4 ? parse_ipv4(quoted, Mode::quoted)
                                           : parse_ipv6(quoted, Mode::quoted);
+}
+
+namespace {
+
+// Where an unfragmented TCP or UDP packet's checksum covers, and the
+// pseudo-header's unfolded sum.
+struct TransportSpan {
+    std::span<std::byte> l4;
+    std::size_t field{0};
+    std::uint8_t protocol{0};
+    std::uint32_t pseudo{0};
+};
+
+auto transport_span(std::span<std::byte> frame) -> std::optional<TransportSpan> {
+    const auto p = parse(frame);
+    if (!p || p->fragment || p->l4_data.empty() ||
+        (p->protocol != ipproto_tcp && p->protocol != ipproto_udp)) {
+        return std::nullopt;
+    }
+    const auto at = static_cast<std::size_t>(p->l4_data.data() - frame.data());
+    // UDP's own length bounds the datagram; TCP runs to the end of the
+    // IP packet.
+    const std::size_t length =
+        p->protocol == ipproto_udp ? be16_at(p->l4_data, 4) : p->l4_data.size();
+    if (length > p->l4_data.size()) {
+        return std::nullopt;
+    }
+    std::uint32_t sum = 0;
+    if (p->family == IpFamily::ipv4) {
+        sum = add_words(add_words(0, p->src4), p->dst4);
+    } else {
+        sum = add_words(add_words(0, p->src6), p->dst6);
+    }
+    const auto len = static_cast<std::uint32_t>(length);
+    sum += (len >> 16U) + (len & 0xFFFFU) + p->protocol;
+    return TransportSpan{
+        .l4 = frame.subspan(at, length),
+        .field = p->protocol == ipproto_udp ? udp_checksum_offset : tcp_checksum_offset,
+        .protocol = p->protocol,
+        .pseudo = sum};
+}
+
+auto fill(const TransportSpan& t) -> void {
+    t.l4[t.field] = std::byte{0};
+    t.l4[t.field + 1] = std::byte{0};
+    std::uint16_t value = fold(add_words(t.pseudo, t.l4));
+    if (value == 0 && t.protocol == ipproto_udp) {
+        value = 0xFFFF;
+    }
+    t.l4[t.field] = static_cast<std::byte>(value >> 8U);
+    t.l4[t.field + 1] = static_cast<std::byte>(value & 0xFFU);
+}
+
+}  // namespace
+
+auto fill_transport_checksum(std::span<std::byte> frame) -> bool {
+    const auto t = transport_span(frame);
+    if (!t) {
+        return false;
+    }
+    fill(*t);
+    return true;
+}
+
+auto finish_partial_checksum(std::span<std::byte> frame) -> bool {
+    const auto t = transport_span(frame);
+    if (!t) {
+        return false;
+    }
+    // The partial value is the folded pseudo-header sum, not complemented.
+    const auto partial = static_cast<std::uint16_t>(~fold(t->pseudo) & 0xFFFFU);
+    if (be16_at(t->l4, t->field) != partial) {
+        return false;
+    }
+    fill(*t);
+    return true;
 }
 
 auto is_ipv4_multicast(const Ipv4Address& a) noexcept -> bool {

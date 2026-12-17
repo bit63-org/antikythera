@@ -56,8 +56,9 @@ struct PacketSocketConfig {
 struct PacketSocketCounters {
     std::uint64_t rx_frames{0};
     std::uint64_t rx_bytes{0};
-    std::uint64_t rx_truncated{0};  // the kernel cut a frame to fit (dropped)
-    std::uint64_t tx_frames{0};     // queued into the ring
+    std::uint64_t rx_truncated{0};        // the kernel cut a frame to fit (dropped)
+    std::uint64_t rx_checksum_filled{0};  // a local sender's unfinished TCP/UDP checksum, completed
+    std::uint64_t tx_frames{0};           // queued into the ring
     std::uint64_t tx_bytes{0};
     std::uint64_t tx_ring_full{0};  // no free slot
     std::uint64_t tx_too_big{0};    // larger than a slot

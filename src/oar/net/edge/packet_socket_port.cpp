@@ -17,6 +17,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "oar/net/packet.hpp"
+
 namespace ak::oar::net::edge {
 
 namespace {
@@ -206,7 +208,14 @@ auto PacketSocketPort::receive(std::size_t budget,
         } else {
             ++_counters.rx_frames;
             _counters.rx_bytes += hdr->tp_snaplen;
-            handle({reinterpret_cast<std::byte*>(hdr) + hdr->tp_mac, hdr->tp_snaplen});
+            const std::span frame{reinterpret_cast<std::byte*>(hdr) + hdr->tp_mac, hdr->tp_snaplen};
+            // A local sender's checksum the NIC was to finish: finish it
+            // here, before a rewrite updates it incrementally.
+            if ((hdr->tp_status & TP_STATUS_CSUMNOTREADY) != 0 &&
+                packet::fill_transport_checksum(frame)) {
+                ++_counters.rx_checksum_filled;
+            }
+            handle(frame);
         }
         ++handled;
         --_block_left;

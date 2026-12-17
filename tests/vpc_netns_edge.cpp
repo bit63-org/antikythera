@@ -66,6 +66,7 @@
 #include "oar/net/edge/edge_config.hpp"
 #include "oar/net/edge/edge_role.hpp"
 #include "oar/net/edge/frame_port.hpp"
+#include "oar/net/xdp_endpoint.hpp"
 #include "oar/net/mtu.hpp"
 #include "oar/net/udp_endpoint.hpp"
 #include "oar/net/wireguard.hpp"
@@ -307,6 +308,7 @@ struct Options {
     std::optional<net::Ipv6Address> host2;
     std::optional<net::Ipv6Address> edge1;
     std::optional<net::Ipv6Address> edge2;
+    std::string xdp_underlay;  // AF_XDP underlay on this netdev (task 16b)
 };
 
 auto parse(int argc, char** argv) -> std::optional<Options> {
@@ -326,6 +328,8 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             o.edge1 = parse_ipv6(value);
         } else if (arg == "--edge2") {
             o.edge2 = parse_ipv6(value);
+        } else if (arg == "--xdp-underlay") {
+            o.xdp_underlay = value;
         } else {
             return std::nullopt;
         }
@@ -344,7 +348,7 @@ auto main(int argc, char** argv) -> int {
     if (!opts) {
         std::println(stderr,
                      "usage: {} --edge N --config FILE --host1 ADDR --host2 ADDR --edge1 ADDR "
-                     "--edge2 ADDR",
+                     "--edge2 ADDR [--xdp-underlay IFNAME]",
                      log_name);
         return exit_usage;
     }
@@ -379,6 +383,24 @@ auto main(int argc, char** argv) -> int {
         std::println(stderr, "{}: underlay: {}", log_name, udp.error());
         return EXIT_FAILURE;
     }
+    std::unique_ptr<net::DatagramEndpoint> underlay;
+    if (opts->xdp_underlay.empty()) {
+        underlay = std::move(*udp);
+    } else {
+        net::XdpEndpointConfig xdp;
+        xdp.interface = opts->xdp_underlay;
+        xdp.vtep = self;
+        xdp.port = geneve_port;
+        xdp.source_ports = 0;
+        auto endpoint = net::XdpEndpoint::create(xdp, std::move(*udp));
+        if (!endpoint) {
+            std::println(stderr, "{}: AF_XDP underlay on {}: {}", log_name, opts->xdp_underlay,
+                         endpoint.error());
+            return EXIT_FAILURE;
+        }
+        std::println(stderr, "{}: underlay AF_XDP on {}", log_name, opts->xdp_underlay);
+        underlay = std::move(*endpoint);
+    }
     auto opened = edge::open_frame_port(config->interface, config->io, config->queue);
     if (!opened) {
         std::println(stderr, "{}: outside port {}: {}", log_name, config->interface,
@@ -399,7 +421,7 @@ auto main(int argc, char** argv) -> int {
          .epoch = 0},
         [shared](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
                  std::uint16_t id) { return shared->verify(msg, sig, id).has_value(); },
-        **udp, *port, nullptr);
+        *underlay, *port, nullptr);
     if (!role) {
         std::println(stderr, "{}: {}", log_name, role.error());
         return EXIT_FAILURE;
@@ -441,7 +463,7 @@ auto main(int argc, char** argv) -> int {
     auto next_tick = net::VtepClock::now();
     bool more = false;
     while (stop == 0) {
-        std::array<pollfd, 2> fds{pollfd{.fd = (*udp)->poll_fd(), .events = POLLIN, .revents = 0},
+        std::array<pollfd, 2> fds{pollfd{.fd = underlay->poll_fd(), .events = POLLIN, .revents = 0},
                                   pollfd{.fd = port->poll_fd(), .events = POLLIN, .revents = 0}};
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(next_tick - net::VtepClock::now());
@@ -456,7 +478,7 @@ auto main(int argc, char** argv) -> int {
         const auto now = net::VtepClock::now();
         bool busy = false;
         if ((fds[0].revents & POLLIN) != 0) {
-            busy = (*role)->pump(**udp, datagram, udp_budget, now) == udp_budget;
+            busy = (*role)->pump(*underlay, datagram, udp_budget, now) == udp_budget;
         }
         const auto outside = port->receive(
             outside_budget, [&](std::span<std::byte> frame) { (*role)->outside(frame, now); });
@@ -467,6 +489,7 @@ auto main(int argc, char** argv) -> int {
             port->flush();
         }
         busy = (*role)->poll() != 0 || busy;
+        underlay->flush();
         more = busy;
     }
     print_counters((*role)->forwarder().counters(), (*role)->link().counters());

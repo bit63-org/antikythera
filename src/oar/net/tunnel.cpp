@@ -1331,7 +1331,7 @@ auto Tunnel::tick_certified(VtepClock::time_point now) -> VtepClock::time_point 
     return next;
 }
 
-auto pump(UdpEndpoint& endpoint, Tunnel& tunnel, Vtep& vtep, VSwitch& vswitch,
+auto pump(DatagramEndpoint& endpoint, Tunnel& tunnel, Vtep& vtep, VSwitch& vswitch,
           std::span<std::byte> buffer, std::size_t budget, VtepClock::time_point now)
     -> std::size_t {
     std::size_t read = 0;

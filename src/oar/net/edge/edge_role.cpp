@@ -351,7 +351,7 @@ auto EdgeRole::receive(std::span<const std::byte> datagram, const Ipv6Address& o
     return deliver(datagram, outer_src, now);
 }
 
-auto EdgeRole::pump(UdpEndpoint& endpoint, std::span<std::byte> buffer, std::size_t budget,
+auto EdgeRole::pump(DatagramEndpoint& endpoint, std::span<std::byte> buffer, std::size_t budget,
                     VtepClock::time_point now) -> std::size_t {
     std::size_t read = 0;
     while (read < budget) {

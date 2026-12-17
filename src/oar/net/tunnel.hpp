@@ -397,7 +397,7 @@ private:
 
 // As pump() in udp_endpoint.hpp, with every datagram authenticated by
 // `tunnel` before the Vtep sees it.
-auto pump(UdpEndpoint& endpoint, Tunnel& tunnel, Vtep& vtep, VSwitch& vswitch,
+auto pump(DatagramEndpoint& endpoint, Tunnel& tunnel, Vtep& vtep, VSwitch& vswitch,
           std::span<std::byte> buffer, std::size_t budget, VtepClock::time_point now)
     -> std::size_t;
 

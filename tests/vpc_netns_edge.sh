@@ -51,8 +51,9 @@
 #        PATH/TO/vpc_netns_edge
 #
 # EDGE_IO picks the edges' outside port (the operator file's `io`):
-# packet (AF_PACKET, the default) or xdp (AF_XDP, task 16; the edge
-# drivers must be built with libbpf). CI runs the scenario with both.
+# packet (AF_PACKET, the default) or xdp (AF_XDP, task 16, which also
+# puts the edges' underlay on AF_XDP; the edge drivers must be built with
+# libbpf). CI runs the scenario with both.
 
 set -euo pipefail
 
@@ -60,6 +61,11 @@ readonly skip=77
 readonly role_bin=${1:?usage: vpc_netns_edge.sh PATH/TO/vpc_netns_role PATH/TO/vpc_netns_edge}
 readonly edge_bin=${2:?usage: vpc_netns_edge.sh PATH/TO/vpc_netns_role PATH/TO/vpc_netns_edge}
 readonly edge_io=${EDGE_IO:-packet}
+# With AF_XDP the edges' underlay goes over AF_XDP too (task 16b); the
+# hosts stay on kernel sockets, so each side checks the other's framing.
+underlay_io=()
+[[ $edge_io == xdp ]] && underlay_io=(--xdp-underlay u0)
+readonly underlay_io
 
 # Fixed in tests/vpc_netns_role.cpp and tests/vpc_netns_edge.cpp.
 readonly vtep1=fd5a:7700::1 vtep2=fd5a:7700::2 edge1=fd5a:7700::3 edge2=fd5a:7700::4
@@ -238,7 +244,7 @@ start_edge() {  # n mode
     edge_config "$n" "$mode"
     local out="$workdir/e$n.$mode.out"
     ip netns exec "$ns" "$edge_bin" --edge "$n" --config "$workdir/e$n.$mode.conf" \
-        --host1 "$vtep1" --host2 "$vtep2" --edge1 "$edge1" --edge2 "$edge2" \
+        --host1 "$vtep1" --host2 "$vtep2" --edge1 "$edge1" --edge2 "$edge2" "${underlay_io[@]}" \
         >"$out" 2>"$workdir/e$n.$mode.err" &
     pids[e$n]=$!
     retry "$timeout_s" grep -q '^ready' "$out" || fail "edge $n ($mode) did not start"

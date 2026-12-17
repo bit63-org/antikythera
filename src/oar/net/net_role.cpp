@@ -959,7 +959,7 @@ auto NetRole::receive(std::span<const std::byte> datagram, const Ipv6Address& ou
     return true;
 }
 
-auto NetRole::pump(UdpEndpoint& endpoint, std::span<std::byte> buffer, std::size_t budget,
+auto NetRole::pump(DatagramEndpoint& endpoint, std::span<std::byte> buffer, std::size_t budget,
                    VtepClock::time_point now) -> std::size_t {
     return _tunnel ? net::pump(endpoint, *_tunnel, *_vtep, *_vswitch, buffer, budget, now)
                    : net::pump(endpoint, *_vtep, *_vswitch, buffer, budget, now);

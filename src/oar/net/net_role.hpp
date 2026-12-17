@@ -354,7 +354,7 @@ public:
                  VtepClock::time_point now) -> bool;
     // Reads up to `budget` datagrams from `endpoint` into the role, as
     // receive() does for each; returns how many were read.
-    auto pump(UdpEndpoint& endpoint, std::span<std::byte> buffer, std::size_t budget,
+    auto pump(DatagramEndpoint& endpoint, std::span<std::byte> buffer, std::size_t budget,
               VtepClock::time_point now) -> std::size_t;
     auto group_policy(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto group_usage(std::uint16_t cursor)

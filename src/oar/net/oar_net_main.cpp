@@ -108,6 +108,7 @@
 #include "oar/net/edge/edge_config.hpp"
 #include "oar/net/edge/edge_role.hpp"
 #include "oar/net/edge/packet_socket_port.hpp"
+#include "oar/net/edge/frame_port.hpp"
 #include "oar/net/mtu.hpp"
 #include "oar/net/net_role.hpp"
 #include "oar/net/udp_endpoint.hpp"
@@ -814,14 +815,16 @@ auto run_edge(const RoleOptions& opts) -> int {
         std::println(stderr, "{}: underlay: {}", role_log, udp.error());
         return EXIT_FAILURE;
     }
-    net::edge::PacketSocketConfig port_config;
-    port_config.interface = edge_config->interface;
-    auto port = net::edge::PacketSocketPort::create(port_config);
-    if (!port) {
+    auto opened =
+        net::edge::open_frame_port(edge_config->interface, edge_config->io, edge_config->queue);
+    if (!opened) {
         std::println(stderr, "{}: outside port {}: {}", role_log, edge_config->interface,
-                     port.error());
+                     opened.error());
         return EXIT_FAILURE;
     }
+    std::println(stderr, "{}: outside port {}: {}", role_log, edge_config->interface,
+                 opened->description);
+    auto port = std::move(opened->port);
     PeerLog peer_log;
     const bool tunnel = opts.tunnel_overhead != 0;
     const auto interface = edge_config->interface;
@@ -832,12 +835,12 @@ auto run_edge(const RoleOptions& opts) -> int {
          .vtep_config = {},
          .tunnel = tunnel ? std::optional<net::TunnelConfig>{net::TunnelConfig{}} : std::nullopt,
          .edge = std::move(*edge_config),
-         .outside_mac = (*port)->mac(),
+         .outside_mac = port->mac(),
          .clock = {},
          .epoch = 0},
         [verifier](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
                    std::uint16_t key_id) { return verifier->verify(msg, sig, key_id).has_value(); },
-        **udp, **port, &peer_log);
+        **udp, *port, &peer_log);
     if (!role) {
         std::println(stderr, "{}: {}", role_log, role.error());
         return EXIT_FAILURE;
@@ -872,7 +875,7 @@ auto run_edge(const RoleOptions& opts) -> int {
                                          .events = POLLIN,
                                          .revents = 0},
                                   pollfd{.fd = (*udp)->poll_fd(), .events = POLLIN, .revents = 0},
-                                  pollfd{.fd = (*port)->poll_fd(), .events = POLLIN, .revents = 0}};
+                                  pollfd{.fd = port->poll_fd(), .events = POLLIN, .revents = 0}};
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(next_tick - net::VtepClock::now());
         const int timeout =
@@ -915,13 +918,13 @@ auto run_edge(const RoleOptions& opts) -> int {
         }
         // The kernel hands receive blocks over on its own timer, so walk
         // the ring every pass, not only when poll says so.
-        const auto outside = (*port)->receive(
+        const auto outside = port->receive(
             outside_budget, [&](std::span<std::byte> frame) { (*role)->outside(frame, now); });
         busy = busy || outside == outside_budget;
-        (*port)->flush();
+        port->flush();
         if (now >= next_tick) {
             next_tick = (*role)->tick(now);
-            (*port)->flush();
+            port->flush();
         }
         busy = (*role)->poll() != 0 || busy;
         more = busy;

@@ -114,7 +114,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            ${{ matrix.packages }} cmake ninja-build libboost-test-dev libssl-dev
+            ${{ matrix.packages }} cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config
 
       # sccache against kythira-cache, self-hosted runner only. Any missing
       # setting or a failed server start leaves the launcher at none.
@@ -239,7 +239,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            clang-19 clang-tidy-19 libstdc++-14-dev cmake ninja-build libboost-test-dev libssl-dev shellcheck \
+            clang-19 clang-tidy-19 libstdc++-14-dev cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config shellcheck \
             python3-venv
           # A venv, not pip --user: the ARC runner image's Python is
           # externally managed (PEP 668) and has no pip of its own.

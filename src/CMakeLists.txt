@@ -38,6 +38,9 @@ add_library(ak_oar_net
   oar/net/edge/edge_config.cpp
   oar/net/edge/outside_link.cpp
   oar/net/edge/packet_socket_port.cpp
+  oar/net/edge/xdp_port.cpp
+  oar/net/edge/frame_port.cpp
+  oar/net/xdp.cpp
   oar/net/security_rules.cpp
   oar/net/flow_table.cpp
   oar/net/security_engine.cpp
@@ -75,6 +78,27 @@ target_link_libraries(ak_oar_virtio
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto SSL)
 # oar-net's WireGuard underlay: X25519, ChaCha20-Poly1305, BLAKE2s.
 target_link_libraries(ak_oar_net PRIVATE OpenSSL::Crypto)
+
+# AF_XDP ports (vpc-internet-gateways task 16): QUIET optional libbpf,
+# found through pkg-config (Ubuntu's libbpf-dev; vcpkg has no port yet,
+# see DEPENDENCIES.md). Without it oar/net/xdp.cpp builds stubs that refuse, and the
+# edge role uses AF_PACKET. AK_XDP=OFF skips the search.
+option(AK_XDP "Build the AF_XDP ports when libbpf is found" ON)
+set(AK_HAS_XDP OFF CACHE INTERNAL "libbpf found")
+if(AK_XDP)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(LIBBPF QUIET IMPORTED_TARGET libbpf>=1.0)
+  endif()
+  if(LIBBPF_FOUND)
+    set(AK_HAS_XDP ON CACHE INTERNAL "libbpf found")
+    target_link_libraries(ak_oar_net PRIVATE PkgConfig::LIBBPF)
+    message(STATUS "libbpf ${LIBBPF_VERSION}: building the AF_XDP ports")
+  else()
+    message(STATUS "libbpf not found: AF_XDP ports not built (AF_PACKET only)")
+  endif()
+endif()
+target_compile_definitions(ak_oar_net PUBLIC AK_HAS_XDP=$<BOOL:${AK_HAS_XDP}>)
 
 # ak_tls: mutually authenticated TLS 1.3 over TCP for the ControllerLink
 # (helm the client, the controller or harbor's test controller the server),

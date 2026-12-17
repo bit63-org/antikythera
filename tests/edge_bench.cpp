@@ -6,7 +6,7 @@
 // table.
 //
 //   edge_bench [--entries N] [--frames N]
-//   edge_bench --port DEV --peer DEV [--entries N] [--seconds S]
+//   edge_bench --port DEV --peer DEV [--io packet|xdp] [--entries N] [--seconds S]
 //
 // The table holds `--entries` entries (default 1,048,576, the Requirement
 // 11.1 floor): one /12 IPv4 pool, an internet gateway for each of 256
@@ -28,15 +28,18 @@
 //   nat-return      from_outside to the NAT gateway address, each frame
 //                   to the next of its 64,512 ports
 //
-// Port mode drives real ports: a PacketSocketPort on `--port` (the edge's
-// outside port) and another on `--peer` (the "internet"), normally the
-// two ends of a veth pair, at 64, 512 and 1,500 bytes (whole Ethernet
-// frames with the FCS, so 60, 508 and 1,496 bytes reach the socket).
-// Needs CAP_NET_RAW; for example, as root:
+// Port mode drives real ports: the edge's outside port on `--port`, a
+// PacketSocketPort with `--io packet` (the default) or an XdpPort with
+// `--io xdp` (task 16), and a PacketSocketPort on `--peer` (the
+// "internet"), normally the two ends of a veth pair, at 64, 512 and 1,500
+// bytes (whole Ethernet frames with the FCS, so 60, 508 and 1,496 bytes
+// reach the socket). Needs CAP_NET_RAW (and for XDP CAP_NET_ADMIN and
+// CAP_BPF); for example, as root:
 //
 //   ip link add eb0 type veth peer name eb1
 //   ip link set eb0 up; ip link set eb1 up
 //   edge_bench --port eb0 --peer eb1
+//   edge_bench --port eb0 --peer eb1 --io xdp
 //
 //   inbound    a generator thread sends to every Elastic IP in turn from
 //              the peer; the edge thread receives from the port, forwards
@@ -81,6 +84,7 @@
 #include "oar/net/edge/edge_forwarder.hpp"
 #include "oar/net/edge/edge_table.hpp"
 #include "oar/net/edge/packet_socket_port.hpp"
+#include "oar/net/edge/xdp_port.hpp"
 #include "oar/net/geneve.hpp"
 #include "oar/net/packet.hpp"
 #include "oar/net/wireguard.hpp"
@@ -489,7 +493,7 @@ private:
 // The real port, with its send() time taken out of the forwarder's.
 class TimedPort final : public edge::OutsidePort {
 public:
-    explicit TimedPort(edge::PacketSocketPort& port) : _port{&port} {}
+    explicit TimedPort(edge::FramePort& port) : _port{&port} {}
     auto send(std::span<const std::byte> frame) -> bool override {
         const auto start = Clock::now();
         const bool ok = _port->send(frame);
@@ -506,7 +510,7 @@ public:
     Ns port_time{0};
 
 private:
-    edge::PacketSocketPort* _port;
+    edge::FramePort* _port;
 };
 
 struct Split {
@@ -551,9 +555,8 @@ auto key(std::uint8_t fill) -> std::array<std::byte, wg::key_size> {
 }
 
 // Inbound at one size: the generator floods the peer port for `seconds`.
-auto port_inbound(net::EdgeTable& table, edge::PacketSocketPort& edge_port,
-                  edge::PacketSocketPort& peer, std::uint32_t nics, std::size_t size,
-                  double seconds) -> bool {
+auto port_inbound(net::EdgeTable& table, edge::FramePort& edge_port, edge::PacketSocketPort& peer,
+                  std::uint32_t nics, std::size_t size, double seconds) -> bool {
     auto aead = wg::Aead::create(key(1), true);
     if (!aead) {
         return false;
@@ -608,9 +611,8 @@ auto port_inbound(net::EdgeTable& table, edge::PacketSocketPort& edge_port,
 }
 
 // Outbound at one size: sealed Geneve datagrams from hosts, out the port.
-auto port_outbound(net::EdgeTable& table, edge::PacketSocketPort& edge_port,
-                   edge::PacketSocketPort& peer, std::uint32_t nics, std::size_t size,
-                   double seconds) -> bool {
+auto port_outbound(net::EdgeTable& table, edge::FramePort& edge_port, edge::PacketSocketPort& peer,
+                   std::uint32_t nics, std::size_t size, double seconds) -> bool {
     auto sealer = wg::Aead::create(key(2), true);
     auto opener = wg::Aead::create(key(2), false);
     if (!sealer || !opener) {
@@ -706,13 +708,27 @@ auto port_outbound(net::EdgeTable& table, edge::PacketSocketPort& edge_port,
 }
 
 auto port_mode(std::size_t total, const std::string& dev, const std::string& peer_dev,
-               double seconds) -> bool {
+               double seconds, bool xdp) -> bool {
     auto table = std::make_unique<net::EdgeTable>(total);
     if (!load(*table, total)) {
         std::println(stderr, "edge_bench: the snapshot was refused");
         return false;
     }
-    auto edge_port = open_port(dev);
+    std::unique_ptr<edge::FramePort> edge_port;
+    if (xdp) {
+        edge::XdpPortConfig config{};
+        config.interface = dev;
+        auto p = edge::XdpPort::create(config);
+        if (!p) {
+            std::println(stderr, "edge_bench: {}: {}", dev, p.error());
+            return false;
+        }
+        std::println("AF_XDP on {}: {}, {} mode", dev, (*p)->zero_copy() ? "zero-copy" : "copy",
+                     (*p)->driver_mode() ? "driver" : "generic");
+        edge_port = std::move(*p);
+    } else {
+        edge_port = open_port(dev);
+    }
     auto peer = open_port(peer_dev);
     if (!edge_port || !peer) {
         return false;
@@ -736,6 +752,7 @@ auto main(int argc, char** argv) -> int {
     double seconds = 3.0;
     std::string port;
     std::string peer;
+    std::string io{"packet"};
     bool usage = argc % 2 == 0;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string_view flag{argv[i]};
@@ -750,20 +767,24 @@ auto main(int argc, char** argv) -> int {
             port = value;
         } else if (flag == "--peer") {
             peer = value;
+        } else if (flag == "--io") {
+            io = value;
         } else {
             usage = true;
         }
     }
     const std::size_t max_total = fixed_entries + pool_size - 2;  // the NAT address is in the pool
     if (usage || frames == 0 || seconds <= 0 || port.empty() != peer.empty() ||
-        total <= fixed_entries + host_samples || total > max_total) {
+        (io != "packet" && io != "xdp") || total <= fixed_entries + host_samples ||
+        total > max_total) {
         std::println(stderr,
                      "usage: edge_bench [--entries {}..{}] [--frames N]\n"
-                     "       edge_bench --port DEV --peer DEV [--entries N] [--seconds S]",
+                     "       edge_bench --port DEV --peer DEV [--io packet|xdp] [--entries N] "
+                     "[--seconds S]",
                      fixed_entries + host_samples + 1, max_total);
         return 2;
     }
-    const bool ok =
-        port.empty() ? table_mode(total, frames) : port_mode(total, port, peer, seconds);
+    const bool ok = port.empty() ? table_mode(total, frames)
+                                 : port_mode(total, port, peer, seconds, io == "xdp");
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

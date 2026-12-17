@@ -151,3 +151,9 @@ task 13.
   on both; on the 25GbE test hardware, record AF_XDP against AF_PACKET
   and decide from it whether DPDK is worth a spec.
   _Requirements: 11.4_ (cloud, then hardware)
+  - [x] 16a. `XdpSocket` ring code, the outside-mode `XdpProgram`,
+    `XdpPort` and the `io`/`queue` operator settings; `xdp_port_test`,
+    the netns scenario and `edge_bench` on AF_XDP (design "AF_XDP
+    notes"). libbpf from the system until an overlay port exists.
+  - [ ] 16b. `XdpEndpoint` for the underlay.
+  - [ ] 16c. The 25GbE measurement and the DPDK decision (hardware).

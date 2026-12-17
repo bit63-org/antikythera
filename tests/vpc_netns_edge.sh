@@ -47,13 +47,19 @@
 # (ctest SKIP_RETURN_CODE) when any is missing, so an unprivileged ctest
 # run skips it; CI runs it under sudo.
 #
-# Usage: vpc_netns_edge.sh PATH/TO/vpc_netns_role PATH/TO/vpc_netns_edge
+# Usage: [EDGE_IO=packet|xdp|auto] vpc_netns_edge.sh PATH/TO/vpc_netns_role
+#        PATH/TO/vpc_netns_edge
+#
+# EDGE_IO picks the edges' outside port (the operator file's `io`):
+# packet (AF_PACKET, the default) or xdp (AF_XDP, task 16; the edge
+# drivers must be built with libbpf). CI runs the scenario with both.
 
 set -euo pipefail
 
 readonly skip=77
 readonly role_bin=${1:?usage: vpc_netns_edge.sh PATH/TO/vpc_netns_role PATH/TO/vpc_netns_edge}
 readonly edge_bin=${2:?usage: vpc_netns_edge.sh PATH/TO/vpc_netns_role PATH/TO/vpc_netns_edge}
+readonly edge_io=${EDGE_IO:-packet}
 
 # Fixed in tests/vpc_netns_role.cpp and tests/vpc_netns_edge.cpp.
 readonly vtep1=fd5a:7700::1 vtep2=fd5a:7700::2 edge1=fd5a:7700::3 edge2=fd5a:7700::4
@@ -219,6 +225,7 @@ edge_config() {  # n mode
         fi
         echo "outside6 2001:db8:1::$host/64"
         echo "next-hop6 2001:db8:1::1"
+        echo "io $edge_io"
     } >"$workdir/e$n.$mode.conf"
 }
 

@@ -34,7 +34,7 @@
 #include <span>
 #include <string>
 
-#include "oar/net/edge/edge_forwarder.hpp"
+#include "oar/net/edge/frame_port.hpp"
 
 namespace ak::oar::net::edge {
 
@@ -65,7 +65,7 @@ struct PacketSocketCounters {
     std::uint64_t tx_flush_failed{0};
 };
 
-class PacketSocketPort final : public OutsidePort {
+class PacketSocketPort final : public FramePort {
 public:
     static auto create(const PacketSocketConfig& config)
         -> std::expected<std::unique_ptr<PacketSocketPort>, std::string>;
@@ -78,16 +78,12 @@ public:
 
     // Queues the frame into the transmit ring; flush() sends it.
     auto send(std::span<const std::byte> frame) -> bool override;
-    // Hands every queued frame to the kernel.
-    auto flush() -> void;
-    // Calls `handle` for up to `budget` received frames (each valid only
-    // during the call, writable so the forwarder can rewrite in place) and
-    // returns how many it handled.
+    auto flush() -> void override;
     auto receive(std::size_t budget, const std::function<void(std::span<std::byte>)>& handle)
-        -> std::size_t;
+        -> std::size_t override;
 
-    [[nodiscard]] auto poll_fd() const noexcept -> int { return _fd; }
-    [[nodiscard]] auto mac() const noexcept -> const MacAddress& { return _mac; }
+    [[nodiscard]] auto poll_fd() const noexcept -> int override { return _fd; }
+    [[nodiscard]] auto mac() const noexcept -> const MacAddress& override { return _mac; }
     [[nodiscard]] auto ifindex() const noexcept -> int { return _ifindex; }
     [[nodiscard]] auto counters() const noexcept -> const PacketSocketCounters& {
         return _counters;

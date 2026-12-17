@@ -1,6 +1,6 @@
 # Implementation Plan — VPC internet gateways, public addresses and NAT
 
-## Status: 9/16 tasks complete
+## Status: 10/16 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -102,11 +102,14 @@ task 13.
   NIC's address and ports outside its blocks. Built as
   `tests/internet_gateway_test.cpp` (net_role_test's harness, its own
   file). _Requirements: 1.1, 1.3, 13.3_ (cloud)
-- [ ] 10. Network namespaces: `tests/vpc_netns_edge`, edge and internet
+- [x] 10. Network namespaces: `tests/vpc_netns_edge`, edge and internet
   namespaces in `tests/vpc_netns.sh`, routed and on-link modes, `curl`,
   `ping`, `tracepath` and `nc` from guests and from the internet side,
-  failover by killing one edge. _Requirements: 1.5, 13.4_ (cloud,
-  kernel-interop job)
+  failover by killing one edge. Built as its own script,
+  `tests/vpc_netns_edge.sh` (with `vpc_netns_role --edge1/--edge2`),
+  so the existing scenario stays as it is; routed failover withdraws the
+  dead edge's static route until BGP (task 15). _Requirements: 1.5,
+  13.4_ (cloud, kernel-interop job)
 - [ ] 11. `tests/edge_bench`: outbound, inbound and NAT-return paths with
   1,048,576 entries, the table's memory, and a baseline row in this
   design; the real-port mode over veth at 64, 512 and 1,500 bytes with

@@ -293,6 +293,16 @@ target_link_libraries(vpc_netns_role PRIVATE ak::oar_net_role ak::hull ak::warni
 add_test(NAME vpc_netns
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/vpc_netns.sh $<TARGET_FILE:vpc_netns_role>)
 set_tests_properties(vpc_netns PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+# vpc-internet-gateways task 10: two host roles (vpc_netns_role --edge1
+# --edge2) and two edge roles (vpc_netns_edge) with an internet namespace,
+# routed then on-link, with failover. Root only, like vpc_netns; CI runs
+# tests/vpc_netns_edge.sh under sudo.
+add_executable(vpc_netns_edge vpc_netns_edge.cpp)
+target_link_libraries(vpc_netns_edge PRIVATE ak::oar_net_role ak::hull ak::warnings)
+add_test(NAME vpc_netns_edge
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/vpc_netns_edge.sh $<TARGET_FILE:vpc_netns_role>
+                 $<TARGET_FILE:vpc_netns_edge>)
+set_tests_properties(vpc_netns_edge PROPERTIES TIMEOUT 400 SKIP_RETURN_CODE 77)
 # Certified-VTEP coexistence (fleet-scale-networking task 4): three roles
 # move from peer lists to credentials and back under traffic. Root only,
 # like vpc_netns; CI runs tests/certified_netns.sh under sudo.

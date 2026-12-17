@@ -4,8 +4,9 @@
 // One edge role for the network-namespace internet gateway test
 // (tests/vpc_netns_edge.sh, vpc-internet-gateways task 10), as
 // tests/vpc_netns_role is the host roles'. The production EdgeRole on a
-// real UdpEndpoint with the WireGuard tunnel and a PacketSocketPort on the
-// outside interface its operator file names, as ak-oar-net --edge runs it,
+// real UdpEndpoint with the WireGuard tunnel and the outside port its
+// operator file names (`io`: AF_PACKET or AF_XDP), as ak-oar-net --edge
+// runs it,
 // but playing helm and the controller for itself: it keys its tunnel and
 // applies the controller's signed TunnelPeers and EdgeMapping frames
 // (signed with the RFC 8032 test key, which the role trusts), so every
@@ -64,7 +65,7 @@
 #include "hull/signature_verifier.hpp"
 #include "oar/net/edge/edge_config.hpp"
 #include "oar/net/edge/edge_role.hpp"
-#include "oar/net/edge/packet_socket_port.hpp"
+#include "oar/net/edge/frame_port.hpp"
 #include "oar/net/mtu.hpp"
 #include "oar/net/udp_endpoint.hpp"
 #include "oar/net/wireguard.hpp"
@@ -378,13 +379,14 @@ auto main(int argc, char** argv) -> int {
         std::println(stderr, "{}: underlay: {}", log_name, udp.error());
         return EXIT_FAILURE;
     }
-    edge::PacketSocketConfig port_config;
-    port_config.interface = config->interface;
-    auto port = edge::PacketSocketPort::create(port_config);
-    if (!port) {
-        std::println(stderr, "{}: outside port {}: {}", log_name, config->interface, port.error());
+    auto opened = edge::open_frame_port(config->interface, config->io, config->queue);
+    if (!opened) {
+        std::println(stderr, "{}: outside port {}: {}", log_name, config->interface,
+                     opened.error());
         return EXIT_FAILURE;
     }
+    std::println(stderr, "{}: outside port {}", log_name, opened->description);
+    auto port = std::move(opened->port);
     auto role = edge::EdgeRole::create(
         {.vtep = self,
          .server_id = server,
@@ -392,12 +394,12 @@ auto main(int argc, char** argv) -> int {
          .vtep_config = {},
          .tunnel = net::TunnelConfig{},
          .edge = std::move(*config),
-         .outside_mac = (*port)->mac(),
+         .outside_mac = port->mac(),
          .clock = {},
          .epoch = 0},
         [shared](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
                  std::uint16_t id) { return shared->verify(msg, sig, id).has_value(); },
-        **udp, **port, nullptr);
+        **udp, *port, nullptr);
     if (!role) {
         std::println(stderr, "{}: {}", log_name, role.error());
         return EXIT_FAILURE;
@@ -440,7 +442,7 @@ auto main(int argc, char** argv) -> int {
     bool more = false;
     while (stop == 0) {
         std::array<pollfd, 2> fds{pollfd{.fd = (*udp)->poll_fd(), .events = POLLIN, .revents = 0},
-                                  pollfd{.fd = (*port)->poll_fd(), .events = POLLIN, .revents = 0}};
+                                  pollfd{.fd = port->poll_fd(), .events = POLLIN, .revents = 0}};
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(next_tick - net::VtepClock::now());
         // The receive ring hands blocks over on its own 1 ms timer: wake
@@ -456,13 +458,13 @@ auto main(int argc, char** argv) -> int {
         if ((fds[0].revents & POLLIN) != 0) {
             busy = (*role)->pump(**udp, datagram, udp_budget, now) == udp_budget;
         }
-        const auto outside = (*port)->receive(
+        const auto outside = port->receive(
             outside_budget, [&](std::span<std::byte> frame) { (*role)->outside(frame, now); });
         busy = busy || outside == outside_budget;
-        (*port)->flush();
+        port->flush();
         if (now >= next_tick) {
             next_tick = (*role)->tick(now);
-            (*port)->flush();
+            port->flush();
         }
         busy = (*role)->poll() != 0 || busy;
         more = busy;

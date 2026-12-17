@@ -41,6 +41,8 @@ bogon 2001:db8:dead::/48
 inbound-rate 10000 20000
 capacity 2097152
 gateway-mac 02:47:00:00:00:09
+io xdp
+queue 3
 )";
 
 auto error_of(std::string_view text) -> std::string {
@@ -77,6 +79,8 @@ BOOST_AUTO_TEST_CASE(every_setting) {
     BOOST_TEST(c->inbound.burst == 20000U);
     BOOST_TEST(c->capacity == 2097152U);
     BOOST_TEST(std::to_integer<int>(c->gateway_mac[5]) == 9);
+    BOOST_TEST((c->io == edge::EdgeIo::xdp));
+    BOOST_TEST(c->queue == 3U);
 }
 
 BOOST_AUTO_TEST_CASE(defaults) {
@@ -87,6 +91,8 @@ BOOST_AUTO_TEST_CASE(defaults) {
     BOOST_TEST(!c->outside6.has_value());
     BOOST_TEST(c->inbound.rate == 0U);
     BOOST_TEST(c->capacity == ak::oar::net::default_edge_capacity);
+    BOOST_TEST((c->io == edge::EdgeIo::automatic));
+    BOOST_TEST(c->queue == 0U);
     // No trailing newline is fine too.
     BOOST_TEST(edge::parse_edge_config(minimal.substr(0, minimal.size() - 1)).has_value());
 }
@@ -105,6 +111,9 @@ BOOST_AUTO_TEST_CASE(errors_name_the_line) {
     BOOST_TEST(error_of(std::string{minimal} + "inbound-rate 0 5\n").starts_with("line 4"));
     BOOST_TEST(error_of(std::string{minimal} + "gateway-mac 03:00:00:00:00:01\n") ==
                "line 4: gateway-mac: expected a unicast MAC");
+    BOOST_TEST(error_of(std::string{minimal} + "io dpdk\n") ==
+               "line 4: io: expected auto, packet or xdp");
+    BOOST_TEST(error_of(std::string{minimal} + "queue 64\n") == "line 4: queue: expected 0-63");
     BOOST_TEST(error_of(std::string{minimal} + "bogon 10.0.0.0/33\n").starts_with("line 4"));
     BOOST_TEST(error_of(std::string{minimal} + "bogon 10.0.0.0\n").starts_with("line 4"));
     BOOST_TEST(error_of("interface eth1\noutside4 224.0.0.1/24\nnext-hop4 192.0.2.1\n") ==

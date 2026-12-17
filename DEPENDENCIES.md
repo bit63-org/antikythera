@@ -77,6 +77,27 @@ build also works against system packages. See
   only through `src/oar/vfu/libvfio_user.hpp`, which maps the headers' C11
   `_Static_assert` to `static_assert` for the include.
 
+### libbpf — AF_XDP ports
+- **Status**: Optional, QUIET, from the system for now (Ubuntu's
+  `libbpf-dev`, which CI installs). Linux only. `AK_XDP=OFF` skips the
+  search. The vcpkg registry has no libbpf port, and an overlay port
+  needs libelf and zlib beside it; it is a follow-up (an `xdp` feature
+  backed by `vcpkg-overlays/libbpf/`), not done yet.
+- **Purpose**: loads and attaches the XDP program of the edge role's
+  AF_XDP outside port (`src/oar/net/xdp.*`, vpc-internet-gateways task
+  16) and creates its maps. The program itself is assembled in C++, so
+  the build needs no BPF compiler, and the AF_XDP rings are driven from
+  the kernel UAPI (`linux/if_xdp.h`); libxdp is not used (its xsk helpers
+  wrap the same UAPI, and vcpkg has no port for it).
+- **Version**: 1.0 or later (`bpf_prog_load`, `bpf_xdp_attach`); CI and
+  the measurements use Ubuntu 24.04's 1.3.0.
+- **Notes**: detected through `libbpf.pc` (pkg-config). When found,
+  `AK_HAS_XDP` is 1 and `XdpPort` works; otherwise `oar/net/xdp.cpp`
+  builds stubs that refuse and the edge role's `io auto` falls back to
+  AF_PACKET. At run time AF_XDP needs CAP_NET_ADMIN, CAP_BPF (or
+  CAP_SYS_ADMIN) and CAP_NET_RAW, and a kernel with
+  `CONFIG_XDP_SOCKETS`.
+
 ### ipmitool — BMC power fallback
 - **Status**: Optional, runtime only, on the DPU card that runs helm.
   `IpmiPower` (`src/helm/host_power.hpp`, dpu-profiles task 4) runs it

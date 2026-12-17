@@ -29,6 +29,11 @@
 //   capacity N               edge table entries (default 1,048,576)
 //   gateway-mac MAC          inner MACs of frames sent to hosts (default
 //                            02:00:00:00:00:01; hosts rewrite them)
+//   io auto|packet|xdp       the outside port: AF_XDP (xdp), AF_PACKET
+//                            (packet), or auto (default): AF_XDP when the
+//                            build has it and it attaches, else AF_PACKET
+//   queue N                  the outside netdev's queue AF_XDP binds,
+//                            0-63 (default 0)
 //
 // The file is the operator's, on the board's own storage, so the parser
 // is strict (unknown keys, repeats of single settings, malformed values
@@ -52,6 +57,12 @@ enum class EdgeMode : std::uint8_t {
     on_link,
 };
 
+enum class EdgeIo : std::uint8_t {
+    automatic,
+    packet,
+    xdp,
+};
+
 inline constexpr std::size_t min_outside_mtu = 1280;
 inline constexpr std::size_t max_outside_mtu = 9000;
 
@@ -72,6 +83,8 @@ struct EdgeConfig {
     std::size_t capacity{default_edge_capacity};
     MacAddress gateway_mac{std::byte{0x02}, std::byte{0}, std::byte{0},
                            std::byte{0},    std::byte{0}, std::byte{0x01}};
+    EdgeIo io{EdgeIo::automatic};
+    std::uint32_t queue{0};
 };
 
 // Parses the file's text. The error names the line and what is wrong.

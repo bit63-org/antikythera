@@ -20,6 +20,7 @@ namespace {
 
 constexpr std::uint8_t max_prefix4 = 32;
 constexpr std::uint8_t max_prefix6 = 128;
+constexpr std::uint64_t max_xdp_queue = 63;  // XdpProgram::max_queues - 1
 constexpr std::size_t mac_text_size = 17;
 constexpr int base_hex = 16;
 
@@ -242,6 +243,22 @@ auto parse_edge_config(std::string_view text) -> std::expected<EdgeConfig, std::
                 return fail("expected a unicast MAC");
             }
             c.gateway_mac = *m;
+        } else if (key == "io") {
+            if (v == "auto") {
+                c.io = EdgeIo::automatic;
+            } else if (v == "packet") {
+                c.io = EdgeIo::packet;
+            } else if (v == "xdp") {
+                c.io = EdgeIo::xdp;
+            } else {
+                return fail("expected auto, packet or xdp");
+            }
+        } else if (key == "queue") {
+            auto n = number(v, 0, max_xdp_queue);
+            if (!n) {
+                return fail("expected 0-63");
+            }
+            c.queue = static_cast<std::uint32_t>(*n);
         } else {
             return fail("unknown setting");
         }

@@ -432,6 +432,44 @@ Decisions:
   the cost is. It would take the NIC away from the kernel and add the
   heaviest dependency in the stack.
 
+### AF_XDP notes (task 16)
+
+- `XdpSocket` (`src/oar/net/xdp.*`) is the ring code both AF_XDP users
+  share: one socket on one queue with its own UMEM, half the frames for
+  receive (cycling through the fill and RX rings) and half for transmit
+  (TX and completion rings, reclaimed on demand). The rings are driven
+  from the kernel UAPI; libxdp is not used.
+- `XdpProgram` is assembled from BPF instructions in C++ and loaded with
+  libbpf, so the build needs no BPF compiler. Outside mode passes frames
+  for the netdev's own addresses (IPv4 and IPv6 destinations, ARP
+  targets, neighbor-solicitation targets, read with getifaddrs at start)
+  and anything that is not IPv4, IPv6 or ARP; every other frame goes to
+  the queue's socket, and a queue without one passes. It attaches in
+  driver mode where the netdev has XDP, generic otherwise, never over
+  someone else's program, and detaches when the port closes.
+- `XdpPort` and `PacketSocketPort` are both `FramePort`s. The operator
+  file's `io auto|packet|xdp` picks one (`auto`, the default: AF_XDP when
+  the build has libbpf and it attaches, else AF_PACKET, logged), `queue`
+  the AF_XDP queue. One data-plane thread means one queue: set the NIC to
+  one combined channel or steer the role's traffic to it.
+- A socket closed a moment ago holds its queue briefly (EBUSY), so bind
+  retries for up to a second; that covers a role restart. A role that
+  crashed leaves its program attached (nothing detached it), so attach
+  replaces a program named `ak_*`; the new socket already holds the
+  queue, so no live role is using it there.
+- libbpf comes from the system for now: vcpkg has no port, and an overlay
+  needs libelf and zlib (DEPENDENCIES.md).
+- Tests: `xdp_port_test` (veth in a private namespace, root) checks the
+  pass/redirect split for each frame kind, transmit past the ring size,
+  refusal of a second program and the hand-back on close;
+  `vpc_netns_edge.sh` runs with `EDGE_IO=xdp` in kernel-interop beside
+  the AF_PACKET run; `edge_bench --io xdp` measures it. On veth AF_XDP is
+  copy mode and costs about what AF_PACKET does (same table below); the
+  zero-copy comparison needs the 25GbE NIC (the hardware half of task
+  16).
+- Still to do in task 16: `XdpEndpoint` for the underlay, and the
+  hardware measurement.
+
 ### Edge benchmark (task 11)
 
 `tests/edge_bench` builds the table as the controller sends it (256
@@ -466,6 +504,11 @@ different Elastic IP each frame), ns per frame on the edge thread:
 | outbound | 64 | 0.31 | 1,062 | 828 | 1,346 | 3,236 |
 | outbound | 512 | 0.28 | 1,105 | 1,039 | 1,478 | 3,622 |
 | outbound | 1,500 | 0.20 | 1,415 | 1,696 | 1,826 | 4,936 |
+
+The same with `--io xdp` (AF_XDP copy mode, driver-mode XDP on veth),
+inbound / outbound Mpps per core: 0.45 / 0.32 at 64 bytes, 0.35 / 0.27
+at 512 and 0.32 / 0.22 at 1,500, port time 40-130 ns receiving and
+0.9-1.1 microseconds sending: on veth both ports copy every frame.
 
 What the numbers say:
 

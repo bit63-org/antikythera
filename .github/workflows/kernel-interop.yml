@@ -49,7 +49,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            g++-14 cmake ninja-build libboost-test-dev libssl-dev
+            g++-14 cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config
 
       - name: Build
         run: |
@@ -115,6 +115,15 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             curl netcat-openbsd iputils-tracepath
           sudo tests/vpc_netns_edge.sh build/tests/vpc_netns_role build/tests/vpc_netns_edge
+
+      # The AF_XDP outside port (vpc-internet-gateways task 16): its own
+      # test over a veth pair, then the scenario above with the edges on
+      # AF_XDP instead of AF_PACKET (copy mode on veth).
+      - name: AF_XDP outside port
+        run: |
+          sudo build/tests/xdp_port_test --log_level=test_suite
+          sudo EDGE_IO=xdp tests/vpc_netns_edge.sh build/tests/vpc_netns_role \
+            build/tests/vpc_netns_edge
 
       # tests/certified_netns.sh: three network roles move from peer
       # lists to controller credentials one at a time under ping, and

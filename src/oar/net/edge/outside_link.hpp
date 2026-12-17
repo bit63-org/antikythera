@@ -27,7 +27,7 @@
 //   entry by shouting. Anything else it returns for the forwarder.
 // - tick() refreshes the next hops before their entries go stale and
 //   forgets neighbors nobody confirmed for the stale interval.
-// - set_lan_edges() takes the other LAN edges the tunnel reports up. When
+// - set_lan_edges() takes the other live LAN edges (not reported down). When
 //   the set changes, the role announces (gratuitous ARP, unsolicited NA
 //   with the override flag) every allocated address it gained, so the
 //   LAN moves traffic off a dead edge without waiting for caches to age.

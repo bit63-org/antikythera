@@ -323,7 +323,9 @@ Built as `EdgeRole` (`src/oar/net/edge/edge_role.*`, in
 - **Rendezvous for the on-link responder** is SipHash-2-4 under a
   fixed, public key over (VTEP, family, address); the highest rank wins
   and a tie (never in practice) goes to the lower VTEP. The live set is
-  the configured `lan-edge` VTEPs the Vtep's keepalives report up.
+  the configured `lan-edge` VTEPs the Vtep's keepalives have not
+  reported down (pending counts, so a starting edge never claims another
+  edge's addresses before it knows whether that edge lives).
   Gained addresses are announced with gratuitous ARP and unsolicited NA
   with the override flag; a request for an address another edge wins is
   counted `not_owned` and left for it.

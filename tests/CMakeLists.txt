@@ -364,3 +364,10 @@ add_executable(security_bench security_bench.cpp)
 target_link_libraries(security_bench PRIVATE ak::oar_net ak::warnings)
 add_test(NAME security_bench COMMAND security_bench --flows 4096 --frames 20000)
 set_tests_properties(security_bench PROPERTIES TIMEOUT 120)
+
+# vpc-internet-gateways task 11: the edge forwarder with a full regional
+# table (1,048,576 entries), and over real ports with --port/--peer.
+add_executable(edge_bench edge_bench.cpp)
+target_link_libraries(edge_bench PRIVATE ak::oar_net_role ak::warnings)
+add_test(NAME edge_bench COMMAND edge_bench --entries 65536 --frames 20000)
+set_tests_properties(edge_bench PROPERTIES TIMEOUT 120)

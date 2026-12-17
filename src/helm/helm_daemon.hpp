@@ -121,7 +121,9 @@
 // which the ControllerSession resends until acknowledged (Requirement
 // 11.3). A SecurityUsageReporter reads the security group meters on the
 // same interval and detaches and reports them as security_usage reports
-// (vpc-security-groups task 9).
+// (vpc-security-groups task 9). A NatUsageReporter reads every network
+// role's NAT gateway meters each nat_usage_interval and reports what moved
+// as nat_usage reports (vpc-internet-gateways task 8).
 //
 // Edge roles (vpc-internet-gateways task 6). An edge role is keyed,
 // peered and credentialed like a network role, but has no functions, so
@@ -217,6 +219,7 @@
 #include "helm/enrollment.hpp"
 #include "helm/edge_feed.hpp"
 #include "helm/group_usage.hpp"
+#include "helm/nat_usage.hpp"
 #include "helm/security_usage.hpp"
 #include "helm/key_store.hpp"
 #include "helm/mailbox.hpp"
@@ -299,6 +302,10 @@ struct DaemonConfig {
     std::chrono::milliseconds edge_status_interval{std::chrono::seconds{1}};
     std::chrono::milliseconds edge_usage_interval{std::chrono::minutes{1}};
     std::size_t edge_delta_bytes{std::size_t{64} << 20U};
+    // How often host network roles' NAT gateway meters are read and
+    // reported (vpc-internet-gateways design: every 10 seconds, so the
+    // controller grants a block before the gateway's ports run out).
+    std::chrono::milliseconds nat_usage_interval{std::chrono::seconds{10}};
     // Each slot's tunnel key epoch (helm's state file; empty: all 1, kept
     // in memory), and how long a network role keeps its old key after a
     // rotation (Requirement 1.3: 10 minutes).
@@ -578,6 +585,9 @@ public:
     [[nodiscard]] auto security_usage() const noexcept -> const SecurityUsageStats& {
         return _security_usage.stats();
     }
+    [[nodiscard]] auto nat_usage() const noexcept -> const NatUsageStats& {
+        return _nat_usage.stats();
+    }
     [[nodiscard]] auto edge_feed() const noexcept -> const EdgeFeed& { return _edges; }
 
     // ---- any thread ---------------------------------------------------------
@@ -809,6 +819,7 @@ private:
             -> std::expected<void, LinkError> override;
         auto edge_status() -> std::expected<oar::EdgeStatus, LinkError> override;
         auto edge_usage() -> std::expected<std::vector<proto::EdgeUsageEntry>, LinkError> override;
+        auto nat_usage() -> std::expected<proto::NatUsage, LinkError> override;
         auto group_members(std::span<const std::byte> frame)
             -> std::expected<void, LinkError> override;
         auto group_membership(std::optional<std::uint32_t> since)
@@ -1008,6 +1019,7 @@ private:
     std::map<std::uint64_t, MetadataHome> _metadata_homes;      // by NIC ID
     GroupUsageReporter _groups;
     SecurityUsageReporter _security_usage;
+    NatUsageReporter _nat_usage;
     EdgeFeed _edges;
 
     mutable std::mutex _inbox_mutex;

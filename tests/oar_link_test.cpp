@@ -1057,6 +1057,94 @@ BOOST_AUTO_TEST_CASE(edge_operations_cross) {
     BOOST_TEST((other_link.edge_usage().error().status == oar::Status::unsupported));
 }
 
+// vpc-internet-gateways task 8: a host role's NAT gateway meters cross
+// OarLink in pages that agree on the total, the epoch and the order.
+class NatFake final : public OarHandler {
+public:
+    std::vector<ak::proto::NatUsageEntry> meters;
+    std::optional<std::uint64_t> later_epoch;  // pages after the first claim this epoch
+    int snapshots{0};
+
+    auto function_inventory() -> std::expected<oar::Inventory, oar::Status> override {
+        return std::unexpected(oar::Status::failed);
+    }
+    auto prepare_function(const oar::PrepareFunction&) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto clean_function(const oar::CleanFunction&) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto deliver_key(const oar::DeliverKey&) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto drop_key(const oar::DropKey&) -> oar::Status override { return oar::Status::unsupported; }
+    auto map_update(std::span<const std::byte>) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto health() -> std::expected<oar::Health, oar::Status> override { return oar::Health{}; }
+    auto nat_usage(std::uint32_t cursor) -> std::expected<oar::NatUsagePage, oar::Status> override {
+        auto page = _pager.page(cursor, [this] {
+            ++snapshots;
+            return meters;
+        });
+        if (page && cursor != 0 && later_epoch) {
+            page->epoch = *later_epoch;
+        }
+        return page;
+    }
+
+private:
+    oar::NatUsagePager _pager{0x5EED};
+};
+
+BOOST_AUTO_TEST_CASE(nat_usage_crosses) {
+    auto [helm_b, oar_b] = InProcessBinding::make_pair();
+    NatFake role;
+    for (std::uint64_t n = 250; n >= 1; --n) {  // three pages
+        role.meters.push_back({.gateway_id = n,
+                               .vni = 9,
+                               .blocks_held = 1,
+                               .pressure = n == 7,
+                               .flows_in_use = 3,
+                               .busiest_ports = 1,
+                               .drop_nat_ports = n,
+                               .drop_nat_protocol = 0});
+    }
+    OarEndpoint endpoint{*oar_b, oar_config()};
+    OarLink link{*helm_b, config()};
+    {
+        const Server server{endpoint, role};
+        auto usage = link.nat_usage();
+        BOOST_REQUIRE(usage.has_value());
+        BOOST_TEST(usage->epoch == 0x5EEDU);
+        BOOST_REQUIRE(usage->entries.size() == 250U);
+        BOOST_TEST(usage->entries.front().gateway_id == 1U);
+        BOOST_TEST(usage->entries.back().drop_nat_ports == 250U);
+        BOOST_TEST(usage->entries[6].pressure);
+        BOOST_TEST(role.snapshots == 1);
+
+        // A role whose epoch changes part way is a bad response.
+        role.later_epoch = 0x1234;
+        BOOST_TEST((link.nat_usage().error().code == LinkErrc::bad_response));
+
+        // An empty role reads as no gateways.
+        role.later_epoch.reset();
+        role.meters.clear();
+        auto none = link.nat_usage();
+        BOOST_REQUIRE(none.has_value());
+        BOOST_TEST(none->entries.empty());
+        BOOST_TEST(none->epoch == 0x5EEDU);
+    }
+
+    // Roles without a NAT engine answer unsupported.
+    auto [helm_c, oar_c] = InProcessBinding::make_pair();
+    FakeOar fake;
+    OarEndpoint other{*oar_c, oar_config()};
+    OarLink other_link{*helm_c, config()};
+    const Server server{other, fake};
+    BOOST_TEST((other_link.nat_usage().error().status == oar::Status::unsupported));
+}
+
 // kythira khold-block-service Requirement 11.5: helm relays a khold
 // volume's layout to the blk role byte for byte.
 BOOST_AUTO_TEST_CASE(volume_layouts_are_forwarded_in_chunks) {

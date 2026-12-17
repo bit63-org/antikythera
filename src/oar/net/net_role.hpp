@@ -49,6 +49,9 @@
 //                       groups in the VSwitch (vpc-security-groups task 6)
 //   security_usage      page through the VSwitch's per-NIC security meters
 //                       like group_usage (vpc-security-groups task 9)
+//   nat_usage           page through the VSwitch's per-NAT-gateway meters
+//                       (helm::oar::NatUsagePager), with an epoch drawn when
+//                       the role starts (vpc-internet-gateways task 8)
 //   instance_metadata   verify the controller's InstanceMetadata frame and
 //                       keep it for its NIC (MetadataStore, Requirement 13.4,
 //                       task 21); clean_function drops the NIC's record
@@ -360,6 +363,8 @@ public:
     auto security_policy(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto security_usage(std::uint16_t cursor)
         -> std::expected<helm::oar::SecurityUsagePage, helm::oar::Status> override;
+    auto nat_usage(std::uint32_t cursor)
+        -> std::expected<helm::oar::NatUsagePage, helm::oar::Status> override;
     auto instance_metadata(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto instance_secrets(const helm::oar::InstanceSecrets& secrets) -> helm::oar::Status override;
     auto group_membership(const helm::oar::MembershipRequest& request)
@@ -453,6 +458,7 @@ private:
     // has been taken.
     std::map<std::uint64_t, std::uint32_t> _security_nic_vnis;
     helm::oar::SecurityUsagePager _security_usage;
+    helm::oar::NatUsagePager _nat_usage;
     helm::oar::MembershipPager _membership;
     std::unique_ptr<MetadataStore> _metadata;
     std::unique_ptr<AliasTable> _aliases;

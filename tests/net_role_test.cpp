@@ -930,6 +930,20 @@ BOOST_FIXTURE_TEST_CASE(vpc_configs_are_checked, One,
                }) == 1);
     BOOST_REQUIRE(role->vswitch().nat() != nullptr);
     BOOST_TEST(role->vswitch().nat()->gateway(0x7003) != nullptr);
+
+    // nat_usage pages the gateway's meter under the role's epoch, the same
+    // on every read while the role runs.
+    auto usage = role->nat_usage(0);
+    BOOST_REQUIRE(usage.has_value());
+    BOOST_TEST(usage->epoch != 0U);
+    BOOST_TEST(usage->total == 1U);
+    BOOST_REQUIRE(usage->entries.size() == 1U);
+    BOOST_TEST(usage->entries[0].gateway_id == 0x7003U);
+    BOOST_TEST(usage->entries[0].vni == vpc);
+    BOOST_TEST(usage->entries[0].blocks_held == 1U);
+    BOOST_TEST(usage->entries[0].flows_in_use == 0U);
+    BOOST_TEST(role->nat_usage(0)->epoch == usage->epoch);
+    BOOST_TEST((role->nat_usage(1).error() == Status::bad_request));
 }
 
 auto arp_request(std::uint64_t nic, const proto::Ipv4Address& target) -> std::vector<std::byte> {

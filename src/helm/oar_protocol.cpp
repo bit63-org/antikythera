@@ -1750,6 +1750,166 @@ auto decode_edge_usage_page(std::span<const std::byte> body, std::uint32_t curso
     return page;
 }
 
+// ---- nat_usage --------------------------------------------------------------
+
+namespace {
+
+// The proto nat_usage rules (non-zero gateway, VNI range, blocks and
+// busiest within bounds, strictly increasing gateway_id) applied to a page.
+auto check_nat_entries(std::span<const proto::NatUsageEntry> entries)
+    -> std::expected<void, BodyError> {
+    const proto::NatUsage probe{.slot = 0, .epoch = 1, .entries = {entries.begin(), entries.end()}};
+    auto ok = proto::detail::check_body(probe);
+    if (ok) {
+        return {};
+    }
+    switch (ok.error()) {
+        case proto::DecodeError::not_ascending:
+            return std::unexpected(BodyError::not_increasing);
+        case proto::DecodeError::bad_id:
+            return std::unexpected(BodyError::zero_id);
+        case proto::DecodeError::bad_vni:
+            return std::unexpected(BodyError::bad_vni);
+        default:
+            return std::unexpected(BodyError::too_many_entries);
+    }
+}
+
+}  // namespace
+
+auto NatUsagePager::take(Snapshot fresh) -> void {
+    std::ranges::sort(fresh, {}, &proto::NatUsageEntry::gateway_id);
+    const auto dup = std::ranges::unique(fresh, {}, &proto::NatUsageEntry::gateway_id);
+    fresh.erase(dup.begin(), dup.end());
+    if (fresh.size() > max_nat_usage_total) {
+        fresh.resize(max_nat_usage_total);
+    }
+    _snapshot = std::move(fresh);
+    _open = true;
+}
+
+auto NatUsagePager::serve(std::uint32_t cursor) -> std::expected<NatUsagePage, Status> {
+    const std::size_t total = _snapshot.size();
+    if (!_open || cursor > total || (cursor == total && cursor != 0)) {
+        return std::unexpected(Status::bad_request);
+    }
+    const std::size_t count = std::min(max_nat_usage_page, total - cursor);
+    NatUsagePage page{.total = static_cast<std::uint32_t>(total), .epoch = _epoch, .entries = {}};
+    const auto first = _snapshot.begin() + static_cast<std::ptrdiff_t>(cursor);
+    page.entries.assign(first, first + static_cast<std::ptrdiff_t>(count));
+    if (cursor + count == total) {
+        _open = false;
+    }
+    return page;
+}
+
+auto encode_nat_usage_request(std::uint32_t cursor) -> std::vector<std::byte> {
+    std::vector<std::byte> out;
+    out.reserve(nat_usage_request_size);
+    wire::Writer w{out};
+    w.le32(cursor);
+    w.le32(0);
+    return out;
+}
+
+auto decode_nat_usage_request(std::span<const std::byte> body) noexcept
+    -> std::expected<std::uint32_t, BodyError> {
+    if (auto ok = check_size(body, nat_usage_request_size); !ok) {
+        return std::unexpected(ok.error());
+    }
+    wire::Reader r{body};
+    const std::uint32_t cursor = r.le32().value_or(0);
+    if (r.le32().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    if (cursor > max_nat_usage_total) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    return cursor;
+}
+
+auto encode_nat_usage_page(const NatUsagePage& page, std::uint32_t cursor)
+    -> std::expected<std::vector<std::byte>, BodyError> {
+    if (page.epoch == 0) {
+        return std::unexpected(BodyError::zero_id);
+    }
+    if (page.total > max_nat_usage_total || page.entries.size() > max_nat_usage_page) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    if (std::size_t{cursor} + page.entries.size() > page.total ||
+        (page.entries.empty() && page.total != 0)) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    if (auto ok = check_nat_entries(page.entries); !ok) {
+        return std::unexpected(ok.error());
+    }
+    std::vector<std::byte> out;
+    out.reserve(nat_usage_head_size + (page.entries.size() * nat_usage_entry_size));
+    wire::Writer w{out};
+    w.le32(page.total);
+    w.le16(static_cast<std::uint16_t>(page.entries.size()));
+    w.le16(0);
+    w.le64(page.epoch);
+    for (const auto& e : page.entries) {
+        w.le64(e.gateway_id);
+        w.le32(e.vni);
+        w.le16(e.blocks_held);
+        w.u8(e.pressure ? proto::nat_usage_pressure : std::uint8_t{0});
+        w.u8(0);
+        w.le32(e.flows_in_use);
+        w.le32(e.busiest_ports);
+        w.le64(e.drop_nat_ports);
+        w.le64(e.drop_nat_protocol);
+    }
+    return out;
+}
+
+auto decode_nat_usage_page(std::span<const std::byte> body, std::uint32_t cursor)
+    -> std::expected<NatUsagePage, BodyError> {
+    if (body.size() < nat_usage_head_size) {
+        return std::unexpected(BodyError::truncated);
+    }
+    wire::Reader r{body};
+    NatUsagePage page;
+    page.total = r.le32().value_or(0);
+    const std::size_t count = r.le16().value_or(0);
+    if (r.le16().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    page.epoch = r.le64().value_or(0);
+    if (page.epoch == 0) {
+        return std::unexpected(BodyError::zero_id);
+    }
+    if (page.total > max_nat_usage_total || count > max_nat_usage_page) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    if (auto ok = check_size(body, nat_usage_head_size + (count * nat_usage_entry_size)); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (std::size_t{cursor} + count > page.total || (count == 0 && page.total != 0)) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    page.entries.resize(count);
+    for (auto& e : page.entries) {
+        e.gateway_id = r.le64().value_or(0);
+        e.vni = r.le32().value_or(0);
+        e.blocks_held = r.le16().value_or(0);
+        const auto flags = r.u8().value_or(0);
+        if ((flags & ~proto::nat_usage_pressure) != 0 || r.u8().value_or(1) != 0) {
+            return std::unexpected(BodyError::reserved_not_zero);
+        }
+        e.pressure = (flags & proto::nat_usage_pressure) != 0;
+        e.flows_in_use = r.le32().value_or(0);
+        e.busiest_ports = r.le32().value_or(0);
+        e.drop_nat_ports = r.le64().value_or(0);
+        e.drop_nat_protocol = r.le64().value_or(0);
+    }
+    if (auto ok = check_nat_entries(page.entries); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return page;
+}
+
 auto encode_membership_request(const MembershipRequest& request)
     -> std::expected<std::vector<std::byte>, BodyError> {
     std::vector<std::byte> out;

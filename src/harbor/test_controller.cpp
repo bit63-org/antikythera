@@ -1502,6 +1502,7 @@ constexpr std::array kind_names{
     std::pair{"credential_request", proto::ReportKind::credential_request},
     std::pair{"edge_applied", proto::ReportKind::edge_applied},
     std::pair{"edge_usage", proto::ReportKind::edge_usage},
+    std::pair{"nat_usage", proto::ReportKind::nat_usage},
 };
 
 template<typename T, std::size_t N>
@@ -2110,6 +2111,14 @@ auto to_string(const proto::Report& report) -> std::string {
             } else if constexpr (std::is_same_v<T, proto::EdgeUsage>) {
                 os << " slot=" << int{b.slot} << " epoch=" << b.epoch
                    << " entries=" << b.entries.size();
+            } else if constexpr (std::is_same_v<T, proto::NatUsage>) {
+                os << " slot=" << int{b.slot} << " epoch=" << b.epoch;
+                for (const auto& e : b.entries) {
+                    os << " gateway=" << e.gateway_id << ":blocks=" << e.blocks_held
+                       << ",flows=" << e.flows_in_use << ",busiest=" << e.busiest_ports
+                       << ",drop_ports=" << e.drop_nat_ports
+                       << ",drop_protocol=" << e.drop_nat_protocol << ",pressure=" << e.pressure;
+                }
             } else {
                 static_assert(std::is_same_v<T, proto::SnapshotProgress>);
                 os << " volume=" << b.volume_id << " cut=" << b.cut_id

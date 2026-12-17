@@ -99,6 +99,7 @@ add_library(ak_helm
   helm/boot_function.cpp
   helm/command_router.cpp
   helm/group_usage.cpp
+  helm/nat_usage.cpp
   helm/security_usage.cpp
   helm/controller_link.cpp
   helm/device_pool.cpp

@@ -1730,6 +1730,131 @@ BOOST_AUTO_TEST_CASE(edge_usage_pager_pages_one_snapshot) {
     BOOST_TEST((pager.page(92, snap).error() == Status::bad_request));
 }
 
+// vpc-internet-gateways task 8: a host role's NAT gateway meters.
+namespace {
+
+auto nat_meter(std::uint64_t gateway, std::uint32_t flows) -> ak::proto::NatUsageEntry {
+    return {.gateway_id = gateway,
+            .vni = 0x123456,
+            .blocks_held = 3,
+            .pressure = gateway % 2 == 0,
+            .flows_in_use = flows,
+            .busiest_ports = flows / 2,
+            .drop_nat_ports = gateway * 10,
+            .drop_nat_protocol = 4};
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(nat_mirrors_match_proto) {
+    BOOST_TEST(oar::nat_usage_entry_size == ak::proto::nat_usage_entry_size);
+    BOOST_TEST(oar::response_head_size + oar::nat_usage_head_size +
+                   (oar::max_nat_usage_page * oar::nat_usage_entry_size) <=
+               oar::max_body_size);
+    BOOST_TEST(oar::response_head_size + oar::nat_usage_head_size +
+                   ((oar::max_nat_usage_page + 1) * oar::nat_usage_entry_size) >
+               oar::max_body_size);
+}
+
+BOOST_AUTO_TEST_CASE(nat_usage_request_and_page) {
+    const auto req = oar::encode_nat_usage_request(300);
+    BOOST_TEST(req.size() == oar::nat_usage_request_size);
+    BOOST_TEST(oar::decode_nat_usage_request(req).value() == 300U);
+    auto r = req;
+    r[7] = std::byte{1};
+    BOOST_TEST((oar::decode_nat_usage_request(r).error() == BodyError::reserved_not_zero));
+    BOOST_TEST(
+        (oar::decode_nat_usage_request(std::span{req}.first(4)).error() == BodyError::truncated));
+    BOOST_TEST((oar::decode_nat_usage_request(oar::encode_nat_usage_request(0x10001)).error() ==
+                BodyError::bad_chunk));
+
+    const oar::NatUsagePage page{
+        .total = 302, .epoch = 0xABCD, .entries = {nat_meter(5, 10), nat_meter(6, 20)}};
+    auto body = oar::encode_nat_usage_page(page, 300);
+    BOOST_REQUIRE(body.has_value());
+    BOOST_TEST(body->size() == oar::nat_usage_head_size + (2 * oar::nat_usage_entry_size));
+    BOOST_TEST(std::to_integer<int>((*body)[8]) == 0xCD);  // epoch
+    BOOST_TEST((oar::decode_nat_usage_page(*body, 300).value() == page));
+    BOOST_TEST((oar::decode_nat_usage_page(*body, 301).error() == BodyError::bad_chunk));
+    BOOST_TEST((oar::encode_nat_usage_page({.total = 2, .epoch = 1, .entries = {}}, 0).error() ==
+                BodyError::bad_chunk));
+    BOOST_TEST(oar::encode_nat_usage_page({.total = 0, .epoch = 1, .entries = {}}, 0).has_value());
+    BOOST_TEST((oar::encode_nat_usage_page({.total = 0, .epoch = 0, .entries = {}}, 0).error() ==
+                BodyError::zero_id));
+
+    auto bad = page;
+    std::swap(bad.entries[0], bad.entries[1]);
+    BOOST_TEST((oar::encode_nat_usage_page(bad, 300).error() == BodyError::not_increasing));
+    bad = page;
+    bad.entries[0].gateway_id = 0;
+    BOOST_TEST((oar::encode_nat_usage_page(bad, 300).error() == BodyError::zero_id));
+    bad = page;
+    bad.entries[0].vni = 0x1000000;
+    BOOST_TEST((oar::encode_nat_usage_page(bad, 300).error() == BodyError::bad_vni));
+    bad = page;
+    bad.entries[0].blocks_held = 17;
+    BOOST_TEST((oar::encode_nat_usage_page(bad, 300).error() == BodyError::too_many_entries));
+    bad = page;
+    bad.entries[0].busiest_ports = 11;  // more than its flows
+    BOOST_TEST((oar::encode_nat_usage_page(bad, 300).error() == BodyError::too_many_entries));
+    bad = {.total = 200,
+           .epoch = 1,
+           .entries = std::vector<ak::proto::NatUsageEntry>(oar::max_nat_usage_page + 1)};
+    BOOST_TEST((oar::encode_nat_usage_page(bad, 0).error() == BodyError::too_many_entries));
+
+    auto b = *body;
+    b[6] = std::byte{1};  // reserved head
+    BOOST_TEST((oar::decode_nat_usage_page(b, 300).error() == BodyError::reserved_not_zero));
+    b = *body;
+    std::fill_n(b.begin() + 8, 8, std::byte{0});  // epoch
+    BOOST_TEST((oar::decode_nat_usage_page(b, 300).error() == BodyError::zero_id));
+    b = *body;
+    b[oar::nat_usage_head_size + 14] = std::byte{0x02};  // unknown flag
+    BOOST_TEST((oar::decode_nat_usage_page(b, 300).error() == BodyError::reserved_not_zero));
+    b = *body;
+    b[oar::nat_usage_head_size + 15] = std::byte{1};  // entry reserved
+    BOOST_TEST((oar::decode_nat_usage_page(b, 300).error() == BodyError::reserved_not_zero));
+    b = *body;
+    b[oar::nat_usage_head_size + oar::nat_usage_entry_size] = std::byte{4};  // gateway 6 -> 4
+    BOOST_TEST((oar::decode_nat_usage_page(b, 300).error() == BodyError::not_increasing));
+    b = *body;
+    b.pop_back();
+    BOOST_TEST((oar::decode_nat_usage_page(b, 300).error() == BodyError::truncated));
+    b = *body;
+    b.push_back(std::byte{0});
+    BOOST_TEST((oar::decode_nat_usage_page(b, 300).error() == BodyError::trailing_bytes));
+}
+
+BOOST_AUTO_TEST_CASE(nat_usage_pager_pages_one_snapshot) {
+    oar::NatUsagePager pager{0x77};
+    int calls = 0;
+    std::vector<ak::proto::NatUsageEntry> meters;
+    for (std::uint64_t n = 150; n >= 1; --n) {
+        meters.push_back(nat_meter(n, 4));
+    }
+    meters.push_back(nat_meter(9, 4));  // a duplicate is dropped
+    const auto snap = [&] {
+        ++calls;
+        return meters;
+    };
+    BOOST_TEST((pager.page(1, snap).error() == Status::bad_request));
+    auto p0 = pager.page(0, snap).value();
+    BOOST_TEST(p0.total == 150U);
+    BOOST_TEST(p0.epoch == 0x77U);
+    BOOST_TEST(p0.entries.size() == oar::max_nat_usage_page);
+    BOOST_TEST(p0.entries.front().gateway_id == 1U);
+    auto p1 = pager.page(oar::max_nat_usage_page, snap).value();
+    BOOST_TEST(p1.entries.size() == 150U - oar::max_nat_usage_page);
+    BOOST_TEST(p1.entries.back().gateway_id == 150U);
+    BOOST_TEST(calls == 1);
+    BOOST_TEST((pager.page(oar::max_nat_usage_page, snap).error() == Status::bad_request));
+    // An empty snapshot is one empty page.
+    meters.clear();
+    auto empty = pager.page(0, snap).value();
+    BOOST_TEST(empty.total == 0U);
+    BOOST_TEST(empty.entries.empty());
+}
+
 BOOST_AUTO_TEST_CASE(names) {
     BOOST_TEST(std::string_view{oar::to_string(Status::busy)} == "busy");
     BOOST_TEST(std::string_view{oar::to_string(BodyError::bad_group)} == "bad_group");

@@ -136,6 +136,10 @@ auto OarLinkPort::edge_usage() -> std::expected<std::vector<proto::EdgeUsageEntr
     return _link->edge_usage();
 }
 
+auto OarLinkPort::nat_usage() -> std::expected<proto::NatUsage, LinkError> {
+    return _link->nat_usage();
+}
+
 auto OarLinkPort::group_usage() -> std::expected<std::vector<oar::UsageEntry>, LinkError> {
     return _link->group_usage();
 }

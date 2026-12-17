@@ -1,6 +1,6 @@
 # Implementation Plan — VPC internet gateways, public addresses and NAT
 
-## Status: 5/16 tasks complete
+## Status: 8/16 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -86,7 +86,7 @@ task 13.
   table whether or not the NIC is enforced; counters; unit tests and
   `fuzz_vswitch` with an edge peer. _Requirements: 1.3, 3.3-3.6, 6.3, 8.3_
   (cloud)
-- [ ] 8. `NatEngine`: forward and reverse keys in the shared flow table,
+- [x] 8. `NatEngine`: forward and reverse keys in the shared flow table,
   port choice over owned blocks with endpoint-dependent reuse, TCP 350 s
   and UDP/ICMP 60 s timeouts, fragments through the fragment cache,
   block removal flushing, `drop_nat_ports` and `drop_nat_protocol`;

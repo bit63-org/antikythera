@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <format>
 #include <limits>
+#include <random>
 #include <utility>
 #include <variant>
 
@@ -32,6 +33,17 @@ constexpr std::uint64_t placeholder_nic_base = 0xFFFF'FFFE'0000'0000;
 constexpr std::chrono::seconds vswitch_poll_interval{1};
 // Metadata packets read from the TUN per poll().
 constexpr std::size_t metadata_budget = 64;
+
+// The nat_usage epoch: non-zero and fresh each time the role starts, so
+// helm tells a restart (counters from zero) from a reading.
+auto random_epoch() -> std::uint64_t {
+    std::random_device rd;
+    std::uint64_t e = 0;
+    while (e == 0) {
+        e = (std::uint64_t{rd()} << 32U) | rd();
+    }
+    return e;
+}
 
 constexpr std::byte placeholder_mac_head{0x02};  // locally administered unicast
 constexpr std::byte placeholder_mac_fill{0xFF};
@@ -190,7 +202,10 @@ auto placeholder_identity(oar::FunctionNumber fn, std::uint16_t mtu, std::uint8_
 }
 
 NetRole::NetRole(NetRoleConfig config, MapVerifier verifier)
-    : _config{std::move(config)}, _verifier{std::move(verifier)}, _mappings{_config.vtep} {}
+    : _config{std::move(config)},
+      _verifier{std::move(verifier)},
+      _mappings{_config.vtep},
+      _nat_usage{random_epoch()} {}
 
 NetRole::~NetRole() = default;
 
@@ -693,6 +708,24 @@ auto NetRole::security_snapshot() -> oar::SecurityUsagePager::Snapshot {
 auto NetRole::security_usage(std::uint16_t cursor)
     -> std::expected<oar::SecurityUsagePage, oar::Status> {
     return _security_usage.page(cursor, [this] { return security_snapshot(); });
+}
+
+auto NetRole::nat_usage(std::uint32_t cursor) -> std::expected<oar::NatUsagePage, oar::Status> {
+    return _nat_usage.page(cursor, [this] {
+        oar::NatUsagePager::Snapshot out;
+        for (const auto& u : _vswitch->nat_usage()) {
+            const auto& m = u.meter;
+            out.push_back({.gateway_id = u.gateway_id,
+                           .vni = u.vni,
+                           .blocks_held = m.blocks_held,
+                           .pressure = m.pressure,
+                           .flows_in_use = m.flows_in_use,
+                           .busiest_ports = m.busiest_ports,
+                           .drop_nat_ports = m.drop_nat_ports,
+                           .drop_nat_protocol = m.drop_nat_protocol});
+        }
+        return out;
+    });
 }
 
 auto NetRole::group_members(std::span<const std::byte> frame) -> oar::Status {

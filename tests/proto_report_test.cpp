@@ -387,6 +387,21 @@ auto sample_edge_usage() -> proto::EdgeUsage {
                         edge_entry(proto::edge_usage_ipv6, 0x20, 1)}};
 }
 
+auto nat_entry(std::uint64_t gateway) -> proto::NatUsageEntry {
+    return {.gateway_id = gateway,
+            .vni = 0x1234,
+            .blocks_held = 2,
+            .pressure = gateway == 0x9002,
+            .flows_in_use = 900,
+            .busiest_ports = 800,
+            .drop_nat_ports = 5,
+            .drop_nat_protocol = 6};
+}
+
+auto sample_nat_usage() -> proto::NatUsage {
+    return {.slot = 1, .epoch = 0x5566, .entries = {nat_entry(0x9001), nat_entry(0x9002)}};
+}
+
 auto sample_credential_request() -> proto::CredentialRequest {
     return {.slot = 2, .key_epoch = 0x1234, .vtep = vtep(1), .public_key = tunnel_key(0x33)};
 }
@@ -520,6 +535,8 @@ auto every_body() -> std::vector<proto::ReportBody> {
     all.emplace_back(proto::EdgeApplied{.slot = 0, .epoch = 1, .capacity = 1});
     all.emplace_back(sample_edge_usage());
     all.emplace_back(proto::EdgeUsage{.slot = 0, .epoch = 1, .entries = {}});
+    all.emplace_back(sample_nat_usage());
+    all.emplace_back(proto::NatUsage{.slot = 0, .epoch = 1, .entries = {}});
     return all;
 }
 
@@ -637,7 +654,7 @@ BOOST_AUTO_TEST_CASE(header_rules) {
     b = good;
     set_le16(b, off_kind, 0);
     BOOST_TEST((decode_error(b) == DecodeError::unknown_value));
-    set_le16(b, off_kind, 24);  // nat_usage: the NAT engine's, not built yet
+    set_le16(b, off_kind, 29);  // reserved for a spec not built yet
     BOOST_TEST((decode_error(b) == DecodeError::unknown_value));
     b = good;
     b[off_reserved + 3] = std::byte{1};
@@ -1651,6 +1668,66 @@ BOOST_AUTO_TEST_CASE(edge_usage_layout_and_rules) {
     auto fam = encoded(make_report(sample_edge_usage()));
     fam[e0] = std::byte{6};  // an IPv6 entry ahead of the IPv4 ones
     BOOST_TEST((decode_error(fam) == DecodeError::not_ascending));
+}
+
+// vpc-internet-gateways task 8 (Requirement 10.2).
+BOOST_AUTO_TEST_CASE(nat_usage_layout_and_rules) {
+    BOOST_TEST(static_cast<std::uint16_t>(proto::report_kind(sample_nat_usage())) == 24U);
+    auto b = encoded(make_report(sample_nat_usage()));
+    BOOST_TEST(std::to_integer<int>(b[off_kind]) == 24);
+    BOOST_TEST(b.size() == body + proto::nat_usage_fixed_size + 2 * proto::nat_usage_entry_size);
+    BOOST_TEST(std::to_integer<int>(b[body]) == 1);      // slot
+    BOOST_TEST(std::to_integer<int>(b[body + 2]) == 2);  // count
+    BOOST_TEST(le64_at(b, body + 8) == 0x5566U);         // epoch
+    const std::size_t e0 = body + proto::nat_usage_fixed_size;
+    const std::size_t e1 = e0 + proto::nat_usage_entry_size;
+    BOOST_TEST(le64_at(b, e0) == 0x9001U);
+    BOOST_TEST(std::to_integer<int>(b[e0 + 8]) == 0x34);  // vni
+    BOOST_TEST(std::to_integer<int>(b[e0 + 12]) == 2);    // blocks
+    BOOST_TEST(std::to_integer<int>(b[e0 + 14]) == 0);    // no pressure
+    BOOST_TEST(std::to_integer<int>(b[e1 + 14]) == 1);    // pressure
+    BOOST_TEST(le64_at(b, e0 + 24) == 5U);
+    BOOST_TEST(le64_at(b, e0 + 32) == 6U);
+
+    using U = proto::NatUsage;
+    struct Case {
+        void (*mutate)(U&);
+        DecodeError want;
+    };
+    const Case cases[] = {
+        {[](U& u) { u.epoch = 0; }, DecodeError::bad_id},
+        {[](U& u) { u.entries[0].gateway_id = 0; }, DecodeError::bad_id},
+        {[](U& u) { u.entries[0].vni = 0; }, DecodeError::bad_vni},
+        {[](U& u) { u.entries[0].vni = 0x0100'0000; }, DecodeError::bad_vni},
+        {[](U& u) { u.entries[0].blocks_held = 17; }, DecodeError::unknown_value},
+        {[](U& u) { u.entries[0].busiest_ports = 901; }, DecodeError::unknown_value},
+        {[](U& u) { std::swap(u.entries[0], u.entries[1]); }, DecodeError::not_ascending},
+        {[](U& u) { u.entries[1] = u.entries[0]; }, DecodeError::not_ascending},
+        {[](U& u) { u.entries.resize(proto::max_nat_usage_entries + 1); },
+         DecodeError::too_many_entries},
+    };
+    for (const auto& [mutate, want] : cases) {
+        auto u = sample_nat_usage();
+        mutate(u);
+        BOOST_TEST((encode_error(make_report(u)) == want));
+    }
+    U full{.slot = 0, .epoch = 1, .entries = {}};
+    for (std::uint64_t i = 1; i <= proto::max_nat_usage_entries; ++i) {
+        full.entries.push_back(nat_entry(i));
+    }
+    BOOST_TEST(encoded(make_report(full)).size() <= proto::max_report_size);
+    auto res = encoded(make_report(sample_nat_usage()));
+    res[e0 + 15] = std::byte{1};
+    BOOST_TEST((decode_error(res) == DecodeError::reserved_not_zero));
+    res = encoded(make_report(sample_nat_usage()));
+    res[e0 + 14] = std::byte{2};  // an unknown flag
+    BOOST_TEST((decode_error(res) == DecodeError::reserved_not_zero));
+    res = encoded(make_report(sample_nat_usage()));
+    res[body + 4] = std::byte{1};
+    BOOST_TEST((decode_error(res) == DecodeError::reserved_not_zero));
+    auto trunc = encoded(make_report(sample_nat_usage()));
+    trunc.pop_back();
+    BOOST_TEST((proto::decode_report(trunc).has_value() == false));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -534,6 +534,21 @@ Built in `src/oar/net/nat_engine.*`, with `FlowTable` aliases,
   detach, a role restart, or a security-group change that flushes the
   NIC's flows takes them too (Requirement 5.8); the next packet opens a
   new mapping.
+- **Metering on the wire.** `nat_usage` (vendor type 0x23) pages like
+  `edge_usage`: request `cursor u32 | reserved u32`; response `total u32
+  | count u16 | reserved u16 | epoch u64` then up to 101 entries of 40
+  bytes, the report kind 24 entry (`gateway_id u64 | vni u32 |
+  blocks_held u16 | flags u8 (bit 0 pressure) | reserved u8 |
+  flows_in_use u32 | busiest_ports u32 | drop_nat_ports u64 |
+  drop_nat_protocol u64`), in strictly increasing `gateway_id` order. The
+  epoch is drawn when the network role starts, since the drop counters
+  are cumulative since then. Report kind 24 is `slot u8 | reserved u8 |
+  count u16 | reserved u32 | epoch u64` and up to 1,024 such entries. A
+  snapshot (cursor 0) clears the pressure marks. helm's
+  `NatUsageReporter` reads every network role every 10 seconds and
+  reports gateways whose meter moved or that carry the pressure mark; a
+  new epoch is a restart, reported whole; a role that answers
+  `unsupported` (built before the NAT engine) is skipped.
 
 ## Port block lifecycle
 

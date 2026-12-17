@@ -200,6 +200,11 @@ public:
     auto edge_mapping(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
     auto edge_status() -> std::expected<oar::EdgeStatus, LinkError>;
     auto edge_usage() -> std::expected<std::vector<proto::EdgeUsageEntry>, LinkError>;
+    // A host network role's NAT gateway meters: every page of one snapshot,
+    // in gateway_id order, with the role's epoch (slot 0; the caller sets
+    // it). Pages that disagree on the total or epoch or break the order are
+    // a bad_response.
+    auto nat_usage() -> std::expected<proto::NatUsage, LinkError>;
     // Block volumes, to a hold role: one controller ReplicaConfig or
     // VolumeOp frame unmodified, and a lease acknowledgement.
     auto replica_config(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
@@ -413,6 +418,12 @@ public:
     }
     virtual auto edge_usage(std::uint32_t /*cursor*/)
         -> std::expected<oar::EdgeUsagePage, oar::Status> {
+        return std::unexpected(oar::Status::unsupported);
+    }
+    // One page of a host network role's NAT meters (an oar::NatUsagePager
+    // serves them; vpc-internet-gateways task 8).
+    virtual auto nat_usage(std::uint32_t /*cursor*/)
+        -> std::expected<oar::NatUsagePage, oar::Status> {
         return std::unexpected(oar::Status::unsupported);
     }
     // Block volumes, which only the hold role keeps. The frames are not yet

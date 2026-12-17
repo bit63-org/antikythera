@@ -160,7 +160,7 @@
 //     zero = none, and no previous without an LKG)
 //     standing_generation u64 | policy_version u64 (0 = none stored)
 //     store_free_bytes u64 | store_total_bytes u64 (free <= total)
-//   Kinds 21, 24, 29 and 30 belong to other specs still being built, so
+//   Kinds 29 and 30 belong to other specs still being built, so
 //   the known kinds are not one contiguous range: report_kind() maps each
 //   body to its kind.
 //
@@ -184,6 +184,22 @@
 //       packets_out u64 | bytes_out u64 | packets_in u64 | bytes_in u64
 //       drops_rate u64 | drops_ttl u64 | drops_too_big u64
 //       drops_no_block u64
+//
+// NAT gateways (.kiro/specs/vpc-internet-gateways/ Requirement 10.2,
+// design "helm on an edge server"), from helm for one host network role
+// (`slot`), every 10 seconds for the gateways whose meters moved. `epoch`
+// is non-zero and fresh each time the role starts; the drop counters
+// start over with it.
+//   nat_usage  -- kind 24
+//     slot u8 | rsvd u8 | count u16 | rsvd u32 | epoch u64
+//     entries  count x 40, strictly increasing gateway_id, at most
+//              max_nat_usage_entries (more gateways: several reports):
+//       gateway_id u64 (non-zero) | vni u32 (1..max_vni)
+//       blocks_held u16 (<= 16) | flags u8 (bit 0: pressure, a port
+//       allocation failed since the last reading) | rsvd u8
+//       flows_in_use u32 | busiest_ports u32 (the most ports in use for
+//       one destination; <= flows_in_use) | drop_nat_ports u64
+//       drop_nat_protocol u64
 //
 // Server provisioning (.kiro/specs/server-provisioning/ Requirements 5 and
 // 6), from helm. Text fields are printable ASCII (0x20-0x7E) padded with
@@ -228,8 +244,8 @@
 //   credential_request  -- kind 31: certify the VTEP's current tunnel key
 //     slot u8 | rsvd [3] | key_epoch u32 (1..65535) | vtep [16] (unicast)
 //     public_key [32] (never all zero)
-//   The controller answers with a vtep_credential link record. Kinds 21,
-//   24, 29 and 30 belong to specs still being built (30 is this spec's
+//   The controller answers with a vtep_credential link record. Kinds 29
+//   and 30 belong to specs still being built (30 is this spec's
 //   stream_status); report_kind() maps each body to its kind.
 //
 // The controller seals every VolumeKey for this server to the newest
@@ -405,6 +421,13 @@ inline constexpr std::size_t max_edge_usage_size =
     edge_usage_fixed_size + (max_edge_usage_entries * edge_usage_entry_size);
 inline constexpr std::uint8_t edge_usage_ipv4 = 4;
 inline constexpr std::uint8_t edge_usage_ipv6 = 6;
+inline constexpr std::size_t nat_usage_fixed_size = 16;
+inline constexpr std::size_t nat_usage_entry_size = 40;
+inline constexpr std::size_t max_nat_usage_entries = 1024;
+inline constexpr std::size_t max_nat_usage_size =
+    nat_usage_fixed_size + (max_nat_usage_entries * nat_usage_entry_size);
+inline constexpr std::uint8_t nat_usage_pressure = 0x01;
+inline constexpr std::uint16_t max_nat_usage_blocks = 16;
 
 inline constexpr std::size_t max_report_size =
     report_header_size +
@@ -435,8 +458,9 @@ enum class ReportKind : std::uint16_t {
     group_fault = 19,
     conversion_progress = 20,
     security_usage = 21,
-    edge_applied = 22,  // 24 (nat_usage) arrives with the NAT engine
+    edge_applied = 22,
     edge_usage = 23,
+    nat_usage = 24,
     hardware_identity = 25,
     decommission_progress = 26,
     cold_start = 27,
@@ -1114,6 +1138,27 @@ struct EdgeUsage {
     friend auto operator==(const EdgeUsage&, const EdgeUsage&) -> bool = default;
 };
 
+// One NAT gateway's meters on one host network role (nat_usage). The
+// drops are cumulative since the role's epoch; the rest are gauges.
+struct NatUsageEntry {
+    std::uint64_t gateway_id{0};
+    std::uint32_t vni{0};
+    std::uint16_t blocks_held{0};
+    bool pressure{false};
+    std::uint32_t flows_in_use{0};
+    std::uint32_t busiest_ports{0};
+    std::uint64_t drop_nat_ports{0};
+    std::uint64_t drop_nat_protocol{0};
+    friend auto operator==(const NatUsageEntry&, const NatUsageEntry&) -> bool = default;
+};
+
+struct NatUsage {
+    std::uint8_t slot{0};
+    std::uint64_t epoch{0};
+    std::vector<NatUsageEntry> entries;
+    friend auto operator==(const NatUsage&, const NatUsage&) -> bool = default;
+};
+
 struct CertRequest {
     std::uint8_t slot{0};
     StorageRole role{StorageRole::hold};
@@ -1127,7 +1172,7 @@ using ReportBody =
                  DemotionConfirmed, OpOutcome, SnapshotProgress, Enrollment, CertRequest,
                  GroupMembership, GroupStatus, Capacity, GroupFault, ConversionProgress, ColdStart,
                  BootCache, HardwareIdentity, DecommissionProgress, CredentialRequest,
-                 SecurityUsage, EdgeApplied, EdgeUsage>;
+                 SecurityUsage, EdgeApplied, EdgeUsage, NatUsage>;
 
 struct Report {
     std::uint64_t server_id{0};
@@ -1143,7 +1188,8 @@ inline constexpr std::array report_kinds_after_contiguous{
     ReportKind::cold_start,         ReportKind::boot_cache,
     ReportKind::hardware_identity,  ReportKind::decommission_progress,
     ReportKind::credential_request, ReportKind::security_usage,
-    ReportKind::edge_applied,       ReportKind::edge_usage};
+    ReportKind::edge_applied,       ReportKind::edge_usage,
+    ReportKind::nat_usage};
 [[nodiscard]] inline auto report_kind(const ReportBody& body) noexcept -> ReportKind {
     constexpr auto contiguous = static_cast<std::size_t>(ReportKind::conversion_progress);
     if (body.index() < contiguous) {
@@ -1760,6 +1806,33 @@ namespace detail {
     const auto key = [](const EdgeUsageEntry& e) { return std::pair{e.family, e.address}; };
     if (std::ranges::adjacent_find(u.entries, [&](const auto& a, const auto& b) {
             return key(a) >= key(b);
+        }) != u.entries.end()) {
+        return std::unexpected(DecodeError::not_ascending);
+    }
+    return {};
+}
+
+[[nodiscard]] inline auto check_body(const NatUsage& u) noexcept
+    -> std::expected<void, DecodeError> {
+    if (u.epoch == 0) {
+        return std::unexpected(DecodeError::bad_id);
+    }
+    if (u.entries.size() > max_nat_usage_entries) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    for (const auto& e : u.entries) {
+        if (e.gateway_id == 0) {
+            return std::unexpected(DecodeError::bad_id);
+        }
+        if (e.vni == 0 || e.vni > max_vni) {
+            return std::unexpected(DecodeError::bad_vni);
+        }
+        if (e.blocks_held > max_nat_usage_blocks || e.busiest_ports > e.flows_in_use) {
+            return std::unexpected(DecodeError::unknown_value);
+        }
+    }
+    if (std::ranges::adjacent_find(u.entries, [](const auto& a, const auto& b) {
+            return a.gateway_id >= b.gateway_id;
         }) != u.entries.end()) {
         return std::unexpected(DecodeError::not_ascending);
     }
@@ -2609,6 +2682,69 @@ inline auto write_volume_event(wire::Writer& w, const ConversionProgress& b) -> 
     return u;
 }
 
+[[nodiscard]] inline auto decode_nat_usage(std::span<const std::byte> body)
+    -> std::expected<NatUsage, DecodeError> {
+    BodyReader in{.r = wire::Reader{body}};
+    NatUsage u;
+    u.slot = in.u8();
+    bool zero = in.zeros(1);
+    const std::size_t count = in.le16();
+    zero = in.zeros(4) && zero;
+    u.epoch = in.le64();
+    if (!in.ok) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (count > max_nat_usage_entries) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    const std::size_t want = nat_usage_fixed_size + (count * nat_usage_entry_size);
+    if (body.size() < want) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (body.size() > want) {
+        return std::unexpected(DecodeError::trailing_bytes);
+    }
+    u.entries.resize(count);
+    for (auto& e : u.entries) {
+        e.gateway_id = in.le64();
+        e.vni = in.le32();
+        e.blocks_held = in.le16();
+        const std::uint8_t flags = in.u8();
+        zero = in.zeros(1) && zero && (flags & ~nat_usage_pressure) == 0;
+        e.pressure = (flags & nat_usage_pressure) != 0;
+        e.flows_in_use = in.le32();
+        e.busiest_ports = in.le32();
+        e.drop_nat_ports = in.le64();
+        e.drop_nat_protocol = in.le64();
+    }
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = check_body(u); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return u;
+}
+
+inline auto write_edge_body(wire::Writer& w, const NatUsage& u) -> void {
+    w.u8(u.slot);
+    w.u8(0);
+    w.le16(static_cast<std::uint16_t>(u.entries.size()));
+    w.le32(0);
+    w.le64(u.epoch);
+    for (const auto& e : u.entries) {
+        w.le64(e.gateway_id);
+        w.le32(e.vni);
+        w.le16(e.blocks_held);
+        w.u8(e.pressure ? nat_usage_pressure : 0);
+        w.u8(0);
+        w.le32(e.flows_in_use);
+        w.le32(e.busiest_ports);
+        w.le64(e.drop_nat_ports);
+        w.le64(e.drop_nat_protocol);
+    }
+}
+
 inline auto write_edge_body(wire::Writer& w, const EdgeApplied& a) -> void {
     w.u8(a.slot);
     w.u8(static_cast<std::uint8_t>((a.gap ? edge_applied_gap : 0U) |
@@ -3172,7 +3308,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
                 w.le32(b.key_epoch);
                 w.bytes(b.vtep);
                 w.bytes(b.public_key);
-            } else if constexpr (std::is_same_v<T, EdgeApplied> || std::is_same_v<T, EdgeUsage>) {
+            } else if constexpr (std::is_same_v<T, EdgeApplied> || std::is_same_v<T, EdgeUsage> ||
+                                 std::is_same_v<T, NatUsage>) {
                 write_edge_body(w, b);
             } else if constexpr (std::is_same_v<T, CertRequest>) {
                 w.u8(b.slot);
@@ -3296,6 +3433,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
             return wrap(detail::decode_edge_applied(body));
         case ReportKind::edge_usage:
             return wrap(detail::decode_edge_usage(body));
+        case ReportKind::nat_usage:
+            return wrap(detail::decode_nat_usage(body));
     }
     return std::unexpected(DecodeError::unknown_value);
 }

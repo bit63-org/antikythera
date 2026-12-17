@@ -206,6 +206,13 @@ auto HelmDaemon::SlotPort::edge_usage()
     return _slot->link->edge_usage();
 }
 
+auto HelmDaemon::SlotPort::nat_usage() -> std::expected<proto::NatUsage, LinkError> {
+    if (!_slot->link) {
+        return disconnected();
+    }
+    return _slot->link->nat_usage();
+}
+
 auto HelmDaemon::SlotPort::group_members(std::span<const std::byte> frame)
     -> std::expected<void, LinkError> {
     if (!_slot->link) {
@@ -261,6 +268,7 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
                .clock = _config.clock},
               *this},
       _security_usage{{.interval = _config.group_usage_interval, .clock = _config.clock}, *this},
+      _nat_usage{{.interval = _config.nat_usage_interval, .clock = _config.clock}, *this},
       _edges{{.status_interval = _config.edge_status_interval,
               .usage_interval = _config.edge_usage_interval,
               .max_delta_bytes = _config.edge_delta_bytes,
@@ -936,6 +944,7 @@ auto HelmDaemon::run_once(std::chrono::milliseconds wait) -> void {
     }
     _groups.poll();
     _security_usage.poll();
+    _nat_usage.poll();
     _edges.poll();
     publish();
 }
@@ -2285,6 +2294,7 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
         // Every kept group policy before the router can prepare a NIC here.
         _groups.add_slot(slot.number, slot.port);
         _security_usage.add_slot(slot.number, slot.port);
+        _nat_usage.add_slot(slot.number, slot.port);
     }
     replay_layouts(slot);  // blk roles: before an attach can need one
     _router.add_slot(slot.number, slot.port, *inv);
@@ -2299,6 +2309,7 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
 auto HelmDaemon::detach(SlotState& slot) noexcept -> void {
     _groups.remove_slot(slot.number);
     _security_usage.remove_slot(slot.number);
+    _nat_usage.remove_slot(slot.number);
     _edges.remove_slot(slot.number);
     slot.link.reset();
     slot.binding.reset();

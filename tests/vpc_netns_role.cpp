@@ -56,6 +56,18 @@
 //   NIC 0x55  02:00:00:00:00:55  role 1  M  10.0.3.85  fd10:0:0:3::55
 //                                (an appliance: source/destination check off)
 //
+// --edge1 ADDR --edge2 ADDR (vpc-internet-gateways task 10,
+// tests/vpc_netns_edge.sh) adds the two edge roles (tests/vpc_netns_edge,
+// roles 4 and 5 for their keys) to the peers, flagged edge, gives the VPC
+// public IPv6 (2001:db8:ff00:100::/56, subnet S at 2001:db8:ff00:10S::/64)
+// and its gateways, and routes:
+//
+//   internet gateway 0x6001, egress-only gateway 0x6002
+//   NAT gateway 0x6003 in subnet A at 10.0.1.10; role 1 owns block 4
+//   (ports 5120-6143), role 2 block 5 (6144-7167)
+//   subnet A (table 2): 0.0.0.0/0 to the igw, ::/0 to the eigw
+//   subnet B (table 3): 0.0.0.0/0 to the NAT gateway
+//
 // --security on (vpc-security-groups task 8) makes every NIC enforce
 // security groups and applies this SecurityPolicy, version 1:
 //
@@ -131,6 +143,12 @@ constexpr std::uint64_t subnet_a = 0x5A01;
 constexpr std::uint64_t subnet_b = 0x5A02;
 constexpr std::uint64_t subnet_m = 0x5A03;
 constexpr std::uint64_t appliance = 0x55;
+constexpr std::uint64_t igw = 0x6001;
+constexpr std::uint64_t eigw = 0x6002;
+constexpr std::uint64_t nat_gateway = 0x6003;
+constexpr std::uint8_t nat_host = 10;       // 10.0.1.10
+constexpr std::uint8_t nat_block_base = 3;  // role N owns block 3 + N
+constexpr int first_edge_role = 4;          // edge N uses role 3 + N's key
 constexpr std::uint16_t main_table = 1;
 constexpr std::uint16_t table_a = 2;
 constexpr std::uint16_t table_b = 3;
@@ -186,8 +204,18 @@ auto ipv4_of(const Nic& n) -> proto::Ipv4Address {
     return {std::byte{10}, std::byte{0}, std::byte{n.subnet}, static_cast<std::byte>(n.id)};
 }
 
+// With edges the VPC's IPv6 is public (edge pools route it); fd10::/56
+// otherwise. Set once from the options, before any frame is built.
+bool public_ipv6 = false;
+
 auto ula(std::uint8_t subnet) -> proto::Ipv6Address {
     proto::Ipv6Address a{};
+    if (public_ipv6) {
+        // 2001:db8:ff00:10S::/64
+        a = {std::byte{0x20}, std::byte{0x01}, std::byte{0x0D}, std::byte{0xB8},
+             std::byte{0xFF}, std::byte{0x00}, std::byte{0x01}, std::byte{subnet}};
+        return a;
+    }
     a[0] = std::byte{0xFD};
     a[1] = std::byte{0x10};
     a[subnet_byte] = std::byte{subnet};
@@ -247,7 +275,8 @@ auto map_frame(std::uint64_t server, const std::vector<net::Ipv6Address>& vteps,
     return *bytes;
 }
 
-auto vpc_frame(std::uint64_t server, bool security) -> std::optional<std::vector<std::byte>> {
+auto vpc_frame(std::uint64_t server, bool security, int gateway_role)
+    -> std::optional<std::vector<std::byte>> {
     proto::VpcConfigFrame c{};
     c.server_id = server;
     c.key_id = key_id;
@@ -258,7 +287,8 @@ auto vpc_frame(std::uint64_t server, bool security) -> std::optional<std::vector
                       .length = block_length}};
     c.ipv6_block = ula(0);
     for (const std::uint8_t s : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}}) {
-        const std::uint16_t table = !security || s == 3 ? main_table : s == 1 ? table_a : table_b;
+        const bool own_table = security || gateway_role != 0;
+        const std::uint16_t table = !own_table || s == 3 ? main_table : s == 1 ? table_a : table_b;
         c.subnets.push_back(
             {.subnet_id = subnet_id(s),
              .table = table,
@@ -278,7 +308,35 @@ auto vpc_frame(std::uint64_t server, bool security) -> std::optional<std::vector
                                  .prefix = ula(0),
                                  .target_nic = 0};
     c.tables = {{.table = main_table, .main = true, .routes = {local4, local6}}};
-    if (security) {
+    if (gateway_role != 0) {
+        const auto to = [](proto::RouteKind kind, proto::RouteFamily family, std::uint64_t id) {
+            return proto::VpcRoute{
+                .kind = kind, .family = family, .length = 0, .prefix = {}, .target_nic = id};
+        };
+        proto::VpcRouteTable a{
+            .table = table_a,
+            .main = false,
+            .routes = {local4, local6, to(proto::RouteKind::igw, proto::RouteFamily::ipv4, igw),
+                       to(proto::RouteKind::eigw, proto::RouteFamily::ipv6, eigw)}};
+        proto::VpcRouteTable b{
+            .table = table_b,
+            .main = false,
+            .routes = {local4, local6,
+                       to(proto::RouteKind::nat, proto::RouteFamily::ipv4, nat_gateway)}};
+        for (auto* t : {&a, &b}) {
+            std::ranges::sort(t->routes, proto::detail::vpc_route_key_less);
+            c.tables.push_back(std::move(*t));
+        }
+        c.gateways = {
+            {.gateway_id = igw, .kind = proto::GatewayKind::igw},
+            {.gateway_id = eigw, .kind = proto::GatewayKind::eigw},
+            {.gateway_id = nat_gateway,
+             .kind = proto::GatewayKind::nat,
+             .subnet_id = subnet_a,
+             .addresses = {{std::byte{10}, std::byte{0}, std::byte{1}, std::byte{nat_host}}},
+             .blocks = {{.address_index = 0,
+                         .block = static_cast<std::uint8_t>(nat_block_base + gateway_role)}}}};
+    } else if (security) {
         // Each of A and B reaches the other's IPv4 prefix through the
         // appliance.
         for (const auto& [table, other] :
@@ -390,6 +448,7 @@ auto security_frame(std::uint64_t server) -> std::optional<std::vector<std::byte
 struct PeerKey {
     net::Ipv6Address vtep;
     net::wg::Key key;
+    bool edge{false};
 };
 
 auto peers_frame(std::uint64_t server, const net::Ipv6Address& self, std::vector<PeerKey> peers,
@@ -401,8 +460,11 @@ auto peers_frame(std::uint64_t server, const net::Ipv6Address& self, std::vector
     t.peers_version = version;
     std::ranges::sort(peers, {}, &PeerKey::vtep);
     for (const auto& p : peers) {
-        t.peers.push_back(
-            {.vtep = p.vtep, .mode = proto::TunnelMode::wireguard, .spi = 0, .key = p.key});
+        t.peers.push_back({.vtep = p.vtep,
+                           .mode = proto::TunnelMode::wireguard,
+                           .spi = 0,
+                           .key = p.key,
+                           .edge = p.edge});
     }
     auto bytes = proto::encode_tunnel_peers(t);
     if (!bytes) {
@@ -574,15 +636,17 @@ auto on_signal(int /*sig*/) -> void {
 
 auto usage() -> int {
     std::println(stderr,
-                 "usage: {} --role N --vtep1 ADDR --vtep2 ADDR [--vtep3 ADDR] [--control FIFO] "
+                 "usage: {} --role N --vtep1 ADDR --vtep2 ADDR [--vtep3 ADDR] "
+                 "[--edge1 ADDR --edge2 ADDR] [--control FIFO] "
                  "[--security on] [--tap NAME=NIC_ID,MAC[@NETNS] ...]",
                  log_name);
     return exit_usage;
 }
 
 auto print_counters(const net::SwitchCounters& c) -> void {
-    // Enough to tell a routing failure from a delivery one.
-    const std::array<std::pair<std::string_view, std::uint64_t>, 21> named{{
+    // Enough to tell a routing failure from a delivery one, and the
+    // gateway paths' drops.
+    const std::array<std::pair<std::string_view, std::uint64_t>, 38> named{{
         {"tx_frames", c.tx_frames},
         {"tx_local", c.tx_local},
         {"tx_remote", c.tx_remote},
@@ -604,6 +668,23 @@ auto print_counters(const net::SwitchCounters& c) -> void {
         {"rx_drop_security", c.rx_drop_security},
         {"rx_delivered", c.rx_delivered},
         {"deliver_failed", c.deliver_failed},
+        {"tx_gateway", c.tx_gateway},
+        {"tx_drop_no_edge", c.tx_drop_no_edge},
+        {"tx_drop_eigw_flow", c.tx_drop_eigw_flow},
+        {"tx_nat", c.tx_nat},
+        {"tx_drop_no_igw", c.tx_drop_no_igw},
+        {"tx_drop_nat_ports", c.tx_drop_nat_ports},
+        {"tx_drop_nat_protocol", c.tx_drop_nat_protocol},
+        {"tx_drop_nat_flow", c.tx_drop_nat_flow},
+        {"rx_gateway", c.rx_gateway},
+        {"rx_drop_not_edge", c.rx_drop_not_edge},
+        {"rx_drop_edge_gateway", c.rx_drop_edge_gateway},
+        {"rx_drop_edge_src_inside", c.rx_drop_edge_src_inside},
+        {"rx_drop_edge_dst", c.rx_drop_edge_dst},
+        {"rx_drop_edge_no_route", c.rx_drop_edge_no_route},
+        {"rx_drop_eigw_unsolicited", c.rx_drop_eigw_unsolicited},
+        {"rx_nat", c.rx_nat},
+        {"rx_drop_nat_no_flow", c.rx_drop_nat_no_flow},
     }};
     for (const auto& [name, value] : named) {
         if (value != 0) {
@@ -639,6 +720,8 @@ struct Options {
     std::optional<net::Ipv6Address> vtep1;
     std::optional<net::Ipv6Address> vtep2;
     std::optional<net::Ipv6Address> vtep3;
+    std::optional<net::Ipv6Address> edge1;
+    std::optional<net::Ipv6Address> edge2;
     std::string control;
     struct Tap {
         std::string name;
@@ -663,6 +746,11 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
         } else if (arg == "--vtep3") {
             o.vtep3 = parse_ipv6(value);
             if (!o.vtep3) {
+                return std::nullopt;
+            }
+        } else if (arg == "--edge1" || arg == "--edge2") {
+            (arg == "--edge1" ? o.edge1 : o.edge2) = parse_ipv6(value);
+            if (!(arg == "--edge1" ? o.edge1 : o.edge2)) {
                 return std::nullopt;
             }
         } else if (arg == "--control") {
@@ -700,7 +788,8 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             return std::nullopt;
         }
     }
-    if (argc % 2 == 0 || o.role == 0 || !o.vtep1 || !o.vtep2 || (o.role == 3 && !o.vtep3)) {
+    if (argc % 2 == 0 || o.role == 0 || !o.vtep1 || !o.vtep2 || (o.role == 3 && !o.vtep3) ||
+        o.edge1.has_value() != o.edge2.has_value() || (o.edge1 && (o.security || o.role == 3))) {
         return std::nullopt;
     }
     return o;
@@ -714,6 +803,7 @@ auto main(int argc, char** argv) -> int {
         return usage();
     }
     const std::uint64_t server = server_base + static_cast<std::uint64_t>(opts->role);
+    public_ipv6 = opts->edge1.has_value();
     std::vector<net::Ipv6Address> vteps{*opts->vtep1, *opts->vtep2};
     if (opts->vtep3) {
         vteps.push_back(*opts->vtep3);
@@ -777,12 +867,22 @@ auto main(int argc, char** argv) -> int {
             peer_keys.push_back({.vtep = vteps[i], .key = *pub});
         }
     }
+    std::size_t expected_peers = vteps.size() - 1;
+    if (opts->edge1) {
+        for (const int e : {0, 1}) {
+            if (const auto pub = net::wg::public_key(private_key(first_edge_role + e)); pub) {
+                peer_keys.push_back(
+                    {.vtep = e == 0 ? *opts->edge1 : *opts->edge2, .key = *pub, .edge = true});
+            }
+        }
+        expected_peers += 2;
+    }
     std::uint64_t peers_version = 1;
-    const auto peers = peer_keys.size() + 1 == vteps.size()
+    const auto peers = peer_keys.size() == expected_peers
                            ? peers_frame(server, self, peer_keys, peers_version)
                            : std::nullopt;
     const auto map = map_frame(server, vteps, opts->security);
-    const auto vpc = vpc_frame(server, opts->security);
+    const auto vpc = vpc_frame(server, opts->security, opts->edge1 ? opts->role : 0);
     const auto security = opts->security ? security_frame(server) : std::nullopt;
     const auto own_public = net::wg::public_key(own_key);
     const auto credential =

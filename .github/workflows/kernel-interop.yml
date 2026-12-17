@@ -107,6 +107,15 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends isc-dhcp-client busybox
           sudo tests/vpc_netns.sh build/tests/vpc_netns_role
 
+      # tests/vpc_netns_edge.sh: two host roles and two edge roles with an
+      # internet namespace, routed then on-link, each with an edge killed
+      # mid-download (vpc-internet-gateways task 10).
+      - name: Internet gateways in network namespaces
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends \
+            curl netcat-openbsd iputils-tracepath
+          sudo tests/vpc_netns_edge.sh build/tests/vpc_netns_role build/tests/vpc_netns_edge
+
       # tests/certified_netns.sh: three network roles move from peer
       # lists to controller credentials one at a time under ping, and
       # back (fleet-scale-networking task 4).

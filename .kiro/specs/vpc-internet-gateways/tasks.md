@@ -1,6 +1,6 @@
 # Implementation Plan — VPC internet gateways, public addresses and NAT
 
-## Status: 8/16 tasks complete
+## Status: 9/16 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -95,12 +95,13 @@ task 13.
 
 ### Phase D: end to end
 
-- [ ] 9. In-process: `net_role_test` with two hosts and two edge roles
+- [x] 9. In-process: `net_role_test` with two hosts and two edge roles
   over the WireGuard tunnel: Elastic IP in and out, NAT out and back,
   egress-only both ways, hairpin, one edge role stopped mid-stream with
   traffic continuing through the other, a hostile host using another
-  NIC's address and ports outside its blocks.
-  _Requirements: 1.1, 1.3, 13.3_ (cloud)
+  NIC's address and ports outside its blocks. Built as
+  `tests/internet_gateway_test.cpp` (net_role_test's harness, its own
+  file). _Requirements: 1.1, 1.3, 13.3_ (cloud)
 - [ ] 10. Network namespaces: `tests/vpc_netns_edge`, edge and internet
   namespaces in `tests/vpc_netns.sh`, routed and on-link modes, `curl`,
   `ping`, `tracepath` and `nc` from guests and from the internet side,

@@ -327,16 +327,50 @@ auto validate_subnets(const VpcConfig& c) -> std::expected<void, VpcConfigError>
     return {};
 }
 
-// Gateways (vpc-internet-gateways Requirement 3.1): valid IDs, strictly
-// ascending, at most one of each kind.
+// A NAT gateway's own fields (Requirement 5.1): a listed subnet, 1..8
+// unicast addresses inside it, none twice, and at most 16 owned blocks,
+// strictly ascending, each naming a listed address and a block 0..62.
+// Other gateways carry none of them.
+auto nat_gateway_ok(const VpcConfig& c, const VpcGateway& g) -> bool {
+    if (g.kind != GatewayKind::nat) {
+        return g.subnet_id == 0 && g.addresses.empty() && g.blocks.empty();
+    }
+    const VpcSubnet* const subnet = find_subnet(c, g.subnet_id);
+    if (subnet == nullptr || g.addresses.empty() || g.addresses.size() > nat::max_addresses ||
+        g.blocks.size() > nat::max_blocks) {
+        return false;
+    }
+    for (auto a = g.addresses.begin(); a != g.addresses.end(); ++a) {
+        if (!in_prefix(subnet->ipv4, *a) || std::find(g.addresses.begin(), a, *a) != a) {
+            return false;
+        }
+    }
+    for (auto b = g.blocks.begin(); b != g.blocks.end(); ++b) {
+        if (b->address_index >= g.addresses.size() || b->block > nat::max_block ||
+            (b != g.blocks.begin() && !(*std::prev(b) < *b))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Gateways (vpc-internet-gateways Requirements 3.1 and 5.1): valid IDs,
+// strictly ascending, at most one igw and one eigw, at most 16 NAT
+// gateways, each well formed.
 auto validate_gateways(const VpcConfig& c) -> std::expected<void, VpcConfigError> {
+    std::size_t nats = 0;
     for (auto it = c.gateways.begin(); it != c.gateways.end(); ++it) {
         const geneve::NicId id{it->id};
         const bool ordered = it == c.gateways.begin() || std::prev(it)->id < it->id;
-        const bool unique = std::none_of(c.gateways.begin(), it,
+        const bool unique = it->kind == GatewayKind::nat ||
+                            std::none_of(c.gateways.begin(), it,
                                          [&](const VpcGateway& g) { return g.kind == it->kind; });
+        if (it->kind == GatewayKind::nat) {
+            ++nats;
+        }
         if (id == geneve::nic_invalid || id == geneve::nic_broadcast || !ordered || !unique ||
-            it->kind == GatewayKind::none) {
+            it->kind == GatewayKind::none || nats > max_vpc_nat_gateways ||
+            !nat_gateway_ok(c, *it)) {
             return std::unexpected(VpcConfigError::bad_gateway);
         }
     }
@@ -351,7 +385,7 @@ auto gateway_route_ok(const VpcConfig& c, const VpcRoute& r) -> bool {
     }
     const VpcGateway* const g = c.gateway(r.target.value);
     return !r.local && g != nullptr && g->kind == r.gateway &&
-           (r.gateway != GatewayKind::eigw || r.ipv6);
+           (r.gateway != GatewayKind::eigw || r.ipv6) && (r.gateway != GatewayKind::nat || !r.ipv6);
 }
 
 auto validate_tables(const VpcConfig& c) -> std::expected<void, VpcConfigError> {
@@ -709,11 +743,36 @@ auto VSwitch::set_vpc_config(std::uint32_t vni, const VpcConfig& config)
         }
     }
     _vpc_configs.insert_or_assign(vni, std::move(state));
+    push_nat(vni, &_vpc_configs.at(vni).config);
     return {};
 }
 
 auto VSwitch::clear_vpc_config(std::uint32_t vni) -> void {
     _vpc_configs.erase(vni);
+    push_nat(vni, nullptr);
+}
+
+auto VSwitch::push_nat(std::uint32_t vni, const VpcConfig* config) -> void {
+    std::vector<nat::NatGateway> gateways;
+    if (config != nullptr) {
+        for (const VpcGateway& g : config->gateways) {
+            if (g.kind == GatewayKind::nat) {
+                gateways.push_back({.id = g.id, .addresses = g.addresses, .blocks = g.blocks});
+            }
+        }
+    }
+    if (gateways.empty() && !_nat) {
+        return;
+    }
+    if (!_nat) {
+        const SipKey seed = security::random_sip_key();
+        _nat = std::make_unique<nat::NatEngine>(engine(), seed[0] ^ seed[1]);
+    }
+    _nat->set_gateways(vni, gateways);
+}
+
+auto VSwitch::nat_usage() -> std::vector<nat::NatUsage> {
+    return _nat ? _nat->usage() : std::vector<nat::NatUsage>{};
 }
 
 auto VSwitch::vpc_config(std::uint32_t vni) const -> const VpcConfig* {
@@ -1950,6 +2009,21 @@ auto VSwitch::route_gateway(geneve::NicId src, const NicBinding& binding, RouteT
                 _counters.tx_drop_security)) {
         return;
     }
+    // A NAT gateway sends through the VPC's internet gateway
+    // (Requirement 5.1): without one listed there is nowhere to send.
+    const VpcGateway* igw = nullptr;
+    if (target.gateway == GatewayKind::nat) {
+        const VpcState* const state = vpc_state(binding.vni);
+        if (state != nullptr) {
+            const auto it =
+                std::ranges::find(state->config.gateways, GatewayKind::igw, &VpcGateway::kind);
+            igw = it == state->config.gateways.end() ? nullptr : &*it;
+        }
+        if (igw == nullptr) {
+            ++_counters.tx_drop_no_igw;
+            return;
+        }
+    }
     const auto edge = pick_edge(binding.vni, p);
     if (!edge) {
         ++_counters.tx_drop_no_edge;
@@ -1966,6 +2040,32 @@ auto VSwitch::route_gateway(geneve::NicId src, const NicBinding& binding, RouteT
     // address (Requirement 3.4) and writes its own MACs.
     std::vector<std::byte> out{frame.begin(), frame.end()};
     lower_ttl(out, frame, p);
+    if (target.gateway == GatewayKind::nat) {
+        // push_nat() made the engine when the config listed the gateway.
+        const auto translated = _nat ? _nat->outbound(src.value, binding.vni, target.nic.value, out,
+                                                      p, seconds_since(_now()))
+                                     : std::unexpected(nat::NatDrop::no_gateway);
+        if (!translated) {
+            switch (translated.error()) {
+                case nat::NatDrop::ports:
+                    ++_counters.tx_drop_nat_ports;
+                    break;
+                case nat::NatDrop::protocol:
+                    ++_counters.tx_drop_nat_protocol;
+                    break;
+                default:
+                    ++_counters.tx_drop_nat_flow;
+                    break;
+            }
+            return;
+        }
+        _underlay->send({.vtep = *edge,
+                         .vni = binding.vni,
+                         .nics = {.src = target.nic, .dst = geneve::NicId{igw->id}},
+                         .frame = out});
+        ++_counters.tx_nat;
+        return;
+    }
     _underlay->send(
         {.vtep = *edge, .vni = binding.vni, .nics = {.src = src, .dst = target.nic}, .frame = out});
     ++_counters.tx_gateway;
@@ -1979,8 +2079,8 @@ auto VSwitch::receive_gateway(const MappingSnapshot& snap, const geneve::Packet&
     }
     const VpcGateway* const gateway =
         state == nullptr ? nullptr : state->config.gateway(packet.nics->src.value);
-    if (gateway == nullptr) {
-        ++_counters.rx_drop_edge_gateway;  // igw and eigw are the only kinds listed
+    if (gateway == nullptr || gateway->kind == GatewayKind::nat) {
+        ++_counters.rx_drop_edge_gateway;  // only the igw or eigw sends from outside
         return;
     }
     const std::uint16_t type = packet::ethertype(packet.inner);
@@ -1999,6 +2099,12 @@ auto VSwitch::receive_gateway(const MappingSnapshot& snap, const geneve::Packet&
     }
     if (bogus_source(*p)) {
         ++_counters.rx_drop_ip_spoofed;
+        return;
+    }
+    if (const VpcGateway* const nat_gateway = state->config.gateway(packet.nics->dst.value);
+        nat_gateway != nullptr && nat_gateway->kind == GatewayKind::nat &&
+        gateway->kind == GatewayKind::igw) {
+        receive_nat(snap, packet, *state, *nat_gateway);
         return;
     }
     const geneve::NicId dst = packet.nics->dst;
@@ -2049,6 +2155,51 @@ auto VSwitch::receive_gateway(const MappingSnapshot& snap, const geneve::Packet&
     if (deliver_to(*rx, out)) {
         ++_counters.rx_delivered;
         ++_counters.rx_gateway;
+    }
+}
+
+auto VSwitch::receive_nat(const MappingSnapshot& snap, const geneve::Packet& packet,
+                          const VpcState& state, const VpcGateway& gateway) -> void {
+    std::vector<std::byte> out{packet.inner.begin(), packet.inner.end()};
+    const auto parsed = packet::parse(out);
+    const auto nic =
+        parsed && _nat ? _nat->inbound(packet.vni, gateway.id, out, *parsed, seconds_since(_now()))
+                       : std::unexpected(nat::NatDrop::no_flow);
+    if (!nic) {
+        ++_counters.rx_drop_nat_no_flow;
+        return;
+    }
+    const geneve::NicId dst{*nic};
+    const auto binding = snap.lookup(dst);
+    if (!binding || binding->vni != packet.vni || !snap.is_local(dst)) {
+        ++_counters.rx_drop_edge_dst;  // the NIC moved: its flows go with its detach
+        return;
+    }
+    const auto p = packet::parse(out);
+    const VpcSubnet* const subnet = subnet_of(*binding);
+    if (!p || subnet == nullptr) {
+        ++_counters.rx_drop_no_subnet;
+        return;
+    }
+    if (!in_prefix(subnet->ipv4, p->dst4) || owner(packet.vni, *p, false) != dst) {
+        ++_counters.rx_drop_ip_dst;
+        return;
+    }
+    RxPort* const rx = port(dst);
+    if (rx == nullptr) {
+        ++_counters.rx_drop_unattached;
+        return;
+    }
+    if (!secure(dst, *binding, security::Direction::inbound, *p, false,
+                _counters.rx_drop_security)) {
+        return;
+    }
+    std::ranges::copy(binding->mac, out.begin());
+    std::ranges::copy(state.config.gateway_mac,
+                      out.begin() + static_cast<std::ptrdiff_t>(src_mac_offset));
+    if (deliver_to(*rx, out)) {
+        ++_counters.rx_delivered;
+        ++_counters.rx_nat;
     }
 }
 

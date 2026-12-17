@@ -77,16 +77,28 @@ auto to_vpc_config(const proto::VpcConfigFrame& f) -> VpcConfig {
                  .local = local,
                  .gateway = r.kind == proto::RouteKind::igw    ? GatewayKind::igw
                             : r.kind == proto::RouteKind::eigw ? GatewayKind::eigw
+                            : r.kind == proto::RouteKind::nat  ? GatewayKind::nat
                                                                : GatewayKind::none});
         }
     }
-    // NAT gateways wait for the NAT engine (task 8); vpc_config() refuses
-    // routes to them, so leaving them out changes no route.
     for (const auto& g : f.gateways) {
-        if (g.kind == proto::GatewayKind::igw) {
-            c.gateways.push_back({.id = g.gateway_id, .kind = GatewayKind::igw});
-        } else if (g.kind == proto::GatewayKind::eigw) {
-            c.gateways.push_back({.id = g.gateway_id, .kind = GatewayKind::eigw});
+        VpcGateway& out = c.gateways.emplace_back();
+        out.id = g.gateway_id;
+        switch (g.kind) {
+            case proto::GatewayKind::igw:
+                out.kind = GatewayKind::igw;
+                break;
+            case proto::GatewayKind::eigw:
+                out.kind = GatewayKind::eigw;
+                break;
+            case proto::GatewayKind::nat:
+                out.kind = GatewayKind::nat;
+                out.subnet_id = g.subnet_id;
+                out.addresses = g.addresses;
+                for (const auto& b : g.blocks) {
+                    out.blocks.push_back({.address_index = b.address_index, .block = b.block});
+                }
+                break;
         }
     }
     return c;
@@ -484,16 +496,6 @@ auto NetRole::vpc_config(std::span<const std::byte> frame) -> oar::Status {
             ++_counters.vpc_stale;
             return oar::Status::failed;
         }
-    }
-    // Routes to NAT gateways need the NAT engine (vpc-internet-gateways
-    // task 8); until then a frame with one is refused whole rather than
-    // routed as if the gateway were something else.
-    if (std::ranges::any_of(config->tables, [](const proto::VpcRouteTable& t) {
-            return std::ranges::any_of(
-                t.routes, [](const proto::VpcRoute& r) { return r.kind == proto::RouteKind::nat; });
-        })) {
-        ++_counters.vpc_unsupported;
-        return oar::Status::unsupported;
     }
     if (!_vswitch->set_vpc_config(config->vni, to_vpc_config(*config))) {
         ++_counters.vpc_rejected;

@@ -52,6 +52,18 @@ enum class Side : std::uint8_t {
 // the frame is not a well-formed IPv4 packet.
 auto translate_ipv4(std::span<std::byte> frame, Side side, const Ipv4Address& to) -> bool;
 
+// translate_ipv4() plus the port on the same side, for NAT
+// (vpc-internet-gateways Requirement 5, task 8): the TCP or UDP source or
+// destination port, or an ICMP echo request's or reply's identifier
+// (which stands for both ports), with the L4 checksum fixed; for an ICMP
+// error, the quoted packet's port on the other side (its identifier for a
+// quoted echo), with the quoted L4 checksum where the quote reaches it and
+// the ICMP checksum. A non-first fragment has no port and only its address
+// changes. False, and `frame` unchanged, if the frame is not a
+// well-formed IPv4 packet.
+auto translate_ipv4_endpoint(std::span<std::byte> frame, Side side, const Ipv4Address& to,
+                             std::uint16_t port) -> bool;
+
 // Lowers the TTL or hop limit by one. False, and `frame` unchanged, if it
 // is 1 or less (the caller answers time exceeded) or the frame is not IP.
 auto decrement_hop_limit(std::span<std::byte> frame) -> bool;

@@ -349,4 +349,104 @@ BOOST_AUTO_TEST_CASE(echo_replies) {
     BOOST_TEST(ak::oar::net::neighbor::icmpv6_checksum(r6->src6, r6->dst6, r6->l4_data) == 0U);
 }
 
+// translate_ipv4_endpoint() (vpc-internet-gateways task 8): the NAT's
+// address and port together, against packets built at the new endpoint.
+namespace {
+
+auto echo(std::uint8_t type, std::uint16_t id) -> std::vector<std::byte> {
+    std::vector<std::byte> rest(4 + 11);
+    ep::put16(rest, 0, id);
+    ep::put16(rest, 2, 7);  // sequence
+    for (std::size_t i = 4; i < rest.size(); ++i) {
+        rest[i] = static_cast<std::byte>(i * 3);
+    }
+    return ep::icmp(type, 0, rest);
+}
+
+auto endpoint(std::vector<std::byte> f, Side side, const ep::Ip4& to, std::uint16_t port)
+    -> std::vector<std::byte> {
+    BOOST_REQUIRE(edge::translate_ipv4_endpoint(f, side, to, port));
+    return f;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(endpoint_tcp_udp_echo_both_ways) {
+    // Outbound: private source and port -> NAT address and port.
+    BOOST_TEST(
+        (endpoint(frame(priv, remote, pk::ipproto_tcp, ep::tcp(40000, 443, 37)), Side::source, pub,
+                  5000) == frame(pub, remote, pk::ipproto_tcp, ep::tcp(5000, 443, 37))));
+    BOOST_TEST((endpoint(frame(priv, remote, pk::ipproto_udp, ep::udp(40000, 53, 21)), Side::source,
+                         pub, 1024) == frame(pub, remote, pk::ipproto_udp, ep::udp(1024, 53, 21))));
+    BOOST_TEST((endpoint(frame(priv, remote, pk::ipproto_icmp, echo(8, 0x4242)), Side::source, pub,
+                         2048) == frame(pub, remote, pk::ipproto_icmp, echo(8, 2048))));
+    // Inbound: NAT address and port -> private.
+    BOOST_TEST(
+        (endpoint(frame(remote, pub, pk::ipproto_tcp, ep::tcp(443, 5000, 37)), Side::destination,
+                  priv, 40000) == frame(remote, priv, pk::ipproto_tcp, ep::tcp(443, 40000, 37))));
+    BOOST_TEST(
+        (endpoint(frame(remote, pub, pk::ipproto_udp, ep::udp(53, 1024, 21)), Side::destination,
+                  priv, 40000) == frame(remote, priv, pk::ipproto_udp, ep::udp(53, 40000, 21))));
+    BOOST_TEST((endpoint(frame(remote, pub, pk::ipproto_icmp, echo(0, 2048)), Side::destination,
+                         priv, 0x4242) == frame(remote, priv, pk::ipproto_icmp, echo(0, 0x4242))));
+    // A UDP datagram without a checksum keeps none.
+    auto none = frame(priv, remote, pk::ipproto_udp, ep::udp(40000, 53, 4));
+    ep::put16(none, 14 + 20 + 6, 0);
+    const auto t = endpoint(none, Side::source, pub, 3000);
+    BOOST_TEST(ep::get16(t, 14 + 20 + 6) == 0U);
+    BOOST_TEST(ep::get16(t, 14 + 20) == 3000U);
+    BOOST_TEST(ep::checksums_ok(t));
+}
+
+BOOST_AUTO_TEST_CASE(endpoint_icmp_error_quotes) {
+    // A router's error about a packet the NAT sent: the quote's source
+    // address and port go back to the guest's.
+    for (const auto proto : {pk::ipproto_udp, pk::ipproto_tcp}) {
+        const auto l4_sent =
+            proto == pk::ipproto_udp ? ep::udp(5000, 53, 30) : ep::tcp(5000, 443, 30);
+        const auto l4_guest =
+            proto == pk::ipproto_udp ? ep::udp(40000, 53, 30) : ep::tcp(40000, 443, 30);
+        const auto as_sent = ep::ipv4_packet(pub, remote, proto, l4_sent);
+        const auto as_guest = ep::ipv4_packet(priv, remote, proto, l4_guest);
+        for (const std::size_t quote : {28UL, 48UL, as_sent.size()}) {
+            BOOST_TEST_INFO("protocol " << int{proto} << " quote " << quote);
+            BOOST_TEST((
+                endpoint(frame(router, pub, pk::ipproto_icmp, ep::icmp_error(3, 4, as_sent, quote)),
+                         Side::destination, priv, 40000) ==
+                frame(router, priv, pk::ipproto_icmp, ep::icmp_error(3, 4, as_guest, quote))));
+        }
+    }
+    // Quoting an echo request: its identifier.
+    const auto ping_sent = ep::ipv4_packet(pub, remote, pk::ipproto_icmp, echo(8, 2048), 1);
+    const auto ping_guest = ep::ipv4_packet(priv, remote, pk::ipproto_icmp, echo(8, 0x4242), 1);
+    BOOST_TEST((endpoint(frame(router, pub, pk::ipproto_icmp, ep::icmp_error(11, 0, ping_sent, 28)),
+                         Side::destination, priv, 0x4242) ==
+                frame(router, priv, pk::ipproto_icmp, ep::icmp_error(11, 0, ping_guest, 28))));
+    // A guest's error about a reply it received: the quote's destination.
+    const auto reply_seen = ep::ipv4_packet(remote, priv, pk::ipproto_udp, ep::udp(53, 40000, 9));
+    const auto reply_sent = ep::ipv4_packet(remote, pub, pk::ipproto_udp, ep::udp(53, 5000, 9));
+    BOOST_TEST(
+        (endpoint(frame(priv, remote, pk::ipproto_icmp, ep::icmp_error(3, 3, reply_seen, 28)),
+                  Side::source, pub, 5000) ==
+         frame(pub, remote, pk::ipproto_icmp, ep::icmp_error(3, 3, reply_sent, 28))));
+}
+
+BOOST_AUTO_TEST_CASE(endpoint_fragments) {
+    const auto l4 = ep::udp(40000, 53, 100);
+    const auto l4_nat = ep::udp(5000, 53, 100);
+    // The first fragment carries the ports and the datagram's checksum.
+    BOOST_TEST(
+        (endpoint(ep::ethernet(ep::ipv4_packet(priv, remote, pk::ipproto_udp, l4, 64, 0x2000)),
+                  Side::source, pub, 5000) ==
+         ep::ethernet(ep::ipv4_packet(pub, remote, pk::ipproto_udp, l4_nat, 64, 0x2000))));
+    // A later fragment: the address alone.
+    BOOST_TEST((
+        endpoint(
+            ep::ethernet(ep::ipv4_packet(priv, remote, pk::ipproto_udp, l4, 64, 0x0010, {}, false)),
+            Side::source, pub, 5000) ==
+        ep::ethernet(ep::ipv4_packet(pub, remote, pk::ipproto_udp, l4, 64, 0x0010, {}, false))));
+    std::vector<std::byte> junk(30, std::byte{0});
+    BOOST_TEST(!edge::translate_ipv4_endpoint(junk, Side::source, pub, 1));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -32,6 +32,7 @@ enum class GatewayKind : std::uint8_t {
     none,  // the local route or a NIC
     igw,   // the VPC's internet gateway
     eigw,  // the VPC's egress-only internet gateway; IPv6 routes only
+    nat,   // one of the VPC's NAT gateways; IPv4 routes only
 };
 
 class RouteTrie {

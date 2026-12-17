@@ -904,8 +904,8 @@ BOOST_FIXTURE_TEST_CASE(vpc_configs_are_checked, One,
                    return r.gateway == net::GatewayKind::eigw && r.ipv6 && r.target.value == 0x7002;
                }) == 1);
 
-    // A NAT gateway route waits for the NAT engine (task 8): refused
-    // whole, the old config kept.
+    // A NAT gateway route (task 8): the gateway reaches the VSwitch with
+    // its subnet, addresses and owned blocks, and the route targets it.
     gw.config_version = 6;
     gw.lease_seconds = 600;
     gw.gateways.push_back({.gateway_id = 0x7003,
@@ -915,9 +915,21 @@ BOOST_FIXTURE_TEST_CASE(vpc_configs_are_checked, One,
                            .blocks = {{.address_index = 0, .block = 0}}});
     gw.tables.front().routes.front().kind = proto::RouteKind::nat;
     gw.tables.front().routes.front().target_nic = 0x7003;
-    BOOST_TEST((role->vpc_config(sign(gw)) == Status::unsupported));
-    BOOST_TEST(role->counters().vpc_unsupported == 1U);
-    BOOST_TEST(role->vswitch().vpc_config(vpc)->lease_seconds == 900U);
+    BOOST_TEST((role->vpc_config(sign(gw)) == Status::ok));
+    const auto* nat = role->vswitch().vpc_config(vpc);
+    BOOST_TEST(nat->lease_seconds == 600U);
+    BOOST_TEST(
+        (nat->gateways.back() ==
+         net::VpcGateway{.id = 0x7003,
+                         .kind = net::GatewayKind::nat,
+                         .subnet_id = vpc_subnet,
+                         .addresses = {{std::byte{10}, std::byte{0}, std::byte{0}, std::byte{9}}},
+                         .blocks = {{.address_index = 0, .block = 0}}}));
+    BOOST_TEST(std::ranges::count_if(nat->tables.front().routes, [](const net::VpcRoute& r) {
+                   return r.gateway == net::GatewayKind::nat && r.target.value == 0x7003;
+               }) == 1);
+    BOOST_REQUIRE(role->vswitch().nat() != nullptr);
+    BOOST_TEST(role->vswitch().nat()->gateway(0x7003) != nullptr);
 }
 
 auto arp_request(std::uint64_t nic, const proto::Ipv4Address& target) -> std::vector<std::byte> {

@@ -379,4 +379,106 @@ BOOST_AUTO_TEST_CASE(index_survives_heavy_churn) {
     BOOST_TEST(std::string_view{sec::to_string(FlowState::stream)} != "unknown");
 }
 
+// NAT flows (vpc-internet-gateways task 8): two keys, one flow, counted
+// once; NAT timeouts; the free hook; flush_if.
+namespace {
+
+auto reverse_of(const sec::FlowKey& forward, std::uint16_t gateway, std::uint16_t port)
+    -> sec::FlowKey {
+    sec::FlowKey r = forward;
+    r.nic = gateway;
+    r.local[3] = std::byte{9};  // the NAT address
+    r.local_port = port;
+    r.kind = sec::FlowKind::nat_reverse;
+    return r;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(alias_finds_the_same_flow) {
+    auto t = table(8, 8);
+    std::vector<std::pair<sec::FlowKey, sec::FlowKey>> freed;
+    t.set_alias_freed(
+        [&](const sec::FlowKey& k, const sec::FlowKey& a) { freed.emplace_back(k, a); });
+    auto fwd = tcp(1, 443);
+    fwd.kind = sec::FlowKind::nat;
+    const auto rev = reverse_of(fwd, 5, 5000);
+    BOOST_REQUIRE(t.open(fwd, Direction::outbound, syn, 100, &rev));
+    BOOST_TEST(t.size() == 1U);
+    BOOST_TEST(t.nic_flows(1) == 1U);
+    BOOST_TEST(t.nic_flows(5) == 0U);  // the alias's nic field is no NIC
+    const auto by_rev = t.find_info(rev, 100);
+    BOOST_REQUIRE(by_rev.has_value());
+    BOOST_TEST((by_rev->key == fwd));
+    BOOST_TEST((by_rev->alias == rev));
+    // A reply through the alias moves the one flow on.
+    BOOST_TEST(t.track(rev, Direction::inbound, syn_ack, 101));
+    BOOST_TEST((state(t, fwd, 101) == FlowState::tcp_syn_ack));
+    BOOST_TEST(t.track(fwd, Direction::outbound, ack, 101));
+    BOOST_TEST((state(t, rev, 101) == FlowState::tcp_established));
+    // NAT TCP: 350 s established, whatever the NIC's timeout.
+    t.set_nic(1, {.max_flows = 8, .tcp_established = 7200, .udp_stream = 180, .udp = 30});
+    BOOST_TEST(t.track(fwd, Direction::outbound, ack, 102));
+    BOOST_TEST(expires(t, fwd, 102) == 102U + sec::nat_tcp_established_timeout);
+    // flush_if takes both keys out and tells the hook.
+    BOOST_TEST(t.flush_if([&](const sec::FlowInfo& f) { return f.alias == rev; }) == 1U);
+    BOOST_TEST(!t.contains(fwd, 102));
+    BOOST_TEST(!t.contains(rev, 102));
+    BOOST_REQUIRE(freed.size() == 1U);
+    BOOST_TEST((freed.front().first == fwd));
+    BOOST_TEST((freed.front().second == rev));
+}
+
+BOOST_AUTO_TEST_CASE(nat_udp_times_out_at_sixty_seconds) {
+    auto t = table(8, 8);
+    std::size_t freed = 0;
+    t.set_alias_freed([&](const sec::FlowKey&, const sec::FlowKey&) { ++freed; });
+    auto fwd = udp(1, 53);
+    fwd.kind = sec::FlowKind::nat;
+    const auto rev = reverse_of(fwd, 0, 1024);
+    BOOST_REQUIRE(t.open(fwd, Direction::outbound, 0, 0, &rev));
+    BOOST_TEST(expires(t, fwd, 0) == sec::nat_udp_timeout);
+    BOOST_TEST(t.track(rev, Direction::inbound, 0, 10));   // replied
+    BOOST_TEST(t.track(fwd, Direction::outbound, 0, 20));  // stream
+    BOOST_TEST(expires(t, fwd, 20) == 20U + sec::nat_udp_timeout);
+    BOOST_TEST(t.expire(20 + sec::nat_udp_timeout) == 1U);
+    BOOST_TEST(freed == 1U);
+    BOOST_TEST(!t.contains(rev, 20 + sec::nat_udp_timeout));
+}
+
+BOOST_AUTO_TEST_CASE(alias_eviction_and_reuse) {
+    auto t = table(2, 2);
+    std::size_t freed = 0;
+    t.set_alias_freed([&](const sec::FlowKey&, const sec::FlowKey&) { ++freed; });
+    auto a = udp(1, 1);
+    a.kind = sec::FlowKind::nat;
+    auto b = udp(1, 2);
+    b.kind = sec::FlowKind::nat;
+    auto c = udp(1, 3);
+    c.kind = sec::FlowKind::nat;
+    const auto ra = reverse_of(a, 0, 1024);
+    const auto rb = reverse_of(b, 0, 1025);
+    const auto rc = reverse_of(c, 0, 1026);
+    BOOST_REQUIRE(t.open(a, Direction::outbound, 0, 0, &ra));
+    BOOST_REQUIRE(t.open(b, Direction::outbound, 0, 1, &rb));
+    // Over the limit: the oldest embryonic flow goes, both keys and hook.
+    BOOST_REQUIRE(t.open(c, Direction::outbound, 0, 2, &rc));
+    BOOST_TEST(freed == 1U);
+    BOOST_TEST(!t.contains(ra, 2));
+    BOOST_TEST(t.contains(rb, 2));
+    BOOST_TEST(t.contains(rc, 2));
+    // An expired flow holding an alias is freed when the alias is reused.
+    auto d = udp(1, 4);
+    d.kind = sec::FlowKind::nat;
+    const auto later = 2 + sec::nat_udp_timeout;
+    BOOST_REQUIRE(t.open(d, Direction::outbound, 0, later, &rb));
+    BOOST_TEST(t.contains(rb, later));
+    BOOST_TEST((t.find_info(rb, later)->key == d));
+    BOOST_TEST(t.size() <= 2U);
+    // Flushing the NIC takes NAT flows too.
+    t.flush(1);
+    BOOST_TEST(t.size() == 0U);
+    BOOST_TEST(!t.contains(rb, later));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

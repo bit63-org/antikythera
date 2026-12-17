@@ -41,6 +41,7 @@ add_library(ak_oar_net
   oar/net/security_rules.cpp
   oar/net/flow_table.cpp
   oar/net/security_engine.cpp
+  oar/net/nat_engine.cpp
   oar/net/tunnel.cpp
   oar/net/tunnel_peers.cpp
   oar/net/credentials.cpp

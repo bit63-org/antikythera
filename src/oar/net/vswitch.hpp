@@ -211,6 +211,22 @@
 // It arrives with the NIC's MAC as destination and the gateway MAC as
 // source; the edge lowered the TTL already.
 //
+// NAT gateways (vpc-internet-gateways Requirement 5, design "The host
+// role", task 8): a VpcConfig may list up to 16, each with its private
+// addresses and the port blocks this server owns, and IPv4 routes may
+// target them. A packet whose lookup ends at `nat` meets the sender's
+// outbound rules and loses one hop; the VPC must list an internet gateway
+// (tx_drop_no_igw); the NatEngine translates its source to a NAT address
+// and port of an owned block (tx_drop_nat_ports, tx_drop_nat_protocol,
+// tx_drop_nat_flow) and it goes to an edge with the NAT gateway's ID as
+// source and the internet gateway's as destination (tx_nat). A frame from
+// an edge whose destination ID is one of the VPC's NAT gateways passes the
+// same edge, gateway and source checks as above, then the NatEngine finds
+// its flow and translates it back (rx_drop_nat_no_flow); the NIC must be
+// local, attached and own the restored address, and its inbound rules run.
+// The NAT flow proves the NIC sent first through a `nat` route, so the
+// reverse lookup is skipped (rx_nat).
+//
 // Threading: a VSwitch belongs to one data-plane thread. transmit(),
 // receive(), attach(), detach(), set_neighbors() and set_vpc_config() must
 // all be called from it. The MappingTable is the only structure shared with
@@ -234,6 +250,7 @@
 #include "oar/net/geneve.hpp"
 #include "oar/net/igmp.hpp"
 #include "oar/net/mapping_table.hpp"
+#include "oar/net/nat_engine.hpp"
 #include "oar/net/neighbor.hpp"
 #include "oar/net/packet.hpp"
 #include "oar/net/route_trie.hpp"
@@ -313,10 +330,17 @@ struct Ipv4Prefix {
     friend auto operator==(const Ipv4Prefix&, const Ipv4Prefix&) -> bool = default;
 };
 
-// One of the VPC's gateways (VpcConfig version 3).
+// One of the VPC's gateways (VpcConfig version 3). A NAT gateway also
+// names its subnet, its private addresses (1..max_vpc_nat_addresses,
+// primary first) and the port blocks this server owns (at most
+// max_vpc_nat_blocks, strictly ascending, each naming a listed address);
+// the others carry none of these.
 struct VpcGateway {
     std::uint64_t id{0};  // non-zero, not the broadcast ID
     GatewayKind kind{GatewayKind::igw};
+    std::uint64_t subnet_id{0};
+    std::vector<neighbor::Ipv4Address> addresses{};
+    std::vector<nat::NatBlock> blocks{};
 
     friend auto operator==(const VpcGateway&, const VpcGateway&) -> bool = default;
 };
@@ -393,6 +417,7 @@ inline constexpr std::size_t max_vpc_tables = 200;       // proto::max_vpc_table
 inline constexpr std::size_t max_vpc_ipv4_blocks = 5;    // proto::max_vpc_ipv4_blocks
 inline constexpr std::size_t max_vpc_subnets = 200;      // proto::max_vpc_subnets
 inline constexpr std::uint8_t ipv6_block_length = 56;
+inline constexpr std::size_t max_vpc_nat_gateways = 16;  // proto::max_vpc_nat_gateways
 
 enum class VpcConfigError : std::uint8_t {
     vni_out_of_range,  // 0, or wider than 24 bits
@@ -590,20 +615,26 @@ struct SwitchCounters {
     std::uint64_t tx_drop_no_subnet{0};         // sender in a VPC with a config but no known subnet
     std::uint64_t tx_drop_cross_subnet{0};      // unicast to a NIC's MAC in another subnet
     std::uint64_t tx_drop_arp_other_subnet{0};  // ARP for another subnet's gateway address
-    std::uint64_t tx_drop_no_neighbor{0};  // a local route's destination no NIC in the VPC owns
-    std::uint64_t tx_drop_security{0};     // refused by the sender's or a local receiver's rules
-    std::uint64_t tx_gateway{0};           // sent to an edge through an igw or eigw route
-    std::uint64_t tx_drop_no_edge{0};      // a gateway route with no healthy edge peer
-    std::uint64_t tx_drop_eigw_flow{0};    // no room in the flow table for an eigw flow
-    std::uint64_t snoop_reports{0};        // IGMP/MLD membership reports read
-    std::uint64_t snoop_joins{0};          // new joins recorded
-    std::uint64_t snoop_leaves{0};         // joins removed by a leave or done
-    std::uint64_t snoop_drop_cap{0};       // joins refused: the NIC or role is at its cap
-    std::uint64_t snoop_malformed{0};      // reports refused (igmp::SnoopError)
-    std::uint64_t snoop_ignored{0};        // reports from a VNI that has not opted in
-    std::uint64_t snoop_expired{0};        // joins that went unrefreshed
-    std::uint64_t queries_sent{0};         // general queries delivered to NICs
-    std::uint64_t tx_replicas_pruned{0};   // group frames sent by a VTEP list, not flooded
+    std::uint64_t tx_drop_no_neighbor{0};   // a local route's destination no NIC in the VPC owns
+    std::uint64_t tx_drop_security{0};      // refused by the sender's or a local receiver's rules
+    std::uint64_t tx_gateway{0};            // sent to an edge through an igw or eigw route
+    std::uint64_t tx_drop_no_edge{0};       // a gateway route with no healthy edge peer
+    std::uint64_t tx_drop_eigw_flow{0};     // no room in the flow table for an eigw flow
+    std::uint64_t tx_nat{0};                // translated and sent to an edge through a NAT gateway
+    std::uint64_t tx_drop_no_igw{0};        // a nat route in a VPC listing no internet gateway
+    std::uint64_t tx_drop_nat_ports{0};     // no free NAT port for the destination
+    std::uint64_t tx_drop_nat_protocol{0};  // not TCP, UDP or ICMP echo
+    std::uint64_t tx_drop_nat_flow{0};      // no room for the NAT flow, or an error or later
+                                            // fragment with no flow
+    std::uint64_t snoop_reports{0};         // IGMP/MLD membership reports read
+    std::uint64_t snoop_joins{0};           // new joins recorded
+    std::uint64_t snoop_leaves{0};          // joins removed by a leave or done
+    std::uint64_t snoop_drop_cap{0};        // joins refused: the NIC or role is at its cap
+    std::uint64_t snoop_malformed{0};       // reports refused (igmp::SnoopError)
+    std::uint64_t snoop_ignored{0};         // reports from a VNI that has not opted in
+    std::uint64_t snoop_expired{0};         // joins that went unrefreshed
+    std::uint64_t queries_sent{0};          // general queries delivered to NICs
+    std::uint64_t tx_replicas_pruned{0};    // group frames sent by a VTEP list, not flooded
     std::uint64_t arp_replies{0};
     std::uint64_t nd_replies{0};
     std::uint64_t dhcp4_replies{0};
@@ -647,6 +678,8 @@ struct SwitchCounters {
     std::uint64_t rx_drop_edge_no_route{0};     // the NIC's subnet does not route the source
                                                 // to the gateway
     std::uint64_t rx_drop_eigw_unsolicited{0};  // an eigw route with no matching flow
+    std::uint64_t rx_nat{0};                    // translated back and delivered to a local NIC
+    std::uint64_t rx_drop_nat_no_flow{0};       // for a NAT gateway, with no NAT flow
     std::uint64_t deliver_failed{0};            // a port refused a frame (it counts why)
 };
 
@@ -762,6 +795,12 @@ public:
     // datagram's fragments go together. None without a healthy edge.
     [[nodiscard]] auto pick_edge(std::uint32_t vni, const packet::ParsedPacket& p) const
         -> std::optional<Ipv6Address>;
+
+    // Every NAT gateway's meter (nat_usage, Requirement 10.2), ascending
+    // by (VNI, gateway); clears the pressure marks. Empty with none.
+    auto nat_usage() -> std::vector<nat::NatUsage>;
+    // The NAT engine, or null until a VpcConfig listed a NAT gateway.
+    [[nodiscard]] auto nat() const noexcept -> const nat::NatEngine* { return _nat.get(); }
 
     // The metadata endpoint, or null to drop intercepted packets.
     auto set_metadata_endpoint(MetadataEndpoint* endpoint) -> void { _metadata = endpoint; }
@@ -921,6 +960,11 @@ private:
     auto secure(geneve::NicId nic, const NicBinding& binding, security::Direction d,
                 const packet::ParsedPacket& p, bool stateless, std::uint64_t& drops) -> bool;
     auto engine() -> security::SecurityEngine&;
+    // The NAT gateways of `vni`'s config to the NatEngine (made on first need).
+    auto push_nat(std::uint32_t vni, const VpcConfig* config) -> void;
+    // A frame from an edge for one of the VPC's NAT gateways.
+    auto receive_nat(const MappingSnapshot& snap, const geneve::Packet& packet,
+                     const VpcState& state, const VpcGateway& gateway) -> void;
     auto deliver(geneve::NicId nic, std::span<const std::byte> frame) -> bool;
     auto deliver_to(RxPort& port, std::span<const std::byte> frame) -> bool;
     [[nodiscard]] auto port(geneve::NicId nic) const -> RxPort*;
@@ -952,6 +996,7 @@ private:
     Now _now;
     security::FlowTableConfig _flow_config;
     std::unique_ptr<security::SecurityEngine> _security;
+    std::unique_ptr<nat::NatEngine> _nat;     // after _security: it uses the engine
     std::vector<Ipv6Address> _edges;          // ascending
     std::vector<Ipv6Address> _healthy_edges;  // ascending, a subset of _edges
     SwitchCounters _counters;

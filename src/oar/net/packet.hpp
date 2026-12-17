@@ -174,6 +174,24 @@ struct ParsedPacket {
 [[nodiscard]] auto parse_quoted(const ParsedPacket& error)
     -> std::expected<ParsedPacket, PacketError>;
 
+// Computes the TCP or UDP checksum of an unfragmented packet in `frame`
+// from scratch and writes it. For frames the kernel hands over with the
+// checksum left for the NIC to finish (AF_PACKET's TP_STATUS_CSUMNOTREADY:
+// a packet sent by a local socket over a veth or bridge), whose checksum
+// field holds only the pseudo-header sum; incremental rewrites (RFC 1624)
+// of such a field leave a checksum no receiver accepts. A UDP result of
+// zero is sent as 0xFFFF. False, and `frame` unchanged, for anything that
+// is not unfragmented TCP or UDP.
+auto fill_transport_checksum(std::span<std::byte> frame) -> bool;
+
+// fill_transport_checksum() only where the checksum field holds exactly
+// that pseudo-header sum, for receive paths that cannot tell (AF_XDP in
+// copy mode: a veth hands XDP the same unfinished frames, with no status
+// bit). A damaged packet whose field happens to equal that value (one in
+// 65,536 of damaged packets) would be passed as good; the kernel's own
+// checksum offload on such links takes the same risk. True if it filled.
+auto finish_partial_checksum(std::span<std::byte> frame) -> bool;
+
 // The frame's EtherType (bytes 12-13); 0 for frames shorter than that.
 [[nodiscard]] auto ethertype(std::span<const std::byte> frame) noexcept -> std::uint16_t;
 

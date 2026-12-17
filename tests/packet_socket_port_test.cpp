@@ -15,12 +15,17 @@
 #include <thread>
 #include <vector>
 
+#include <netinet/in.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "oar/net/edge/packet_socket_port.hpp"
+#include "oar/net/packet.hpp"
 #include "test_support.hpp"
 
 namespace edge = ak::oar::net::edge;
+namespace packet = ak::oar::net::packet;
 using ak::test::unit_timeout_seconds;
 
 namespace {
@@ -42,6 +47,28 @@ auto open_lo() -> std::unique_ptr<edge::PacketSocketPort> {
         return nullptr;
     }
     return std::move(*p);
+}
+
+// Whether the UDP checksum of an IPv4 datagram verifies.
+auto udp4_checksum_verifies(const packet::ParsedPacket& p) -> bool {
+    std::uint32_t sum = 0;
+    const auto add = [&](std::span<const std::byte> d) {
+        for (std::size_t i = 0; i + 1 < d.size(); i += 2) {
+            sum += (std::to_integer<std::uint32_t>(d[i]) << 8U) |
+                   std::to_integer<std::uint32_t>(d[i + 1]);
+        }
+        if (d.size() % 2 != 0) {
+            sum += std::to_integer<std::uint32_t>(d.back()) << 8U;
+        }
+    };
+    add(p.src4);
+    add(p.dst4);
+    sum += packet::ipproto_udp + static_cast<std::uint32_t>(p.l4_data.size());
+    add(p.l4_data);
+    while ((sum >> 16U) != 0) {
+        sum = (sum & 0xFFFFU) + (sum >> 16U);
+    }
+    return sum == 0xFFFFU;
 }
 
 }  // namespace
@@ -94,6 +121,51 @@ BOOST_AUTO_TEST_CASE(frames_cross_the_rings) {
     // Too large for a slot is refused, not truncated.
     BOOST_TEST(!tx->send(std::vector<std::byte>(1U << 15U)));
     BOOST_TEST(tx->counters().tx_too_big == 1U);
+}
+
+// A local socket's datagram on lo carries only the pseudo-header sum (the
+// "NIC" was to finish it); the port finishes it, so rewrites that update
+// the checksum incrementally (the edge's NAT) produce one that verifies.
+BOOST_AUTO_TEST_CASE(a_local_senders_checksum_is_finished) {
+    auto rx = open_lo();
+    if (!rx) {
+        return;
+    }
+    const int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+    BOOST_TEST_REQUIRE(s >= 0);
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof to;
+    BOOST_TEST_REQUIRE(::bind(s, reinterpret_cast<const sockaddr*>(&to), len) == 0);
+    BOOST_TEST_REQUIRE(::getsockname(s, reinterpret_cast<sockaddr*>(&to), &len) == 0);
+    const std::string marker = "ak-checksum-marker";
+    BOOST_TEST_REQUIRE(::sendto(s, marker.data(), marker.size(), 0,
+                                reinterpret_cast<const sockaddr*>(&to),
+                                len) == static_cast<ssize_t>(marker.size()));
+    ::close(s);
+
+    bool found = false;
+    bool verifies = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (!found && std::chrono::steady_clock::now() < deadline) {
+        pollfd p{.fd = rx->poll_fd(), .events = POLLIN, .revents = 0};
+        static_cast<void>(::poll(&p, 1, 100));
+        rx->receive(64, [&](std::span<std::byte> f) {
+            const auto parsed = packet::parse(f);
+            if (found || !parsed || parsed->protocol != packet::ipproto_udp ||
+                parsed->payload.size() != marker.size() ||
+                !std::equal(marker.begin(), marker.end(), parsed->payload.begin(),
+                            [](char c, std::byte b) { return std::byte(c) == b; })) {
+                return;
+            }
+            found = true;
+            verifies = udp4_checksum_verifies(*parsed);
+        });
+    }
+    BOOST_TEST_REQUIRE(found);
+    BOOST_TEST(verifies);
+    BOOST_TEST_MESSAGE("checksums finished: " << rx->counters().rx_checksum_filled);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -673,4 +673,54 @@ BOOST_AUTO_TEST_CASE(ipv6_udp_and_icmpv6, *boost::unit_test::timeout(unit_timeou
     BOOST_TEST(pk::parse(e).has_value());
 }
 
+// A checksum the "NIC" was to finish holds the folded pseudo-header sum;
+// finishing it gives what a full computation gives, and a frame with a
+// finished checksum, or one of any other value, is left alone.
+BOOST_AUTO_TEST_CASE(partial_transport_checksums_are_finished) {
+    for (auto f : {pk::build_ipv4_udp(mac_b, mac_a, ip4_a, ip4_b, 1000, 2000, bytes(301)),
+                   pk::build_ipv6_udp(mac_b, mac_a, ip6(1), ip6(2), 1000, 2000, bytes(7))}) {
+        const auto good = f;
+        // Already right: filling changes nothing; finishing leaves it.
+        BOOST_TEST(pk::fill_transport_checksum(f));
+        BOOST_TEST(f == good);
+        BOOST_TEST(!pk::finish_partial_checksum(f));
+
+        // The partial value: the uncomplemented pseudo-header sum.
+        const auto p = pk::parse(f);
+        BOOST_TEST_REQUIRE(p.has_value());
+        const auto at = static_cast<std::size_t>(p->l4_data.data() - f.data()) + 6;
+        std::uint32_t sum = 0;
+        const auto add = [&](std::span<const std::byte> d) {
+            for (std::size_t i = 0; i + 1 < d.size(); i += 2) {
+                sum += (std::to_integer<std::uint32_t>(d[i]) << 8U) |
+                       std::to_integer<std::uint32_t>(d[i + 1]);
+            }
+        };
+        if (p->family == pk::IpFamily::ipv4) {
+            add(p->src4);
+            add(p->dst4);
+        } else {
+            add(p->src6);
+            add(p->dst6);
+        }
+        sum += pk::ipproto_udp + static_cast<std::uint32_t>(p->l4_data.size());
+        while ((sum >> 16U) != 0) {
+            sum = (sum & 0xFFFFU) + (sum >> 16U);
+        }
+        f[at] = static_cast<std::byte>(sum >> 8U);
+        f[at + 1] = static_cast<std::byte>(sum & 0xFFU);
+        BOOST_TEST(pk::finish_partial_checksum(f));
+        BOOST_TEST(f == good);
+
+        // Any other wrong value stays wrong.
+        f[at] ^= std::byte{0x5A};
+        const auto bad = f;
+        BOOST_TEST(!pk::finish_partial_checksum(f));
+        BOOST_TEST(f == bad);
+    }
+    // Not TCP or UDP: refused.
+    auto e = pk::build_icmpv6(mac_b, mac_a, ip6(1), ip6(2), 128, 0, bytes(8), 64);
+    BOOST_TEST(!pk::fill_transport_checksum(e));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

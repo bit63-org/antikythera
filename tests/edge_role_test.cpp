@@ -334,8 +334,18 @@ BOOST_AUTO_TEST_CASE(lan_edges_feed_the_responder) {
     r.role->tick(r.now);
     BOOST_TEST(std::ranges::any_of(r.underlay.sent,
                                    [](const Underlay::Sent& s) { return s.dst == vtep(8); }));
-    // Pending peers are not "up": alone, the role owns every address.
-    BOOST_TEST(r.role->link().owns({.family = 4, .address = pad(nic_pub)}));
+    // A pending peer counts: the role claims only what it wins against
+    // vtep(8) until vtep(8) is known down, then it owns everything and
+    // announces what it gained.
+    const net::EdgeAddress eip{.family = 4, .address = pad(nic_pub)};
+    BOOST_TEST(r.role->link().counters().gratuitous_arp == 0U);
+    r.now += std::chrono::seconds{10};  // past the keepalive grace, no keepalive heard
+    r.role->tick(r.now);
+    BOOST_TEST(r.role->link().owns(eip));
+    // vtep(8) won some of the table's addresses while it counted (had it
+    // not counted, the role would have owned them all along and announced
+    // nothing): the role announces them now.
+    BOOST_TEST(r.role->link().counters().gratuitous_arp >= 1U);
 }
 
 // The whole OarLink path: helm reads status and meters from a live role.

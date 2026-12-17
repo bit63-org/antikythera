@@ -394,14 +394,21 @@ auto EdgeRole::tick(VtepClock::time_point now) -> VtepClock::time_point {
         next = std::min(next, _tunnel->tick());
     }
     _link->tick(now);
-    std::vector<Ipv6Address> up;
+    // The live LAN edges: every one not reported down. A pending one (just
+    // configured, or this role just started) counts, as the host roles
+    // count pending edges healthy: a starting edge that claimed every
+    // address until it heard from the others would answer ARP for
+    // addresses another edge owns, and when that edge later died nobody
+    // would announce them (the owner never changed), leaving the LAN's
+    // caches on the dead edge until they aged out.
+    std::vector<Ipv6Address> live;
     for (const auto& p : _vtep->peers()) {
-        if (p.state == PeerState::up &&
+        if (p.state != PeerState::down &&
             std::ranges::binary_search(_config.edge.lan_edges, p.vtep)) {
-            up.push_back(p.vtep);
+            live.push_back(p.vtep);
         }
     }
-    _link->set_lan_edges(std::move(up), now);
+    _link->set_lan_edges(std::move(live), now);
     // The neighbor timers want a look at least every second.
     return std::min(next, now + std::chrono::seconds{1});
 }

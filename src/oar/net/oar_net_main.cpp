@@ -376,10 +376,8 @@ auto role_usage() -> int {
     std::println(stderr,
                  "usage: {} {} ADDR {} N {} N [{} N] {} ID:HEX [...] {} PATH {} A {} A {} E {} E "
                  "{} SOCKET [...] [{} P] [{} N] [{} IFINDEX] [{} TUN]\n"
-                 "       [--serial TEXT [--firmware TEXT]] [--cell-id N]
-                 "
-                 "       (or --edge CONFIG for the functions)
-                 "
+                 "       [--serial TEXT [--firmware TEXT]] [--cell-id N]\n"
+                 "       (or --edge CONFIG for the functions)\n"
                  "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
                  role_log, arg_vtep, arg_server_id, arg_underlay_mtu, arg_tunnel_overhead,
                  arg_controller_key, arg_sideband, arg_addr, arg_helm_addr, arg_eid, arg_helm_eid,

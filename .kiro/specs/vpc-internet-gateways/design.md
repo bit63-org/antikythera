@@ -397,7 +397,7 @@ while building it:
 ## Packet I/O
 
 Compared on 2026-11-27, with rough per-core figures from published
-benchmarks (task 11 replaces them with our own):
+benchmarks (task 11's own baseline is under "Edge benchmark"):
 
 | | AF_PACKET, TPACKET_V3 (first build) | AF_XDP | DPDK |
 |---|---|---|---|
@@ -431,6 +431,73 @@ Decisions:
   packet sizes we care about, or if PSP or crypto offload changes where
   the cost is. It would take the NIC away from the kernel and add the
   heaviest dependency in the stack.
+
+### Edge benchmark (task 11)
+
+`tests/edge_bench` builds the table as the controller sends it (256
+snapshot parts of 4,096) at the Requirement 11.1 floor of 1,048,576
+entries: a /12 pool, internet gateways for 256 VPCs, one NAT gateway
+address with 63 blocks (64,512 ports) and 1,048,255 Elastic IPs over
+2,047 host VTEPs. Baseline, 2026-12-17, Release g++-14 on a 4-vCPU
+cloud VM (Xeon @ 2.10GHz), one core:
+
+| Table | |
+|---|---|
+| Snapshot submit and install | 1.6 s |
+| Table memory | 182.5 MiB, 182 bytes per entry |
+| Meters once every address carried traffic | 123.3 MiB, 123 bytes per address |
+
+| Forwarder only, 64 bytes | Mpps | ns/frame |
+|---|---|---|
+| outbound, a different Elastic IP each frame | 0.44 | 2,270 |
+| outbound, one Elastic IP | 3.63 | 275 |
+| inbound, a different Elastic IP each frame | 0.99 | 1,009 |
+| inbound, one Elastic IP | 5.69 | 176 |
+| NAT return, all 64,512 ports in turn | 3.76 | 266 |
+
+Real ports (AF_PACKET TPACKET_V3, veth, 1,048,576 entries, a
+different Elastic IP each frame), ns per frame on the edge thread:
+
+| Path | Bytes | Mpps/core | Port | Crypto | Table | Total |
+|---|---|---|---|---|---|---|
+| inbound | 64 | 0.45 | 103 | 812 | 1,309 | 2,224 |
+| inbound | 512 | 0.35 | 131 | 1,250 | 1,456 | 2,836 |
+| inbound | 1,500 | 0.33 | 46 | 1,546 | 1,394 | 2,986 |
+| outbound | 64 | 0.31 | 1,062 | 828 | 1,346 | 3,236 |
+| outbound | 512 | 0.28 | 1,105 | 1,039 | 1,478 | 3,622 |
+| outbound | 1,500 | 0.20 | 1,415 | 1,696 | 1,826 | 4,936 |
+
+What the numbers say:
+
+- **Requirement 11.1 holds with room to spare.** A million entries cost
+  about 183 MiB, plus about 123 MiB of meters once every address is
+  active; a BlueField-2 board (16 GiB) or an edge server holds several
+  times the floor. The controller's refusal limit stays the configured
+  capacity, 1,048,576, until a board-class run says otherwise.
+- **The table is the cost, and it is cache misses.** The same lookups
+  on one address run 4-8 times faster than spread over the table: each
+  spread frame misses on the hashed address (and, outbound, the
+  private-address index) and on its meter. Outbound does two lookups
+  and touches more, hence 2.3 microseconds against 1. Hugepages, a flat
+  open-addressing table and prefetching a batch's keys before walking
+  it are the candidate levers; meters keyed by entry index instead
+  of a second hash map would halve the misses.
+- **Crypto is next.** These figures include Geneve encoding into a
+  fresh vector (an allocation per frame) and OpenSSL's
+  ChaCha20-Poly1305 through EVP, about 0.8 microseconds at 64 bytes and
+  1.5-1.7 at 1,500; batching and reusing buffers are the cheap wins.
+- **The AF_PACKET port is cheap on receive (50-130 ns) and dear on
+  send (about 1-1.4 microseconds a frame),** which is the copy into the
+  transmit ring plus the flush's sendto() over 256 frames on veth.
+  AF_XDP (task 16) targets exactly that side.
+- One core forwards a few hundred thousand frames a second spread over
+  a full table, far from 25GbE. The design already scales edges
+  horizontally and with PACKET_FANOUT per data-plane thread; the board
+  class run (harbor, task 12) gives the figures the capacity plan uses.
+- The figures include a few clock reads per frame (tens of ns), and
+  leave out the WireGuard header, padding and the UDP socket; veth on a
+  VM is not a NIC. Treat them as a baseline to compare changes against,
+  not as line-rate claims.
 
 ## The host role
 

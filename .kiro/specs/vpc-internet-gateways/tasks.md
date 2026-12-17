@@ -1,6 +1,6 @@
 # Implementation Plan — VPC internet gateways, public addresses and NAT
 
-## Status: 10/16 tasks complete
+## Status: 11/16 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -110,10 +110,12 @@ task 13.
   so the existing scenario stays as it is; routed failover withdraws the
   dead edge's static route until BGP (task 15). _Requirements: 1.5,
   13.4_ (cloud, kernel-interop job)
-- [ ] 11. `tests/edge_bench`: outbound, inbound and NAT-return paths with
+- [x] 11. `tests/edge_bench`: outbound, inbound and NAT-return paths with
   1,048,576 entries, the table's memory, and a baseline row in this
   design; the real-port mode over veth at 64, 512 and 1,500 bytes with
-  per-core rates split into port, crypto and table time.
+  per-core rates split into port, crypto and table time. Baseline
+  in design "Edge benchmark" (cloud VM, veth); the board-class figure
+  for Requirement 11.1 comes with task 12.
   _Requirements: 11.1, 11.4_ (cloud)
 - [ ] 12. harbor scenarios of design "Test controller and harbor":
   routed and on-link modes, failover, hostile roles.

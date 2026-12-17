@@ -211,6 +211,7 @@ auto SecurityEngine::attach(std::uint64_t nic) -> void {
     NicState state;
     state.index = index;
     _nics.insert_or_assign(nic, std::move(state));
+    _by_index.insert_or_assign(index, nic);
 }
 
 auto SecurityEngine::detach(std::uint64_t nic) -> void {
@@ -219,6 +220,7 @@ auto SecurityEngine::detach(std::uint64_t nic) -> void {
         return;
     }
     _flows.remove_nic(it->second.index);
+    _by_index.erase(it->second.index);
     _free_indexes.push_back(it->second.index);
     _nics.erase(it);
 }
@@ -442,6 +444,11 @@ auto SecurityEngine::gateway_inbound(std::uint64_t nic, const pk::ParsedPacket& 
         _flows.note_fragment(fragment_key(index, Direction::inbound, p), now);
     }
     return matched;
+}
+
+auto SecurityEngine::nic_at(std::uint16_t index) const -> std::optional<std::uint64_t> {
+    const auto it = _by_index.find(index);
+    return it == _by_index.end() ? std::nullopt : std::optional{it->second};
 }
 
 auto SecurityEngine::local_index(std::uint64_t nic) const -> std::optional<std::uint16_t> {

@@ -160,6 +160,92 @@ auto translate_ipv4(std::span<std::byte> frame, Side side, const Ipv4Address& to
     return true;
 }
 
+namespace {
+
+constexpr std::size_t icmp_id = 4;
+
+auto is_echo(const packet::L4Header& h) -> bool {
+    return h.icmp_type == packet::icmp_echo_request || h.icmp_type == packet::icmp_echo_reply;
+}
+
+// Rewrites the 16 bits at `at` (a port or echo identifier inside the L4
+// header at `l4`, `limit` bytes of it present) and the checksum that
+// covers them: TCP and UDP through their header, ICMP its own.
+auto rewrite_port(std::span<std::byte> frame, std::size_t l4, std::size_t limit,
+                  std::uint8_t protocol, std::size_t at, std::uint16_t port) -> void {
+    std::array<std::byte, 2> old{frame[at], frame[at + 1]};
+    std::array<std::byte, 2> now{std::byte(port >> 8U), std::byte(port & 0xFFU)};
+    if (old == now) {
+        return;
+    }
+    if (protocol == packet::ipproto_icmp) {
+        if (limit >= icmp_checksum + 2) {
+            adjust(frame, l4 + icmp_checksum, old, now);
+        }
+    } else {
+        adjust_l4(frame, l4, limit, protocol, old, now);
+    }
+    std::ranges::copy(now, frame.begin() + static_cast<std::ptrdiff_t>(at));
+}
+
+// The quoted packet's port for translate_ipv4_endpoint(): the quote's
+// side opposite `outer_side`, then the ICMP checksum over the change.
+auto translate_quote_port(std::span<std::byte> frame, const packet::ParsedPacket& error,
+                          Side outer_side, std::uint16_t port) -> void {
+    const auto quoted = packet::parse_quoted(error);
+    if (!quoted || quoted->family != packet::IpFamily::ipv4 || !quoted->l4 ||
+        quoted->l4_data.empty()) {
+        return;
+    }
+    const std::size_t l4 = offset_of(frame, quoted->l4_data);
+    const std::size_t limit = quoted->l4_data.size();
+    std::size_t at = 0;
+    if (quoted->protocol == packet::ipproto_tcp || quoted->protocol == packet::ipproto_udp) {
+        at = l4 + (outer_side == Side::source ? 2 : 0);
+    } else if (quoted->protocol == packet::ipproto_icmp && is_echo(*quoted->l4) &&
+               limit >= icmp_id + 2) {
+        at = l4 + icmp_id;
+    } else {
+        return;
+    }
+    if (at + 2 > l4 + limit) {
+        return;
+    }
+    const std::size_t icmp_at = offset_of(frame, error.l4_data);
+    const std::size_t q = offset_of(frame, quoted->ip);
+    // Whole words from the even quote start, as translate_quote().
+    const std::size_t span_len = quoted->ip.size() & ~std::size_t{1};
+    std::vector<std::byte> before(frame.begin() + static_cast<std::ptrdiff_t>(q),
+                                  frame.begin() + static_cast<std::ptrdiff_t>(q + span_len));
+    rewrite_port(frame, l4, limit, quoted->protocol, at, port);
+    adjust(frame, icmp_at + icmp_checksum, before, std::span{frame}.subspan(q, span_len));
+}
+
+}  // namespace
+
+auto translate_ipv4_endpoint(std::span<std::byte> frame, Side side, const Ipv4Address& to,
+                             std::uint16_t port) -> bool {
+    if (!translate_ipv4(frame, side, to)) {
+        return false;
+    }
+    const auto p = packet::parse(frame);
+    if (!p || !p->l4 || p->l4_data.empty()) {
+        return true;  // a non-first fragment: the address alone
+    }
+    const std::size_t l4 = offset_of(frame, p->l4_data);
+    const std::size_t limit = p->l4_data.size();
+    if (p->protocol == packet::ipproto_tcp || p->protocol == packet::ipproto_udp) {
+        rewrite_port(frame, l4, limit, p->protocol, l4 + (side == Side::source ? 0 : 2), port);
+    } else if (p->protocol == packet::ipproto_icmp) {
+        if (packet::is_icmp_error(*p)) {
+            translate_quote_port(frame, *p, side, port);
+        } else if (is_echo(*p->l4) && limit >= icmp_id + 2) {
+            rewrite_port(frame, l4, limit, p->protocol, l4 + icmp_id, port);
+        }
+    }
+    return true;
+}
+
 auto decrement_hop_limit(std::span<std::byte> frame) -> bool {
     const auto p = packet::parse(frame);
     if (!p || p->hop_limit <= 1) {

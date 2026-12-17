@@ -389,8 +389,8 @@ while building it:
   packet out opens them again. An ICMPv6 error matches through its
   quoted packet; a later fragment through the fragment cache once its
   first fragment matched.
-- NAT gateways are not passed to the VSwitch yet; `NetRole` still refuses
-  a `VpcConfig` with a `nat` route (`vpc_unsupported`) until task 8.
+- NAT gateways reached the VSwitch with task 8 (see "NatEngine notes");
+  until then `NetRole` refused a `VpcConfig` with a `nat` route.
 
 ## Packet I/O
 
@@ -491,6 +491,49 @@ fragment cache).
   each owned block worth 1,024 concurrent flows *per destination*, so a
   server rarely needs more than one block; pressure comes from many
   flows to one destination (a package mirror, say).
+
+### NatEngine notes (task 8)
+
+Built in `src/oar/net/nat_engine.*`, with `FlowTable` aliases,
+`edge::translate_ipv4_endpoint` and the VSwitch's `nat` route and
+`receive_nat`. Decisions made while building it:
+
+- **Two keys, one flow.** A `FlowTable` flow may carry an alias: a
+  second key in the same open-addressing index (a slot's top bit says
+  which key it holds), so the slot array is four times the budget rather
+  than two (16 bytes per flow of budget instead of 8; about 56 more bytes
+  per flow for the alias). The flow counts once, against the forward
+  key's NIC. The reverse key's `nic` field is the engine's local index
+  for the gateway, since two VPCs' NAT gateways may share a private
+  address. NAT TCP established flows time out at 350 s and NAT UDP and
+  ICMP at 60 s, whatever the NIC's own timeouts.
+- **Exact meters.** The table calls a hook for every freed flow that has
+  an alias, however it goes (expiry, eviction, flush, replacement), so
+  the engine's flows-in-use and per-destination counts never drift.
+- **Busiest destination per gateway.** `nat_usage` reports, per gateway,
+  the most ports in use for one (protocol, remote, remote port) across
+  the blocks held, which is what the controller compares with 75% of the
+  server's ports for that gateway ("Port block lifecycle").
+- **Its own fragment cache.** The security engine's cache records that a
+  datagram was allowed, not where it was translated to; the NAT keeps
+  `(owner, direction, protocol, source, destination, id)` to the
+  translated address with the same limits (65,536, 30 s, oldest out
+  first). Later fragments change address only. The edge drops later
+  fragments for a NAT address from outside (they have no port to pick a
+  block by), so inbound the cache serves the pieces an edge cut itself.
+- **ICMP errors both ways.** Inbound, an error quoting a packet the NAT
+  sent finds the flow through the quote (without moving its state) and
+  goes back with the quote rewritten to the guest's address and port, so
+  path MTU discovery works. Outbound, an error a guest sends about a
+  reply is translated through its quote the same way. Echo replies from
+  guests and echo requests from outside open nothing.
+- **Route changes.** A packet whose forward key is live through another
+  gateway than the one its route names now opens a new flow, which
+  replaces the old one.
+- **Flushes go with the NIC's.** NAT flows are flows of the NIC, so a
+  detach, a role restart, or a security-group change that flushes the
+  NIC's flows takes them too (Requirement 5.8); the next packet opens a
+  new mapping.
 
 ## Port block lifecycle
 

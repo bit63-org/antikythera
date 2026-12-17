@@ -172,7 +172,12 @@ public:
     // (as of its last packet or policy change).
     [[nodiscard]] auto rules(std::uint64_t nic) const -> const CompiledRules*;
     [[nodiscard]] auto flows() const noexcept -> const FlowTable& { return _flows; }
+    // The same table, for the NAT engine that shares it
+    // (vpc-internet-gateways design "NatEngine").
+    [[nodiscard]] auto flow_table() noexcept -> FlowTable& { return _flows; }
     [[nodiscard]] auto local_index(std::uint64_t nic) const -> std::optional<std::uint16_t>;
+    // The attached NIC with local index `index`, if any.
+    [[nodiscard]] auto nic_at(std::uint16_t index) const -> std::optional<std::uint64_t>;
 
 private:
     struct VniPolicy {
@@ -202,6 +207,7 @@ private:
     FlowTable _flows;
     std::unordered_map<std::uint32_t, VniPolicy> _policies;
     std::unordered_map<std::uint64_t, NicState> _nics;
+    std::unordered_map<std::uint16_t, std::uint64_t> _by_index;
     std::vector<std::uint16_t> _free_indexes;
     std::uint32_t _next_index{0};
     std::uint64_t _generation{0};

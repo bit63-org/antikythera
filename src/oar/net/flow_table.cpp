@@ -113,13 +113,15 @@ auto FlowTable::FragmentHash::operator()(const FragmentKey& k) const noexcept ->
 
 FlowTable::FlowTable(FlowTableConfig config, const SipKey& key)
     : _config(config), _key(key), _wheel(wheel_slots), _fragments(0, FragmentHash{key}) {
-    _config.budget = std::max<std::uint32_t>(_config.budget, 1);
+    // Slot values keep the top bit for aliases.
+    _config.budget = std::clamp<std::uint32_t>(_config.budget, 1, alias_bit - 1);
     _flows.resize(_config.budget);
     _free.reserve(_config.budget);
     for (std::uint32_t i = _config.budget; i > 0; --i) {
         _free.push_back(i - 1);
     }
-    const std::size_t slots = std::bit_ceil(std::size_t{_config.budget} * 2);
+    // Up to two keys per flow (NAT flows), kept under half full.
+    const std::size_t slots = std::bit_ceil(std::size_t{_config.budget} * 4);
     _slots.assign(slots, 0);
     _mask = slots - 1;
 }
@@ -144,11 +146,54 @@ auto FlowTable::find_index(const FlowKey& key, std::uint64_t h) const -> std::ui
         if (v == 0) {
             return none;
         }
-        const Flow& f = _flows[v - 1];
-        if (f.hash == h && f.key == key) {
-            return v - 1;
+        const std::uint32_t i = (v & ~alias_bit) - 1;
+        const Flow& f = _flows[i];
+        if ((v & alias_bit) == 0 ? (f.hash == h && f.key == key)
+                                 : (f.alias_hash == h && f.alias && *f.alias == key)) {
+            return i;
         }
     }
+}
+
+auto FlowTable::slot_hash(std::uint32_t slot) const -> std::uint64_t {
+    const Flow& f = _flows[(slot & ~alias_bit) - 1];
+    return (slot & alias_bit) == 0 ? f.hash : f.alias_hash;
+}
+
+auto FlowTable::insert_slot(std::uint32_t value, std::uint64_t h) -> void {
+    std::size_t pos = h & _mask;
+    while (_slots[pos] != 0) {
+        pos = (pos + 1) & _mask;
+    }
+    _slots[pos] = value;
+}
+
+auto FlowTable::erase_slot(std::uint32_t value, std::uint64_t h) -> void {
+    // Remove from the index, shifting later probes back into the hole.
+    std::size_t pos = h & _mask;
+    while (_slots[pos] != value) {
+        pos = (pos + 1) & _mask;
+    }
+    _slots[pos] = 0;
+    for (std::size_t j = (pos + 1) & _mask; _slots[j] != 0; j = (j + 1) & _mask) {
+        const std::size_t home = slot_hash(_slots[j]) & _mask;
+        // The entry at j may fill the hole unless its home lies cyclically
+        // in (pos, j].
+        const bool stays = pos <= j ? (pos < home && home <= j) : (pos < home || home <= j);
+        if (!stays) {
+            _slots[pos] = _slots[j];
+            _slots[j] = 0;
+            pos = j;
+        }
+    }
+}
+
+auto FlowTable::info(const Flow& f) const -> FlowInfo {
+    return FlowInfo{.key = f.key,
+                    .state = f.state,
+                    .initiated_inbound = f.initiated_inbound,
+                    .expires = f.expires,
+                    .alias = f.alias};
 }
 
 auto FlowTable::nic_state(std::uint16_t nic) -> NicState& {
@@ -222,7 +267,12 @@ auto FlowTable::schedule(std::uint32_t i, Seconds expires) -> void {
 
 auto FlowTable::timeout(const Flow& f) const -> Seconds {
     const auto it = _nics.find(f.key.nic);
-    const NicTracking t = it == _nics.end() ? NicTracking{} : it->second.tracking;
+    NicTracking t = it == _nics.end() ? NicTracking{} : it->second.tracking;
+    if (f.key.kind == FlowKind::nat) {
+        t.tcp_established = nat_tcp_established_timeout;
+        t.udp = nat_udp_timeout;
+        t.udp_stream = nat_udp_timeout;
+    }
     switch (f.state) {
         case FlowState::tcp_syn:
             return tcp_syn_timeout;
@@ -318,22 +368,9 @@ auto FlowTable::advance(Flow& f, std::uint32_t i, Direction d, std::uint8_t flag
 
 auto FlowTable::free_flow(std::uint32_t i) -> void {
     Flow& f = _flows[i];
-    // Remove from the index, shifting later probes back into the hole.
-    std::size_t pos = f.hash & _mask;
-    while (_slots[pos] != i + 1) {
-        pos = (pos + 1) & _mask;
-    }
-    _slots[pos] = 0;
-    for (std::size_t j = (pos + 1) & _mask; _slots[j] != 0; j = (j + 1) & _mask) {
-        const std::size_t home = _flows[_slots[j] - 1].hash & _mask;
-        // The entry at j may fill the hole unless its home lies cyclically
-        // in (pos, j].
-        const bool stays = pos <= j ? (pos < home && home <= j) : (pos < home || home <= j);
-        if (!stays) {
-            _slots[pos] = _slots[j];
-            _slots[j] = 0;
-            pos = j;
-        }
+    erase_slot(i + 1, f.hash);
+    if (f.alias) {
+        erase_slot((i + 1) | alias_bit, f.alias_hash);
     }
     unlink(_wheel[f.expires % wheel_slots], i, &Flow::wheel);
     NicState& n = nic_state(f.key.nic);
@@ -343,8 +380,13 @@ auto FlowTable::free_flow(std::uint32_t i) -> void {
     }
     --n.count;
     --_size;
+    const std::optional<FlowKey> key = f.alias ? std::optional{f.key} : std::nullopt;
+    const std::optional<FlowKey> alias = f.alias;
     f = Flow{};
     _free.push_back(i);
+    if (alias && _alias_freed) {
+        _alias_freed(*key, *alias);
+    }
 }
 
 auto FlowTable::evict_oldest_embryonic(std::uint16_t nic) -> bool {
@@ -386,34 +428,44 @@ auto FlowTable::find_info(const FlowKey& key, Seconds now) const -> std::optiona
     if (i == none || _flows[i].expires <= now) {
         return std::nullopt;
     }
-    const Flow& f = _flows[i];
-    return FlowInfo{.key = f.key,
-                    .state = f.state,
-                    .initiated_inbound = f.initiated_inbound,
-                    .expires = f.expires};
+    return info(_flows[i]);
 }
 
 auto FlowTable::flows() const -> std::vector<FlowInfo> {
     std::vector<FlowInfo> out;
     for (const Flow& f : _flows) {
         if (f.in_use) {
-            out.push_back({.key = f.key,
-                           .state = f.state,
-                           .initiated_inbound = f.initiated_inbound,
-                           .expires = f.expires});
+            out.push_back(info(f));
         }
     }
     return out;
 }
 
-auto FlowTable::open(const FlowKey& key, Direction d, std::uint8_t tcp_flags, Seconds now)
-    -> std::expected<void, OpenError> {
+auto FlowTable::flush_if(const std::function<bool(const FlowInfo&)>& drop) -> std::size_t {
+    std::size_t freed = 0;
+    for (std::uint32_t i = 0; i < _flows.size(); ++i) {
+        if (_flows[i].in_use && drop(info(_flows[i]))) {
+            free_flow(i);
+            ++freed;
+        }
+    }
+    return freed;
+}
+
+auto FlowTable::open(const FlowKey& key, Direction d, std::uint8_t tcp_flags, Seconds now,
+                     const FlowKey* alias) -> std::expected<void, OpenError> {
     if (!_tick) {
         _tick = now;
     }
     const std::uint64_t h = hash(key);
     if (const std::uint32_t old = find_index(key, h); old != none) {
         free_flow(old);  // an expired flow track() did not reach, or a misuse
+    }
+    const std::uint64_t ah = alias == nullptr ? 0 : hash(*alias);
+    if (alias != nullptr) {
+        if (const std::uint32_t old = find_index(*alias, ah); old != none) {
+            free_flow(old);
+        }
     }
     while (nic_state(key.nic).count >= nic_state(key.nic).tracking.max_flows) {
         if (!evict_oldest_embryonic(key.nic)) {
@@ -449,11 +501,12 @@ auto FlowTable::open(const FlowKey& key, Direction d, std::uint8_t tcp_flags, Se
     f.in_use = true;
     f.initiated_inbound = d == Direction::inbound;
     f.state = initial_state(key.protocol, tcp_flags);
-    std::size_t pos = h & _mask;
-    while (_slots[pos] != 0) {
-        pos = (pos + 1) & _mask;
+    insert_slot(i + 1, h);
+    if (alias != nullptr) {
+        f.alias = *alias;
+        f.alias_hash = ah;
+        insert_slot((i + 1) | alias_bit, ah);
     }
-    _slots[pos] = i + 1;
     NicState& n = nic_state(key.nic);
     push_back(n.all, i, &Flow::by_nic);
     if (embryonic(f.state)) {

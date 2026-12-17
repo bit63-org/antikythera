@@ -52,6 +52,7 @@ ak_add_test(packet_socket_port_test SOURCES packet_socket_port_test.cpp LIBS ak:
 ak_add_test(edge_role_test SOURCES edge_role_test.cpp LIBS ak::oar_net_role)
 ak_add_test(security_rules_test SOURCES security_rules_test.cpp LIBS ak::oar_net)
 ak_add_test(flow_table_test SOURCES flow_table_test.cpp LIBS ak::oar_net)
+ak_add_test(nat_engine_test SOURCES nat_engine_test.cpp LIBS ak::oar_net)
 ak_add_test(security_engine_test SOURCES security_engine_test.cpp LIBS ak::oar_net)
 ak_add_test(oam_test          SOURCES oam_test.cpp          LIBS ak::oar_net)
 ak_add_test(vtep_test         SOURCES vtep_test.cpp         LIBS ak::oar_net)

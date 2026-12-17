@@ -54,6 +54,17 @@
 //     proportional to its own (per-NIC intrusive lists), for detach,
 //     membership changes and a NIC leaving the enforced set (Requirement
 //     2.8).
+//   - NAT flows (vpc-internet-gateways Requirement 5, design "NatEngine",
+//     task 8) have two keys: the forward key (kind nat, the NIC's view)
+//     and an alias, the reverse key (kind nat_reverse) a reply from
+//     outside finds them by. Both sit in the one index, so the slot array
+//     is four times the budget rather than two; the flow counts once,
+//     against the forward key's NIC. Established NAT TCP flows time out
+//     after 350 s, as EC2's NAT gateway does, and NAT UDP and ICMP after
+//     60 s, whatever the NIC's own timeouts; other TCP states keep the
+//     security-group timeouts. The free hook tells the NAT engine about
+//     every NAT flow that goes, however it goes (expiry, eviction, flush),
+//     so its per-destination port counts stay exact.
 //
 // Time is whole seconds on the role's steady clock, supplied by the
 // caller, so tests run on a fake clock. Not thread-safe: one data-plane
@@ -62,6 +73,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <list>
 #include <optional>
 #include <unordered_map>
@@ -113,7 +125,14 @@ inline constexpr std::uint32_t default_role_fragments = 65'536;
 enum class FlowKind : std::uint8_t {
     security,
     eigw,
+    nat,          // a NAT flow's forward key: the NIC's private address and port
+    nat_reverse,  // its reverse key: nic is the NAT engine's gateway index,
+                  // local the NAT gateway address and port
 };
+
+// NAT flow timeouts (vpc-internet-gateways Requirement 5.7).
+inline constexpr Seconds nat_tcp_established_timeout = 350;
+inline constexpr Seconds nat_udp_timeout = 60;
 
 // A flow from its NIC's point of view. ICMP echo keeps its identifier in
 // local_port and zero in remote_port.
@@ -174,7 +193,11 @@ struct FlowInfo {
     FlowState state{FlowState::unreplied};
     bool initiated_inbound{false};
     Seconds expires{0};
+    std::optional<FlowKey> alias{};  // a NAT flow's reverse key
 };
+
+// Called with a freed flow's key and alias, for flows that have an alias.
+using AliasFreed = std::function<void(const FlowKey& key, const FlowKey& alias)>;
 
 class FlowTable {
 public:
@@ -197,9 +220,17 @@ public:
     [[nodiscard]] auto contains(const FlowKey& key, Seconds now) const -> bool;
     // Records a flow the rules admitted, started by a packet travelling
     // in direction `d`, evicting as the limits say. The key must not be
-    // live already (track() it first).
-    auto open(const FlowKey& key, Direction d, std::uint8_t tcp_flags, Seconds now)
-        -> std::expected<void, OpenError>;
+    // live already (track() it first). `alias`, if given, is a second key
+    // that finds the same flow (track(), contains() and find_info() take
+    // either); it must not be live either. A flow that holds the alias but
+    // has expired is freed first.
+    auto open(const FlowKey& key, Direction d, std::uint8_t tcp_flags, Seconds now,
+              const FlowKey* alias = nullptr) -> std::expected<void, OpenError>;
+    // Frees every flow `drop` picks, in time proportional to the budget
+    // (NAT block and gateway removal); returns how many.
+    auto flush_if(const std::function<bool(const FlowInfo&)>& drop) -> std::size_t;
+    // The hook told of every freed flow that has an alias (one at most).
+    auto set_alias_freed(AliasFreed hook) -> void { _alias_freed = std::move(hook); }
 
     // Frees flows that expired by `now`, at most max_expired_per_poll per
     // call; returns how many.
@@ -217,11 +248,14 @@ public:
     [[nodiscard]] auto nic_fragments(std::uint16_t nic) const -> std::size_t;
     // Every live-or-unswept flow (tests).
     [[nodiscard]] auto flows() const -> std::vector<FlowInfo>;
-    // The flow with `key`, if present and live (tests).
+    // The flow with `key` (or with `key` as its alias), if present and
+    // live.
     [[nodiscard]] auto find_info(const FlowKey& key, Seconds now) const -> std::optional<FlowInfo>;
 
 private:
     static constexpr std::uint32_t none = 0xFFFF'FFFF;
+    // A slot holding a flow's alias rather than its key.
+    static constexpr std::uint32_t alias_bit = 0x8000'0000;
 
     struct Links {
         std::uint32_t prev{none};
@@ -234,6 +268,8 @@ private:
     struct Flow {
         FlowKey key;
         std::uint64_t hash{0};
+        std::optional<FlowKey> alias;
+        std::uint64_t alias_hash{0};
         Seconds expires{0};
         FlowState state{FlowState::unreplied};
         bool initiated_inbound{false};
@@ -263,6 +299,10 @@ private:
 
     [[nodiscard]] auto hash(const FlowKey& key) const noexcept -> std::uint64_t;
     [[nodiscard]] auto find_index(const FlowKey& key, std::uint64_t h) const -> std::uint32_t;
+    [[nodiscard]] auto slot_hash(std::uint32_t slot) const -> std::uint64_t;
+    auto insert_slot(std::uint32_t value, std::uint64_t h) -> void;
+    auto erase_slot(std::uint32_t value, std::uint64_t h) -> void;
+    [[nodiscard]] auto info(const Flow& f) const -> FlowInfo;
     [[nodiscard]] auto timeout(const Flow& f) const -> Seconds;
     auto nic_state(std::uint16_t nic) -> NicState&;
     auto unlink(ListHead& list, std::uint32_t i, Links Flow::* links) -> void;
@@ -285,6 +325,7 @@ private:
     std::vector<ListHead> _wheel;  // wheel_slots heads
     std::optional<Seconds> _tick;  // the next second the wheel will visit
     std::unordered_map<std::uint16_t, NicState> _nics;
+    AliasFreed _alias_freed;
 
     // Per NIC, least recently used first; the map indexes every entry.
     std::unordered_map<std::uint16_t, FragmentList> _nic_fragment_lru;

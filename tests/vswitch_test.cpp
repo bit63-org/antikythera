@@ -3045,4 +3045,163 @@ BOOST_FIXTURE_TEST_CASE(eigw_flows_expire, Gateways,
     BOOST_TEST(port_a.frames.empty());
 }
 
+// vpc-internet-gateways Requirement 5 (task 8): `nat` routes through the
+// NAT engine, and replies for the NAT gateway back to the NIC.
+namespace {
+
+constexpr std::uint64_t nat_id = 0x6003;
+
+auto nat_address() -> nb::Ipv4Address {
+    return ip4(200);
+}
+
+// igw_config() with a NAT gateway owning block 0, and 0.0.0.0/0 to it.
+auto nat_config() -> net::VpcConfig {
+    auto c = igw_config();
+    c.gateways.push_back({.id = nat_id,
+                          .kind = net::GatewayKind::nat,
+                          .subnet_id = subnet_a,
+                          .addresses = {nat_address()},
+                          .blocks = {{.address_index = 0, .block = 0}}});
+    c.tables[0].routes[0].target = NicId{nat_id};
+    c.tables[0].routes[0].gateway = net::GatewayKind::nat;
+    return c;
+}
+
+auto src_port(const std::vector<std::byte>& f) -> std::uint16_t {
+    return pk::parse(f)->l4->src_port;
+}
+
+}  // namespace
+
+BOOST_FIXTURE_TEST_CASE(nat_route_out_and_back, Gateways,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    BOOST_REQUIRE(sw.set_vpc_config(vpc, nat_config()));
+    BOOST_REQUIRE(sw.nat() != nullptr);
+    send(nic_a,
+         udp4(gateway::gw_mac(), mac_of(nic_a), ip4(11), internet4(), test_port, remote_port));
+    BOOST_REQUIRE(underlay.sent.size() == 1);
+    const Sent& s = underlay.sent[0];
+    BOOST_TEST((s.vtep == vtep(edge_one) || s.vtep == vtep(edge_two)));
+    // From the NAT gateway to the internet gateway, source translated.
+    BOOST_TEST((s.nics == geneve::NicPair{.src = NicId{nat_id}, .dst = NicId{igw_id}}));
+    const auto sent = pk::parse(s.frame);
+    BOOST_REQUIRE(sent.has_value());
+    BOOST_TEST((sent->src4 == nat_address()));
+    const std::uint16_t port = src_port(s.frame);
+    BOOST_TEST(port >= 1024U);
+    BOOST_TEST(port < 2048U);
+    BOOST_TEST(std::to_integer<int>(s.frame[ttl_at]) == fr::default_ttl - 1);
+    BOOST_TEST(valid_ipv4_checksum(s.frame));
+    BOOST_TEST(sw.counters().tx_nat == 1);
+    BOOST_TEST(sw.counters().tx_gateway == 0);
+
+    // The reply: from the igw, to the NAT gateway's ID, for its address.
+    const auto reply =
+        udp4(gateway::gw_mac(), gateway::gw_mac(), internet4(), nat_address(), remote_port, port);
+    from_edge(igw_id, NicId{nat_id}, reply, edge_two);
+    BOOST_REQUIRE(port_a.frames.size() == 1);
+    const auto& got = port_a.frames[0];
+    BOOST_TEST(std::ranges::equal(std::span{got}.first(mac_size), mac_of(nic_a)));
+    BOOST_TEST(std::ranges::equal(std::span{got}.subspan(mac_size, mac_size), gateway::gw_mac()));
+    const auto back = pk::parse(got);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((back->dst4 == ip4(11)));
+    BOOST_TEST(back->l4->dst_port == test_port);
+    BOOST_TEST(sw.counters().rx_nat == 1);
+    BOOST_TEST(sw.counters().rx_delivered == 1);
+
+    // Another remote port is no reply; nor is the eigw's naming the NAT.
+    from_edge(igw_id, NicId{nat_id},
+              udp4(gateway::gw_mac(), gateway::gw_mac(), internet4(), nat_address(),
+                   remote_port + 1, port));
+    BOOST_TEST(sw.counters().rx_drop_nat_no_flow == 1);
+    from_edge(eigw_id, NicId{nat_id}, reply);
+    BOOST_TEST(port_a.frames.size() == 1U);
+    // The NAT gateway never sends from outside.
+    from_edge(nat_id, nic_a, reply);
+    BOOST_TEST(sw.counters().rx_drop_edge_gateway == 1);
+
+    const auto usage = sw.nat_usage();
+    BOOST_REQUIRE(usage.size() == 1U);
+    BOOST_TEST(usage[0].gateway_id == nat_id);
+    BOOST_TEST(usage[0].meter.flows_in_use == 1U);
+    BOOST_TEST(usage[0].meter.blocks_held == 1U);
+
+    // Detaching the NIC drops its NAT flows (Requirement 5.8).
+    BOOST_REQUIRE(sw.detach(nic_a));
+    BOOST_REQUIRE(sw.attach(nic_a, port_a));
+    from_edge(igw_id, NicId{nat_id}, reply);
+    BOOST_TEST(sw.counters().rx_drop_nat_no_flow == 2);
+    BOOST_TEST(sw.nat_usage()[0].meter.flows_in_use == 0U);
+}
+
+BOOST_FIXTURE_TEST_CASE(nat_route_drops, Gateways,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // No internet gateway listed: nowhere to send.
+    auto c = nat_config();
+    c.gateways.erase(c.gateways.begin());
+    BOOST_REQUIRE(sw.set_vpc_config(vpc, c));
+    const auto f =
+        udp4(gateway::gw_mac(), mac_of(nic_a), ip4(11), internet4(), test_port, remote_port);
+    send(nic_a, f);
+    BOOST_TEST(sw.counters().tx_drop_no_igw == 1);
+    BOOST_TEST(underlay.sent.empty());
+    // Other protocols are not translated.
+    BOOST_REQUIRE(sw.set_vpc_config(vpc, nat_config()));
+    send(nic_a, fr::ipv4(gateway::gw_mac(), mac_of(nic_a), ip4(11), internet4(), 47,
+                         std::vector<std::byte>(8)));
+    BOOST_TEST(sw.counters().tx_drop_nat_protocol == 1);
+    // A config without blocks owns no port.
+    c = nat_config();
+    c.gateways.back().blocks.clear();
+    BOOST_REQUIRE(sw.set_vpc_config(vpc, c));
+    send(nic_a, f);
+    BOOST_TEST(sw.counters().tx_drop_nat_ports == 1);
+    BOOST_TEST(underlay.sent.empty());
+    // Removing the config clears the engine's gateways.
+    sw.clear_vpc_config(vpc);
+    BOOST_TEST(sw.nat_usage().empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(nat_gateway_validation, Gateways,
+                        *boost::unit_test::timeout(unit_timeout_seconds)) {
+    using net::VpcConfigError;
+    BOOST_REQUIRE(sw.set_vpc_config(vpc, nat_config()));
+    // A nat route carries IPv4 only.
+    auto c = nat_config();
+    c.tables[0].routes[1].target = NicId{nat_id};
+    c.tables[0].routes[1].gateway = net::GatewayKind::nat;
+    BOOST_TEST((sw.set_vpc_config(vpc, c).error() == VpcConfigError::bad_route));
+    const auto bad = [&](auto change) {
+        auto g = nat_config();
+        change(g.gateways.back());
+        return sw.set_vpc_config(vpc, g).error() == VpcConfigError::bad_gateway;
+    };
+    BOOST_TEST(bad([](net::VpcGateway& g) { g.subnet_id = 0x9999; }));
+    BOOST_TEST(bad([](net::VpcGateway& g) { g.addresses.clear(); }));
+    BOOST_TEST(bad([](net::VpcGateway& g) { g.addresses.assign(9, ip4(200)); }));
+    BOOST_TEST(bad([](net::VpcGateway& g) { g.addresses.push_back(ip4(200)); }));  // twice
+    BOOST_TEST(bad([](net::VpcGateway& g) { g.addresses = {internet4()}; }));      // outside
+    BOOST_TEST(bad([](net::VpcGateway& g) { g.blocks = {{.address_index = 1, .block = 0}}; }));
+    BOOST_TEST(bad([](net::VpcGateway& g) { g.blocks = {{.address_index = 0, .block = 63}}; }));
+    BOOST_TEST(bad([](net::VpcGateway& g) {
+        g.blocks = {{.address_index = 0, .block = 2}, {.address_index = 0, .block = 1}};
+    }));
+    // An igw carries none of a NAT gateway's fields.
+    c = nat_config();
+    c.gateways[0].addresses = {ip4(201)};
+    BOOST_TEST((sw.set_vpc_config(vpc, c).error() == VpcConfigError::bad_gateway));
+    // Up to 16 NAT gateways.
+    c = nat_config();
+    for (std::uint64_t i = 1; i <= 16; ++i) {
+        auto g = c.gateways.back();
+        g.id = nat_id + i;
+        c.gateways.push_back(g);
+    }
+    BOOST_TEST((sw.set_vpc_config(vpc, c).error() == VpcConfigError::bad_gateway));
+    c.gateways.pop_back();
+    BOOST_TEST(sw.set_vpc_config(vpc, c).has_value());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -128,7 +128,7 @@ auto UdpEndpoint::receive(std::span<std::byte> buffer) -> std::optional<Datagram
     return d;
 }
 
-auto pump(UdpEndpoint& endpoint, Vtep& vtep, VSwitch& vswitch, std::span<std::byte> buffer,
+auto pump(DatagramEndpoint& endpoint, Vtep& vtep, VSwitch& vswitch, std::span<std::byte> buffer,
           std::size_t budget, VtepClock::time_point now) -> std::size_t {
     std::size_t read = 0;
     while (read < budget) {

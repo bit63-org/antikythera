@@ -155,5 +155,8 @@ task 13.
     `XdpPort` and the `io`/`queue` operator settings; `xdp_port_test`,
     the netns scenario and `edge_bench` on AF_XDP (design "AF_XDP
     notes"). libbpf from the system until an overlay port exists.
-  - [ ] 16b. `XdpEndpoint` for the underlay.
+  - [x] 16b. `XdpEndpoint` for the underlay (`DatagramEndpoint`,
+    underlay-mode `XdpProgram`, rtnetlink next hops with a kernel-socket
+    fallback, `--xdp-underlay`); `xdp_endpoint_test` and the netns
+    scenario with `EDGE_IO=xdp`.
   - [ ] 16c. The 25GbE measurement and the DPDK decision (hardware).

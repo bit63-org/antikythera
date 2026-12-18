@@ -28,6 +28,10 @@
 // with XdpMode::automatic trying zero-copy first; the program attaches in
 // driver mode, or generic (SKB) mode where the driver has no XDP.
 //
+// Underlay mode (XdpEndpoint) redirects only unfragmented IPv6 UDP to the
+// VTEP's address and Geneve port; the kernel keeps neighbor discovery,
+// fragments and everything else.
+//
 // Built only with libbpf (AK_HAS_XDP); without it create() says so and
 // the callers use AF_PACKET and UdpEndpoint. Needs CAP_NET_ADMIN, CAP_BPF
 // (or CAP_SYS_ADMIN) and CAP_NET_RAW. Not thread-safe: one socket per
@@ -144,6 +148,11 @@ public:
     // (driver mode, else generic). Fails if another program is attached.
     static auto attach_outside(int ifindex, const XdpPassList& pass)
         -> std::expected<std::unique_ptr<XdpProgram>, std::string>;
+    // Loads the underlay-mode program: IPv6 UDP to `vtep` port `port` (not
+    // fragmented, no extension headers) to the socket, everything else to
+    // the kernel.
+    static auto attach_underlay(int ifindex, const Ipv6Address& vtep, std::uint16_t port)
+        -> std::expected<std::unique_ptr<XdpProgram>, std::string>;
 
     XdpProgram(const XdpProgram&) = delete;
     auto operator=(const XdpProgram&) -> XdpProgram& = delete;
@@ -163,6 +172,9 @@ public:
 
 private:
     XdpProgram() = default;
+    // Loads `code` (struct bpf_insn, eight bytes each) and attaches it.
+    auto load_and_attach(int ifindex, const char* name, std::span<const std::uint64_t> code)
+        -> std::expected<void, std::string>;
 
     int _ifindex{0};
     int _prog{-1};

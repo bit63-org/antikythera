@@ -85,6 +85,16 @@ auto XdpProgram::attach_outside(int /*ifindex*/, const XdpPassList& /*pass*/)
     -> std::expected<std::unique_ptr<XdpProgram>, std::string> {
     return std::unexpected("built without AF_XDP (libbpf not found)");
 }
+auto XdpProgram::attach_underlay(int /*ifindex*/, const Ipv6Address& /*vtep*/,
+                                 std::uint16_t /*port*/)
+    -> std::expected<std::unique_ptr<XdpProgram>, std::string> {
+    return std::unexpected("built without AF_XDP (libbpf not found)");
+}
+auto XdpProgram::load_and_attach(int /*ifindex*/, const char* /*name*/,
+                                 std::span<const std::uint64_t> /*code*/)
+    -> std::expected<void, std::string> {
+    return std::unexpected("built without AF_XDP (libbpf not found)");
+}
 XdpProgram::~XdpProgram() = default;
 auto XdpProgram::bind(const XdpSocket& /*socket*/) -> std::expected<void, std::string> {
     return std::unexpected("built without AF_XDP (libbpf not found)");
@@ -436,6 +446,10 @@ public:
     auto store(std::uint8_t size, std::uint8_t dst, std::uint8_t src, std::int16_t off) -> void {
         emit(BPF_STX | size | BPF_MEM, dst, src, off, 0);
     }
+    auto load_imm64(std::uint8_t dst, std::uint64_t value) -> void {
+        emit(BPF_LD | BPF_DW | BPF_IMM, dst, 0, 0, static_cast<std::int32_t>(value & 0xFFFFFFFFU));
+        emit(0, 0, 0, 0, static_cast<std::int32_t>(value >> 32U));
+    }
     auto map_fd(std::uint8_t dst, int fd) -> void {
         emit(BPF_LD | BPF_DW | BPF_IMM, dst, BPF_PSEUDO_MAP_FD, 0, fd);
         emit(0, 0, 0, 0, 0);
@@ -604,6 +618,57 @@ auto outside_program(int xsks, int pass4, int pass6) -> std::vector<bpf_insn> {
     return a.finish();
 }
 
+constexpr std::int32_t udp_end = eth_size + 40 + 8;
+constexpr std::int16_t udp_dport = eth_size + 40 + 2;
+constexpr std::uint8_t ipproto_udp = 17;
+
+// Underlay mode (see the header): IPv6, next header UDP, the VTEP's
+// address and port; anything else passes. The address is compared as two
+// native 64-bit loads against the same loads of the configured bytes.
+auto underlay_program(int xsks, const Ipv6Address& vtep, std::uint16_t port)
+    -> std::vector<bpf_insn> {
+    std::uint64_t hi = 0;
+    std::uint64_t lo = 0;
+    std::memcpy(&hi, vtep.data(), sizeof hi);
+    std::memcpy(&lo, vtep.data() + sizeof hi, sizeof lo);
+    Assembler a;
+    const auto pass = a.label();
+    a.mov_reg(r6, r1);
+    a.load(BPF_W, r7, r6, static_cast<std::int16_t>(offsetof(xdp_md, data)));
+    a.load(BPF_W, r8, r6, static_cast<std::int16_t>(offsetof(xdp_md, data_end)));
+    a.mov_reg(r4, r7);
+    a.add_imm(r4, udp_end);
+    a.jump_reg(BPF_JGT, r4, r8, pass);
+    a.load(BPF_H, r5, r7, eth_type);
+    a.jump_imm(BPF_JNE, r5, wire16(0x86DD), pass);
+    a.load(BPF_B, r5, r7, ipv6_next);
+    a.jump_imm(BPF_JNE, r5, ipproto_udp, pass);
+    a.load(BPF_DW, r5, r7, ipv6_dst);
+    a.load_imm64(r4, hi);
+    a.jump_reg(BPF_JNE, r5, r4, pass);
+    a.load(BPF_DW, r5, r7, ipv6_dst + 8);
+    a.load_imm64(r4, lo);
+    a.jump_reg(BPF_JNE, r5, r4, pass);
+    a.load(BPF_H, r5, r7, udp_dport);
+    a.jump_imm(BPF_JNE, r5, wire16(port), pass);
+    a.map_fd(r1, xsks);
+    a.load(BPF_W, r2, r6, static_cast<std::int16_t>(offsetof(xdp_md, rx_queue_index)));
+    a.mov_imm(r3, XDP_PASS);
+    a.call(BPF_FUNC_redirect_map);
+    a.exit();
+    a.bind(pass);
+    a.mov_imm(r0, XDP_PASS);
+    a.exit();
+    return a.finish();
+}
+
+auto as_words(const std::vector<bpf_insn>& code) -> std::vector<std::uint64_t> {
+    static_assert(sizeof(bpf_insn) == sizeof(std::uint64_t));
+    std::vector<std::uint64_t> out(code.size());
+    std::memcpy(out.data(), code.data(), code.size() * sizeof(bpf_insn));
+    return out;
+}
+
 // The program attached to `ifindex` in `mode`, as a new fd, if it is one
 // of ours (its name starts "ak_"); -1 otherwise.
 auto stale_program(int ifindex, std::uint32_t mode) -> int {
@@ -660,19 +725,48 @@ auto XdpProgram::attach_outside(int ifindex, const XdpPassList& pass)
             return std::unexpected(fail("pass6 map"));
         }
     }
-    const auto code = outside_program(p->_xsks, p->_pass4, p->_pass6);
+    if (auto loaded = p->load_and_attach(ifindex, "ak_outside",
+                                         as_words(outside_program(p->_xsks, p->_pass4, p->_pass6)));
+        !loaded) {
+        return std::unexpected(loaded.error());
+    }
+    return p;
+}
+
+auto XdpProgram::attach_underlay(int ifindex, const Ipv6Address& vtep, std::uint16_t port)
+    -> std::expected<std::unique_ptr<XdpProgram>, std::string> {
+    std::unique_ptr<XdpProgram> p{new XdpProgram{}};
+    p->_ifindex = ifindex;
+    p->_xsks = bpf_map_create(BPF_MAP_TYPE_XSKMAP, "ak_xsks", sizeof(std::uint32_t),
+                              sizeof(std::uint32_t), max_queues, nullptr);
+    if (p->_xsks < 0) {
+        errno = -p->_xsks;
+        return std::unexpected(fail("bpf_map_create"));
+    }
+    if (auto loaded = p->load_and_attach(ifindex, "ak_underlay",
+                                         as_words(underlay_program(p->_xsks, vtep, port)));
+        !loaded) {
+        return std::unexpected(loaded.error());
+    }
+    return p;
+}
+
+auto XdpProgram::load_and_attach(int ifindex, const char* name, std::span<const std::uint64_t> code)
+    -> std::expected<void, std::string> {
     // Errors come back in our own messages, with the verifier's log.
     static_cast<void>(libbpf_set_print(nullptr));
+    std::vector<bpf_insn> insns(code.size());
+    std::memcpy(insns.data(), code.data(), code.size_bytes());
     std::vector<char> log(1U << 16U);
     bpf_prog_load_opts opts{};
     opts.sz = sizeof opts;
     opts.log_level = 1;
     opts.log_size = static_cast<std::uint32_t>(log.size());
     opts.log_buf = log.data();
-    p->_prog = bpf_prog_load(BPF_PROG_TYPE_XDP, "ak_outside", "Dual BSD/GPL", code.data(),
-                             code.size(), &opts);
-    if (p->_prog < 0) {
-        const int err = -p->_prog;
+    _prog =
+        bpf_prog_load(BPF_PROG_TYPE_XDP, name, "Dual BSD/GPL", insns.data(), insns.size(), &opts);
+    if (_prog < 0) {
+        const int err = -_prog;
         return std::unexpected(std::format("load XDP program: {}: {}", std::strerror(err),
                                            std::string_view{log.data()}));
     }
@@ -680,11 +774,11 @@ auto XdpProgram::attach_outside(int ifindex, const XdpPassList& pass)
     // a program someone else attached. One of ours left by a role that
     // crashed (no detach) is replaced: the caller's socket already holds
     // the queue, so no live role is using that program on it.
-    if (bpf_xdp_attach(ifindex, p->_prog, XDP_FLAGS_UPDATE_IF_NOEXIST | XDP_FLAGS_DRV_MODE,
-                       nullptr) == 0) {
-        p->_driver_mode = true;
+    if (bpf_xdp_attach(ifindex, _prog, XDP_FLAGS_UPDATE_IF_NOEXIST | XDP_FLAGS_DRV_MODE, nullptr) ==
+        0) {
+        _driver_mode = true;
     } else if (const int err = bpf_xdp_attach(
-                   ifindex, p->_prog, XDP_FLAGS_UPDATE_IF_NOEXIST | XDP_FLAGS_SKB_MODE, nullptr);
+                   ifindex, _prog, XDP_FLAGS_UPDATE_IF_NOEXIST | XDP_FLAGS_SKB_MODE, nullptr);
                err != 0) {
         bool replaced = false;
         for (const std::uint32_t mode :
@@ -696,10 +790,10 @@ auto XdpProgram::attach_outside(int ifindex, const XdpPassList& pass)
             bpf_xdp_attach_opts replace{};
             replace.sz = sizeof replace;
             replace.old_prog_fd = old;
-            replaced = bpf_xdp_attach(ifindex, p->_prog, mode | XDP_FLAGS_REPLACE, &replace) == 0;
+            replaced = bpf_xdp_attach(ifindex, _prog, mode | XDP_FLAGS_REPLACE, &replace) == 0;
             ::close(old);
             if (replaced) {
-                p->_driver_mode = mode == XDP_FLAGS_DRV_MODE;
+                _driver_mode = mode == XDP_FLAGS_DRV_MODE;
                 break;
             }
         }
@@ -708,8 +802,8 @@ auto XdpProgram::attach_outside(int ifindex, const XdpPassList& pass)
             return std::unexpected(fail("attach XDP program"));
         }
     }
-    p->_attached = true;
-    return p;
+    _attached = true;
+    return {};
 }
 
 XdpProgram::~XdpProgram() {

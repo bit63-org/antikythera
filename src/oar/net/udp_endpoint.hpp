@@ -51,7 +51,21 @@ struct Datagram {
     bool truncated{false};  // larger than the buffer; drop it
 };
 
-class UdpEndpoint final : public DatagramSender {
+// What the roles' pump() reads underlay datagrams from and sends them
+// through: UdpEndpoint (kernel sockets) or XdpEndpoint (AF_XDP,
+// vpc-internet-gateways task 16).
+class DatagramEndpoint : public DatagramSender {
+public:
+    // Reads one datagram into `buffer` without blocking; nothing if none
+    // is waiting.
+    virtual auto receive(std::span<std::byte> buffer) -> std::optional<Datagram> = 0;
+    // Readable when receive() may return something.
+    [[nodiscard]] virtual auto poll_fd() const noexcept -> int = 0;
+    // Hands queued datagrams to the kernel; sockets send at once.
+    virtual auto flush() -> void {}
+};
+
+class UdpEndpoint final : public DatagramEndpoint {
 public:
     // Opens and binds every socket; a readable error naming the failing step
     // otherwise.
@@ -70,10 +84,10 @@ public:
     // Reads one datagram into `buffer` without blocking; nothing if none is
     // waiting (or the socket reported an error, which UDP does for ICMP
     // unreachables and which is not ours to act on).
-    auto receive(std::span<std::byte> buffer) -> std::optional<Datagram>;
+    auto receive(std::span<std::byte> buffer) -> std::optional<Datagram> override;
 
     // The receiving socket, for poll().
-    [[nodiscard]] auto poll_fd() const noexcept -> int { return _rx; }
+    [[nodiscard]] auto poll_fd() const noexcept -> int override { return _rx; }
     // The port it is bound to (useful when config.port was 0).
     [[nodiscard]] auto local_port() const noexcept -> std::uint16_t { return _port; }
     // Datagrams larger than the buffer they were received into (dropped).
@@ -92,7 +106,7 @@ private:
 // Reads up to `budget` datagrams from `endpoint`, passes each through
 // `vtep` and hands data packets to `vswitch`. Returns how many were read; a
 // return equal to `budget` means more may be waiting.
-auto pump(UdpEndpoint& endpoint, Vtep& vtep, VSwitch& vswitch, std::span<std::byte> buffer,
+auto pump(DatagramEndpoint& endpoint, Vtep& vtep, VSwitch& vswitch, std::span<std::byte> buffer,
           std::size_t budget, VtepClock::time_point now) -> std::size_t;
 
 }  // namespace ak::oar::net

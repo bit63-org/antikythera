@@ -83,6 +83,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <print>
@@ -109,6 +110,7 @@
 #include "oar/net/edge/edge_role.hpp"
 #include "oar/net/edge/packet_socket_port.hpp"
 #include "oar/net/edge/frame_port.hpp"
+#include "oar/net/xdp_endpoint.hpp"
 #include "oar/net/mtu.hpp"
 #include "oar/net/net_role.hpp"
 #include "oar/net/udp_endpoint.hpp"
@@ -364,6 +366,7 @@ constexpr std::string_view arg_source_ports = "--source-ports";
 constexpr std::string_view arg_scope = "--scope";
 constexpr std::string_view arg_metadata = "--metadata";
 constexpr std::string_view arg_edge = "--edge";
+constexpr std::string_view arg_xdp_underlay = "--xdp-underlay";
 constexpr std::string_view role_log = "ak-oar-net";
 constexpr std::uint64_t max_bus_addr = 0x7F;
 constexpr std::uint64_t max_eid = 0xFE;
@@ -378,7 +381,7 @@ auto role_usage() -> int {
                  "usage: {} {} ADDR {} N {} N [{} N] {} ID:HEX [...] {} PATH {} A {} A {} E {} E "
                  "{} SOCKET [...] [{} P] [{} N] [{} IFINDEX] [{} TUN]\n"
                  "       [--serial TEXT [--firmware TEXT]] [--cell-id N]\n"
-                 "       (or --edge CONFIG for the functions)\n"
+                 "       [--xdp-underlay IFNAME] (or --edge CONFIG for the functions)\n"
                  "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
                  role_log, arg_vtep, arg_server_id, arg_underlay_mtu, arg_tunnel_overhead,
                  arg_controller_key, arg_sideband, arg_addr, arg_helm_addr, arg_eid, arg_helm_eid,
@@ -453,9 +456,10 @@ struct RoleOptions {
     std::uint64_t port{net::geneve::udp_port};
     std::uint64_t source_ports{0};
     std::uint64_t scope{0};
-    std::optional<std::string> metadata;   // the TUN's name
-    std::optional<std::string> edge;       // the edge config file: edge mode
-    ak::helm::oar::RoleIdentity identity;  // --serial, --firmware, --drive-serial
+    std::optional<std::string> metadata;      // the TUN's name
+    std::optional<std::string> edge;          // the edge config file: edge mode
+    std::optional<std::string> xdp_underlay;  // the underlay netdev for AF_XDP
+    ak::helm::oar::RoleIdentity identity;     // --serial, --firmware, --drive-serial
     bool has_identity{false};
 };
 
@@ -516,6 +520,11 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
                 return std::nullopt;
             }
             o.edge = value;
+        } else if (arg == arg_xdp_underlay) {
+            if (value.empty() || value.size() >= IFNAMSIZ) {
+                return std::nullopt;
+            }
+            o.xdp_underlay = value;
         } else if (arg == arg_metadata) {
             if (value.empty() || value.size() >= IFNAMSIZ) {
                 return std::nullopt;
@@ -584,6 +593,39 @@ public:
     }
 };
 
+// The role's underlay (design "Packet I/O"): kernel UDP sockets, or with
+// --xdp-underlay AF_XDP on that netdev, the sockets kept as its fallback
+// for neighbors the kernel has not resolved yet.
+auto open_underlay(const RoleOptions& opts)
+    -> std::expected<std::unique_ptr<net::DatagramEndpoint>, std::string> {
+    auto udp =
+        net::UdpEndpoint::create({.bind = *opts.vtep,
+                                  .port = static_cast<std::uint16_t>(opts.port),
+                                  .scope_id = static_cast<std::uint32_t>(opts.scope),
+                                  .source_port_base = net::flow_port_base,
+                                  .source_ports = static_cast<std::uint16_t>(opts.source_ports)});
+    if (!udp) {
+        return std::unexpected(udp.error());
+    }
+    if (!opts.xdp_underlay) {
+        return std::unique_ptr<net::DatagramEndpoint>{std::move(*udp)};
+    }
+    net::XdpEndpointConfig config;
+    config.interface = *opts.xdp_underlay;
+    config.vtep = *opts.vtep;
+    config.port = static_cast<std::uint16_t>(opts.port);
+    config.source_port_base = net::flow_port_base;
+    config.source_ports = static_cast<std::uint16_t>(opts.source_ports);
+    auto xdp = net::XdpEndpoint::create(config, std::move(*udp));
+    if (!xdp) {
+        return std::unexpected(std::format("AF_XDP on {}: {}", *opts.xdp_underlay, xdp.error()));
+    }
+    std::println(stderr, "{}: underlay AF_XDP on {}, {}, {} mode", role_log, *opts.xdp_underlay,
+                 (*xdp)->socket().zero_copy() ? "zero-copy" : "copy",
+                 (*xdp)->driver_mode() ? "driver" : "generic");
+    return std::unique_ptr<net::DatagramEndpoint>{std::move(*xdp)};
+}
+
 auto remove_stale_socket(const std::string& path) -> void {
     struct stat st{};
     if (::lstat(path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode)) {
@@ -607,16 +649,12 @@ auto run_role(const RoleOptions& opts) -> int {
     }
     auto verifier = std::make_shared<ak::hull::SignatureVerifier>(std::move(*keys));
 
-    auto udp =
-        net::UdpEndpoint::create({.bind = *opts.vtep,
-                                  .port = static_cast<std::uint16_t>(opts.port),
-                                  .scope_id = static_cast<std::uint32_t>(opts.scope),
-                                  .source_port_base = net::flow_port_base,
-                                  .source_ports = static_cast<std::uint16_t>(opts.source_ports)});
-    if (!udp) {
-        std::println(stderr, "{}: underlay: {}", role_log, udp.error());
+    auto opened_underlay = open_underlay(opts);
+    if (!opened_underlay) {
+        std::println(stderr, "{}: underlay: {}", role_log, opened_underlay.error());
         return EXIT_FAILURE;
     }
+    auto udp = std::move(*opened_underlay);
 
     std::vector<std::unique_ptr<VfuTransport>> transports;
     std::vector<net::NetTransport*> raw;
@@ -666,7 +704,7 @@ auto run_role(const RoleOptions& opts) -> int {
         raw,
         [verifier](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
                    std::uint16_t key_id) { return verifier->verify(msg, sig, key_id).has_value(); },
-        **udp, &peer_log);
+        *udp, &peer_log);
     if (!role) {
         std::println(stderr, "{}: {}", role_log, role.error());
         return EXIT_FAILURE;
@@ -708,7 +746,7 @@ auto run_role(const RoleOptions& opts) -> int {
         std::vector<pollfd> fds(fixed + transports.size());
         fds[0] = {
             .fd = sideband ? sideband->fd() : (*listener)->fd(), .events = POLLIN, .revents = 0};
-        fds[1] = {.fd = (*udp)->poll_fd(), .events = POLLIN, .revents = 0};
+        fds[1] = {.fd = udp->poll_fd(), .events = POLLIN, .revents = 0};
         for (std::size_t i = 0; i < transports.size(); ++i) {
             fds[i + fixed] = {
                 .fd = transports[i]->binding().poll_fd(), .events = POLLIN, .revents = 0};
@@ -754,7 +792,7 @@ auto run_role(const RoleOptions& opts) -> int {
 
         bool underlay_more = false;
         if ((fds[1].revents & POLLIN) != 0) {
-            underlay_more = (*role)->pump(**udp, datagram, udp_budget, now) == udp_budget;
+            underlay_more = (*role)->pump(*udp, datagram, udp_budget, now) == udp_budget;
         }
 
         for (std::size_t i = 0; i < transports.size(); ++i) {
@@ -780,6 +818,7 @@ auto run_role(const RoleOptions& opts) -> int {
         if (now >= next_tick) {
             next_tick = (*role)->tick(now);
         }
+        udp->flush();
         more = (*role)->poll() || underlay_more;
     }
 }
@@ -805,16 +844,12 @@ auto run_edge(const RoleOptions& opts) -> int {
         return exit_usage;
     }
     auto verifier = std::make_shared<ak::hull::SignatureVerifier>(std::move(*keys));
-    auto udp =
-        net::UdpEndpoint::create({.bind = *opts.vtep,
-                                  .port = static_cast<std::uint16_t>(opts.port),
-                                  .scope_id = static_cast<std::uint32_t>(opts.scope),
-                                  .source_port_base = net::flow_port_base,
-                                  .source_ports = static_cast<std::uint16_t>(opts.source_ports)});
-    if (!udp) {
-        std::println(stderr, "{}: underlay: {}", role_log, udp.error());
+    auto opened_underlay = open_underlay(opts);
+    if (!opened_underlay) {
+        std::println(stderr, "{}: underlay: {}", role_log, opened_underlay.error());
         return EXIT_FAILURE;
     }
+    auto udp = std::move(*opened_underlay);
     auto opened =
         net::edge::open_frame_port(edge_config->interface, edge_config->io, edge_config->queue);
     if (!opened) {
@@ -840,7 +875,7 @@ auto run_edge(const RoleOptions& opts) -> int {
          .epoch = 0},
         [verifier](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
                    std::uint16_t key_id) { return verifier->verify(msg, sig, key_id).has_value(); },
-        **udp, *port, &peer_log);
+        *udp, *port, &peer_log);
     if (!role) {
         std::println(stderr, "{}: {}", role_log, role.error());
         return EXIT_FAILURE;
@@ -874,7 +909,7 @@ auto run_edge(const RoleOptions& opts) -> int {
         std::array<pollfd, 3> fds{pollfd{.fd = sideband ? sideband->fd() : (*listener)->fd(),
                                          .events = POLLIN,
                                          .revents = 0},
-                                  pollfd{.fd = (*udp)->poll_fd(), .events = POLLIN, .revents = 0},
+                                  pollfd{.fd = udp->poll_fd(), .events = POLLIN, .revents = 0},
                                   pollfd{.fd = port->poll_fd(), .events = POLLIN, .revents = 0}};
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(next_tick - net::VtepClock::now());
@@ -914,7 +949,7 @@ auto run_edge(const RoleOptions& opts) -> int {
         }
         bool busy = false;
         if ((fds[1].revents & POLLIN) != 0) {
-            busy = (*role)->pump(**udp, datagram, udp_budget, now) == udp_budget;
+            busy = (*role)->pump(*udp, datagram, udp_budget, now) == udp_budget;
         }
         // The kernel hands receive blocks over on its own timer, so walk
         // the ring every pass, not only when poll says so.
@@ -927,6 +962,7 @@ auto run_edge(const RoleOptions& opts) -> int {
             port->flush();
         }
         busy = (*role)->poll() != 0 || busy;
+        udp->flush();
         more = busy;
     }
 }

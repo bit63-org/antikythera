@@ -467,8 +467,20 @@ Decisions:
   copy mode and costs about what AF_PACKET does (same table below); the
   zero-copy comparison needs the 25GbE NIC (the hardware half of task
   16).
-- Still to do in task 16: `XdpEndpoint` for the underlay, and the
-  hardware measurement.
+- `XdpEndpoint` is the underlay over AF_XDP, a `DatagramEndpoint` like
+  `UdpEndpoint` (both roles' `pump` takes either). Its underlay-mode
+  program redirects unfragmented IPv6 UDP to the VTEP's address and
+  Geneve port and passes everything else, so the kernel keeps neighbor
+  discovery, routing and fragments. It frames Ethernet/IPv6/UDP itself
+  (UDP checksum, the flow port as flow label and source port), finds each
+  destination's next-hop MAC on its netdev over rtnetlink (cached for a
+  second), and sends through a kernel UDP socket on the same address
+  while it has none, which also makes the kernel resolve it. Received
+  datagrams are length- and checksum-checked before the tunnel sees
+  them. `ak-oar-net --xdp-underlay IFNAME` turns it on for either role;
+  the netns scenario uses it with `EDGE_IO=xdp`; `xdp_endpoint_test`
+  covers framing, the redirect and the fallback.
+- Still to do in task 16: the hardware measurement (16c).
 
 ### Edge benchmark (task 11)
 

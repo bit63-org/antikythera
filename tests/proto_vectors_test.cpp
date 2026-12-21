@@ -30,6 +30,7 @@
 #include "proto/map_update.hpp"
 #include "proto/host_image.hpp"
 #include "proto/host_lifecycle.hpp"
+#include "proto/host_release.hpp"
 #include "proto/power_policy.hpp"
 #include "proto/replica_config.hpp"
 #include "proto/security_policy.hpp"
@@ -671,6 +672,28 @@ BOOST_AUTO_TEST_CASE(cell_rev111_reproduces_and_verifies) {
         [](std::span<const std::byte> b) { return proto::decode_cell_key_revocations(b); },
         [](std::span<const std::byte> b) { return proto::cell_key_signed_bytes(b); },
         [](std::span<std::byte> b, const auto& sig) { proto::set_cell_key_signature(b, sig); });
+}
+
+BOOST_AUTO_TEST_CASE(release112_reproduces_and_verifies) {
+    proto::HostRelease fields{.key_id = vec::release112_key_id,
+                              .image_version = vec::release112_image_version,
+                              .size = vec::release112_size,
+                              .kind = proto::HostImageKind::hull,
+                              .channel = 1,
+                              .min_firmware = 0,
+                              .digest = {},
+                              .manifest = {},
+                              .signature = {}};
+    for (std::size_t i = 0; i < fields.digest.size(); ++i) {
+        fields.digest[i] = static_cast<std::byte>(0x01 + i);
+        fields.manifest[i] = static_cast<std::byte>(0x21 + i);
+    }
+    check_signed_vector(
+        vec::release112, vec::release112_signature, fields, TestSigner{vec::key2_secret},
+        [](const proto::HostRelease& r) { return proto::encode_host_release(r); },
+        [](std::span<const std::byte> b) { return proto::decode_host_release(b); },
+        [](std::span<const std::byte> b) { return proto::host_release_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) { proto::set_host_release_signature(b, sig); });
 }
 
 // vpc-internet-gateways task 2: the edge flag and the edge table.

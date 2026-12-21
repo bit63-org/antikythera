@@ -24,6 +24,25 @@
 // goes into the manifest. The key is held in a locked, undumpable page
 // (KeySlot) while packing.
 //
+// --host packs a host boot image instead (kythira .kiro/specs/fleet-cells/
+// Requirement 8.1, task 9; proto/host_release.hpp):
+//
+//   ak-image-pack --host --out DIR --image-version N --signing-key-id N
+//                 [--kind hull|kythira-host|discovery|wipe] [--channel N]
+//                 [--min-firmware N] IMAGE
+//
+// Writes DIR/<digest>/data (the image, exactly as given), DIR/<digest>/
+// manifest (its AKIMAGE manifest of 1 MiB chunks, objstore/
+// host_image_pack.hpp) and the two records to sign, with zero signatures:
+// DIR/<digest>/descriptor.unsigned (HostImage) and DIR/<digest>/
+// release.unsigned (HostRelease), where <digest> is the image's SHA-256 in
+// hex, which it prints. The release pipeline signs bytes [0, 0x40) of the
+// descriptor and [0, 0x60) of the release with the image key
+// --signing-key-id names, writes the signatures into the last 64 bytes and
+// publishes them as `descriptor` and `release` with the other two objects
+// under v1/images/<digest>/ in the cell boot servers' store. No signing key
+// ever reaches this tool.
+//
 // The output appears atomically: everything is written and synced in a
 // temporary directory under DIR, then renamed to DIR/<name>. Packing is
 // deterministic, so if DIR/<name> already exists it already holds this
@@ -53,10 +72,13 @@
 #include <openssl/crypto.h>
 
 #include "objstore/file_io.hpp"
+#include "objstore/host_image_pack.hpp"
 #include "objstore/image_manifest.hpp"
 #include "oar/blk/image_pack.hpp"
 #include "oar/blk/key_slot.hpp"
 #include "oar/blk/xts_cipher.hpp"
+#include "proto/host_image.hpp"
+#include "proto/host_release.hpp"
 
 namespace {
 
@@ -70,6 +92,12 @@ constexpr std::string_view arg_block_size = "--block-size";
 constexpr std::string_view arg_chunk_shift = "--chunk-shift";
 constexpr std::string_view arg_key_file = "--key-file";
 constexpr std::string_view arg_key_id = "--key-id";
+constexpr std::string_view arg_host = "--host";
+constexpr std::string_view arg_image_version = "--image-version";
+constexpr std::string_view arg_signing_key_id = "--signing-key-id";
+constexpr std::string_view arg_kind = "--kind";
+constexpr std::string_view arg_channel = "--channel";
+constexpr std::string_view arg_min_firmware = "--min-firmware";
 constexpr int exit_usage = 2;
 constexpr int base_decimal = 10;
 constexpr int hex_digit_bits = 4;
@@ -78,6 +106,11 @@ constexpr unsigned hex_letter_offset = 10;
 auto usage() -> int {
     std::println(stderr, "usage: {} {} DIR [{} 512|4096] [{} 16..22] [{} PATH {} HEX32] IMAGE",
                  log_name, arg_out, arg_block_size, arg_chunk_shift, arg_key_file, arg_key_id);
+    std::println(stderr,
+                 "       {} {} {} DIR {} N {} N [{} hull|kythira-host|discovery|wipe] [{} N] "
+                 "[{} N] IMAGE",
+                 log_name, arg_host, arg_out, arg_image_version, arg_signing_key_id, arg_kind,
+                 arg_channel, arg_min_firmware);
     return exit_usage;
 }
 
@@ -95,6 +128,34 @@ auto parse_u32(std::string_view s) -> std::optional<std::uint32_t> {
         return std::nullopt;
     }
     return static_cast<std::uint32_t>(v);
+}
+
+auto parse_u64(std::string_view s) -> std::optional<std::uint64_t> {
+    const std::string text{s};
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = std::strtoull(text.c_str(), &end, base_decimal);
+    if (errno != 0 || end == text.c_str() || *end != '\0' || text.starts_with('-')) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint64_t>(v);
+}
+
+auto parse_kind(std::string_view s) -> std::optional<ak::proto::HostImageKind> {
+    using K = ak::proto::HostImageKind;
+    if (s == "hull") {
+        return K::hull;
+    }
+    if (s == "kythira-host") {
+        return K::kythira_host;
+    }
+    if (s == "discovery") {
+        return K::discovery;
+    }
+    if (s == "wipe") {
+        return K::wipe;
+    }
+    return std::nullopt;
 }
 
 auto hex_value(char c) -> std::optional<unsigned> {
@@ -207,7 +268,17 @@ auto write_and_sync(const fs::path& path, std::span<const std::byte> bytes) -> i
     return EXIT_SUCCESS;
 }
 
+struct HostOptions {
+    bool host{false};
+    std::uint64_t image_version{0};
+    std::uint16_t signing_key_id{0};
+    ak::proto::HostImageKind kind{ak::proto::HostImageKind::hull};
+    std::uint8_t channel{0};
+    std::uint32_t min_firmware{0};
+};
+
 struct Options {
+    HostOptions host;
     std::string out;
     std::string image;
     std::string key_file;
@@ -241,6 +312,38 @@ auto parse_args(std::span<char*> args) -> std::optional<Options> {
             if (!o.key_id) {
                 return std::nullopt;
             }
+        } else if (a == arg_host) {
+            o.host.host = true;
+        } else if (a == arg_image_version && has_value) {
+            const auto v = parse_u64(args[++i]);
+            if (!v || *v == 0) {
+                return std::nullopt;
+            }
+            o.host.image_version = *v;
+        } else if (a == arg_signing_key_id && has_value) {
+            const auto v = parse_u32(args[++i]);
+            if (!v || *v == 0 || *v > UINT16_MAX) {
+                return std::nullopt;
+            }
+            o.host.signing_key_id = static_cast<std::uint16_t>(*v);
+        } else if (a == arg_kind && has_value) {
+            const auto k = parse_kind(args[++i]);
+            if (!k) {
+                return std::nullopt;
+            }
+            o.host.kind = *k;
+        } else if (a == arg_channel && has_value) {
+            const auto v = parse_u32(args[++i]);
+            if (!v || *v > UINT8_MAX) {
+                return std::nullopt;
+            }
+            o.host.channel = static_cast<std::uint8_t>(*v);
+        } else if (a == arg_min_firmware && has_value) {
+            const auto v = parse_u32(args[++i]);
+            if (!v) {
+                return std::nullopt;
+            }
+            o.host.min_firmware = *v;
         } else if (!a.starts_with("-") && o.image.empty()) {
             o.image = a;
         } else {
@@ -250,7 +353,103 @@ auto parse_args(std::span<char*> args) -> std::optional<Options> {
     if (o.out.empty() || o.image.empty() || o.key_file.empty() != !o.key_id) {
         return std::nullopt;
     }
+    // Host images are never encrypted: the UKI is public, signed code.
+    if (o.host.host && (o.host.image_version == 0 || o.host.signing_key_id == 0 || o.key_id)) {
+        return std::nullopt;
+    }
     return o;
+}
+
+// Renames `tmp` to `final_path`; an existing one already holds the same
+// image (the name is its digest). Then syncs `out` so the rename lasts.
+auto publish(TempDir& tmp, const fs::path& final_path, const std::string& out) -> int {
+    if (::rename(tmp.path().c_str(), final_path.c_str()) == 0) {
+        tmp.keep();
+    } else if (errno != EEXIST && errno != ENOTEMPTY) {
+        return fail(final_path.string(), errno);
+    }
+    if (const Fd dir{::open(out.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)}; dir.ok()) {
+        ::fsync(dir.get());
+    }
+    return EXIT_SUCCESS;
+}
+
+auto pack_host(const Options& o) -> int {
+    namespace proto = ak::proto;
+    const Fd fd{::open(o.image.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (!fd.ok()) {
+        return fail(o.image, errno);
+    }
+    const off_t size = ::lseek(fd.get(), 0, SEEK_END);
+    if (size < 0) {
+        return fail(o.image, errno);
+    }
+    if (size == 0 || static_cast<std::uint64_t>(size) > proto::max_host_image_size) {
+        std::println(stderr, "{}: {}: a host image is 1 to {} bytes", log_name, o.image,
+                     proto::max_host_image_size);
+        return EXIT_FAILURE;
+    }
+    std::vector<std::byte> image(static_cast<std::size_t>(size));
+    const auto got = objstore::file_io::pread_all(fd.get(), image, 0);
+    if (!got) {
+        return fail(o.image, got.error());
+    }
+    if (*got != image.size()) {
+        std::println(stderr, "{}: {}: short read", log_name, o.image);
+        return EXIT_FAILURE;
+    }
+    const auto packed = objstore::pack_host_manifest(image);
+    if (!packed) {
+        std::println(stderr, "{}: {}: {}", log_name, o.image, objstore::to_string(packed.error()));
+        return EXIT_FAILURE;
+    }
+    const proto::HostImage descriptor{.key_id = o.host.signing_key_id,
+                                      .image_version = o.host.image_version,
+                                      .size = image.size(),
+                                      .kind = o.host.kind,
+                                      .digest = packed->image_digest,
+                                      .signature = {}};
+    const proto::HostRelease release{.key_id = o.host.signing_key_id,
+                                     .image_version = o.host.image_version,
+                                     .size = image.size(),
+                                     .kind = o.host.kind,
+                                     .channel = o.host.channel,
+                                     .min_firmware = o.host.min_firmware,
+                                     .digest = packed->image_digest,
+                                     .manifest = packed->name,
+                                     .signature = {}};
+    const auto descriptor_bytes = proto::encode_host_image(descriptor);
+    const auto release_bytes = proto::encode_host_release(release);
+    if (!descriptor_bytes || !release_bytes) {
+        std::println(stderr, "{}: {}: could not encode its records", log_name, o.image);
+        return EXIT_FAILURE;
+    }
+
+    std::string tmpl = (fs::path{o.out} / ".ak-image-pack-XXXXXX").string();
+    if (::mkdtemp(tmpl.data()) == nullptr) {
+        return fail(o.out, errno);
+    }
+    TempDir tmp{tmpl};
+    for (const auto& [name, bytes] :
+         {std::pair{"data", std::span<const std::byte>{image}},
+          std::pair{"manifest", std::span<const std::byte>{packed->bytes}},
+          std::pair{"descriptor.unsigned", std::span<const std::byte>{*descriptor_bytes}},
+          std::pair{"release.unsigned", std::span<const std::byte>{*release_bytes}}}) {
+        if (const int rc = write_and_sync(tmp.path() / name, bytes); rc != EXIT_SUCCESS) {
+            return rc;
+        }
+    }
+    const auto digest = proto::digest_hex(packed->image_digest);
+    if (const int rc = publish(tmp, fs::path{o.out} / digest, o.out); rc != EXIT_SUCCESS) {
+        return rc;
+    }
+    const auto& m = packed->manifest;
+    std::println(stderr,
+                 "{}: host image of {} bytes, release {}, {} chunks of {} bytes, manifest {}",
+                 log_name, image.size(), o.host.image_version, m.chunk_count(), m.chunk_size(),
+                 objstore::image_name_hex(packed->name));
+    std::println("{}", digest);
+    return EXIT_SUCCESS;
 }
 
 }  // namespace
@@ -261,6 +460,9 @@ auto main(int argc, char** argv) -> int {
         return usage();
     }
     auto& o = *parsed;
+    if (o.host.host) {
+        return pack_host(o);
+    }
 
     std::optional<blk::KeySlot> slot;
     if (!o.key_file.empty()) {
@@ -335,15 +537,8 @@ auto main(int argc, char** argv) -> int {
     }
 
     const auto name = objstore::image_name_hex(packed->name);
-    const auto final_path = fs::path{o.out} / name;
-    if (::rename(tmp.path().c_str(), final_path.c_str()) == 0) {
-        tmp.keep();
-    } else if (errno != EEXIST && errno != ENOTEMPTY) {
-        return fail(final_path.string(), errno);
-    }
-    // Make the rename durable.
-    if (const Fd dir{::open(o.out.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)}; dir.ok()) {
-        ::fsync(dir.get());
+    if (const int rc = publish(tmp, fs::path{o.out} / name, o.out); rc != EXIT_SUCCESS) {
+        return rc;
     }
 
     const auto& m = packed->manifest;

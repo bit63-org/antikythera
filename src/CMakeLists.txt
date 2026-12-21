@@ -156,6 +156,7 @@ add_library(ak_helm
   helm/oar_protocol.cpp
   helm/power_sequencer.cpp
   helm/redfish.cpp
+  helm/release_fetch.cpp
   helm/scoped_key.cpp
   helm/sealed_store.cpp
   helm/boot_state.cpp

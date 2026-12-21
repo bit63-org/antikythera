@@ -74,6 +74,14 @@
 //                               assigned image not in the store is fetched;
 //                               requires boot-function. Optional: without,
 //                               only stored images boot
+//   boot-cache PATH             a rack boot cache as an image store file,
+//                               asked before the boot layer; repeatable, in
+//                               the order given. helm fetches an image's
+//                               signed release, its manifest and then each
+//                               chunk from the first store that serves it
+//                               right (kythira fleet-cells task 9,
+//                               helm/release_fetch.hpp); requires
+//                               boot-function
 //   host-start-timeout-ms N     how long hull's agent has to come up before
 //                               helm reboots the host once onto another
 //                               image (default 120000 with a mailbox; with
@@ -175,6 +183,7 @@ struct HelmConfig {
     std::string image_keys;                              // empty: none
     std::optional<std::filesystem::path> boot_function;  // nullopt: helm does not fill it
     std::optional<std::filesystem::path> boot_layer;     // nullopt: no fetches
+    std::vector<std::filesystem::path> boot_caches;      // rack caches, asked first
     std::optional<std::chrono::milliseconds> host_start_timeout;
     proto::Profile profile{proto::Profile::harbor};
     std::optional<std::filesystem::path> mailbox;  // nullopt: no mailbox function

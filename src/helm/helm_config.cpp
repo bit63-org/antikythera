@@ -133,6 +133,12 @@ public:
         if (w.size() != 2) {
             return fail(std::string{name} + " takes one value");
         }
+        // Repeatable: rack caches in the order helm asks them.
+        if (name == "boot-cache") {
+            _seen.emplace(name);
+            _config.boot_caches.emplace_back(w[1]);
+            return {};
+        }
         if (!once(name)) {
             return fail("duplicate " + std::string{name});
         }
@@ -163,6 +169,9 @@ public:
         }
         if (_config.boot_layer && !_config.boot_function) {
             return std::unexpected("boot-layer without boot-function");
+        }
+        if (!_config.boot_caches.empty() && !_config.boot_function) {
+            return std::unexpected("boot-cache without boot-function");
         }
         // The vfio-user mailbox is harbor's transport; the backplane's is
         // its own BAR0 and the DPUs' come with their profiles.

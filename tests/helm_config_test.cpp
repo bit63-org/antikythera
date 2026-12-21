@@ -191,6 +191,20 @@ BOOST_AUTO_TEST_CASE(boot_function_directives_parse) {
     BOOST_TEST(c->boot_function->string() == "/run/helm/boot.img");
     BOOST_TEST(c->boot_layer->string() == "/etc/ak/boot-layer.conf");
     BOOST_TEST(c->host_start_timeout->count() == 30000);
+    BOOST_TEST(c->boot_caches.empty());
+
+    // Rack caches repeat, in order.
+    c = helm::parse_helm_config(base + store +
+                                "boot-function /b\n"
+                                "boot-cache /etc/ak/rack-a.conf\n"
+                                "boot-cache /etc/ak/rack-b.conf\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_REQUIRE(c->boot_caches.size() == 2U);
+    BOOST_TEST(c->boot_caches[0].string() == "/etc/ak/rack-a.conf");
+    BOOST_TEST(c->boot_caches[1].string() == "/etc/ak/rack-b.conf");
+    BOOST_TEST(!c->boot_layer.has_value());
+    BOOST_TEST(
+        contains(error_of(base + store + "boot-cache /c\n"), "boot-cache without boot-function"));
 
     // Images come from the sealed store, and a boot layer only feeds it.
     BOOST_TEST(contains(error_of(base + "boot-function /b\n"), "boot-function without store"));

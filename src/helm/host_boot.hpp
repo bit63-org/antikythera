@@ -40,9 +40,11 @@
 //                    server with no image to boot burns no epoch.
 //
 // The boot layer is reached through ImageFetch, which the daemon builds
-// on an objstore::ObjectStore (object_store_fetch()). The image is
-// fetched by its digest (host_image_data_key()) and checked by
-// ImageCache::stage, so the boot layer is trusted with nothing.
+// on its boot stores with release_fetch() (helm/release_fetch.hpp: rack
+// caches, then the boot layer, chunk by chunk); object_store_fetch()
+// reads one store's whole image. The image is fetched by its digest
+// (host_image_data_key()) and checked by ImageCache::stage, so the boot
+// stores are trusted with nothing.
 //
 // Not thread-safe: helm's loop thread owns both.
 

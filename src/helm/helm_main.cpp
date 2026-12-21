@@ -85,6 +85,7 @@
 #include "helm/standing_set_keeper.hpp"
 #include "helm/power_sequencer.hpp"
 #include "helm/profile.hpp"
+#include "helm/release_fetch.hpp"
 #include "helm/sealed_store.hpp"
 #include "helm/secure_element.hpp"
 #include "helm/sideband_binding.hpp"
@@ -530,6 +531,24 @@ auto run(const helm::HelmConfig& cfg) -> int {
         boot_layer = std::move(loaded->first);
         boot_layer_prefix = std::move(loaded->second);
     }
+    // Rack boot caches, asked before the boot layer (kythira fleet-cells
+    // task 9): each image's release, manifest and chunks come from the
+    // first store that serves them right.
+    std::vector<std::unique_ptr<ak::objstore::S3ObjectStore>> boot_caches;
+    std::vector<helm::BootStore> boot_stores;
+    for (const auto& path : cfg.boot_caches) {
+        auto loaded = load_boot_layer(path);
+        if (!loaded) {
+            std::println(stderr, "{}: boot-cache {}", log_name, loaded.error());
+            return exit_usage;
+        }
+        boot_stores.push_back({.store = loaded->first.get(), .prefix = std::move(loaded->second)});
+        boot_caches.push_back(std::move(loaded->first));
+    }
+    if (boot_layer) {
+        boot_stores.push_back({.store = boot_layer.get(), .prefix = boot_layer_prefix});
+    }
+    helm::ReleaseFetchStats fetch_stats;
     // The Ethernet mailbox (mailbox-link), created with the other mailbox
     // below; the boot callback renumbers its frames for each host boot.
     std::unique_ptr<helm::PacketLink> mailbox_link;
@@ -537,16 +556,18 @@ auto run(const helm::HelmConfig& cfg) -> int {
     std::unique_ptr<helm::EthernetMailbox> ethernet_mailbox;
     std::optional<helm::HostBooter> host_booter;
     if (cfg.boot_function && images) {
-        host_booter.emplace(helm::HostBootConfig{.server_id = cfg.server_id,
-                                                 .mailbox = helm::mailbox_transport(cfg),
-                                                 .cell_id = cfg.cell_id},
-                            *images, boot_images, *store, *anchor,
-                            boot_layer ? helm::object_store_fetch(*boot_layer, boot_layer_prefix)
-                                       : helm::ImageFetch{},
-                            [path = *cfg.boot_function](std::span<const std::byte> uki,
-                                                        const ak::proto::Provisioning& p) {
-                                return helm::write_boot_disk_file(path, uki, p);
-                            });
+        host_booter.emplace(
+            helm::HostBootConfig{.server_id = cfg.server_id,
+                                 .mailbox = helm::mailbox_transport(cfg),
+                                 .cell_id = cfg.cell_id},
+            *images, boot_images, *store, *anchor,
+            boot_stores.empty()
+                ? helm::ImageFetch{}
+                : helm::release_fetch(std::move(boot_stores), image_verifier.get(), &fetch_stats),
+            [path = *cfg.boot_function](std::span<const std::byte> uki,
+                                        const ak::proto::Provisioning& p) {
+                return helm::write_boot_disk_file(path, uki, p);
+            });
         daemon_config.host_booter = &*host_booter;
         // Without a mailbox hull's agent cannot be heard, so a start
         // timeout would always fire: off unless configured. With one, the
@@ -557,7 +578,18 @@ auto run(const helm::HelmConfig& cfg) -> int {
             daemon_config.host_start_timeout = std::chrono::milliseconds{0};
         }
         daemon_config.on_host_boot =
-            [&ethernet_mailbox](const std::expected<helm::HostBoot, helm::HostBootFailure>& b) {
+            [&ethernet_mailbox,
+             &fetch_stats](const std::expected<helm::HostBoot, helm::HostBootFailure>& b) {
+                if (fetch_stats.releases + fetch_stats.whole_images + fetch_stats.bad_releases +
+                        fetch_stats.bad_manifests !=
+                    0) {
+                    std::println(stderr,
+                                 "{}: boot fetches: {} by chunk, {} whole, {} chunks, {} chunk "
+                                 "retries, {} bad releases, {} bad manifests",
+                                 log_name, fetch_stats.releases, fetch_stats.whole_images,
+                                 fetch_stats.chunks, fetch_stats.chunk_retries,
+                                 fetch_stats.bad_releases, fetch_stats.bad_manifests);
+                }
                 if (!b) {
                     std::println(stderr, "{}: boot function: {}; the host stays held", log_name,
                                  helm::to_string(b.error().error));

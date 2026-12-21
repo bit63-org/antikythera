@@ -566,6 +566,22 @@ inline constexpr std::string_view cell_rev111_signature =
     "0ff03b4472270876c5cf2c491a0c09345aba84bbb5e3d9658139c62ba658c25a68c3ad215d68d5f16f71dd35"
     "65e95a59a0f593a7bddd826e334534bce6fb370c";
 
+// Vector 112: a HostRelease (format v1, fleet-cells task 9) from image key
+// 2 (key_id 2): release 7 of a hull image of 0x2A5123 bytes on rollout
+// channel 1, any firmware, image digest bytes 0x01..0x20 and manifest name
+// bytes 0x21..0x40.
+inline constexpr std::uint16_t release112_key_id = 2;
+inline constexpr std::uint64_t release112_image_version = 7;
+inline constexpr std::uint64_t release112_size = 0x2A'5123;
+inline constexpr std::string_view release112 =
+    "414b485201000200070000000000000023512a000000000001010000000000000102030405060708090a0b0c"
+    "0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738"
+    "393a3b3c3d3e3f409faa06e589e479d2593dc791b1139e51c175c8e097a458bbe4500fe2d38241bdb502b231"
+    "0a7e20a2b9808b500db4b467a56e014ca040a8736cce9310c2469506";
+inline constexpr std::string_view release112_signature =
+    "9faa06e589e479d2593dc791b1139e51c175c8e097a458bbe4500fe2d38241bdb502b2310a7e20a2b9808b50"
+    "0db4b467a56e014ca040a8736cce9310c2469506";
+
 // Vectors 100-109 are kythira's ec2-controller-scale (batch signatures).
 //
 // Vector 100: a batch of three frames (the ASCII strings

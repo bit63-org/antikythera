@@ -374,6 +374,7 @@ target_link_libraries(ak_oar_net_role
 add_library(ak_objstore
   objstore/chunk_cache.cpp
   objstore/fetcher.cpp
+  objstore/host_image_pack.cpp
   objstore/image_manifest.cpp
   objstore/object_store.cpp)
 add_library(ak::objstore ALIAS ak_objstore)
@@ -413,7 +414,7 @@ target_link_libraries(ak_oar_blk_volume
 # (oar-blk task 12).
 add_executable(ak-image-pack oar/blk/image_pack_main.cpp)
 target_link_libraries(ak-image-pack
-  PRIVATE ak::oar_blk_image OpenSSL::Crypto ak::warnings ak::hardening)
+  PRIVATE ak::oar_blk_image ak::proto OpenSSL::Crypto ak::warnings ak::hardening)
 install(TARGETS ak-image-pack RUNTIME DESTINATION bin)
 
 # The S3 client behind image volumes and snapshots: HTTP/1.1 range GETs,

@@ -410,6 +410,34 @@ BOOST_AUTO_TEST_CASE(the_host_booter_arms_the_server) {
     BOOST_TEST(!fresh.serving());
 }
 
+// ak-helm's runner: a boot arms the server and hull's first frame stops
+// it, each applied on the runner's thread at its next step.
+BOOST_AUTO_TEST_CASE(the_runner_applies_arms_and_stops_on_its_thread) {
+    helm::HttpBootRunner runner{helm::HttpBootConfig{.client_mac = host_mac}};
+    auto write = runner.writer();
+    const ak::proto::Provisioning p{.server_id = 7, .boot_epoch = 3, .sequence_floor = 11};
+    BOOST_REQUIRE(write(uki, p));
+    BOOST_TEST(!runner.server().serving());  // not until the runner steps
+    runner.step(0ms);
+    BOOST_TEST(runner.server().serving());
+
+    runner.hull_up();
+    runner.step(0ms);
+    BOOST_TEST(!runner.server().serving());
+
+    // A late frame from the last boot's hull and the next boot's arm, both
+    // waiting: the stop goes first, so the new boot is served.
+    runner.hull_up();
+    BOOST_REQUIRE(write(uki, p));
+    runner.step(0ms);
+    BOOST_TEST(runner.server().serving());
+
+    BOOST_TEST(write({}, p).error() == helm::BootDiskError::empty_uki);
+    BOOST_TEST(write(uki, ak::proto::Provisioning{}).error() ==
+               helm::BootDiskError::bad_provisioning);
+    BOOST_TEST(runner.sockets() == nullptr);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(sockets, *boost::unit_test::timeout(ak::test::unit_timeout_seconds))
@@ -528,6 +556,45 @@ BOOST_AUTO_TEST_CASE(dhcp_then_http_over_loopback) {
                            reinterpret_cast<const sockaddr*>(&to), sizeof(to)) > 0);
     s.poll_once(100ms);
     BOOST_TEST(::recv(client_udp.fd, buf.data(), buf.size(), MSG_DONTWAIT) < 0);
+}
+
+BOOST_AUTO_TEST_CASE(the_runner_serves_over_loopback) {
+    helm::HttpBootRunner runner{helm::HttpBootConfig{.client_mac = host_mac,
+                                                     .server_ip = {127, 0, 0, 1},
+                                                     .client_ip = {127, 0, 0, 2},
+                                                     .subnet_mask = {255, 0, 0, 0},
+                                                     .http_port = 0,
+                                                     .lease_seconds = 60}};
+    BOOST_REQUIRE(runner.open({.interface = {},
+                               .dhcp_port = 0,
+                               .reply_address = {127, 0, 0, 1},
+                               .reply_port = 9,
+                               .http_address = helm::Ipv4Address{127, 0, 0, 1}}));
+    BOOST_REQUIRE(runner.sockets() != nullptr);
+    const ak::proto::Provisioning p{.server_id = 7, .boot_epoch = 3, .sequence_floor = 11};
+    BOOST_REQUIRE(runner.writer()(uki, p));
+
+    Fd tcp{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    const auto http = loopback(runner.sockets()->http_port());
+    BOOST_REQUIRE(::connect(tcp.fd, reinterpret_cast<const sockaddr*>(&http), sizeof(http)) == 0);
+    const std::string req = "GET /hull.efi HTTP/1.1\r\nConnection: close\r\n\r\n";
+    BOOST_REQUIRE(::send(tcp.fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+    std::string got;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        runner.step(50ms);
+        std::array<char, 4096> rb{};
+        const ssize_t k = ::recv(tcp.fd, rb.data(), rb.size(), MSG_DONTWAIT);
+        if (k == 0) {
+            break;
+        }
+        if (k > 0) {
+            got.append(rb.data(), static_cast<std::size_t>(k));
+        }
+    }
+    const std::string uki_text{reinterpret_cast<const char*>(uki.data()), uki.size()};
+    BOOST_TEST(got.starts_with("HTTP/1.1 200 OK"));
+    BOOST_TEST(got.ends_with(uki_text));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

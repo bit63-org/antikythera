@@ -7,6 +7,7 @@
 #define BOOST_TEST_MODULE helm_config_test
 #include <boost/test/unit_test.hpp>
 
+#include <array>
 #include <chrono>
 #include <string>
 #include <string_view>
@@ -274,6 +275,43 @@ BOOST_AUTO_TEST_CASE(mailbox_link_directive_parses) {
                             "mailbox-link needs an interface name"));
     }
     BOOST_TEST(helm::parse_helm_config(base + "mailbox-link fifteen-chars-x\n").has_value());
+}
+
+// dpu-profiles Requirement 4, kythira fleet-cells task 9: HTTP Boot from
+// helm delivers the image in place of the boot function.
+BOOST_AUTO_TEST_CASE(http_boot_directives_parse) {
+    auto plain = helm::parse_helm_config(base);
+    BOOST_REQUIRE(plain.has_value());
+    BOOST_TEST(!plain->http_boot.has_value());
+    BOOST_TEST(!plain->http_boot_mac.has_value());
+
+    const std::string store = "store /s\nstore-anchor /a\n";
+    const std::string http = "http-boot pf0hpf\nhttp-boot-mac 02:00:5E:10:00:0a\n";
+    // Harbor's stand-in for the host port; bluefield2 builds take the same.
+    auto c = helm::parse_helm_config(base + store + http + "boot-cache /c\nboot-layer /l\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST(*c->http_boot == "pf0hpf");
+    BOOST_TEST(
+        (*c->http_boot_mac == std::array<std::uint8_t, 6>{0x02, 0x00, 0x5E, 0x10, 0x00, 0x0A}));
+    BOOST_TEST(!c->boot_function.has_value());
+
+    BOOST_TEST(contains(error_of(base + store + "http-boot pf0hpf\n"),
+                        "http-boot and http-boot-mac go together"));
+    BOOST_TEST(contains(error_of(base + store + "http-boot-mac 02:00:00:00:00:01\n"),
+                        "http-boot and http-boot-mac go together"));
+    BOOST_TEST(contains(error_of(base + http), "http-boot without store"));
+    BOOST_TEST(contains(error_of(base + store + http + "boot-function /b\n"),
+                        "http-boot and boot-function together"));
+    BOOST_TEST(contains(error_of(base + store + "profile backplane\n" + http),
+                        "http-boot with profile backplane"));
+    for (const auto* bad : {"01:00:5e:00:00:01", "00:00:00:00:00:00", "02:00:5e:10:00",
+                            "02-00-5e-10-00-0a", "02:00:5e:10:00:0g", "02:00:5e:10:00:0a:"}) {
+        BOOST_TEST(
+            contains(error_of(base + store + "http-boot pf0hpf\nhttp-boot-mac " + bad + "\n"),
+                     "http-boot-mac needs a unicast MAC"));
+    }
+    BOOST_TEST(contains(error_of(base + store + "http-boot a/b\nhttp-boot-mac 02:00:00:00:00:01\n"),
+                        "http-boot needs an interface name"));
 }
 
 BOOST_AUTO_TEST_CASE(profile_names_and_transports) {

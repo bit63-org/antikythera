@@ -544,4 +544,53 @@ auto HttpBootSockets::poll_once(std::chrono::milliseconds timeout) -> void {
     }
 }
 
+auto HttpBootRunner::open(HttpBootSocketsConfig config) -> std::expected<void, int> {
+    auto s = HttpBootSockets::open(std::move(config), _server);
+    if (!s) {
+        return std::unexpected(s.error());
+    }
+    _sockets = std::move(*s);
+    return {};
+}
+
+auto HttpBootRunner::writer() -> BootDiskWriter {
+    return [this](std::span<const std::byte> uki,
+                  const proto::Provisioning& provisioning) -> std::expected<void, BootDiskError> {
+        if (uki.empty()) {
+            return std::unexpected(BootDiskError::empty_uki);
+        }
+        auto frame = proto::encode_provisioning(provisioning);
+        if (!frame) {
+            return std::unexpected(BootDiskError::bad_provisioning);
+        }
+        const std::scoped_lock hold{_lock};
+        _arm = Arm{.uki = {uki.begin(), uki.end()}, .provisioning = std::move(*frame)};
+        return {};
+    };
+}
+
+auto HttpBootRunner::hull_up() -> void {
+    const std::scoped_lock hold{_lock};
+    _stop = true;
+}
+
+auto HttpBootRunner::step(std::chrono::milliseconds timeout) -> void {
+    std::optional<Arm> arm;
+    bool stop = false;
+    {
+        const std::scoped_lock hold{_lock};
+        arm = std::exchange(_arm, std::nullopt);
+        stop = std::exchange(_stop, false);
+    }
+    if (stop && _server.serving()) {
+        _server.stop();
+    }
+    if (arm) {
+        _server.arm(arm->uki, arm->provisioning);
+    }
+    if (_sockets) {
+        _sockets->poll_once(timeout);
+    }
+}
+
 }  // namespace ak::helm

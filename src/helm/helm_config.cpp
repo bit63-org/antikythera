@@ -3,6 +3,7 @@
 
 #include "helm/helm_config.hpp"
 
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <limits>
@@ -29,6 +30,36 @@ constexpr std::size_t slot_fixed_words = 7;  // slot N SOCKET ADDR PEER EID PEER
 auto identity_text_ok(std::string_view v) -> bool {
     return !v.empty() && v.size() <= proto::identity_text_size &&
            proto::detail::valid_text(proto::identity_text(v));
+}
+
+// A Linux interface name: 1 to 15 bytes, not "." or "..", no '/'.
+auto interface_name_ok(std::string_view v) -> bool {
+    return !v.empty() && v.size() < IF_NAMESIZE && v != "." && v != ".." &&
+           v.find('/') == std::string_view::npos;
+}
+
+// "aa:bb:cc:dd:ee:ff", unicast and not all zero.
+auto parse_mac(std::string_view v) -> std::optional<std::array<std::uint8_t, 6>> {
+    constexpr std::size_t mac_text = 17;
+    std::array<std::uint8_t, 6> mac{};
+    if (v.size() != mac_text) {
+        return std::nullopt;
+    }
+    for (std::size_t i = 0; i < mac.size(); ++i) {
+        if (i + 1 < mac.size() && v[(3 * i) + 2] != ':') {
+            return std::nullopt;
+        }
+        const char* first = v.data() + (3 * i);
+        const char* end = first + 2;
+        const auto [ptr, ec] = std::from_chars(first, end, mac.at(i), hex_base);
+        if (ec != std::errc{} || ptr != end) {
+            return std::nullopt;
+        }
+    }
+    if ((mac[0] & 1U) != 0 || mac == std::array<std::uint8_t, 6>{}) {
+        return std::nullopt;
+    }
+    return mac;
 }
 
 auto split(std::string_view line) -> std::vector<std::string_view> {
@@ -167,11 +198,31 @@ public:
         if (!_config.board_firmware.empty() && _config.board_serial.empty()) {
             return std::unexpected("board-firmware without board-serial");
         }
-        if (_config.boot_layer && !_config.boot_function) {
-            return std::unexpected("boot-layer without boot-function");
+        // HTTP Boot on the host port (dpu-profiles Requirement 4) delivers
+        // the image in place of the boot function.
+        if (_config.http_boot.has_value() != _config.http_boot_mac.has_value()) {
+            return std::unexpected("http-boot and http-boot-mac go together");
         }
-        if (!_config.boot_caches.empty() && !_config.boot_function) {
-            return std::unexpected("boot-cache without boot-function");
+        if (_config.http_boot) {
+            if (_config.boot_function) {
+                return std::unexpected("http-boot and boot-function together");
+            }
+            if (!_config.store) {
+                return std::unexpected("http-boot without store");
+            }
+            if (_config.profile != proto::Profile::harbor &&
+                _config.profile != proto::Profile::bluefield2) {
+                return std::unexpected("http-boot with profile " +
+                                       std::string{profile_name(_config.profile)} +
+                                       " (it boots from the boot function)");
+            }
+        }
+        const bool delivers = _config.boot_function || _config.http_boot;
+        if (_config.boot_layer && !delivers) {
+            return std::unexpected("boot-layer without boot-function or http-boot");
+        }
+        if (!_config.boot_caches.empty() && !delivers) {
+            return std::unexpected("boot-cache without boot-function or http-boot");
         }
         // The vfio-user mailbox is harbor's transport; the backplane's is
         // its own BAR0 and the DPUs' come with their profiles.
@@ -317,12 +368,21 @@ private:
         } else if (name == "mailbox") {
             _config.mailbox = std::filesystem::path{value};
         } else if (name == "mailbox-link") {
-            // A Linux interface name: 1 to 15 bytes, no '/' or whitespace.
-            if (value.empty() || value.size() >= IF_NAMESIZE || value == "." || value == ".." ||
-                value.find('/') != std::string_view::npos) {
+            if (!interface_name_ok(value)) {
                 return fail("mailbox-link needs an interface name");
             }
             _config.mailbox_link = std::string{value};
+        } else if (name == "http-boot") {
+            if (!interface_name_ok(value)) {
+                return fail("http-boot needs an interface name");
+            }
+            _config.http_boot = std::string{value};
+        } else if (name == "http-boot-mac") {
+            const auto mac = parse_mac(value);
+            if (!mac) {
+                return fail("http-boot-mac needs a unicast MAC as six hex pairs");
+            }
+            _config.http_boot_mac = *mac;
         } else if (name == "host-start-timeout-ms") {
             return millis(value, _config.host_start_timeout);
         } else if (name == "board-serial" || name == "board-firmware") {

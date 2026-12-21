@@ -38,6 +38,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <expected>
 #include <filesystem>
@@ -84,6 +85,7 @@
 #include "helm/standing_frames.hpp"
 #include "helm/standing_set_keeper.hpp"
 #include "helm/power_sequencer.hpp"
+#include "helm/http_boot.hpp"
 #include "helm/profile.hpp"
 #include "helm/release_fetch.hpp"
 #include "helm/sealed_store.hpp"
@@ -555,7 +557,31 @@ auto run(const helm::HelmConfig& cfg) -> int {
     std::unique_ptr<helm::Mailbox> link_mailbox;
     std::unique_ptr<helm::EthernetMailbox> ethernet_mailbox;
     std::optional<helm::HostBooter> host_booter;
-    if (cfg.boot_function && images) {
+    // HTTP Boot on the host port (dpu-profiles Requirement 4): the image
+    // goes to the host's UEFI from helm instead of into a boot function.
+    std::unique_ptr<helm::HttpBootRunner> http_boot;
+    if (cfg.http_boot && images) {
+        helm::HttpBootConfig http{};
+        http.client_mac = *cfg.http_boot_mac;
+        http_boot = std::make_unique<helm::HttpBootRunner>(http);
+        helm::HttpBootSocketsConfig sockets{};
+        sockets.interface = *cfg.http_boot;
+        if (auto opened = http_boot->open(std::move(sockets)); !opened) {
+            std::println(stderr, "{}: http-boot {}: {}", log_name, *cfg.http_boot,
+                         std::strerror(opened.error()));
+            return exit_failed;
+        }
+    }
+    if ((cfg.boot_function || http_boot) && images) {
+        helm::BootDiskWriter write;
+        if (http_boot) {
+            write = http_boot->writer();
+        } else {
+            write = [path = *cfg.boot_function](std::span<const std::byte> uki,
+                                                const ak::proto::Provisioning& p) {
+                return helm::write_boot_disk_file(path, uki, p);
+            };
+        }
         host_booter.emplace(
             helm::HostBootConfig{.server_id = cfg.server_id,
                                  .mailbox = helm::mailbox_transport(cfg),
@@ -564,10 +590,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
             boot_stores.empty()
                 ? helm::ImageFetch{}
                 : helm::release_fetch(std::move(boot_stores), image_verifier.get(), &fetch_stats),
-            [path = *cfg.boot_function](std::span<const std::byte> uki,
-                                        const ak::proto::Provisioning& p) {
-                return helm::write_boot_disk_file(path, uki, p);
-            });
+            std::move(write));
         daemon_config.host_booter = &*host_booter;
         // Without a mailbox hull's agent cannot be heard, so a start
         // timeout would always fire: off unless configured. With one, the
@@ -607,9 +630,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
                         static_cast<std::uint32_t>(b->provisioning.boot_epoch));
                 }
             };
-    } else if (cfg.boot_function) {
-        std::println(stderr, "{}: boot-function: no image cache; the host boots as configured",
-                     log_name);
+    } else if (cfg.boot_function || cfg.http_boot) {
+        std::println(stderr, "{}: {}: no image cache; the host boots as configured", log_name,
+                     cfg.http_boot ? "http-boot" : "boot-function");
     }
     helm::PowerPolicyKeeper power_policy{cfg.server_id, store ? &*store : nullptr, verifier.get()};
     const auto loaded = power_policy.load();
@@ -821,9 +844,15 @@ auto run(const helm::HelmConfig& cfg) -> int {
             });
         // Epoch 0 until helm boots the host: what hull reads from a
         // provisioning file without a frame.
+        // A slot from hull is this boot's (frames carry the boot epoch),
+        // so hull is up and HTTP Boot stops (dpu-profiles Requirement 4.3).
         ethernet_mailbox = std::make_unique<helm::EthernetMailbox>(
             *mailbox_link, 0,
-            [mb = link_mailbox.get()](helm::HostSlotKind kind, const helm::mailbox::Slot& slot) {
+            [mb = link_mailbox.get(), hb = http_boot.get()](helm::HostSlotKind kind,
+                                                            const helm::mailbox::Slot& slot) {
+                if (hb != nullptr) {
+                    hb->hull_up();
+                }
                 mb->host_slot(kind, slot);
             });
         link_mailbox->set_transport(*ethernet_mailbox);
@@ -1002,9 +1031,24 @@ auto run(const helm::HelmConfig& cfg) -> int {
             }
         }};
     }
+    // DHCP and HTTP for the host's firmware, on a thread of their own.
+    std::jthread http_boot_runner;
+    if (http_boot && host_booter) {
+        std::println(stderr, "{}: http-boot: serving on {}", log_name, *cfg.http_boot);
+        http_boot_runner = std::jthread{[&http_boot](const std::stop_token& st) {
+            constexpr std::chrono::milliseconds tick{20};
+            while (!st.stop_requested()) {
+                http_boot->step(tick);
+            }
+        }};
+    }
     daemon.run(stop.get_token());
 
     std::println(stderr, "{}: stopping", log_name);
+    if (http_boot_runner.joinable()) {
+        http_boot_runner.request_stop();
+        http_boot_runner.join();
+    }
     if (link_mailbox_runner.joinable()) {
         link_mailbox_runner.request_stop();
         link_mailbox_runner.join();

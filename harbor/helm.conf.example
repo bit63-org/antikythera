@@ -46,6 +46,12 @@ power-on-policy skip
 # of a veth pair; hull then drives its end with the virtio-net driver.
 # Not with mailbox.
 # mailbox-link akmb-helm
+# Or, in place of boot-function, boot the host by UEFI HTTP Boot from helm
+# on the host port's representor (dpu-profiles task 5; fleet-cells task 9):
+# helm answers DHCP for the host port's MAC only and serves the chosen UKI
+# and provisioning frame until hull's first mailbox frame.
+# http-boot pf0hpf
+# http-boot-mac 02:00:5e:10:00:0a
 
 command-timeout-ms 30000
 link-timeout-ms 30000

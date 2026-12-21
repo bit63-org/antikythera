@@ -31,6 +31,11 @@
 //   http_boot_writer the HostBooter's BootDiskWriter for this profile: in
 //                    place of writing the boot function, it arms the server
 //                    with the chosen UKI and the encoded provisioning frame.
+//   HttpBootRunner   owns a server and its sockets for ak-helm: they live
+//                    on the runner's thread only, and host boots (the
+//                    HostBooter's writer, on helm's loop thread) and
+//                    hull's first frame (the mailbox thread) reach them
+//                    as requests applied before the next poll.
 //   HttpBootSockets  runs a server on real sockets: UDP port 67 and a TCP
 //                    listener on the server's link address, both bound to
 //                    the representor (SO_BINDTODEVICE), replies broadcast to
@@ -57,6 +62,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -216,6 +222,43 @@ private:
     std::uint16_t _dhcp_port{0};
     std::uint16_t _http_port{0};
     std::vector<Connection> _conns;
+};
+
+// A server and its sockets on one thread (see above). step() is the only
+// call that touches them; writer() and hull_up() may come from any thread.
+class HttpBootRunner {
+public:
+    explicit HttpBootRunner(HttpBootConfig config) : _server{config} {}
+
+    // Binds the sockets. An errno on failure.
+    [[nodiscard]] auto open(HttpBootSocketsConfig config) -> std::expected<void, int>;
+
+    // The HostBooter's writer: checks and encodes as http_boot_writer
+    // does, then asks the runner thread to arm the server.
+    [[nodiscard]] auto writer() -> BootDiskWriter;
+    // A slot from hull this boot: asks the runner thread to stop serving
+    // (Requirement 4.3). An arm asked for after it still applies.
+    auto hull_up() -> void;
+
+    // On the runner thread: applies what was asked (a stop, then an arm),
+    // then polls the sockets once for up to `timeout`.
+    auto step(std::chrono::milliseconds timeout) -> void;
+
+    // On the runner thread only (and in tests).
+    [[nodiscard]] auto server() const noexcept -> const HttpBootServer& { return _server; }
+    [[nodiscard]] auto sockets() const noexcept -> const HttpBootSockets* { return _sockets.get(); }
+
+private:
+    struct Arm {
+        std::vector<std::byte> uki;
+        std::vector<std::byte> provisioning;
+    };
+
+    HttpBootServer _server;
+    std::unique_ptr<HttpBootSockets> _sockets;
+    std::mutex _lock;
+    std::optional<Arm> _arm;  // guarded by _lock
+    bool _stop{false};        // guarded by _lock
 };
 
 }  // namespace ak::helm

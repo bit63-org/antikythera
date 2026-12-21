@@ -72,8 +72,8 @@
 //   boot-layer PATH             the metal boot layer as an image store file
 //                               (objstore/image_store_config.hpp), where an
 //                               assigned image not in the store is fetched;
-//                               requires boot-function. Optional: without,
-//                               only stored images boot
+//                               requires boot-function or http-boot.
+//                               Optional: without, only stored images boot
 //   boot-cache PATH             a rack boot cache as an image store file,
 //                               asked before the boot layer; repeatable, in
 //                               the order given. helm fetches an image's
@@ -81,7 +81,7 @@
 //                               chunk from the first store that serves it
 //                               right (kythira fleet-cells task 9,
 //                               helm/release_fetch.hpp); requires
-//                               boot-function
+//                               boot-function or http-boot
 //   host-start-timeout-ms N     how long hull's agent has to come up before
 //                               helm reboots the host once onto another
 //                               image (default 120000 with a mailbox; with
@@ -100,6 +100,17 @@
 //                               2; harbor: a veth or tap end). hull is told
 //                               to use the Ethernet mailbox. Profiles
 //                               harbor and bluefield2; not with mailbox
+//   http-boot IFNAME            boot the host by UEFI HTTP Boot from helm on
+//                               IFNAME, the representor of the host port
+//                               (dpu-profiles Requirement 4; harbor: a veth
+//                               or tap end), in place of boot-function: helm
+//                               answers DHCP for http-boot-mac only and
+//                               serves the chosen UKI and provisioning
+//                               frame until hull's first mailbox frame
+//                               (helm/http_boot.hpp). Requires store and
+//                               http-boot-mac; profiles harbor and
+//                               bluefield2; not with boot-function
+//   http-boot-mac MAC           the host port's MAC, aa:bb:cc:dd:ee:ff
 //   power-marker PATH           a file in a tmpfs whose absence means helm's
 //                               own power returned (default
 //                               /run/ak-helm/powered; cold-start Requirement 3.6)
@@ -138,6 +149,7 @@
 // slot number). The parser checks syntax and ranges; whether the files
 // exist is found when they are opened.
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <expected>
@@ -188,8 +200,10 @@ struct HelmConfig {
     proto::Profile profile{proto::Profile::harbor};
     std::optional<std::filesystem::path> mailbox;  // nullopt: no mailbox function
     std::optional<std::string> mailbox_link;       // nullopt: not the Ethernet mailbox
-    std::string board_serial;                      // empty: no hardware identity reported
-    std::string board_firmware;                    // empty: none given
+    std::optional<std::string> http_boot;          // nullopt: no HTTP Boot
+    std::optional<std::array<std::uint8_t, 6>> http_boot_mac;
+    std::string board_serial;    // empty: no hardware identity reported
+    std::string board_firmware;  // empty: none given
     std::filesystem::path power_marker{"/run/ak-helm/powered"};
     bool apply_power_policy{true};
     std::optional<std::filesystem::path> key_epochs;  // nullopt: in memory

@@ -38,7 +38,44 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 SOURCES
 
 sudo dpkg --add-architecture arm64
-sudo apt-get update -qq
-sudo apt-get install -y -qq --no-install-recommends \
-  g++-14-aarch64-linux-gnu cmake ninja-build file \
+
+packages=(
+  g++-14-aarch64-linux-gnu cmake ninja-build file
   libssl-dev:arm64 libboost-test-dev:arm64
+)
+
+# Without a bound, a stalled mirror connection hangs apt until the job's
+# own timeout cancels it with no output at all (main run 51002539007,
+# attempt 2: 30 minutes of silence). Each fetch gets a socket timeout and
+# apt's own retries, and each command a hard limit.
+apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=60
+          -o Acquire::https::Timeout=60 -o DPkg::Lock::Timeout=120)
+export DEBIAN_FRONTEND=noninteractive
+
+# Up to 4 attempts, 1, 2 then 4 minutes apart. Two failures retry well:
+#  - "held broken packages" (attempt 1 of the same run): arm64 and amd64
+#    copies of a Multi-Arch: same library (libstdc++6, libssl3t64, ...)
+#    must be the identical version, and ports.ubuntu.com publishes a
+#    security or updates upload some time after archive.ubuntu.com. In
+#    that window the amd64 side is newer and apt cannot pair them; a
+#    fresh `apt-get update` once ports catches up clears it.
+#  - a killed install leaves dpkg half-configured, and every later apt-get
+#    stops at "dpkg was interrupted"; `dpkg --configure -a` finishes it.
+# No -qq on install: the line that says which dependency could not be
+# met is what tells a mirror skew from a real packaging problem.
+delay=60
+for attempt in 1 2 3 4; do
+  if timeout 300 sudo -E apt-get "${apt_opts[@]}" update -q \
+     && timeout 900 sudo -E apt-get "${apt_opts[@]}" install -y -q \
+          --no-install-recommends "${packages[@]}"; then
+    exit 0
+  fi
+  if [ "$attempt" -eq 4 ]; then
+    echo "::error::arm64 toolchain install failed after 4 attempts" >&2
+    exit 1
+  fi
+  echo "::warning::arm64 toolchain install failed (attempt ${attempt}/4), retrying in ${delay}s"
+  timeout 600 sudo -E dpkg --configure -a </dev/null || true
+  sleep "$delay"
+  delay=$((delay * 2))
+done

@@ -53,21 +53,94 @@ apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=60
 export DEBIAN_FRONTEND=noninteractive
 
 # Up to 4 attempts, 1, 2 then 4 minutes apart. Two failures retry well:
-#  - "held broken packages" (attempt 1 of the same run): arm64 and amd64
-#    copies of a Multi-Arch: same library (libstdc++6, libssl3t64, ...)
-#    must be the identical version, and ports.ubuntu.com publishes a
-#    security or updates upload some time after archive.ubuntu.com. In
-#    that window the amd64 side is newer and apt cannot pair them; a
-#    fresh `apt-get update` once ports catches up clears it.
+#  - "held broken packages" that align_multiarch_same could not resolve
+#    because no common version existed yet; a fresh `apt-get update`
+#    once the lagging mirror catches up clears it.
 #  - a killed install leaves dpkg half-configured, and every later apt-get
 #    stops at "dpkg was interrupted"; `dpkg --configure -a` finishes it.
 # No -qq on install: the line that says which dependency could not be
 # met is what tells a mirror skew from a real packaging problem.
+# Pins the arm64 and amd64 builds of each Multi-Arch: same library to one
+# version that both mirrors carry, so the install does not depend on
+# which mirror published an update first. The amd64 copies come from
+# archive.ubuntu.com (or the runner's Azure mirror of it), the arm64
+# copies from ports.ubuntu.com, and the two publish the same upload hours
+# apart in either order: ports lagged on gcc-14 ~24.04.2 (run
+# 51002539007), and was ahead on glibc 2.39-0ubuntu8.14 in noble-security
+# (run 51457940983: libc6:arm64 candidate 8.14 needs libc6:amd64 8.14,
+# which the amd64 mirrors did not have yet, so "held broken packages" on
+# every retry). Retrying only waits out the window; picking the newest
+# version both sides have closes it.
+#
+# Only libraries whose amd64 copy is installed matter: those are the ones
+# an arm64 copy has to match. A library whose arm64 and amd64 candidates
+# already agree is left alone, so in the normal case nothing is pinned.
+# The pin goes on the source package (src:NAME:ARCH), so siblings built
+# from the same upload (libc6 and libc6-dev) move together.
+align_prefs=/etc/apt/preferences.d/arm64-multiarch-align
+align_multiarch_same() {
+  sudo rm -f "$align_prefs"
+  local -a names=() query=()
+  mapfile -t names < <(dpkg-query -W \
+    -f='${Package} ${Architecture} ${Multi-Arch}\n' |
+    awk '$2 == "amd64" && $3 == "same" { print $1 }')
+  local n
+  for n in "${names[@]}"; do query+=("${n}:amd64" "${n}:arm64"); done
+  # apt-cache policy lists each package's candidate and then every
+  # version it knows, highest first. Emit "name version" for each library
+  # whose two candidates differ: the highest version on both sides, or
+  # "-" if there is none.
+  local -a skewed=()
+  mapfile -t skewed < <(apt-cache policy "${query[@]}" 2>/dev/null | awk '
+    function flush() {
+      if (name == "") return
+      cand[name, arch] = c; vers[name, arch] = v; seen[name] = 1; name = ""
+    }
+    /^[^ ].*:$/ {
+      flush(); name = substr($0, 1, length($0) - 1); arch = "amd64"
+      if (name ~ /:arm64$/) arch = "arm64"
+      sub(/:(amd64|arm64)$/, "", name); c = ""; v = ""; next
+    }
+    /^  Candidate: / { c = $2; next }
+    /^ (\*\*\*|   ) [^ ]+ -?[0-9]+$/ { v = v " " (($1 == "***") ? $2 : $1); next }
+    END {
+      flush()
+      for (p in seen) {
+        if (cand[p, "arm64"] == "" || cand[p, "arm64"] == "(none)") continue
+        if (cand[p, "arm64"] == cand[p, "amd64"]) continue
+        delete have; split(vers[p, "amd64"], a, " ")
+        for (i in a) have[a[i]] = 1
+        best = "-"; k = split(vers[p, "arm64"], b, " ")
+        for (i = 1; i <= k; i++) if (b[i] in have) { best = b[i]; break }
+        print p, best
+      }
+    }')
+  [ "${#skewed[@]}" -eq 0 ] && return 0
+  local line pkg ver src prefs="" done_srcs=" "
+  for line in "${skewed[@]}"; do
+    read -r pkg ver <<<"$line"
+    if [ "$ver" = "-" ]; then
+      echo "::warning::${pkg}: no version is on both the amd64 and arm64 mirrors"
+      continue
+    fi
+    src="$(dpkg-query -W -f='${source:Package}' "${pkg}:amd64")"
+    echo "mirror skew: ${pkg} (source ${src}) pinned to ${ver} on amd64 and arm64"
+    case "$done_srcs" in *" ${src}=${ver} "*) continue ;; esac
+    done_srcs+="${src}=${ver} "
+    prefs+="Package: src:${src}:amd64 src:${src}:arm64"$'\n'
+    prefs+="Pin: version ${ver}"$'\n'"Pin-Priority: 1001"$'\n\n'
+  done
+  [ -n "$prefs" ] && printf '%s' "$prefs" | sudo tee "$align_prefs" >/dev/null
+  return 0
+}
+
 delay=60
 for attempt in 1 2 3 4; do
   if timeout 300 sudo -E apt-get "${apt_opts[@]}" update -q \
+     && align_multiarch_same \
      && timeout 900 sudo -E apt-get "${apt_opts[@]}" install -y -q \
           --no-install-recommends "${packages[@]}"; then
+    sudo rm -f "$align_prefs"
     exit 0
   fi
   if [ "$attempt" -eq 4 ]; then

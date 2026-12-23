@@ -20,10 +20,12 @@
 #include <vector>
 
 #include "ed25519_test_support.hpp"
+#include "edge_group_support.hpp"
 #include "helm/mailbox.hpp"
 #include "hull/signature_verifier.hpp"
 #include "proto/boot_image.hpp"
 #include "proto/cell_key.hpp"
+#include "proto/edge_group.hpp"
 #include "proto/edge_mapping.hpp"
 #include "proto/instance_metadata.hpp"
 #include "proto/envelope.hpp"
@@ -882,6 +884,18 @@ BOOST_AUTO_TEST_CASE(lookup93_reproduces_and_verifies) {
         [](std::span<const std::byte> b) { return proto::decode_lookup_entry(b); },
         [](std::span<const std::byte> b) { return proto::lookup_entry_signed_bytes(b); },
         [](std::span<std::byte> b, const auto& sig) { proto::set_lookup_entry_signature(b, sig); });
+}
+
+BOOST_AUTO_TEST_CASE(edgegroup94_reproduces_and_verifies) {
+    auto fields = ak::test::edge_group::group(0x51, 2, {1, 2});
+    BOOST_TEST(fields.key_id == vec::edgegroup94_key_id);
+    BOOST_TEST(fields.group_id == vec::edgegroup94_group_id);
+    check_signed_vector(
+        vec::edgegroup94, vec::edgegroup94_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::EdgeGroup& g) { return proto::encode_edge_group(g); },
+        [](std::span<const std::byte> b) { return proto::decode_edge_group(b); },
+        [](std::span<const std::byte> b) { return proto::edge_group_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) { proto::set_edge_group_signature(b, sig); });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

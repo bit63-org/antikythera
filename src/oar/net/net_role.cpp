@@ -1031,11 +1031,10 @@ auto NetRole::tunnel_peers(std::span<const std::byte> frame) -> oar::Status {
     }
     const auto r = _peer_set->apply(frame);
     if (accepted(r)) {
-        // Edges get keepalives like mapped peers, so a lost one leaves the
-        // edge set within the liveness timeout.
-        const auto edges = _peer_set->edges();
-        _vtep->set_extra_peers({edges.begin(), edges.end()});
-        refresh_edges();
+        if (!_edge_group) {
+            _vtep->set_extra_peers(current_edges());
+            refresh_edges();
+        }
         return oar::Status::ok;
     }
     return r == PeersResult::unsupported ? oar::Status::unsupported : oar::Status::failed;
@@ -1671,11 +1670,49 @@ auto NetRole::tick(VtepClock::time_point now) -> VtepClock::time_point {
     return next;
 }
 
+auto NetRole::edge_group(std::span<const std::byte> frame) -> oar::Status {
+    auto g = proto::decode_edge_group(frame);
+    if (!g) {
+        ++_counters.edge_group_undecodable;
+        return oar::Status::failed;
+    }
+    if (!_verifier(proto::edge_group_signed_bytes(frame), g->signature, g->key_id)) {
+        ++_counters.edge_group_bad_signature;
+        return oar::Status::failed;
+    }
+    if (_edge_group && _edge_group->group_id == g->group_id &&
+        g->group_version <= _edge_group->group_version) {
+        ++_counters.edge_group_redelivered;
+        return oar::Status::ok;
+    }
+    _edge_group = std::move(*g);
+    ++_counters.edge_group_applied;
+    _vtep->set_extra_peers(current_edges());
+    refresh_edges();
+    return oar::Status::ok;
+}
+
+auto NetRole::current_edges() const -> std::vector<Ipv6Address> {
+    // The edge group's roles once the server has one (Requirement 8.1),
+    // else the peers TunnelPeers flags edge. Both sorted by address.
+    std::vector<Ipv6Address> edges;
+    if (_edge_group) {
+        edges.reserve(_edge_group->roles.size());
+        for (const auto& r : _edge_group->roles) {
+            edges.push_back(r.vtep);
+        }
+    } else if (_peer_set) {
+        const auto flagged = _peer_set->edges();
+        edges.assign(flagged.begin(), flagged.end());
+    }
+    return edges;
+}
+
 auto NetRole::refresh_edges() -> void {
-    if (!_peer_set) {
+    if (!_edge_group && !_peer_set) {
         return;
     }
-    const auto edges = _peer_set->edges();
+    const auto edges = current_edges();
     std::vector<Ipv6Address> healthy;
     healthy.reserve(edges.size());
     const auto peers = _vtep->peers();  // sorted by address
@@ -1688,7 +1725,7 @@ auto NetRole::refresh_edges() -> void {
         }
     }
     if (!std::ranges::equal(edges, _vswitch->edges()) || healthy != _vswitch->healthy_edges()) {
-        _vswitch->set_edges({edges.begin(), edges.end()}, std::move(healthy));
+        _vswitch->set_edges(edges, std::move(healthy));
     }
 }
 

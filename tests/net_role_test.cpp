@@ -42,6 +42,7 @@
 #include <openssl/evp.h>
 
 #include "ed25519_test_support.hpp"
+#include "edge_group_support.hpp"
 #include "helm/oar_link.hpp"
 #include "helm/sideband_binding.hpp"
 #include "hull/signature_verifier.hpp"
@@ -584,6 +585,22 @@ auto signed_peers(std::uint64_t server, std::uint8_t tail, std::uint64_t version
     BOOST_REQUIRE(bytes.has_value());
     proto::set_tunnel_peers_signature(*bytes,
                                       signer().sign(proto::tunnel_peers_signed_bytes(*bytes)));
+    return *bytes;
+}
+
+// An EdgeGroup (task 14) with edge roles fd00::<n>, signed like the
+// controller's, or with one bit of its signature flipped.
+auto signed_group(std::uint32_t id, std::uint64_t version,
+                  std::initializer_list<std::uint8_t> roles, bool forge = false)
+    -> std::vector<std::byte> {
+    auto g = ak::test::edge_group::group(id, version, roles);
+    g.key_id = key_id;
+    auto bytes = proto::encode_edge_group(g);
+    BOOST_REQUIRE(bytes.has_value());
+    proto::set_edge_group_signature(*bytes, signer().sign(proto::edge_group_signed_bytes(*bytes)));
+    if (forge) {
+        bytes->back() ^= std::byte{1};
+    }
     return *bytes;
 }
 
@@ -1170,6 +1187,65 @@ BOOST_AUTO_TEST_CASE(edge_peers_feed_the_edge_set,
     BOOST_REQUIRE(one.role->tunnel_peers(signed_peers(server_one, self_tail, 2, peer_tail, *p2)) ==
                   Status::ok);
     BOOST_TEST(one.role->vswitch().edges().empty());
+}
+
+// fleet-scale-networking Requirement 8.1 (task 14): once the server has
+// an edge group, its roles are the edge set in place of TunnelPeers' edge
+// flag; an older version of the same group changes nothing, another
+// group replaces it, and a forged frame is refused.
+BOOST_AUTO_TEST_CASE(edge_group_roles_are_the_edge_set,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Board one{server_one, self_tail, Encryption::wireguard};
+    const auto k1 = net::wg::generate_private_key();
+    const auto k2 = net::wg::generate_private_key();
+    BOOST_REQUIRE(k1.has_value());
+    BOOST_REQUIRE(k2.has_value());
+    const auto p2 = net::wg::public_key(k2->span());
+    BOOST_REQUIRE(p2.has_value());
+    BOOST_REQUIRE(one.role->set_tunnel_key({.private_key = k1->span()}) == Status::ok);
+    // TunnelPeers flags peer_tail edge; the group says otherwise.
+    BOOST_REQUIRE(one.role->tunnel_peers(
+                      signed_peers(server_one, self_tail, 1, peer_tail, *p2, true)) == Status::ok);
+    const std::uint8_t e1 = 0x41;
+    const std::uint8_t e2 = 0x42;
+    const std::uint8_t e3 = 0x43;
+    BOOST_TEST((one.role->edge_group(signed_group(5, 2, {e1, e2})) == Status::ok));
+    std::vector<net::Ipv6Address> want{vtep(e1), vtep(e2)};
+    BOOST_TEST((one.role->vswitch().edges() == want));
+    BOOST_TEST((one.role->vswitch().healthy_edges() == want));
+    // The group's roles are kept alive like mapped peers, in place of the
+    // flagged one.
+    static_cast<void>(one.role->tick(net::VtepClock::now()));
+    BOOST_REQUIRE(one.role->vtep().peers().size() == 2U);
+    BOOST_TEST((one.role->vtep().peers()[0].vtep == vtep(e1)));
+    // A new TunnelPeers no longer moves the edge set.
+    BOOST_REQUIRE(one.role->tunnel_peers(signed_peers(server_one, self_tail, 2, peer_tail, *p2)) ==
+                  Status::ok);
+    BOOST_TEST((one.role->vswitch().edges() == want));
+    // The same version again, or an older one: ok, nothing changes.
+    BOOST_TEST((one.role->edge_group(signed_group(5, 2, {e3})) == Status::ok));
+    BOOST_TEST((one.role->edge_group(signed_group(5, 1, {e3})) == Status::ok));
+    BOOST_TEST((one.role->vswitch().edges() == want));
+    BOOST_TEST(one.role->counters().edge_group_redelivered == 2U);
+    // Forged or undecodable: refused.
+    BOOST_TEST((one.role->edge_group(signed_group(5, 3, {e3}, true)) == Status::failed));
+    BOOST_TEST((one.role->edge_group(std::vector<std::byte>(16)) == Status::failed));
+    BOOST_TEST(one.role->counters().edge_group_bad_signature == 1U);
+    BOOST_TEST(one.role->counters().edge_group_undecodable == 1U);
+    BOOST_TEST((one.role->vswitch().edges() == want));
+    // A newer version, then a move to another group (any version).
+    BOOST_TEST((one.role->edge_group(signed_group(5, 3, {e3})) == Status::ok));
+    want = {vtep(e3)};
+    BOOST_TEST((one.role->vswitch().edges() == want));
+    BOOST_TEST((one.role->edge_group(signed_group(6, 1, {e1})) == Status::ok));
+    want = {vtep(e1)};
+    BOOST_TEST((one.role->vswitch().edges() == want));
+    BOOST_REQUIRE(one.role->current_edge_group().has_value());
+    BOOST_TEST(one.role->current_edge_group()->group_id == 6U);
+    // An emptied group leaves the host no edge peers.
+    BOOST_TEST((one.role->edge_group(signed_group(6, 2, {})) == Status::ok));
+    BOOST_TEST(one.role->vswitch().edges().empty());
+    BOOST_TEST(one.role->counters().edge_group_applied == 4U);
 }
 
 BOOST_AUTO_TEST_CASE(guests_talk_through_the_wireguard_tunnel,

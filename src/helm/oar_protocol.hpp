@@ -499,6 +499,12 @@ static_assert(max_vpc_config_frame <= max_map_frame);
 // tests/oar_protocol_test.cpp pins them.
 inline constexpr std::size_t min_vpc_stream_frame = 0x48 + 64;
 inline constexpr std::size_t max_vpc_stream_frame = max_map_frame;
+// proto::EdgeGroup sizes, mirrored (fleet-scale-networking task 14): a
+// 32-byte header, up to 1,024 roles and 4,096 prefixes of 24 bytes each,
+// a 64-byte signature. Sent in chunks like vpc_stream (vendor type 0x35).
+inline constexpr std::size_t min_edge_group_frame = 0x20 + 64;
+inline constexpr std::size_t max_edge_group_frame = 0x20 + (1024 * 0x18) + (4096 * 0x18) + 64;
+static_assert(max_edge_group_frame <= max_map_frame);
 // Largest GroupMembers frame (proto::max_group_members_size: 32-byte
 // header, 512 groups of 24 bytes, 4096 VTEPs of 16, 64-byte signature),
 // pinned the same way.

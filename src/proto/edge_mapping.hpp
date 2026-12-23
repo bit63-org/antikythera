@@ -32,7 +32,12 @@
 //   0x20  from_sequence  u64  delta: first sequence covered (non-zero); snapshot: 0
 //   0x28  to_sequence    u64  snapshot: consistent at; delta: last covered (>= from)
 //   0x30  entry_count    u32  at most max_edge_entries; a delta has at least one
-//   0x34  reserved       u32  zero
+//   0x34  edge_group_id  u32  the edge group whose slice this is
+//                             (fleet-scale-networking task 14); 0 for the
+//                             whole regional table. An edge role in a
+//                             group takes only its group's frames and 0's.
+//                             Edge roles built before task 14 read this as
+//                             reserved and refuse anything but 0.
 //   0x38  entries        entry_count x 72 bytes, in the order they apply:
 //           +0x00 op u8 (1 put, 2 remove; snapshots put only)
 //           +0x01 kind u8 (1 pool, 2 internet gateway, 3 egress-only
@@ -144,6 +149,7 @@ struct EdgeMapping {
     std::uint64_t snapshot_id{0};
     std::uint64_t from_sequence{0};
     std::uint64_t to_sequence{0};
+    std::uint32_t edge_group_id{0};  // 0: the whole regional table
     std::vector<EdgeEntry> entries{};
     Ed25519Signature signature{};
 
@@ -399,10 +405,10 @@ namespace detail {
     auto from_sequence = r.le64();
     auto to_sequence = r.le64();
     auto entry_count = r.le32();
-    auto reserved3 = r.le32();
+    auto edge_group_id = r.le32();
     if (!magic || !version || !key_id || !server_id || !kind || !reserved1 || !part ||
         !part_count || !reserved2 || !snapshot_id || !from_sequence || !to_sequence ||
-        !entry_count || !reserved3) {
+        !entry_count || !edge_group_id) {
         return std::unexpected(DecodeError::truncated);
     }
     if (*magic != edge_mapping_magic) {
@@ -411,7 +417,7 @@ namespace detail {
     if (*version != edge_mapping_version) {
         return std::unexpected(DecodeError::bad_version);
     }
-    if (*reserved1 != 0 || *reserved2 != 0 || *reserved3 != 0) {
+    if (*reserved1 != 0 || *reserved2 != 0) {
         return std::unexpected(DecodeError::reserved_not_zero);
     }
     if (*kind != static_cast<std::uint8_t>(EdgeMappingKind::snapshot) &&
@@ -443,6 +449,7 @@ namespace detail {
     out.snapshot_id = *snapshot_id;
     out.from_sequence = *from_sequence;
     out.to_sequence = *to_sequence;
+    out.edge_group_id = *edge_group_id;
     out.entries.resize(*entry_count);
     for (auto& e : out.entries) {
         e.op = static_cast<EdgeOp>(r.u8().value_or(0));
@@ -489,7 +496,7 @@ namespace detail {
     w.le64(m.from_sequence);
     w.le64(m.to_sequence);
     w.le32(static_cast<std::uint32_t>(m.entries.size()));
-    w.le32(0);
+    w.le32(m.edge_group_id);
     for (const auto& e : m.entries) {
         w.u8(static_cast<std::uint8_t>(e.op));
         w.u8(static_cast<std::uint8_t>(e.kind));

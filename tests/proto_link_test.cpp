@@ -135,6 +135,14 @@ BOOST_AUTO_TEST_CASE(largest_security_policy_fits_a_record) {
     BOOST_TEST(proto::max_record_payload >= proto::max_security_policy_size);
 }
 
+// fleet-scale-networking task 14: record 34 carries the largest
+// EdgeGroup whole.
+BOOST_AUTO_TEST_CASE(largest_edge_group_fits_a_record) {
+    BOOST_TEST(static_cast<std::uint16_t>(RecordType::edge_group) == 34U);
+    BOOST_TEST(proto::max_record_payload >= proto::max_edge_group_size);
+    BOOST_TEST(proto::encode_record(RecordType::edge_group, std::vector<std::byte>(4)).has_value());
+}
+
 BOOST_AUTO_TEST_CASE(largest_edge_mapping_fits_a_record) {
     BOOST_TEST(static_cast<std::uint16_t>(RecordType::edge_mapping) == 20U);
     BOOST_TEST(proto::max_record_payload >= proto::max_edge_mapping_size);
@@ -217,10 +225,8 @@ BOOST_AUTO_TEST_CASE(rotate_vtep_key_round_trips_and_is_strict) {
     BOOST_TEST(
         (proto::encode_rotate_vtep_key({.server_id = 0, .slot = 0, .key_epoch = 1}).error() ==
          DecodeError::bad_server_id));
-    // The record framing knows it although 19-29 and 32-34 are not yet
-    // defined.
+    // The record framing knows it, and 36 stays unknown.
     BOOST_TEST(proto::encode_record(RecordType::rotate_vtep_key, *b).has_value());
-    BOOST_TEST(!proto::encode_record(static_cast<RecordType>(34), {}).has_value());
     BOOST_TEST(!proto::encode_record(static_cast<RecordType>(36), {}).has_value());
 }
 
@@ -241,7 +247,7 @@ BOOST_AUTO_TEST_CASE(credential_records_are_framed) {
     BOOST_REQUIRE(back.size() == 1U);
     BOOST_TEST((back[0].type == RecordType::credential_revocations));
     BOOST_TEST(back[0].payload.size() == full.size());
-    for (const std::uint16_t t : {std::uint16_t{29}, std::uint16_t{34}, std::uint16_t{36}}) {
+    for (const std::uint16_t t : {std::uint16_t{29}, std::uint16_t{36}}) {
         BOOST_TEST(!proto::encode_record(static_cast<RecordType>(t), {}).has_value());
     }
 }

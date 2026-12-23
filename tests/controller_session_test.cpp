@@ -15,12 +15,14 @@
 #include <utility>
 #include <vector>
 
+#include "edge_group_support.hpp"
 #include "helm/controller_link.hpp"
 #include "helm/mailbox.hpp"
 #include "proto/group_policy.hpp"
 #include "proto/link.hpp"
 #include "proto/group_members.hpp"
 #include "proto/instance_metadata.hpp"
+#include "proto/edge_group.hpp"
 #include "proto/edge_mapping.hpp"
 #include "proto/security_policy.hpp"
 #include "proto/vpc_config.hpp"
@@ -104,6 +106,11 @@ struct RecordingSink final : helm::ControllerSink {
     auto on_edge_mapping(const proto::EdgeMapping& m, std::span<const std::byte> frame)
         -> void override {
         edge.emplace_back(m, std::vector<std::byte>{frame.begin(), frame.end()});
+    }
+    std::vector<std::pair<proto::EdgeGroup, std::vector<std::byte>>> edge_groups;
+    auto on_edge_group(const proto::EdgeGroup& g, std::span<const std::byte> frame)
+        -> void override {
+        edge_groups.emplace_back(g, std::vector<std::byte>{frame.begin(), frame.end()});
     }
     std::vector<std::pair<proto::VolumeLayout, std::vector<std::byte>>> layouts;
     auto on_volume_layout(const proto::VolumeLayout& l, std::span<const std::byte> frame)
@@ -1181,6 +1188,27 @@ BOOST_FIXTURE_TEST_CASE(security_policy_reaches_the_sink_unmodified, Fixture) {
                                   quiet};
     other.on_connected();
     BOOST_TEST(other.on_bytes(rec).has_value());
+}
+
+// fleet-scale-networking task 14: an EdgeGroup record (34) reaches the
+// sink as its exact frame, for helm to forward to its network and edge
+// roles, which check the signature; one that does not decode is a bad
+// record.
+BOOST_FIXTURE_TEST_CASE(edge_groups_reach_the_sink_unmodified, Fixture) {
+    session.on_connected();
+    BOOST_TEST(static_cast<std::uint16_t>(RecordType::edge_group) == 34U);
+    const auto frame = proto::encode_edge_group(ak::test::edge_group::group(5, 2, {1, 2}));
+    BOOST_REQUIRE(frame.has_value());
+    const auto rec = framed(RecordType::edge_group, *frame);
+    BOOST_REQUIRE(session.on_bytes(rec).has_value());
+    BOOST_REQUIRE(sink.edge_groups.size() == 1U);
+    BOOST_TEST(sink.edge_groups[0].first.group_id == 5U);
+    BOOST_TEST((sink.edge_groups[0].second == *frame));
+    auto bad = rec;
+    bad[proto::record_header_size] = std::byte{0};  // EdgeGroup magic
+    const auto r = session.on_bytes(bad);
+    BOOST_REQUIRE(!r.has_value());
+    BOOST_TEST((r.error() == SessionError::bad_record));
 }
 
 // vpc-internet-gateways Requirement 7.1: an EdgeMapping for this edge

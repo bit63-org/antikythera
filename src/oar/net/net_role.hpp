@@ -216,6 +216,7 @@
 #include "oar/net/virtio_net.hpp"
 #include "oar/net/vswitch.hpp"
 #include "oar/net/vtep.hpp"
+#include "proto/edge_group.hpp"
 #include "proto/frame_notice.hpp"
 
 namespace ak::oar::net {
@@ -420,6 +421,11 @@ struct RoleCounters {
     std::uint64_t lookups_wrong_answer{0};
     std::array<std::uint64_t, 6> lookups_refused{};  // by LookupRefusal
     std::uint64_t lookups_released{0};
+    // EdgeGroup frames (task 14), counted like map_updates.
+    std::uint64_t edge_group_applied{0};
+    std::uint64_t edge_group_redelivered{0};  // no newer than the group held: ok
+    std::uint64_t edge_group_undecodable{0};
+    std::uint64_t edge_group_bad_signature{0};
 };
 
 // The identity a function carries between attachments: never in any
@@ -467,6 +473,15 @@ public:
     // bulk worker when the channel is up, or kept for OarLink delivery.
     auto frame_notice(std::span<const std::byte> notice) -> helm::oar::Status override;
     auto vpc_stream(std::span<const std::byte> frame) -> helm::oar::Status override;
+    // The server's edge group (task 14): once one is held its roles are
+    // this role's edge peers, in place of TunnelPeers' edge flag; a frame
+    // for another group replaces it, one for the same group only when
+    // newer.
+    auto edge_group(std::span<const std::byte> frame) -> helm::oar::Status override;
+    [[nodiscard]] auto current_edge_group() const noexcept
+        -> const std::optional<proto::EdgeGroup>& {
+        return _edge_group;
+    }
     [[nodiscard]] auto streams() const noexcept -> const StreamApplier& { return _streams; }
     static constexpr std::size_t max_pending_notices = 1024;
     // Notices whose frames must come over OarLink instead, oldest first:
@@ -615,6 +630,9 @@ private:
     // Hands the VSwitch the edge peers and the healthy ones (those the
     // Vtep does not report down), when they changed
     // (vpc-internet-gateways Requirement 1.3).
+    // Edges get keepalives like mapped peers (Vtep extra peers), so a
+    // lost one leaves the edge set within the liveness timeout.
+    [[nodiscard]] auto current_edges() const -> std::vector<Ipv6Address>;
     auto refresh_edges() -> void;
     // Hands the VSwitch the VNI's guest addresses from its last map_update,
     // filtered to each NIC's subnet once the VNI has a config, so the
@@ -664,6 +682,7 @@ private:
     std::chrono::milliseconds _probe_interval{std::chrono::seconds{60}};
     std::deque<FetchResult> _fetched;
     std::unique_ptr<LookupWorker> _lookup_worker;
+    std::optional<proto::EdgeGroup> _edge_group;  // the server's, once one arrived
     TlsFrameSource* _lookup_source{nullptr};  // owned by _lookup_worker, when start_bulk made it
     bool _reinjecting{false};                 // held packets going back: a miss now drops
     std::unique_ptr<Vtep> _vtep;

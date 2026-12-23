@@ -633,6 +633,53 @@ next store in turn up to `attempts` (2) stores with a 500 ms deadline
 each, queues a request once however often it is asked, and hands back
 the raw answer for the role to decode and verify.
 
+As built (task 13, second part): the role checks an answer's signature
+with the controller's keys, and that it answers the question asked (its
+VNI, incarnation and query), before `LookupCache`
+(`src/oar/net/lookup_cache.*`) takes it. A lookup VNI with cached
+answers is published as its stream state with each answer's records
+applied on top, so the VSwitch's owner, MAC and neighbour lookups and
+the security engine's member groups read one `VniState`, as for any
+stream VNI. The view is kept incrementally: an answer is applied to a
+copy of the published view, an expired or invalidated one removed from
+a copy, and a stream delta's records (which `StreamChange` now carries)
+applied to a copy too, so a delta costs what it touches rather than the
+cache's size; only a view that then fails its checks (a delta gave a
+stream NIC a cached NIC's MAC, say) is rebuilt from the stream state,
+dropping each answer that no longer fits. The stream is the authority:
+an answer for a NIC the stream holds is not cached, and one whose
+addresses or MAC another NIC of the view holds is refused.
+
+Freshness is exact by key. An answer at the role's sequence or later is
+taken; an older one only if no delta applied since touched any of its
+keys (its NIC's binding, addresses or membership), which a log of the
+last 256 deltas' keys answers, and past that log it is stale. A delta
+touching a cached key drops that answer, a snapshot drops every answer
+of its VNI, and an answer lives until its `not_after` or 60 s, whichever
+is first (`not_after` is Unix milliseconds: `NetRoleConfig::wall_ms`).
+A negative answer is kept for 5 s at most and dropped by any delta to
+bindings, addresses or memberships, which says nothing more precise
+about what a negative answer depends on. The cache's budget (65,536
+answers, `NetRoleConfig::lookups`, reported as the lookup cache in
+`stream_status`) is apart from the NIC budget; past it the answer
+closest to expiry goes.
+
+The VSwitch hands a lookup VNI's misses to the role instead of their
+drops: a unicast MAC no NIC holds (asked as mac), an ARP or NS for an
+address inside the sender's subnet that no NIC owns (ipv4, ipv6), a
+routed destination no NIC owns (ipv4, ipv6) and a NIC route's target it
+does not map (nic), and on receive a source NIC it does not map (nic),
+before `check_ingress`, so receive judges only mappings it verified. The
+role holds the packet (4 per destination, 1,024 per role, 100 ms,
+`lookup_queue_drop` past any), asks the `LookupWorker` once per
+destination, and once the answer is in puts the waiting packets back
+through the VSwitch; a packet that still misses then, or meets a cached
+negative answer, ends at the drop its miss would have reached. Nothing
+is flooded. `start_bulk` makes the lookup worker on the bulk channel's
+stores and certificate, on its own connection. The role counts each
+outcome (`RoleCounters::lookups_*`, the cache's counters and the
+VSwitch's `tx_lookup_held` and `rx_lookup_held`).
+
 ## Edge groups
 
 ```

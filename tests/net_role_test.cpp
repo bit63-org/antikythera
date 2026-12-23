@@ -3396,3 +3396,238 @@ BOOST_AUTO_TEST_CASE(a_bulk_channel_falls_back_and_comes_back,
     BOOST_TEST(role.pending_notices().empty());
     BOOST_TEST(role.streams().state(vpc)->nic(0x77) != nullptr);
 }
+
+namespace {
+
+// A frame store's lookup side: answers by path, after a delay, or fails
+// (fleet-scale-networking task 13).
+class LookupStore final : public net::FrameSource {
+public:
+    struct Answer {
+        std::vector<std::byte> body;
+        std::chrono::milliseconds delay{0};
+        bool fail{false};
+    };
+    auto put(const proto::LookupPath& p, Answer a) -> void {
+        const std::scoped_lock lock{_mutex};
+        _answers.insert_or_assign(proto::lookup_path(p), std::move(a));
+    }
+    [[nodiscard]] auto asked() -> std::size_t {
+        const std::scoped_lock lock{_mutex};
+        return _asked;
+    }
+    auto get(const net::FrameEndpoint& /*endpoint*/, std::string_view /*digest*/,
+             std::uint32_t /*size*/, ak::tls::Clock::time_point /*deadline*/)
+        -> std::expected<std::vector<std::byte>, net::FetchFailure> override {
+        return std::unexpected(net::FetchFailure::connect);
+    }
+    auto lookup(const net::FrameEndpoint& /*endpoint*/, std::string_view path,
+                std::size_t /*max_size*/, ak::tls::Clock::time_point /*deadline*/)
+        -> std::expected<std::vector<std::byte>, net::FetchFailure> override {
+        Answer a;
+        {
+            const std::scoped_lock lock{_mutex};
+            ++_asked;
+            const auto it = _answers.find(path);
+            if (it == _answers.end()) {
+                return std::unexpected(net::FetchFailure::http_status);  // 404
+            }
+            a = it->second;
+        }
+        std::this_thread::sleep_for(a.delay);
+        if (a.fail) {
+            return std::unexpected(net::FetchFailure::connect);
+        }
+        return a.body;
+    }
+
+private:
+    std::mutex _mutex;
+    std::map<std::string, Answer, std::less<>> _answers;
+    std::size_t _asked{0};
+};
+
+// vpc as a lookup VNI holding only `own` (on the VTEP ending `tail`).
+auto lookup_snapshot(std::uint64_t own, std::uint8_t tail) -> std::vector<std::byte> {
+    auto s = st::snapshot(10);
+    s.lookup = true;
+    s.records = {st::nic_binding(own, vpc_subnet, tail, static_cast<std::uint8_t>(own)),
+                 st::ipv4_address(stream_ip(own), own), st::vpc_settings(),
+                 st::subnet(vpc_subnet, 0, 1), st::route_table(1, true)};
+    return signed_stream(s);
+}
+
+auto unix_ms() -> std::uint64_t {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::system_clock::now().time_since_epoch())
+                                          .count());
+}
+
+auto lookup_path_of(const proto::LookupQuery& q) -> proto::LookupPath {
+    return {.vni = vpc, .incarnation = 1, .query = q};
+}
+
+// The controller's answer to `q`: NIC `nic` on the VTEP ending `tail`
+// with its stream_ip(), or (nic 0) negative.
+auto signed_lookup(const proto::LookupQuery& q, std::uint64_t nic, std::uint8_t tail = 0,
+                   bool forge = false) -> std::vector<std::byte> {
+    proto::LookupEntry e{.key_id = 1,
+                         .vni = vpc,
+                         .incarnation = 1,
+                         .sequence = 10,
+                         .not_after = unix_ms() + 120'000,
+                         .query = q,
+                         .records = {},
+                         .signature = {}};
+    if (nic != 0) {
+        e.records = {st::nic_binding(nic, vpc_subnet, tail, static_cast<std::uint8_t>(nic)),
+                     st::ipv4_address(stream_ip(nic), nic)};
+    }
+    auto bytes = proto::encode_lookup_entry(e);
+    BOOST_REQUIRE(bytes.has_value());
+    const auto sig = signer().sign(proto::lookup_entry_signed_bytes(*bytes));
+    proto::set_lookup_entry_signature(*bytes, sig);
+    if (forge) {
+        bytes->back() ^= std::byte{1};
+    }
+    return *bytes;
+}
+
+auto lookup_worker(std::unique_ptr<LookupStore> store) -> std::unique_ptr<net::LookupWorker> {
+    auto w = net::LookupWorker::create(std::move(store),
+                                       {.endpoints = {{.host = "store", .port = 443}},
+                                        .attempts = 1,
+                                        .attempt_timeout = std::chrono::milliseconds{500}});
+    BOOST_REQUIRE(w.has_value());
+    return std::move(*w);
+}
+
+}  // namespace
+
+// fleet-scale-networking task 13: in a lookup VNI each role holds only
+// its own NIC. The sender asks for the destination's MAC and holds the
+// packet until the answer comes; the receiver asks for the source NIC
+// before judging the packet; the next packet goes straight through.
+BOOST_AUTO_TEST_CASE(lookup_vnis_ask_for_what_they_do_not_hold,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Board left{server_one, self_tail};
+    Board right{server_two, peer_tail};
+    BOOST_REQUIRE((left.role->vpc_stream(lookup_snapshot(nic_a, self_tail)) == Status::ok));
+    BOOST_REQUIRE((right.role->vpc_stream(lookup_snapshot(nic_c, peer_tail)) == Status::ok));
+    auto ls = std::make_unique<LookupStore>();
+    auto rs = std::make_unique<LookupStore>();
+    const auto c_mac = proto::lookup_mac(mac_of(nic_c));
+    ls->put(lookup_path_of(c_mac), {.body = signed_lookup(c_mac, nic_c, peer_tail)});
+    const auto a_nic = proto::lookup_nic(nic_a);
+    rs->put(lookup_path_of(a_nic), {.body = signed_lookup(a_nic, nic_a, self_tail)});
+    left.role->set_lookup_worker(lookup_worker(std::move(ls)));
+    right.role->set_lookup_worker(lookup_worker(std::move(rs)));
+
+    BOOST_REQUIRE(left.prepare(fn0, nic_a) == Status::ok);
+    BOOST_REQUIRE(right.prepare(fn1, nic_c) == Status::ok);
+    left.driver(fn0);
+    right.driver(fn1);
+    auto buf = right.post_rx(fn1);
+    const auto f = frame(nic_c, nic_a);
+    left.send(fn0, f);
+    const auto& lsw = left.role->vswitch().counters();
+    BOOST_TEST(lsw.tx_lookup_held == 1U);
+    BOOST_TEST(lsw.tx_remote == 0U);
+    BOOST_TEST(left.role->counters().lookups_asked == 1U);
+    BOOST_REQUIRE(settle(left, [&] { return lsw.tx_remote == 1U; }));
+    BOOST_TEST(left.role->lookups().size() == 1U);
+    BOOST_TEST(left.role->counters().lookups_released == 1U);
+    BOOST_TEST(left.role->lookups().held_count() == 0U);
+    BOOST_TEST(left.role->mappings().snapshot()->lookup(NicId{nic_c}).has_value());
+    BOOST_TEST(left.role->streams().state(vpc)->nic(nic_c) == nullptr);  // the stream's own
+    BOOST_TEST(left.role->stream_status(0).value().role.lookup_cache.use == 1U);
+
+    // Right does not hold a: it asks before check_ingress judges it.
+    BOOST_TEST(deliver(left, right, vtep(self_tail)) == 1U);
+    const auto& rsw = right.role->vswitch().counters();
+    BOOST_TEST(rsw.rx_lookup_held == 1U);
+    BOOST_TEST(rsw.rx_delivered == 0U);
+    BOOST_REQUIRE(settle(right, [&] { return rsw.rx_delivered == 1U; }));
+    auto got = right.received(fn1, buf);
+    BOOST_REQUIRE(got.has_value());
+    BOOST_TEST((*got == f));
+
+    // Both now hold the answer: no more lookups.
+    static_cast<void>(right.post_rx(fn1));
+    left.send(fn0, f);
+    BOOST_TEST(lsw.tx_remote == 2U);
+    BOOST_TEST(deliver(left, right, vtep(self_tail)) == 1U);
+    BOOST_TEST(rsw.rx_delivered == 2U);
+    BOOST_TEST(left.role->counters().lookups_asked == 1U);
+    BOOST_TEST(right.role->counters().lookups_asked == 1U);
+
+    // A delta naming c (the controller added it to left's interest set)
+    // replaces the cached answer with the stream's own entry.
+    BOOST_REQUIRE((left.role->vpc_stream(
+                       stream_delta(11, {st::nic_binding(nic_c, vpc_subnet, peer_tail, nic_c),
+                                         st::ipv4_address(stream_ip(nic_c), nic_c),
+                                         st::lookup_interest(nic_c)})) == Status::ok));
+    BOOST_TEST(left.role->lookups().size() == 0U);
+    BOOST_TEST(left.role->lookups().counters().invalidated == 1U);
+    BOOST_TEST(left.role->streams().state(vpc)->nic(nic_c) != nullptr);
+    left.send(fn0, f);
+    BOOST_TEST(lsw.tx_remote == 3U);
+}
+
+// Answers that place nothing: a negative one drops the packet and is
+// remembered, a failed or forged one drops it, and one slower than the
+// hold drops it but is still cached for the next packet.
+BOOST_AUTO_TEST_CASE(lookup_answers_that_place_nothing,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Board b{server_one, self_tail};
+    auto& role = *b.role;
+    BOOST_REQUIRE((role.vpc_stream(lookup_snapshot(nic_a, self_tail)) == Status::ok));
+    auto store = std::make_unique<LookupStore>();
+    auto* s = store.get();
+    const auto q = [](std::uint64_t nic) { return proto::lookup_mac(mac_of(nic)); };
+    s->put(lookup_path_of(q(0x44)), {.body = signed_lookup(q(0x44), 0)});
+    s->put(lookup_path_of(q(0x45)), {.body = {}, .delay = {}, .fail = true});
+    s->put(lookup_path_of(q(0x46)), {.body = signed_lookup(q(0x46), 0x46, peer_tail, true)});
+    s->put(lookup_path_of(q(0x48)), {.body = signed_lookup(q(0x48), 0x48, peer_tail),
+                                     .delay = std::chrono::milliseconds{400},
+                                     .fail = false});
+    role.set_lookup_worker(lookup_worker(std::move(store)));
+    BOOST_REQUIRE(b.prepare(fn0, nic_a) == Status::ok);
+    b.driver(fn0);
+    const auto& sw = role.vswitch().counters();
+    const auto& rc = role.counters();
+
+    // Negative: dropped where it missed, and the next one is not asked.
+    b.send(fn0, frame(0x44, nic_a));
+    BOOST_REQUIRE(settle(b, [&] { return rc.lookups_answered == 1U; }));
+    BOOST_TEST(sw.tx_drop_unknown_unicast == 1U);
+    b.send(fn0, frame(0x44, nic_a));
+    BOOST_TEST(sw.tx_drop_unknown_unicast == 2U);
+    BOOST_TEST(rc.lookup_negative_hits == 1U);
+    BOOST_TEST(rc.lookups_asked == 1U);
+
+    // Every store failed.
+    b.send(fn0, frame(0x45, nic_a));
+    BOOST_REQUIRE(settle(b, [&] { return rc.lookups_failed == 1U; }));
+    BOOST_TEST(role.lookups().counters().queue_drop == 1U);
+
+    // A forged answer.
+    b.send(fn0, frame(0x46, nic_a));
+    BOOST_REQUIRE(settle(b, [&] { return rc.lookups_bad_signature == 1U; }));
+    BOOST_TEST(role.lookups().counters().queue_drop == 2U);
+    BOOST_TEST(role.lookups().size() == 0U);
+
+    // Slower than the 100 ms hold: the packet is dropped, the answer kept.
+    b.send(fn0, frame(0x48, nic_a));
+    BOOST_TEST(role.lookups().held_count() == 1U);
+    static_cast<void>(role.tick(net::VtepClock::now() + std::chrono::milliseconds{150}));
+    BOOST_TEST(role.lookups().held_count() == 0U);
+    BOOST_TEST(role.lookups().counters().queue_drop == 3U);
+    BOOST_REQUIRE(settle(b, [&] { return rc.lookups_answered == 2U; }));
+    BOOST_TEST(role.lookups().size() == 1U);
+    BOOST_TEST(sw.tx_remote == 0U);
+    b.send(fn0, frame(0x48, nic_a));
+    BOOST_TEST(sw.tx_remote == 1U);
+    BOOST_TEST(rc.lookups_asked == 4U);
+    BOOST_TEST(s->asked() == 4U);
+}

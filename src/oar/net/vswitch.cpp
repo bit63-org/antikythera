@@ -1635,6 +1635,16 @@ auto VSwitch::subnet_of(const NicBinding& binding) const -> const VpcSubnet* {
     return cfg == nullptr ? nullptr : find_subnet(*cfg, binding.subnet_id);
 }
 
+auto VSwitch::on_link4(const NicBinding& binding, const neighbor::Ipv4Address& ip) const -> bool {
+    const VpcSubnet* const s = subnet_of(binding);
+    return s != nullptr && in_prefix(s->ipv4, ip);
+}
+
+auto VSwitch::on_link6(const NicBinding& binding, const Ipv6Address& ip) const -> bool {
+    const VpcSubnet* const s = subnet_of(binding);
+    return s != nullptr && s->ipv6_prefix && in_prefix64(*s->ipv6_prefix, ip);
+}
+
 auto VSwitch::same_subnet(const NicBinding& a, const NicBinding& b) const -> bool {
     return a.vni == b.vni && (vpc_config(a.vni) == nullptr || a.subnet_id == b.subnet_id);
 }
@@ -1868,7 +1878,9 @@ auto VSwitch::forward(const MappingSnapshot& snap, geneve::NicId src, const NicB
     }
     const auto dst = snap.find_by_mac(binding.vni, dst_mac);
     if (!dst) {
-        ++_counters.tx_drop_unknown_unicast;
+        if (!lookup_miss(binding.vni, proto::lookup_mac(dst_mac), src, frame)) {
+            ++_counters.tx_drop_unknown_unicast;
+        }
         return;
     }
     if (*dst == src) {
@@ -1970,10 +1982,20 @@ auto VSwitch::route(const MappingSnapshot& snap, geneve::NicId src, const NicBin
                 ++_counters.tx_drop_no_route;
                 break;
             case RouteDrop::no_neighbor:
-                ++_counters.tx_drop_no_neighbor;
+                if (!lookup_miss(
+                        binding.vni,
+                        is_ipv6(p) ? proto::lookup_ipv6(p.dst6) : proto::lookup_ipv4(p.dst4), src,
+                        frame)) {
+                    ++_counters.tx_drop_no_neighbor;
+                }
                 break;
             case RouteDrop::route_target:
-                ++_counters.tx_drop_route_target;
+                if (!lookup_miss(
+                        binding.vni,
+                        proto::lookup_nic(lookup_route(state, subnet, p, false)->nic.value), src,
+                        frame)) {
+                    ++_counters.tx_drop_route_target;
+                }
                 break;
         }
         return;
@@ -2326,7 +2348,12 @@ auto VSwitch::handle_arp(const MappingSnapshot& snap, geneve::NicId src, const N
     if (!group || arp->op != neighbor::arp_op_request) {
         return false;
     }
-    const auto target = resolve(snap, binding.vni, owner4(binding.vni, arp->target_ip));
+    const auto owner = owner4(binding.vni, arp->target_ip);
+    if (!owner && on_link4(binding, arp->target_ip) &&
+        lookup_miss(binding.vni, proto::lookup_ipv4(arp->target_ip), src, frame)) {
+        return true;  // answered once the owner is known
+    }
+    const auto target = resolve(snap, binding.vni, owner);
     if (!target || target->first == src || !same_subnet(binding, target->second)) {
         return false;  // unknown, the sender's own address (gratuitous ARP), or off-link
     }
@@ -2334,6 +2361,21 @@ auto VSwitch::handle_arp(const MappingSnapshot& snap, geneve::NicId src, const N
     if (deliver(src, reply)) {
         ++_counters.arp_replies;
     }
+    return true;
+}
+
+auto VSwitch::lookup_vni(std::uint32_t vni) const -> bool {
+    const auto state = stream_state(vni);
+    return state && state->lookup();
+}
+
+auto VSwitch::lookup_miss(std::uint32_t vni, const proto::LookupQuery& query, geneve::NicId src,
+                          std::span<const std::byte> frame) -> bool {
+    if (!_lookup.transmit || !lookup_vni(vni) ||
+        !_lookup.transmit({.vni = vni, .query = query}, {.source = src, .frame = frame})) {
+        return false;
+    }
+    ++_counters.tx_lookup_held;
     return true;
 }
 
@@ -2350,7 +2392,12 @@ auto VSwitch::handle_nd(const MappingSnapshot& snap, geneve::NicId src, const Ni
     if (all_zero(ns->source_ip)) {
         return false;  // DAD probe: answering would make the guest give up its address
     }
-    const auto target = resolve(snap, binding.vni, owner6(binding.vni, ns->target_ip));
+    const auto owner = owner6(binding.vni, ns->target_ip);
+    if (!owner && on_link6(binding, ns->target_ip) &&
+        lookup_miss(binding.vni, proto::lookup_ipv6(ns->target_ip), src, frame)) {
+        return true;
+    }
+    const auto target = resolve(snap, binding.vni, owner);
     if (!target || target->first == src || !same_subnet(binding, target->second)) {
         return false;
     }
@@ -2468,6 +2515,15 @@ auto VSwitch::receive(const geneve::Packet& packet, const Ipv6Address& outer_src
     if (packet.nics && (std::ranges::binary_search(_edges, outer_src) ||
                         (cfg != nullptr && cfg->gateway(packet.nics->src.value) != nullptr))) {
         receive_gateway(*snap, packet, outer_src, vpc_state(packet.vni));
+        return packet.nics->dst;
+    }
+    // A lookup VNI's unknown source NIC is looked up before anything
+    // judges it (Requirement 7.4): check_ingress would drop it as unknown.
+    if (packet.nics && !snap->lookup(packet.nics->src) && _lookup.receive &&
+        lookup_vni(packet.vni) &&
+        _lookup.receive({.vni = packet.vni, .query = proto::lookup_nic(packet.nics->src.value)},
+                        packet, outer_src)) {
+        ++_counters.rx_lookup_held;
         return packet.nics->dst;
     }
     const GatewayView view{*snap, packet.vni, cfg};

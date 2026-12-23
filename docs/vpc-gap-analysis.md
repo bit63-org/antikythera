@@ -64,7 +64,12 @@ The parts that make the system a VPC at all are built:
   (task 8). Each role keeps role-wide budgets (about a million NIC
   entries across frames and streams) and helm reports every second how
   far behind each stream VNI is and how close the role is to its
-  budgets (task 9).
+  budgets (task 9). A very large VPC can be a `lookup` VNI: each role
+  holds only part of it and asks the frame stores for any other
+  destination on first use, holding the packet briefly while it asks;
+  the signed answers are cached for at most a minute and dropped as soon
+  as a delta changes them, and the receiving role looks up an unknown
+  sender the same way before it judges the packet (task 13).
 
 What the fabric gives a tenant today is one flat L2 segment per VPC: every
 NIC can reach every other NIC in the VPC, nothing outside it can reach in,

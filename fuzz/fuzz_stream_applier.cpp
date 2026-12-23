@@ -62,6 +62,10 @@ auto record(std::uint8_t what, std::uint8_t p, std::uint8_t q) -> StreamRecord {
             r = st::nic_binding(nic, q % 4 == 3 ? 0 : small, static_cast<std::uint8_t>(1 + (q % 4)),
                                 static_cast<std::uint8_t>(1 + ((p ^ q) % 6)),
                                 static_cast<std::uint8_t>(q & 0x10U ? 1 : 0));
+            if ((q & 0x60U) == 0x60U) {  // the gateway's MAC, 02:00:00:00:ff:01
+                r.body.at(36) = std::byte{0xFF};
+                r.body.at(37) = std::byte{0x01};
+            }
             break;
         case 1:
             r = st::ipv4_address({10, 0, small, static_cast<std::uint8_t>(1 + (q % 8))}, nic);
@@ -172,8 +176,10 @@ auto naive_ok(const Naive& m) -> bool {
     if (std::ranges::any_of(macs, [](const auto& kv) { return kv.second > 1; })) {
         return false;
     }
-    if (!m.contains({T::vpc_settings, {}})) {
-        return false;
+    const auto settings = m.find({T::vpc_settings, {}});
+    if (settings == m.end() ||
+        macs.contains({settings->second.begin(), settings->second.begin() + 6})) {
+        return false;  // no settings, or a NIC on the gateway MAC
     }
     net::VniState fresh{vni, 1, false};
     for (const auto& [k, body] : m) {

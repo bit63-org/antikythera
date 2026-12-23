@@ -50,6 +50,14 @@ auto base_records() -> std::vector<proto::StreamRecord> {
             st::route_table(1, true)};
 }
 
+// The settings with gateway MAC 02:00:00:00:00:<low>.
+auto settings_with_gateway(std::uint8_t low) -> proto::StreamRecord {
+    auto r = st::vpc_settings();
+    r.body.at(4) = std::byte{0};
+    r.body.at(5) = std::byte{low};
+    return r;
+}
+
 auto snapshot_of(std::vector<proto::StreamRecord> records, std::uint64_t to = 10)
     -> proto::VpcStream {
     auto s = st::snapshot(to);
@@ -67,13 +75,19 @@ auto delta_of(std::uint64_t from, std::uint64_t to, std::vector<proto::StreamRec
 // An applier that records what it published.
 struct Rig {
     std::vector<net::StreamChange> published;
+    std::vector<std::uint32_t> wiped;
     std::function<std::expected<void, net::StreamRefusal>(const net::StreamChange&)> veto;
     net::StreamApplier applier{
         net::StreamApplier::Hooks{
             .check = [this](const net::StreamChange& c) -> std::expected<void, net::StreamRefusal> {
                 return veto ? veto(c) : std::expected<void, net::StreamRefusal>{};
             },
-            .publish = [this](const net::StreamChange& c) { published.push_back(c); }},
+            .publish = [this](const net::StreamChange& c) { published.push_back(c); },
+            .wipe =
+                [this](std::uint32_t vni,
+                       const std::shared_ptr<const net::VniState>& /*previous*/) {
+                    wiped.push_back(vni);
+                }},
         {}};
     net::StreamApplier::Clock::time_point now{};
 
@@ -405,6 +419,95 @@ BOOST_AUTO_TEST_CASE(snapshot_parts_must_agree, *boost::unit_test::timeout(unit_
     fresh.snapshot_id = 0x5B;
     BOOST_TEST((rig.submit(fresh) == StreamSubmit::snapshot_applied));
     BOOST_TEST(rig.applier.counters().parts_mismatched == 1U);
+}
+
+// fleet-scale-networking task 7, Requirement 4.4: a reused VNI.
+BOOST_AUTO_TEST_CASE(a_newer_incarnation_wipes_the_vni,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Rig rig;
+    BOOST_REQUIRE((rig.submit(snapshot_of(base_records())) == StreamSubmit::snapshot_applied));
+    BOOST_TEST((rig.submit(delta_of(13, 13, {})) == StreamSubmit::delta_held));
+
+    // A delta of the next incarnation wipes everything, held deltas too,
+    // and waits for that incarnation's snapshot.
+    auto next = delta_of(2, 2, {});
+    next.incarnation = 2;
+    BOOST_TEST((rig.submit(next) == StreamSubmit::delta_held));
+    BOOST_TEST(rig.wiped == std::vector<std::uint32_t>{0xABCD});
+    BOOST_TEST(rig.state() == nullptr);
+    BOOST_TEST(rig.applier.counters().wipes == 1U);
+    BOOST_TEST(rig.applier.status(0xABCD)->incarnation == 2U);
+    BOOST_TEST(rig.applier.status(0xABCD)->held == 1U);
+
+    // The old incarnation is refused from now on, snapshots included.
+    BOOST_TEST((rig.submit(delta_of(11, 11, {})) == StreamSubmit::stale_incarnation));
+    auto old = snapshot_of(base_records(), 20);
+    old.snapshot_id = 0x60;
+    BOOST_TEST((rig.submit(old) == StreamSubmit::stale_incarnation));
+    BOOST_TEST(rig.applier.counters().stale_incarnations == 2U);
+    BOOST_TEST(rig.state() == nullptr);
+
+    // The new VPC, with the old VPC's NIC IDs and MACs, starts at its own
+    // sequence and takes the held delta.
+    auto fresh = snapshot_of(base_records(), 1);
+    fresh.incarnation = 2;
+    fresh.snapshot_id = 0x61;
+    const auto before = rig.published.size();
+    BOOST_TEST((rig.submit(fresh) == StreamSubmit::snapshot_applied));
+    BOOST_REQUIRE(rig.state() != nullptr);
+    BOOST_TEST(rig.state()->incarnation() == 2U);
+    BOOST_TEST(rig.state()->sequence() == 2U);
+    BOOST_REQUIRE(rig.published.size() == before + 2);         // the snapshot, then the held delta
+    BOOST_TEST(rig.published.at(before).previous == nullptr);  // nothing carried over
+
+    // A snapshot part of a newer incarnation wipes too, and a part still
+    // being collected is dropped with it.
+    auto part = snapshot_of(base_records(), 5);
+    part.incarnation = 3;
+    part.part_count = 2;
+    part.snapshot_id = 0x62;
+    BOOST_TEST((rig.submit(part) == StreamSubmit::part_stored));
+    BOOST_TEST(rig.wiped.size() == 2U);
+    BOOST_TEST(rig.state() == nullptr);
+    auto newer = snapshot_of(base_records(), 1);
+    newer.incarnation = 4;
+    newer.snapshot_id = 0x63;
+    BOOST_TEST((rig.submit(newer) == StreamSubmit::snapshot_applied));
+    BOOST_TEST(rig.wiped.size() == 2U);  // incarnation 3 never published
+    BOOST_TEST(rig.applier.counters().wipes == 3U);
+}
+
+// Requirement 4.5: the gateway MAC is unique in the VNI like a NIC's.
+BOOST_AUTO_TEST_CASE(no_nic_holds_the_gateway_mac,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // st::vpc_settings() uses 02:00:00:00:ff:01.
+    auto records = base_records();
+    records.push_back(st::nic_binding(0x13, subnet_a, 3, 0x01));
+    BOOST_TEST(check(records).has_value());  // 02:..:00:01 differs
+    BOOST_TEST((check({st::nic_binding(nic_a, subnet_a, 1, 0x11), settings_with_gateway(0x11),
+                       st::subnet(subnet_a, 1, 1), st::route_table(1, true)})
+                    .error() == net::StreamRefusal::gateway_mac));
+
+    Rig rig;
+    BOOST_REQUIRE((rig.submit(snapshot_of(base_records())) == StreamSubmit::snapshot_applied));
+    // Settings moving the gateway onto NIC a's MAC are refused...
+    BOOST_TEST(
+        (rig.submit(delta_of(11, 11, {settings_with_gateway(0x11)})) == StreamSubmit::refused));
+    BOOST_TEST(rig.applier.counters().refused_gateway_mac == 1U);
+    // ...and so is a NIC taking the gateway's MAC.
+    auto gw = st::nic_binding(0x13, subnet_a, 3, 0);
+    gw.body.at(36) = std::byte{0xFF};
+    gw.body.at(37) = std::byte{0x01};
+    BOOST_TEST((rig.submit(delta_of(11, 11, {gw})) == StreamSubmit::refused));
+    BOOST_TEST(rig.applier.counters().refused_gateway_mac == 2U);
+    // Freeing the MAC first, in the same delta, makes the move fine.
+    BOOST_TEST(
+        (rig.submit(delta_of(
+             11, 11, {st::nic_binding(nic_a, subnet_a, 1, 0x21), settings_with_gateway(0x11)})) ==
+         StreamSubmit::delta_applied));
+    BOOST_TEST((rig.state()->gateway_mac() == net::MacAddress{std::byte{2}, std::byte{0},
+                                                              std::byte{0}, std::byte{0},
+                                                              std::byte{0}, std::byte{0x11}}));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

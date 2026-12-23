@@ -86,7 +86,7 @@ enum class StreamRefusal : std::uint8_t {
     missing_reference,  // a record names something absent, or of the wrong kind
     still_referenced,   // a removed record is still named by another
     duplicate_mac,      // two NICs of the VNI share a MAC
-    gateway_mac,        // a NIC holds the VPC's gateway MAC (task 7)
+    gateway_mac,        // a NIC holds the VPC's gateway MAC
     no_settings,        // a snapshot without its VPC settings record
     bad_config,         // the VpcConfig the records make fails check_vpc_config
     nic_in_other_vni,   // a NIC ID already mapped in another VNI (IDs are region-unique)
@@ -200,6 +200,8 @@ public:
         -> const std::vector<std::byte>*;
     [[nodiscard]] auto record_count(proto::StreamRecordType type) const -> std::size_t;
     [[nodiscard]] auto has_settings() const -> bool;
+    // The VPC's gateway MAC, from its settings.
+    [[nodiscard]] auto gateway_mac() const -> std::optional<MacAddress>;
 
     // Every record as a put, in snapshot order (ascending type, then key):
     // for tests and the naive reference applier.

@@ -357,6 +357,7 @@ struct RoleCounters {
     std::uint64_t stream_security_refused{0};  // a local NIC's groups the rules cannot serve
     std::uint64_t stream_config_rejected{0};   // the VSwitch refused a checked config: a bug
     std::uint64_t stream_group_rejected{0};    // the VSwitch refused group policies or lists
+    std::uint64_t stream_wipes{0};             // stream VNIs wiped for a newer incarnation
 };
 
 // The identity a function carries between attachments: never in any
@@ -535,6 +536,7 @@ private:
     // it to the MappingTable and VSwitch.
     auto check_stream(const StreamChange& change) -> std::expected<void, StreamRefusal>;
     auto publish_stream(const StreamChange& change) -> void;
+    auto wipe_stream(std::uint32_t vni) -> void;
     // The attached NICs `state` makes local to this VTEP, ascending.
     [[nodiscard]] auto stream_locals(const VniState& state) const -> std::vector<std::uint64_t>;
     // The VSwitch's meters as group_usage entries (UsagePager's snapshot).

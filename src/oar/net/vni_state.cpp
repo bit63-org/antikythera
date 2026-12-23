@@ -439,9 +439,13 @@ auto VniState::check_present(Type t, std::span<const std::byte> b) const
             if (subnet != 0 && !need({Ref::subnet, subnet})) {
                 return missing;
             }
-            const auto* list = _macs.find(bytes_at<6>(b, 32));
+            const auto mac = bytes_at<6>(b, 32);
+            const auto* list = _macs.find(mac);
             if (list != nullptr && list->size() > 1) {
                 return std::unexpected(StreamRefusal::duplicate_mac);
+            }
+            if (const auto gw = gateway_mac(); gw && *gw == mac) {
+                return std::unexpected(StreamRefusal::gateway_mac);
             }
             return {};
         }
@@ -518,8 +522,12 @@ auto VniState::check_present(Type t, std::span<const std::byte> b) const
             return need({Ref::nic, le64(b, 0)}) ? std::expected<void, StreamRefusal>{} : missing;
         case Type::group_policy:
             return need({Ref::subnet, le64(b, 0)}) ? std::expected<void, StreamRefusal>{} : missing;
-        case Type::membership:
         case Type::vpc_settings:
+            // A new gateway MAC must not be any NIC's (Requirement 4.5).
+            return _macs.find(bytes_at<6>(b, 0)) == nullptr
+                       ? std::expected<void, StreamRefusal>{}
+                       : std::unexpected(StreamRefusal::gateway_mac);
+        case Type::membership:
         case Type::route_table:
         case Type::security_group:
         case Type::group_member_list:
@@ -679,6 +687,11 @@ auto VniState::records() const -> std::vector<proto::StreamRecord> {
                proto::detail::stream_sort_key(b.type, b.body);
     });
     return out;
+}
+
+auto VniState::gateway_mac() const -> std::optional<MacAddress> {
+    const Body* const s = _records.at(static_cast<std::size_t>(Type::vpc_settings)).find(Body{});
+    return s == nullptr ? std::nullopt : std::optional{bytes_at<6>(*s, 0)};
 }
 
 auto VniState::vpc_config(std::uint64_t server_id) const -> std::optional<VpcConfig> {

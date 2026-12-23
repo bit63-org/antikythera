@@ -380,7 +380,7 @@ As built (task 6):
   and sequence. Sequence rules mirror the edge table: replays are
   dropped, out-of-order deltas held (at most 64, oldest dropped), deltas
   before the first snapshot held, other incarnations dropped (task 7
-  makes newer ones wipe), and a gap held 5 s marks the VNI
+  made newer ones wipe, below), and a gap held 5 s marks the VNI
   `need_snapshot` for `stream_status` (task 9).
 - **Derived frames are rebuilt only for the types a delta touches.**
   The VSwitch's per-VNI `VpcConfig` (subnets, route tables, gateways,
@@ -399,8 +399,7 @@ As built (task 6):
 - Until task 8 a VNI is one mode for good: per-VNI frames for a stream
   VNI are refused (`frame_for_stream_vni`), and a stream for a VNI that
   has a MapUpdate is refused (`stream_frame_vni`).
-- `gateway_mac` (a NIC on the VPC's gateway MAC) is reserved for task
-  7 and `over_budget` for task 9.
+- `over_budget` is reserved for task 9.
 - `fuzz_stream_applier` drives scripts over a small key space and
   compares every accept, refuse, record and lookup with a naive applier
   that checks the whole state from scratch after each delta.
@@ -426,6 +425,25 @@ chooses per VNI, so a fleet moves VPC by VPC and can move back.
   already per VNI, so nothing in forwarding assumed region-wide MACs. The
   gateway MAC is a VPC settings field and must differ from every NIC MAC
   in the VNI.
+
+As built (task 7):
+- The applier keeps the highest incarnation it has seen per VNI. The
+  first frame of a newer one, a delta as much as a snapshot part, wipes
+  the VNI: its published state goes through `Hooks::wipe` (the role
+  removes the VNI's stream NICs from the mapping snapshot and clears
+  its VpcConfig, security members and policy, group policies and member
+  lists), and any snapshot being collected and every held delta go
+  with it. The VNI then serves nothing until that incarnation's
+  snapshot, which is what the controller's quarantine already promises.
+  A frame of an older incarnation is refused as `stale_incarnation`
+  and changes nothing. Counters: `wipes`, `stale_incarnations`, and the
+  role's `stream_wipes`.
+- `VniState::check` refuses `gateway_mac` both ways: a NIC binding on
+  the settings' gateway MAC, and settings whose gateway MAC a NIC
+  holds. A delta may free the MAC and move the gateway onto it at once.
+- Per-VPC frames (MapUpdate and the rest) carry no incarnation; they
+  rely on the quarantine as before. controller-interface Requirement 4
+  now says so, with VPC IDs never reused and VNIs and MACs reusable.
 
 ## Bulk channel
 

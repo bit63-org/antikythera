@@ -140,9 +140,10 @@ BOOST_AUTO_TEST_CASE(decoder_is_strict) {
     b = good;
     b[4] = std::byte{2};
     BOOST_TEST((decode_error(b) == DecodeError::bad_version));
-    // Header reserved, a role's reserved tail, a prefix's reserved bytes.
+    // Flag bits other than peer (task 15), a role's reserved tail, a
+    // prefix's reserved bytes.
     for (const std::size_t off :
-         {std::size_t{0x1C}, std::size_t{0x1F}, std::size_t{0x20 + 0x11}, std::size_t{0x20 + 0x17},
+         {std::size_t{0x1D}, std::size_t{0x1F}, std::size_t{0x20 + 0x11}, std::size_t{0x20 + 0x17},
           std::size_t{0x20 + 48 + 2}, std::size_t{0x20 + 48 + 7}}) {
         BOOST_TEST_CONTEXT("offset " << off) {
             b = good;
@@ -150,6 +151,11 @@ BOOST_AUTO_TEST_CASE(decoder_is_strict) {
             BOOST_TEST((decode_error(b) == DecodeError::reserved_not_zero));
         }
     }
+    b = good;
+    b[0x1C] = std::byte{2};
+    BOOST_TEST((decode_error(b) == DecodeError::reserved_not_zero));
+    b[0x1C] = std::byte{1};
+    BOOST_TEST(proto::decode_edge_group(b).value().flags == proto::edge_group_flag_peer);
     // A hostile count is refused before anything is allocated.
     b = good;
     b[0x18] = std::byte{0xFF};

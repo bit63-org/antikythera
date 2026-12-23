@@ -263,13 +263,35 @@ auto EdgeRole::edge_group(std::span<const std::byte> frame) -> oar::Status {
         ++_counters.group_bad_signature;
         return oar::Status::failed;
     }
-    if (_group && _group->first == g->group_id && g->group_version <= _group->second) {
-        ++_counters.group_redelivered;
-        return oar::Status::ok;
+    std::vector<Ipv6Address> roles;
+    roles.reserve(g->roles.size());
+    for (const auto& r : g->roles) {
+        roles.push_back(r.vtep);
     }
-    _group = std::pair{g->group_id, g->group_version};
-    _group_id = g->has_role(_config.vtep) ? std::optional{g->group_id} : std::nullopt;
-    ++_counters.group_applied;
+    if ((g->flags & proto::edge_group_flag_peer) != 0) {
+        auto it = _peer_groups.find(g->group_id);
+        if (it != _peer_groups.end() && g->group_version <= it->second.version) {
+            ++_counters.group_redelivered;
+            return oar::Status::ok;
+        }
+        if (it == _peer_groups.end() && _peer_groups.size() >= max_peer_groups) {
+            ++_counters.peer_groups_refused;
+            return oar::Status::failed;
+        }
+        _peer_groups[g->group_id] = {.version = g->group_version, .roles = std::move(roles)};
+        ++_counters.peer_groups_applied;
+    } else {
+        if (_group && _group->first == g->group_id && g->group_version <= _group->second) {
+            ++_counters.group_redelivered;
+            return oar::Status::ok;
+        }
+        _group = std::pair{g->group_id, g->group_version};
+        _group_id = g->has_role(_config.vtep) ? std::optional{g->group_id} : std::nullopt;
+        _group_roles = _group_id ? std::move(roles) : std::vector<Ipv6Address>{};
+        ++_counters.group_applied;
+    }
+    refresh_peers();
+    refresh_transit();
     return oar::Status::ok;
 }
 
@@ -348,7 +370,7 @@ auto EdgeRole::edge_usage(std::uint32_t cursor) -> std::expected<oar::EdgeUsageP
 auto EdgeRole::deliver(std::span<const std::byte> payload, const Ipv6Address& src,
                        VtepClock::time_point now) -> bool {
     auto packet = _vtep->receive(payload, src, now);
-    if (!packet || !packet->nics) {
+    if (!packet || (!packet->nics && !packet->transit)) {
         return false;
     }
     if (packet->inner.size() > _frame.size()) {
@@ -356,8 +378,18 @@ auto EdgeRole::deliver(std::span<const std::byte> payload, const Ipv6Address& sr
         return false;
     }
     std::ranges::copy(packet->inner, _frame.begin());
+    if (packet->transit) {
+        // Only an edge role of a group this role knows forwards to it.
+        if (!group_role(src)) {
+            ++_counters.transit_refused;
+            return false;
+        }
+        _forwarder->from_transit(std::span{_frame}.first(packet->inner.size()), *packet->transit,
+                                 now);
+        return true;
+    }
     const HostFrame in{.peer = src,
-                       .peer_is_edge = _peer_set && _peer_set->is_edge(src),
+                       .peer_is_edge = (_peer_set && _peer_set->is_edge(src)) || group_role(src),
                        .vni = packet->vni,
                        .nics = *packet->nics,
                        .frame = std::span{_frame}.first(packet->inner.size())};
@@ -408,11 +440,42 @@ auto EdgeRole::poll() -> std::size_t {
 auto EdgeRole::refresh_peers() -> void {
     std::vector<Ipv6Address> peers = _peer_set ? _peer_set->peers() : std::vector<Ipv6Address>{};
     peers.insert(peers.end(), _config.edge.lan_edges.begin(), _config.edge.lan_edges.end());
+    // Other groups' roles are kept alive too, so forward mode sends only to
+    // live ones.
+    for (const auto& [id, g] : _peer_groups) {
+        peers.insert(peers.end(), g.roles.begin(), g.roles.end());
+    }
     std::erase(peers, _config.vtep);
     std::ranges::sort(peers);
     const auto dup = std::ranges::unique(peers);
     peers.erase(dup.begin(), dup.end());
     _vtep->set_extra_peers(std::move(peers));
+}
+
+auto EdgeRole::group_role(const Ipv6Address& vtep) const -> bool {
+    if (std::ranges::binary_search(_group_roles, vtep)) {
+        return true;
+    }
+    return std::ranges::any_of(_peer_groups, [&](const auto& kv) {
+        return std::ranges::binary_search(kv.second.roles, vtep);
+    });
+}
+
+auto EdgeRole::refresh_transit() -> void {
+    // A role is live unless its tunnel reports it down: a pending one
+    // counts, as hosts count pending edges healthy.
+    const auto peers = _vtep->peers();  // sorted by address
+    std::unordered_map<std::uint32_t, std::vector<Ipv6Address>> live;
+    for (const auto& [id, g] : _peer_groups) {
+        auto& out = live[id];
+        for (const auto& r : g.roles) {
+            const auto it = std::ranges::lower_bound(peers, r, {}, &PeerStatus::vtep);
+            if (it == peers.end() || it->vtep != r || it->state != PeerState::down) {
+                out.push_back(r);
+            }
+        }
+    }
+    _forwarder->set_transit_groups(_group_id.value_or(0), std::move(live));
 }
 
 auto EdgeRole::tick(VtepClock::time_point now) -> VtepClock::time_point {
@@ -436,6 +499,7 @@ auto EdgeRole::tick(VtepClock::time_point now) -> VtepClock::time_point {
         }
     }
     _link->set_lan_edges(std::move(live), now);
+    refresh_transit();
     // The neighbor timers want a look at least every second.
     return std::min(next, now + std::chrono::seconds{1});
 }

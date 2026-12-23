@@ -1680,6 +1680,12 @@ auto NetRole::edge_group(std::span<const std::byte> frame) -> oar::Status {
         ++_counters.edge_group_bad_signature;
         return oar::Status::failed;
     }
+    // Another group, sent to an edge server for forward mode (task 15):
+    // not this server's edge peers.
+    if ((g->flags & proto::edge_group_flag_peer) != 0) {
+        ++_counters.edge_group_peer_ignored;
+        return oar::Status::ok;
+    }
     if (_edge_group && _edge_group->group_id == g->group_id &&
         g->group_version <= _edge_group->group_version) {
         ++_counters.edge_group_redelivered;

@@ -153,10 +153,16 @@ tasks 14-15. Phases A, B and C can run in parallel.
   per-group table slices; vpc-internet-gateways design updated (its
   "Edge groups" and "Sharding by public prefix" items).
   _Requirements: 8.1-8.3, 8.5_ (cloud)
-- [ ] 15. Forward and re-home modes between edge groups (`forward` edge
+- [x] 15. Forward and re-home modes between edge groups (`forward` edge
   entries, the `transit` Geneve option), and moving hosts and prefixes
   between groups; a network-namespace test from one edge group to two
   and back with flows running. _Requirements: 8.4, 8.6, 10.3_ (cloud)
+  Gap left open: a NAT gateway address shared by hosts in two groups.
+  Its replies arrive at the group the pool is routed to, whose edges
+  the other group's hosts refuse, and a `forward` entry covers a whole
+  address rather than one host's port block; the controller should keep
+  a NAT gateway's hosts in one group (or give it an address per group)
+  until forwarding by port block exists.
 
 ### Phase F: scale and end to end
 

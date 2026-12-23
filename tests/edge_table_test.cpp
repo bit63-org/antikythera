@@ -112,6 +112,7 @@ auto removal(EdgeEntry e) -> EdgeEntry {
             r.vni = e.vni;
             break;
         case EdgeEntryKind::address:
+        case EdgeEntryKind::forward:
             r.family = e.family;
             r.length = e.length;
             r.public_address = e.public_address;

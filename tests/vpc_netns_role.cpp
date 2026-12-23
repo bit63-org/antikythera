@@ -52,6 +52,12 @@
 //                 versions; the VNI moves back to frames; "done ID"
 //   mode ID       "mode ID stream" or "mode ID frames"
 //
+// and (fleet-scale-networking task 15, tests/edge_groups_netns.sh):
+//
+//   group ID G V ADDR...  applies a signed EdgeGroup: group G at version V
+//                 whose edge roles are ADDR..., which replace the edges
+//                 TunnelPeers flags; "done ID"
+//
 // --bulk-store NETNS@ADDR (fleet-scale-networking task 12a,
 // tests/bulk_netns.sh) runs a frame store (harbor's FrameStore) for this
 // role on ADDR in network namespace NETNS, with a throwaway CA that
@@ -126,6 +132,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <ranges>
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -146,6 +153,7 @@
 #include <vector>
 
 #include "ed25519_test_support.hpp"
+#include "edge_group_support.hpp"
 #include "hull/signature_verifier.hpp"
 #include "oar/net/mtu.hpp"
 #include "oar/net/net_role.hpp"
@@ -1327,6 +1335,29 @@ auto main(int argc, char** argv) -> int {
                 id, (*role)->bulk_up() ? 1 : 0, state != nullptr ? state->sequence() : 0,
                 (*role)->pending_notices().size(), c.bulk_fetched, c.bulk_fallbacks,
                 c.notices_superseded, c.bulk_probes);
+        } else if (verb == "group") {
+            // group ID GROUP VERSION ADDR...: the server's EdgeGroup.
+            std::vector<std::string> words;
+            for (const auto w : std::views::split(id, ' ')) {
+                words.emplace_back(w.begin(), w.end());
+            }
+            std::vector<proto::VtepAddress> roles;
+            for (std::size_t i = 3; i < words.size(); ++i) {
+                if (const auto a = parse_ipv6(words[i]); a) {
+                    roles.push_back(*a);
+                }
+            }
+            const auto frame =
+                words.size() < 3
+                    ? std::nullopt
+                    : ak::test::edge_group::signed_frame(
+                          signer(), key_id, static_cast<std::uint32_t>(std::stoul(words[1])),
+                          std::stoull(words[2]), 0, std::move(roles));
+            if (!frame || (*role)->edge_group(*frame) != Status::ok) {
+                std::println("refused {}", words.empty() ? "" : words[0]);
+                return;
+            }
+            std::println("done {}", words[0]);
         } else if (verb == "mode") {
             std::println(
                 "mode {} {}", id,

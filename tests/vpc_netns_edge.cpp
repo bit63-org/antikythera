@@ -37,8 +37,26 @@
 // Once everything is applied it prints "ready" on stdout, then runs until
 // SIGTERM or SIGINT and prints the forwarder's and the outside link's
 // non-zero counters on stderr as it exits.
+//
+// --control FIFO (fleet-scale-networking task 15,
+// tests/edge_groups_netns.sh) reads commands, one per line, each with an
+// ID the answer on stdout repeats, playing the controller's part in
+// moving between edge groups:
+//
+//   group ID G V [peer] ADDR...  applies a signed EdgeGroup: group G at
+//                 version V with edge roles ADDR..., flagged peer (another
+//                 group, a forward target) or this role's own; "done ID"
+//   forward ID G  a delta that replaces the Elastic IP's address entry
+//                 with a forward entry to group G (forward mode); "done ID"
+//   address ID    a delta that puts the address entry back and removes the
+//                 forward one; "done ID"
+//   status ID     "status ID forwarded=F transit=T in=I": the forwarder's
+//                 packets sent on to another group, taken from one, and
+//                 delivered to hosts
 
+#include <fcntl.h>
 #include <poll.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -52,6 +70,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <print>
 #include <span>
 #include <string>
@@ -62,6 +81,7 @@
 #include <arpa/inet.h>
 
 #include "ed25519_test_support.hpp"
+#include "edge_group_support.hpp"
 #include "hull/signature_verifier.hpp"
 #include "oar/net/edge/edge_config.hpp"
 #include "oar/net/edge/edge_role.hpp"
@@ -70,6 +90,7 @@
 #include "oar/net/mtu.hpp"
 #include "oar/net/udp_endpoint.hpp"
 #include "oar/net/wireguard.hpp"
+#include "proto/edge_group.hpp"
 #include "proto/edge_mapping.hpp"
 #include "proto/tunnel_peers.hpp"
 
@@ -182,14 +203,54 @@ auto peers_frame(std::uint64_t server, const net::Ipv6Address& self, std::vector
     return *bytes;
 }
 
+auto public4(bool on_link, std::uint8_t host) -> proto::Ipv6Address {
+    return on_link ? v4(192, 168, 77, static_cast<std::uint8_t>(on_link_base + host))
+                   : v4(203, 0, 113, host);
+}
+
+// The Elastic IP's address entry.
+auto eip_entry(bool on_link, const net::Ipv6Address& host1) -> proto::EdgeEntry {
+    proto::EdgeEntry eip{};
+    eip.kind = proto::EdgeEntryKind::address;
+    eip.family = proto::edge_family_ipv4;
+    eip.length = 32;
+    eip.vni = vni;
+    eip.public_address = public4(on_link, eip_host);
+    eip.private_address = v4(10, 0, 1, eip_host);
+    eip.id = eip_nic;
+    eip.owner_vtep = host1;
+    return eip;
+}
+
+auto signed_mapping(proto::EdgeMapping m) -> std::optional<std::vector<std::byte>> {
+    auto bytes = proto::encode_edge_mapping(m);
+    if (!bytes) {
+        return std::nullopt;
+    }
+    proto::set_edge_mapping_signature(*bytes,
+                                      signer().sign(proto::edge_mapping_signed_bytes(*bytes)));
+    return *bytes;
+}
+
+// A delta at `sequence` (task 15's moves).
+auto delta_frame(std::uint64_t server, std::uint64_t sequence, std::vector<proto::EdgeEntry> es)
+    -> std::optional<std::vector<std::byte>> {
+    proto::EdgeMapping m{};
+    m.server_id = server;
+    m.key_id = key_id;
+    m.kind = proto::EdgeMappingKind::delta;
+    m.part_count = 1;
+    m.from_sequence = sequence;
+    m.to_sequence = sequence;
+    m.entries = std::move(es);
+    return signed_mapping(std::move(m));
+}
+
 auto mapping_frame(std::uint64_t server, bool on_link, const net::Ipv6Address& host1,
                    const net::Ipv6Address& host2) -> std::optional<std::vector<std::byte>> {
     using proto::EdgeEntry;
     using proto::EdgeEntryKind;
-    const auto pub = [on_link](std::uint8_t host) {
-        return on_link ? v4(192, 168, 77, static_cast<std::uint8_t>(on_link_base + host))
-                       : v4(203, 0, 113, host);
-    };
+    const auto pub = [on_link](std::uint8_t host) { return public4(on_link, host); };
     std::vector<EdgeEntry> entries;
     EdgeEntry pool4{};
     pool4.kind = EdgeEntryKind::pool;
@@ -212,15 +273,7 @@ auto mapping_frame(std::uint64_t server, bool on_link, const net::Ipv6Address& h
         g.id = id;
         entries.push_back(g);
     }
-    EdgeEntry eip{};
-    eip.kind = EdgeEntryKind::address;
-    eip.family = proto::edge_family_ipv4;
-    eip.length = 32;
-    eip.vni = vni;
-    eip.public_address = pub(eip_host);
-    eip.private_address = v4(10, 0, 1, eip_host);
-    eip.id = eip_nic;
-    eip.owner_vtep = host1;
+    const EdgeEntry eip = eip_entry(on_link, host1);
     entries.push_back(eip);
     EdgeEntry nat = eip;
     nat.public_address = pub(nat_host);
@@ -260,17 +313,11 @@ auto mapping_frame(std::uint64_t server, bool on_link, const net::Ipv6Address& h
     m.snapshot_id = 1;
     m.to_sequence = 1;
     m.entries = std::move(entries);
-    auto bytes = proto::encode_edge_mapping(m);
-    if (!bytes) {
-        return std::nullopt;
-    }
-    proto::set_edge_mapping_signature(*bytes,
-                                      signer().sign(proto::edge_mapping_signed_bytes(*bytes)));
-    return *bytes;
+    return signed_mapping(std::move(m));
 }
 
 auto print_counters(const edge::EdgeCounters& c, const edge::OutsideLinkCounters& l) -> void {
-    const std::array<std::pair<std::string_view, std::uint64_t>, 22> named{{
+    const std::array<std::pair<std::string_view, std::uint64_t>, 26> named{{
         {"out_packets", c.out_packets},
         {"in_packets", c.in_packets},
         {"edge_drop_from_edge", c.edge_drop_from_edge},
@@ -289,6 +336,10 @@ auto print_counters(const edge::EdgeCounters& c, const edge::OutsideLinkCounters
         {"edge_ptb_sent", c.edge_ptb_sent},
         {"edge_time_exceeded_sent", c.edge_time_exceeded_sent},
         {"edge_hairpin", c.edge_hairpin},
+        {"edge_forwarded", c.edge_forwarded},
+        {"edge_transit_in", c.edge_transit_in},
+        {"edge_drop_no_transit", c.edge_drop_no_transit},
+        {"edge_drop_loop", c.edge_drop_loop},
         {"arp_replies", l.arp_replies},
         {"unresolved", l.unresolved},
         {"gratuitous_arp", l.gratuitous_arp},
@@ -309,6 +360,7 @@ struct Options {
     std::optional<net::Ipv6Address> edge1;
     std::optional<net::Ipv6Address> edge2;
     std::string xdp_underlay;  // AF_XDP underlay on this netdev (task 16b)
+    std::string control;       // command FIFO (fleet-scale-networking task 15)
 };
 
 auto parse(int argc, char** argv) -> std::optional<Options> {
@@ -330,6 +382,8 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             o.edge2 = parse_ipv6(value);
         } else if (arg == "--xdp-underlay") {
             o.xdp_underlay = value;
+        } else if (arg == "--control") {
+            o.control = value;
         } else {
             return std::nullopt;
         }
@@ -348,7 +402,7 @@ auto main(int argc, char** argv) -> int {
     if (!opts) {
         std::println(stderr,
                      "usage: {} --edge N --config FILE --host1 ADDR --host2 ADDR --edge1 ADDR "
-                     "--edge2 ADDR [--xdp-underlay IFNAME]",
+                     "--edge2 ADDR [--xdp-underlay IFNAME] [--control FIFO]",
                      log_name);
         return exit_usage;
     }
@@ -454,6 +508,75 @@ auto main(int argc, char** argv) -> int {
     }
     static_cast<void>((*role)->poll());
 
+    int control = -1;
+    if (!opts->control.empty()) {
+        // Read-write, so the FIFO never reports end of file between writers.
+        control = ::open(opts->control.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (control < 0) {
+            std::println(stderr, "{}: control {}: {}", log_name, opts->control,
+                         std::strerror(errno));
+            return EXIT_FAILURE;
+        }
+    }
+    std::uint64_t sequence = 1;  // the snapshot's
+    std::string pending;
+    const auto command = [&](std::string_view line) {
+        std::vector<std::string> words;
+        for (const auto w : std::views::split(line, ' ')) {
+            if (!std::ranges::empty(w)) {
+                words.emplace_back(w.begin(), w.end());
+            }
+        }
+        if (words.size() < 2) {
+            std::println("unknown {}", line);
+            return;
+        }
+        const auto& verb = words[0];
+        const auto& id = words[1];
+        bool ok = false;
+        if (verb == "group" && words.size() >= 4) {
+            const bool peer = words.size() > 4 && words[4] == "peer";
+            std::vector<proto::VtepAddress> roles;
+            for (std::size_t i = peer ? 5 : 4; i < words.size(); ++i) {
+                if (const auto a = parse_ipv6(words[i]); a) {
+                    roles.push_back(*a);
+                }
+            }
+            const auto frame = ak::test::edge_group::signed_frame(
+                signer(), key_id, static_cast<std::uint32_t>(std::stoul(words[2])),
+                std::stoull(words[3]), peer ? proto::edge_group_flag_peer : 0, std::move(roles));
+            ok = frame && (*role)->edge_group(*frame) == Status::ok;
+        } else if ((verb == "forward" && words.size() == 3) || verb == "address") {
+            const auto eip = eip_entry(on_link, *opts->host1);
+            proto::EdgeEntry fwd{};
+            fwd.kind = proto::EdgeEntryKind::forward;
+            fwd.family = proto::edge_family_ipv4;
+            fwd.length = 32;
+            fwd.public_address = eip.public_address;
+            fwd.id = verb == "forward" ? std::stoul(words[2]) : 0;
+            std::vector<proto::EdgeEntry> es;
+            if (verb == "forward") {
+                es = {fwd, proto::detail::edge_remove_key(eip)};
+            } else {
+                es = {eip, proto::detail::edge_remove_key(fwd)};
+            }
+            const auto frame = delta_frame(server, ++sequence, std::move(es));
+            ok = frame && (*role)->edge_mapping(*frame) == Status::ok;
+        } else if (verb == "status") {
+            const auto& c = (*role)->forwarder().counters();
+            std::println("status {} forwarded={} transit={} in={}", id, c.edge_forwarded,
+                         c.edge_transit_in, c.in_packets);
+            (void)std::fflush(stdout);
+            return;
+        } else {
+            std::println("unknown {}", line);
+            (void)std::fflush(stdout);
+            return;
+        }
+        std::println("{} {}", ok ? "done" : "refused", id);
+        (void)std::fflush(stdout);
+    };
+
     (void)std::signal(SIGTERM, on_signal);
     (void)std::signal(SIGINT, on_signal);
     std::println("ready {}", plan->guest_mtu);
@@ -463,8 +586,9 @@ auto main(int argc, char** argv) -> int {
     auto next_tick = net::VtepClock::now();
     bool more = false;
     while (stop == 0) {
-        std::array<pollfd, 2> fds{pollfd{.fd = underlay->poll_fd(), .events = POLLIN, .revents = 0},
-                                  pollfd{.fd = port->poll_fd(), .events = POLLIN, .revents = 0}};
+        std::array<pollfd, 3> fds{pollfd{.fd = underlay->poll_fd(), .events = POLLIN, .revents = 0},
+                                  pollfd{.fd = port->poll_fd(), .events = POLLIN, .revents = 0},
+                                  pollfd{.fd = control, .events = POLLIN, .revents = 0}};
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(next_tick - net::VtepClock::now());
         // The receive ring hands blocks over on its own 1 ms timer: wake
@@ -476,6 +600,18 @@ auto main(int argc, char** argv) -> int {
             return EXIT_FAILURE;
         }
         const auto now = net::VtepClock::now();
+        if ((fds[2].revents & POLLIN) != 0) {
+            std::array<char, 512> buf{};
+            const auto n = ::read(control, buf.data(), buf.size());
+            if (n > 0) {
+                pending.append(buf.data(), static_cast<std::size_t>(n));
+                for (auto nl = pending.find('\n'); nl != std::string::npos;
+                     nl = pending.find('\n')) {
+                    command(std::string_view{pending}.substr(0, nl));
+                    pending.erase(0, nl + 1);
+                }
+            }
+        }
         bool busy = false;
         if ((fds[0].revents & POLLIN) != 0) {
             busy = (*role)->pump(*underlay, datagram, udp_budget, now) == udp_budget;

@@ -740,6 +740,29 @@ group's prefixes upstream (8.2) stays with the operator's routing, as
 the internet-gateway design already leaves it; the prefixes in the frame
 are what the controller slices the table by.
 
+As built (task 15): a forwarding role must know the owning group's
+roles, so the controller also sends an edge server every other group of
+its cell, flagged `peer` (bit 0 of the EdgeGroup's former reserved u32 at
+0x1C). helm keeps the own group and up to 256 peer groups (newest version
+of each) and replays all of them to a restarted role; network roles
+ignore peer frames; an edge role keeps them as forward targets and gives
+their roles keepalives, so only live ones are picked. The `forward` entry
+is kind 6, keyed like an address, `id` the owning group; an address entry
+for the same key wins, which is how a re-home or a move back overlaps
+safely. The transit frame is VNI 0 with a critical Geneve option (class
+0xFF41, type 0x82, 20 bytes: family, three reserved bytes, the public
+destination) in place of the NIC pair, its inner frame the packet as it
+arrived outside. The option is four bytes longer than the NIC pair, so
+the forwarding role fragments (IPv4 without DF) or answers with an MTU
+four bytes under the inner MTU. The receiving role takes transit frames
+only from a role of a group it knows, checks the option names the
+packet's destination, and runs the packet inbound from the table lookup;
+a forward entry there is counted as a loop and dropped, never sent on.
+Re-home needs nothing new in the roles: the controller moves the address
+entry and the operator's routing takes the host route.
+tests/edge_groups_netns.sh goes from one group to two (forward mode,
+then a re-home) and back with downloads running (10.3).
+
 ## Observability
 
 `stream_status` (report kind 30, paged like `group_usage`): per network
@@ -784,6 +807,8 @@ report kinds 27-28):
 | Report kinds | 30 `stream_status`, 31 `credential_request` |
 | OarLink vendor types | 0x30 `vpc_stream`, 0x31 `vtep_credential`, 0x32 `credential_revocations`, 0x33 `frame_notice`, 0x34 `stream_status`, 0x35 `edge_group` |
 | Tunnel message types | 0x10 `credential` |
+| Geneve options (class 0xFF41) | 0x82 `transit` (task 15) |
+| EdgeMapping entry kinds | 6 `forward` (task 15) |
 
 The first task to land re-checks them against `main`.
 

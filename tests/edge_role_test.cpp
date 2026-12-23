@@ -313,6 +313,54 @@ BOOST_AUTO_TEST_CASE(edge_roles_take_only_their_groups_slice) {
     BOOST_TEST(r.role->counters().group_applied == 2U);
 }
 
+// fleet-scale-networking task 15: a group flagged peer is kept as a
+// forward target and never changes the role's own group; a transit frame
+// from one of its roles is delivered, one from an unknown sender refused.
+BOOST_AUTO_TEST_CASE(peer_groups_are_forward_targets_and_transit_is_delivered) {
+    Rig r;
+    r.load();
+    const auto group_frame = [](std::uint32_t id, std::uint64_t version,
+                                std::initializer_list<std::uint8_t> roles, bool peer) {
+        auto g = ak::test::edge_group::group(id, version, roles);
+        g.flags = peer ? proto::edge_group_flag_peer : 0;
+        g.signature.fill(good_signature);
+        auto f = proto::encode_edge_group(g);
+        BOOST_REQUIRE(f.has_value());
+        return *f;
+    };
+    BOOST_TEST((r.role->edge_group(group_frame(7, 1, {1}, false)) == oar::Status::ok));
+    BOOST_TEST((r.role->edge_group(group_frame(9, 1, {0x91, 0x92}, true)) == oar::Status::ok));
+    BOOST_TEST((r.role->edge_group(group_frame(9, 1, {0x93}, true)) == oar::Status::ok));  // stale
+    BOOST_TEST((r.role->group_id() == std::optional<std::uint32_t>{7}));
+    BOOST_TEST(r.role->peer_group_count() == 1U);
+    BOOST_TEST(r.role->counters().peer_groups_applied == 1U);
+    BOOST_TEST(r.role->counters().group_redelivered == 1U);
+    const auto& transit = r.role->forwarder().transit_groups();
+    BOOST_REQUIRE(transit.contains(9));
+    BOOST_TEST((transit.at(9) == std::vector<net::Ipv6Address>{vtep(0x91), vtep(0x92)}));
+    // The peer group's roles get keepalives, so forward mode sees them go.
+    r.role->tick(r.now);
+    BOOST_TEST(r.role->vtep().peers().size() >= 2U);
+
+    const auto wrapped =
+        geneve::encode({.vni = 0,
+                        .nics = {},
+                        .oam = false,
+                        .transit = geneve::Transit{.family = 4, .address = pad(nic_pub)}},
+                       tcp4(remote, nic_pub));
+    BOOST_REQUIRE(wrapped.has_value());
+    r.underlay.sent.clear();
+    BOOST_TEST(r.role->receive(*wrapped, vtep(0x91), r.now));
+    BOOST_REQUIRE(r.underlay.sent.size() == 1U);
+    BOOST_TEST((r.underlay.sent[0].dst == vtep(2)));
+    auto delivered = geneve::decode(r.underlay.sent[0].payload);
+    BOOST_REQUIRE(delivered.has_value());
+    BOOST_TEST(delivered->nics->dst.value == 0x11U);
+    BOOST_TEST(r.role->forwarder().counters().edge_transit_in == 1U);
+    BOOST_TEST(!r.role->receive(*wrapped, vtep(0x99), r.now));
+    BOOST_TEST(r.role->counters().transit_refused == 1U);
+}
+
 BOOST_AUTO_TEST_CASE(host_traffic_goes_out_through_the_next_hop) {
     Rig r;
     r.load();

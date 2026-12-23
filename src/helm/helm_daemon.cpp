@@ -1160,6 +1160,7 @@ auto HelmDaemon::on_edge_group(const proto::EdgeGroup& group, std::span<const st
     -> void {
     enqueue(EdgeGroupFrame{.group_id = group.group_id,
                            .group_version = group.group_version,
+                           .peer = (group.flags & proto::edge_group_flag_peer) != 0,
                            .frame = {frame.begin(), frame.end()}});
 }
 
@@ -1928,15 +1929,31 @@ auto HelmDaemon::forward_stream(StreamFrame& stream) -> void {
 }
 
 auto HelmDaemon::keep_edge_group(EdgeGroupFrame& group) -> void {
-    // One group per server: a frame for another group moves the server
-    // (Requirement 8.6), one for the same group must be newer.
-    if (_edge_group && _edge_group->group_id == group.group_id &&
-        group.group_version <= _edge_group->group_version) {
-        const std::scoped_lock lock{_inbox_mutex};
-        ++_stats.edge_groups_stale;
-        return;
+    // One own group per server: a frame for another group moves the server
+    // (Requirement 8.6), one for the same group must be newer. Peer groups
+    // (task 15, edge servers only) are kept one per group, newest.
+    const EdgeGroupFrame* kept = nullptr;
+    if (group.peer) {
+        const auto it = _peer_edge_groups.find(group.group_id);
+        const bool stale =
+            it != _peer_edge_groups.end() && group.group_version <= it->second.group_version;
+        if (stale || (it == _peer_edge_groups.end() && _peer_edge_groups.size() >= 256)) {
+            const std::scoped_lock lock{_inbox_mutex};
+            ++_stats.edge_groups_stale;
+            return;
+        }
+        const auto id = group.group_id;
+        kept = &(_peer_edge_groups[id] = std::move(group));
+    } else {
+        if (_edge_group && _edge_group->group_id == group.group_id &&
+            group.group_version <= _edge_group->group_version) {
+            const std::scoped_lock lock{_inbox_mutex};
+            ++_stats.edge_groups_stale;
+            return;
+        }
+        _edge_group = std::move(group);
+        kept = &*_edge_group;
     }
-    _edge_group = std::move(group);
     {
         const std::scoped_lock lock{_inbox_mutex};
         ++_stats.edge_groups;
@@ -1944,7 +1961,7 @@ auto HelmDaemon::keep_edge_group(EdgeGroupFrame& group) -> void {
     auto counted = std::make_shared<bool>(false);  // refused by any role counts once
     for (auto& [n, slot] : _slots) {
         if (is_net(*slot)) {
-            slot->link->send_frame(mctp::VendorType::edge_group, _edge_group->frame,
+            slot->link->send_frame(mctp::VendorType::edge_group, kept->frame,
                                    [this, counted](const auto& r) {
                                        // unsupported: a role built before task 14.
                                        if (!r && !*counted &&
@@ -1960,10 +1977,20 @@ auto HelmDaemon::keep_edge_group(EdgeGroupFrame& group) -> void {
 }
 
 auto HelmDaemon::send_edge_group(SlotState& slot) -> void {
-    if (!_edge_group || !is_net(slot)) {
+    if (!is_net(slot)) {
         return;
     }
-    if (const auto r = slot.link->edge_group(_edge_group->frame);
+    if (_edge_group) {
+        send_edge_group_frame(slot, _edge_group->frame);
+    }
+    for (const auto& [id, g] : _peer_edge_groups) {
+        send_edge_group_frame(slot, g.frame);
+    }
+}
+
+auto HelmDaemon::send_edge_group_frame(SlotState& slot, const std::vector<std::byte>& frame)
+    -> void {
+    if (const auto r = slot.link->edge_group(frame);
         !r &&
         (r.error().code != LinkErrc::refused || r.error().status != oar::Status::unsupported)) {
         const std::scoped_lock lock{_inbox_mutex};

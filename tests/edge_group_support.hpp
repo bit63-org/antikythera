@@ -8,7 +8,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
 #include <initializer_list>
+#include <optional>
 #include <vector>
 
 #include "proto/edge_group.hpp"
@@ -52,6 +54,7 @@ inline auto group(std::uint32_t id, std::uint64_t version,
                        .cell_id = 3,
                        .group_id = id,
                        .group_version = version,
+                       .flags = 0,
                        .roles = {},
                        .prefixes = {prefix4(198, 51, 100, 0, 24), prefix6(7)},
                        .signature = {}};
@@ -59,6 +62,33 @@ inline auto group(std::uint32_t id, std::uint64_t version,
         g.roles.push_back({.vtep = vtep(n), .flags = 0});
     }
     return g;
+}
+
+// A signed EdgeGroup frame with no prefixes for `roles` (sorted here),
+// for the network-namespace drivers (tests/edge_groups_netns.sh); `signer`
+// is a TestSigner.
+template<class Signer>
+auto signed_frame(const Signer& signer, std::uint16_t key_id, std::uint32_t id,
+                  std::uint64_t version, std::uint32_t flags, std::vector<proto::VtepAddress> roles)
+    -> std::optional<std::vector<std::byte>> {
+    std::ranges::sort(roles);
+    proto::EdgeGroup g{.key_id = key_id,
+                       .cell_id = 0,
+                       .group_id = id,
+                       .group_version = version,
+                       .flags = flags,
+                       .roles = {},
+                       .prefixes = {},
+                       .signature = {}};
+    for (const auto& r : roles) {
+        g.roles.push_back({.vtep = r, .flags = 0});
+    }
+    auto bytes = proto::encode_edge_group(g);
+    if (!bytes) {
+        return std::nullopt;
+    }
+    proto::set_edge_group_signature(*bytes, signer.sign(proto::edge_group_signed_bytes(*bytes)));
+    return *bytes;
 }
 
 }  // namespace ak::test::edge_group

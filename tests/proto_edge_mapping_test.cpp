@@ -136,6 +136,20 @@ auto block() -> EdgeEntry {
             .port = proto::nat_block_first_port(62)};
 }
 
+// An Elastic IP forwarded to the group that owns it (task 15).
+auto forward4() -> EdgeEntry {
+    return {.op = EdgeOp::put,
+            .kind = EdgeEntryKind::forward,
+            .family = proto::edge_family_ipv4,
+            .length = 32,
+            .vni = 0,
+            .public_address = a4(203, 0, 113, 10),
+            .private_address = {},
+            .id = 2,
+            .owner_vtep = {},
+            .port = 0};
+}
+
 auto removal(EdgeEntry e) -> EdgeEntry {
     return proto::detail::edge_remove_key(e);
 }
@@ -168,8 +182,8 @@ auto delta() -> EdgeMapping {
     m.part_count = 1;
     m.from_sequence = 42;
     m.to_sequence = 45;
-    m.entries = {removal(nic4()), nic4(),           removal(block()),
-                 removal(igw()),  removal(pool4()), removal(nic6())};
+    m.entries = {removal(nic4()),  nic4(),          removal(block()), removal(igw()),
+                 removal(pool4()), removal(nic6()), forward4(),       removal(forward4())};
     return m;
 }
 
@@ -343,7 +357,7 @@ BOOST_AUTO_TEST_CASE(entry_rules) {
         {"unknown kind",
          [] {
              auto e = nic4();
-             e.kind = static_cast<EdgeEntryKind>(6);
+             e.kind = static_cast<EdgeEntryKind>(7);
              return e;
          },
          DecodeError::unknown_value},

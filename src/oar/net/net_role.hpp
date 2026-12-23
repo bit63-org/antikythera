@@ -426,6 +426,7 @@ struct RoleCounters {
     std::uint64_t edge_group_redelivered{0};  // no newer than the group held: ok
     std::uint64_t edge_group_undecodable{0};
     std::uint64_t edge_group_bad_signature{0};
+    std::uint64_t edge_group_peer_ignored{0};  // flagged peer (task 15): for edge roles
 };
 
 // The identity a function carries between attachments: never in any

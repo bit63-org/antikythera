@@ -334,6 +334,13 @@ set_tests_properties(stream_netns PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 add_test(NAME bulk_netns
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/bulk_netns.sh $<TARGET_FILE:vpc_netns_role>)
 set_tests_properties(bulk_netns PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
+# Edge groups (fleet-scale-networking task 15): one edge group to two
+# and back, forward mode and a re-home, with downloads running. Root
+# only; CI runs tests/edge_groups_netns.sh under sudo.
+add_test(NAME edge_groups_netns
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/edge_groups_netns.sh $<TARGET_FILE:vpc_netns_role>
+                 $<TARGET_FILE:vpc_netns_edge>)
+set_tests_properties(edge_groups_netns PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
 # dpu-profiles task 3: the Ethernet mailbox through AF_PACKET on a veth
 # pair. Root only, like vpc_netns; CI runs tests/ethernet_mailbox_netns.sh
 # under sudo.

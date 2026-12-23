@@ -2403,6 +2403,33 @@ BOOST_AUTO_TEST_CASE(edge_groups_reach_network_and_edge_roles) {
     BOOST_REQUIRE(after.size() == before + 1);
     BOOST_TEST((after.back() == h2_frame));
     BOOST_TEST(r.edge.role.edge_groups().size() == 3U);
+
+    // Task 15: groups flagged peer are kept one per group beside the own
+    // group, never replacing it, and replayed after it.
+    const auto peer = [](std::uint32_t id, std::uint64_t version) {
+        auto g = ak::test::edge_group::group(id, version, {3});
+        g.flags = proto::edge_group_flag_peer;
+        auto f = proto::encode_edge_group(g);
+        BOOST_REQUIRE(f.has_value());
+        return std::pair{g, *f};
+    };
+    const auto [p8, p8_frame] = peer(8, 1);
+    const auto [p9, p9_frame] = peer(9, 4);
+    const auto [p9old, p9old_frame] = peer(9, 3);
+    r.daemon.on_edge_group(p8, p8_frame);
+    r.daemon.on_edge_group(p9, p9_frame);
+    r.daemon.on_edge_group(p9old, p9old_frame);  // stale
+    r.daemon.run_once(0ms);
+    r.drain();
+    BOOST_TEST(r.daemon.stats().edge_groups == 5U);
+    BOOST_TEST(r.daemon.stats().edge_groups_stale == 3U);
+    const auto edge_before = r.edge.role.edge_groups().size();
+    r.daemon.on_slot_recovered(edge_slot);
+    const auto replayed = r.edge.role.edge_groups();
+    BOOST_REQUIRE(replayed.size() == edge_before + 3);
+    BOOST_TEST((replayed[edge_before] == h2_frame));
+    BOOST_TEST((replayed[edge_before + 1] == p8_frame));
+    BOOST_TEST((replayed[edge_before + 2] == p9_frame));
 }
 
 // fleet-scale-networking task 11 (Requirement 6.4): a lease grant reaches

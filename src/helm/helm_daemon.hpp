@@ -775,6 +775,7 @@ private:
     struct EdgeGroupFrame {
         std::uint32_t group_id{0};
         std::uint64_t group_version{0};
+        bool peer{false};  // another group of the cell, for edge roles (task 15)
         std::vector<std::byte> frame;
     };
     struct LayoutFrame {
@@ -1020,6 +1021,7 @@ private:
     // provisioned later.
     auto keep_edge_group(EdgeGroupFrame& group) -> void;
     auto send_edge_group(SlotState& slot) -> void;
+    auto send_edge_group_frame(SlotState& slot, const std::vector<std::byte>& frame) -> void;
     auto send_credentials(SlotState& slot) -> void;
     auto keep_cell_key(CellKeyFrame& frame) -> void;
     auto send_cell_keys(SlotState& slot) -> void;
@@ -1071,6 +1073,7 @@ private:
     std::map<std::uint32_t, RevocationsFrame> _revocations;     // the newest, by cell
     std::map<proto::KeyId, CellKeyFrame> _cell_certificates;    // the newest, by cell_key_id
     std::optional<CellKeyFrame> _cell_revocations;              // the newest list
+    std::map<std::uint32_t, EdgeGroupFrame> _peer_edge_groups;  // by group, newest, at most 256
     std::optional<EdgeGroupFrame> _edge_group;                  // the server's, newest
     std::map<std::uint64_t, MetadataFrame> _metadata;           // the newest, by NIC ID
     std::map<std::uint64_t, MetadataHome> _metadata_homes;      // by NIC ID

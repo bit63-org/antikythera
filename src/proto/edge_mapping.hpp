@@ -41,7 +41,7 @@
 //   0x38  entries        entry_count x 72 bytes, in the order they apply:
 //           +0x00 op u8 (1 put, 2 remove; snapshots put only)
 //           +0x01 kind u8 (1 pool, 2 internet gateway, 3 egress-only
-//                 gateway, 4 address, 5 nat_block)
+//                 gateway, 4 address, 5 nat_block, 6 forward)
 //           +0x02 family u8 (4, 6; gateways 0)
 //           +0x03 length u8 (pool: prefix length; address and block: 32 or
 //                 128; gateways 0)
@@ -70,6 +70,13 @@
 //   nat_block    (public, port): IPv4 only; id the NAT gateway, owner_vtep
 //                the server that owns the block, port 1,024 + 1,024 n for
 //                n in 0..62. private zero.
+//   forward      (family, public) like an address (fleet-scale-networking
+//                task 15): a public address in this group's prefixes
+//                whose instance another edge group serves; id that group
+//                (non-zero, at most 2^32 - 1). vni, private, owner_vtep
+//                and port zero. Inbound traffic for it is wrapped to an
+//                edge role of that group (forward mode). An address entry
+//                for the same key wins.
 //
 // A put replaces the entry with the same key. A remove names the key and
 // zeroes every other field (op, kind and the key fields are all it
@@ -123,6 +130,7 @@ enum class EdgeEntryKind : std::uint8_t {
     egress_only_gateway = 3,
     address = 4,
     nat_block = 5,
+    forward = 6,  // fleet-scale-networking task 15
 };
 
 struct EdgeEntry {
@@ -219,6 +227,7 @@ namespace detail {
             k.vni = e.vni;
             break;
         case EdgeEntryKind::address:
+        case EdgeEntryKind::forward:
             k.family = e.family;
             k.length = e.length;
             k.public_address = e.public_address;
@@ -252,6 +261,7 @@ namespace detail {
             }
             return {};
         case EdgeEntryKind::address:
+        case EdgeEntryKind::forward:
             if (e.length != edge_full_length(e.family) ||
                 !edge_unicast(e.family, e.public_address)) {
                 return std::unexpected(DecodeError::bad_edge_mapping);
@@ -321,6 +331,15 @@ namespace detail {
                 return std::unexpected(DecodeError::bad_vtep);
             }
             return {};
+        case EdgeEntryKind::forward:
+            if (e.vni != 0 || !all_zero(e.private_address) || !all_zero(e.owner_vtep) ||
+                e.port != 0) {
+                return std::unexpected(DecodeError::bad_edge_mapping);
+            }
+            if (e.id == 0 || e.id > 0xFFFF'FFFFU) {
+                return std::unexpected(DecodeError::bad_id);
+            }
+            return {};
     }
     return std::unexpected(DecodeError::unknown_value);
 }
@@ -330,7 +349,7 @@ namespace detail {
     if (e.op != EdgeOp::put && e.op != EdgeOp::remove) {
         return std::unexpected(DecodeError::unknown_value);
     }
-    if (e.kind < EdgeEntryKind::pool || e.kind > EdgeEntryKind::nat_block) {
+    if (e.kind < EdgeEntryKind::pool || e.kind > EdgeEntryKind::forward) {
         return std::unexpected(DecodeError::unknown_value);
     }
     if (auto ok = check_edge_entry_key(e); !ok) {

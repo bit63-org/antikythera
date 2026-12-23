@@ -149,7 +149,7 @@ enum class VtepConfigError : std::uint8_t {
 [[nodiscard]] auto to_string(VtepConfigError e) noexcept -> const char*;
 
 inline constexpr std::size_t decode_error_count =
-    static_cast<std::size_t>(geneve::DecodeError::inner_frame_too_short) + 1;
+    static_cast<std::size_t>(geneve::DecodeError::bad_transit) + 1;
 
 struct VtepCounters {
     std::uint64_t tx_packets{0};        // data packets handed to the sender

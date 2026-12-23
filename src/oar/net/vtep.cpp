@@ -205,8 +205,9 @@ auto Vtep::grace() const -> VtepClock::duration {
 }
 
 auto Vtep::send(const RemoteFrame& frame) -> void {
-    auto payload =
-        geneve::encode({.vni = frame.vni, .nics = frame.nics, .oam = false}, frame.frame);
+    auto payload = geneve::encode(
+        {.vni = frame.vni, .nics = frame.nics, .oam = false, .transit = frame.transit},
+        frame.frame);
     if (!payload) {
         ++_counters.tx_encode_failed;
         return;

@@ -3,6 +3,8 @@
 
 #include "oar/net/vswitch.hpp"
 
+#include "oar/net/vni_state.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <functional>
@@ -566,18 +568,16 @@ auto valid_nic(geneve::NicId id) noexcept -> bool {
 }
 
 // The NIC registered for `ip`, if it is still mapped in `vni`.
-template<typename Map, typename Ip>
-auto resolve(const MappingSnapshot& snap, std::uint32_t vni, const Map& map, const Ip& ip)
+auto resolve(const MappingSnapshot& snap, std::uint32_t vni, std::optional<geneve::NicId> owner)
     -> std::optional<std::pair<geneve::NicId, NicBinding>> {
-    const auto it = map.find(ip);
-    if (it == map.end()) {
+    if (!owner) {
         return std::nullopt;
     }
-    const auto binding = snap.lookup(it->second);
+    const auto binding = snap.lookup(*owner);
     if (!binding || binding->vni != vni) {
         return std::nullopt;
     }
-    return std::pair{it->second, *binding};
+    return std::pair{*owner, *binding};
 }
 
 template<typename List, typename Valid>
@@ -722,6 +722,10 @@ auto gateway_link_local(const MacAddress& gateway_mac) noexcept -> Ipv6Address {
     return a;
 }
 
+auto check_vpc_config(const VpcConfig& config) -> std::expected<void, VpcConfigError> {
+    return validate(config);
+}
+
 auto VSwitch::set_vpc_config(std::uint32_t vni, const VpcConfig& config)
     -> std::expected<void, VpcConfigError> {
     if (vni == 0 || vni > geneve::vni_max) {
@@ -788,6 +792,21 @@ auto VSwitch::vpc_state(std::uint32_t vni) const -> const VpcState* {
 auto VSwitch::nic_addresses(std::uint32_t vni, geneve::NicId nic) const
     -> std::pair<std::vector<neighbor::Ipv4Address>, std::vector<Ipv6Address>> {
     std::pair<std::vector<neighbor::Ipv4Address>, std::vector<Ipv6Address>> out;
+    if (const auto stream = stream_state(vni); stream) {
+        if (const NicAddresses* const a = stream->addresses(nic.value); a != nullptr) {
+            for (const auto& ip : a->ipv4) {
+                if (owner4(vni, ip) == nic) {
+                    out.first.push_back(ip);
+                }
+            }
+            for (const auto& ip : a->ipv6) {
+                if (owner6(vni, ip) == nic) {
+                    out.second.push_back(ip);
+                }
+            }
+        }
+        return out;
+    }
     const VpcNeighbors* const table = neighbors(vni);
     if (table == nullptr) {
         return out;
@@ -807,6 +826,15 @@ auto VSwitch::nic_addresses(std::uint32_t vni, geneve::NicId nic) const
 
 auto VSwitch::dhcp4_address(std::uint32_t vni, geneve::NicId nic, const Ipv4Prefix& prefix) const
     -> std::optional<neighbor::Ipv4Address> {
+    if (stream_state(vni)) {
+        // nic_addresses() is ascending, so the first match is the lowest.
+        for (const auto& ip : nic_addresses(vni, nic).first) {
+            if (in_prefix(prefix, ip)) {
+                return ip;
+            }
+        }
+        return std::nullopt;
+    }
     const VpcNeighbors* const table = neighbors(vni);
     if (table == nullptr) {
         return std::nullopt;
@@ -1086,11 +1114,9 @@ auto VSwitch::handle_dhcp6(geneve::NicId src, const NicBinding& binding,
             }
             if (msg->ia_na) {
                 reply.iaid = msg->ia_na->iaid;
-                if (const VpcNeighbors* const table = neighbors(binding.vni); table != nullptr) {
-                    for (const auto& [ip, owner] : table->ipv6) {
-                        if (owner == src && in_prefix6(ip)) {
-                            reply.addresses.push_back(ip);
-                        }
+                for (const auto& ip : nic_addresses(binding.vni, src).second) {
+                    if (in_prefix6(ip)) {
+                        reply.addresses.push_back(ip);
                     }
                 }
             }
@@ -1370,14 +1396,29 @@ auto VSwitch::set_security_policy(std::uint32_t vni,
     if (!policy && !_security) {
         return {};  // nothing held, nothing to remove
     }
+    return engine().set_policy(vni, std::move(policy), local_nics(vni));
+}
+
+auto VSwitch::local_nics(std::uint32_t vni) const -> std::vector<std::uint64_t> {
+    // The attached NICs are few; a stream VNI's NICs may be a million.
     const auto snap = _mappings->snapshot();
     std::vector<std::uint64_t> locals;
-    for (const MapEntry& e : snap->entries(vni)) {
-        if (snap->is_local(e.nic_id) && attached(e.nic_id)) {
-            locals.push_back(e.nic_id.value);
+    for (const auto& [nic, port] : _ports) {
+        const auto b = snap->lookup(nic);
+        if (b && b->vni == vni && b->owner_vtep == snap->local_vtep()) {
+            locals.push_back(nic.value);
         }
     }
-    return engine().set_policy(vni, std::move(policy), locals);
+    std::ranges::sort(locals);
+    return locals;
+}
+
+auto VSwitch::set_security_members(std::uint32_t vni,
+                                   std::shared_ptr<const security::MemberSource> members) -> void {
+    if (!members && !_security) {
+        return;
+    }
+    engine().set_members(vni, std::move(members), local_nics(vni));
 }
 
 auto VSwitch::security_policy(std::uint32_t vni) const -> const proto::SecurityPolicy* {
@@ -1747,16 +1788,64 @@ auto VSwitch::transmit(const TxFrame& tx) -> void {
 
 auto VSwitch::owner(std::uint32_t vni, const packet::ParsedPacket& p, bool source) const
     -> std::optional<geneve::NicId> {
+    return is_ipv6(p) ? owner6(vni, source ? p.src6 : p.dst6)
+                      : owner4(vni, source ? p.src4 : p.dst4);
+}
+
+auto VSwitch::stream_state(std::uint32_t vni) const -> std::shared_ptr<const VniState> {
+    return _mappings->snapshot()->stream_ptr(vni);
+}
+
+// A stream VNI's addresses count only inside their NIC's subnet, as
+// NetRole::refresh_neighbors filters a MapUpdate's (vpc-subnets-routing
+// Requirement 2.6); a frame VNI's table was filtered when it was set.
+auto VSwitch::owner4(std::uint32_t vni, const neighbor::Ipv4Address& ip) const
+    -> std::optional<geneve::NicId> {
+    if (const auto stream = stream_state(vni); stream) {
+        const auto nic = stream->owner4(ip);
+        if (!nic) {
+            return std::nullopt;
+        }
+        const StreamNic* const n = stream->nic(*nic);
+        const VpcConfig* const cfg = vpc_config(vni);
+        if (n == nullptr || cfg == nullptr) {
+            return std::nullopt;
+        }
+        const VpcSubnet* const s = find_subnet(*cfg, n->subnet_id);
+        return s != nullptr && in_prefix(s->ipv4, ip) ? std::optional{geneve::NicId{*nic}}
+                                                      : std::nullopt;
+    }
     const VpcNeighbors* const table = neighbors(vni);
     if (table == nullptr) {
         return std::nullopt;
     }
-    if (is_ipv6(p)) {
-        const auto it = table->ipv6.find(source ? p.src6 : p.dst6);
-        return it == table->ipv6.end() ? std::nullopt : std::optional{it->second};
-    }
-    const auto it = table->ipv4.find(source ? p.src4 : p.dst4);
+    const auto it = table->ipv4.find(ip);
     return it == table->ipv4.end() ? std::nullopt : std::optional{it->second};
+}
+
+auto VSwitch::owner6(std::uint32_t vni, const Ipv6Address& ip) const
+    -> std::optional<geneve::NicId> {
+    if (const auto stream = stream_state(vni); stream) {
+        const auto nic = stream->owner6(ip);
+        if (!nic) {
+            return std::nullopt;
+        }
+        const StreamNic* const n = stream->nic(*nic);
+        const VpcConfig* const cfg = vpc_config(vni);
+        if (n == nullptr || cfg == nullptr) {
+            return std::nullopt;
+        }
+        const VpcSubnet* const s = find_subnet(*cfg, n->subnet_id);
+        return s != nullptr && s->ipv6_prefix && in_prefix64(*s->ipv6_prefix, ip)
+                   ? std::optional{geneve::NicId{*nic}}
+                   : std::nullopt;
+    }
+    const VpcNeighbors* const table = neighbors(vni);
+    if (table == nullptr) {
+        return std::nullopt;
+    }
+    const auto it = table->ipv6.find(ip);
+    return it == table->ipv6.end() ? std::nullopt : std::optional{it->second};
 }
 
 auto VSwitch::own_na_target(const packet::ParsedPacket& p, geneve::NicId src,
@@ -1767,12 +1856,7 @@ auto VSwitch::own_na_target(const packet::ParsedPacket& p, geneve::NicId src,
     Ipv6Address target{};
     std::copy_n(p.l4_data.begin() + static_cast<std::ptrdiff_t>(nd_target_offset), target.size(),
                 target.begin());
-    const VpcNeighbors* const table = neighbors(vni);
-    if (table == nullptr) {
-        return false;
-    }
-    const auto it = table->ipv6.find(target);
-    return it != table->ipv6.end() && it->second == src;
+    return owner6(vni, target) == src;
 }
 
 auto VSwitch::forward(const MappingSnapshot& snap, geneve::NicId src, const NicBinding& binding,
@@ -2230,13 +2314,8 @@ auto VSwitch::handle_arp(const MappingSnapshot& snap, geneve::NicId src, const N
         return false;  // not ARP, or malformed: forwarded as a plain frame
     }
     // Requirement 11.6: the sender IP is the NIC's own, or 0.0.0.0 (a probe).
-    const VpcNeighbors* const table = neighbors(binding.vni);
     if (!all_zero(arp->sender_ip)) {
-        const bool own = table != nullptr && [&] {
-            const auto it = table->ipv4.find(arp->sender_ip);
-            return it != table->ipv4.end() && it->second == src;
-        }();
-        if (!own) {
+        if (owner4(binding.vni, arp->sender_ip) != src) {
             ++_counters.tx_drop_neighbor_spoofed;
             return true;
         }
@@ -2244,10 +2323,10 @@ auto VSwitch::handle_arp(const MappingSnapshot& snap, geneve::NicId src, const N
     if (handle_gateway_arp(src, binding, *arp, mac_at(frame, dst_mac_offset))) {
         return true;
     }
-    if (!group || arp->op != neighbor::arp_op_request || table == nullptr) {
+    if (!group || arp->op != neighbor::arp_op_request) {
         return false;
     }
-    const auto target = resolve(snap, binding.vni, table->ipv4, arp->target_ip);
+    const auto target = resolve(snap, binding.vni, owner4(binding.vni, arp->target_ip));
     if (!target || target->first == src || !same_subnet(binding, target->second)) {
         return false;  // unknown, the sender's own address (gratuitous ARP), or off-link
     }
@@ -2271,11 +2350,7 @@ auto VSwitch::handle_nd(const MappingSnapshot& snap, geneve::NicId src, const Ni
     if (all_zero(ns->source_ip)) {
         return false;  // DAD probe: answering would make the guest give up its address
     }
-    const VpcNeighbors* const table = neighbors(binding.vni);
-    if (table == nullptr) {
-        return false;
-    }
-    const auto target = resolve(snap, binding.vni, table->ipv6, ns->target_ip);
+    const auto target = resolve(snap, binding.vni, owner6(binding.vni, ns->target_ip));
     if (!target || target->first == src || !same_subnet(binding, target->second)) {
         return false;
     }
@@ -2321,9 +2396,9 @@ auto VSwitch::replicate(const MappingSnapshot& snap, geneve::NicId src, std::uin
     const std::uint64_t subnet = subnets ? snap.lookup(src)->subnet_id : 0;
     std::vector<geneve::NicId> locals;
     std::vector<Ipv6Address> reach;  // remote VTEPs hosting a NIC the frame may reach
-    for (const MapEntry& e : snap.entries(vni)) {
+    snap.for_each_entry(vni, [&](const MapEntry& e) {
         if (e.nic_id == src || (subnets && e.subnet_id != subnet)) {
-            continue;
+            return;
         }
         if (snap.is_local(e.nic_id)) {
             if (listed == nullptr || joined(e.nic_id, group)) {
@@ -2332,7 +2407,7 @@ auto VSwitch::replicate(const MappingSnapshot& snap, geneve::NicId src, std::uin
         } else if (std::ranges::find(reach, e.owner_vtep) == reach.end()) {
             reach.push_back(e.owner_vtep);
         }
-    }
+    });
     std::vector<Ipv6Address> vteps;
     if (listed == nullptr) {
         vteps = std::move(reach);
@@ -2443,20 +2518,20 @@ auto VSwitch::receive(const geneve::Packet& packet, const Ipv6Address& outer_src
         // A listed group reaches only the local NICs that joined it.
         const bool listed = listed_vteps(packet.vni, ip ? &*ip : nullptr) != nullptr;
         const igmp::Group group = ip ? igmp::destination_group(*ip) : igmp::Group{};
-        for (const MapEntry& e : snap->entries(packet.vni)) {
+        snap->for_each_entry(packet.vni, [&](const MapEntry& e) {
             if (!snap->is_local(e.nic_id) || (subnets && e.subnet_id != subnet) ||
                 (listed && !joined(e.nic_id, group))) {
-                continue;
+                return;
             }
             // Each receiver's inbound rules, without tracking.
             if (ip && !secure(e.nic_id, *snap->lookup(e.nic_id), security::Direction::inbound, *ip,
                               true, _counters.rx_drop_security)) {
-                continue;
+                return;
             }
             if (deliver(e.nic_id, packet.inner)) {
                 ++_counters.rx_delivered;
             }
-        }
+        });
         return dst;
     }
     if (subnets && !routed && snap->lookup(*dst)->subnet_id != subnet) {

@@ -451,6 +451,10 @@ enum class VpcConfigError : std::uint8_t {
 
 [[nodiscard]] auto to_string(VpcConfigError e) noexcept -> const char*;
 
+// The checks set_vpc_config() makes, without setting anything (the stream
+// applier checks a VpcConfig its records make before publishing them).
+[[nodiscard]] auto check_vpc_config(const VpcConfig& config) -> std::expected<void, VpcConfigError>;
+
 // The gateway's IPv6 link-local address: fe80::/64 with the modified EUI-64
 // interface ID of its MAC (RFC 4291 appendix A).
 [[nodiscard]] auto gateway_link_local(const MacAddress& gateway_mac) noexcept -> Ipv6Address;
@@ -762,6 +766,12 @@ public:
     // in a group whose rules the policy lacks, or holds too many rules
     // (vpc-security-groups Requirement 5.5). NICs whose groups changed lose
     // their flows (Requirement 2.8).
+    // A stream VNI's memberships (fleet-scale-networking task 6): the
+    // engine reads every NIC's groups from `members` instead of the
+    // policy's member list. Null goes back to the policy's list. NICs whose
+    // groups changed lose their flows on their next packet.
+    auto set_security_members(std::uint32_t vni,
+                              std::shared_ptr<const security::MemberSource> members) -> void;
     auto set_security_policy(std::uint32_t vni, std::shared_ptr<const proto::SecurityPolicy> policy)
         -> std::expected<void, security::SetPolicyError>;
     [[nodiscard]] auto security_policy(std::uint32_t vni) const -> const proto::SecurityPolicy*;
@@ -969,6 +979,16 @@ private:
     auto deliver_to(RxPort& port, std::span<const std::byte> frame) -> bool;
     [[nodiscard]] auto port(geneve::NicId nic) const -> RxPort*;
     [[nodiscard]] auto neighbors(std::uint32_t vni) const -> const VpcNeighbors*;
+    // The stream state of `vni`, or null for a frame VNI.
+    [[nodiscard]] auto stream_state(std::uint32_t vni) const -> std::shared_ptr<const VniState>;
+    // The NIC owning a guest address of `vni`, from the neighbor table or
+    // the stream state.
+    [[nodiscard]] auto owner4(std::uint32_t vni, const neighbor::Ipv4Address& ip) const
+        -> std::optional<geneve::NicId>;
+    [[nodiscard]] auto owner6(std::uint32_t vni, const Ipv6Address& ip) const
+        -> std::optional<geneve::NicId>;
+    // The attached NICs this VTEP owns in `vni`, ascending.
+    [[nodiscard]] auto local_nics(std::uint32_t vni) const -> std::vector<std::uint64_t>;
     // The NIC's subnet in its VPC's config; null without a config, or when
     // the mapping names no subnet the config knows.
     [[nodiscard]] auto subnet_of(const NicBinding& binding) const -> const VpcSubnet*;

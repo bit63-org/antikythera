@@ -49,8 +49,10 @@ add_library(ak_oar_net
   oar/net/tunnel.cpp
   oar/net/tunnel_peers.cpp
   oar/net/credentials.cpp
+  oar/net/stream_applier.cpp
   oar/net/udp_endpoint.cpp
   oar/net/virtio_net.cpp
+  oar/net/vni_state.cpp
   oar/net/vswitch.cpp
   oar/net/vtep.cpp
   oar/net/vtep_policy.cpp

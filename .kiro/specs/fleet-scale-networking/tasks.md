@@ -1,6 +1,6 @@
 # Implementation Plan — Network control at fleet scale
 
-## Status: 6/18 tasks complete
+## Status: 7/18 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -47,15 +47,20 @@ tasks 14-15. Phases A, B and C can run in parallel.
 - [x] 5. `VpcStream` codec: header, the 16 record types, strict
   ordering and size rules, link record 32, vendor type 0x30, vectors,
   `fuzz_vpc_stream` with re-encode. As built: helm forwards record 32 to
-  every network role as vendor type 0x30 without keeping it; roles answer
-  `unsupported` until task 6. Signing vector 92. _Requirements: 4.1, 5.1,
+  every network role as vendor type 0x30 without keeping it; roles
+  answered `unsupported` until task 6. Signing vector 92. _Requirements: 4.1, 5.1,
   5.3, 10.1_ (cloud)
-- [ ] 6. `StreamApplier` and persistent `VniState` tables: sequence,
+- [x] 6. `StreamApplier` and persistent `VniState` tables: sequence,
   holds and gaps, `need_snapshot`, whole-delta validation and refusal,
   atomic publish to the data-plane thread; VSwitch, router, ARP/ND proxy
   and security groups read from `VniState`; `fuzz_stream_applier`
-  against a naive full-rebuild applier. _Requirements: 4.2, 5.2, 5.4_
-  (cloud)
+  against a naive full-rebuild applier. As built: CHAMP `PersistentMap`,
+  reference counts so a delta is checked in its own size, derived
+  VpcConfig and SG policy rebuilt only for touched record types (whole
+  VNI, not per subnet), neighbour lookups straight from `VniState`, and
+  a VNI fixed to one mode until task 8 (`frame_for_stream_vni`,
+  `stream_frame_vni`). Role tests carry traffic and enforce groups over
+  a stream VPC. _Requirements: 4.2, 5.2, 5.4_ (cloud)
 - [ ] 7. Reused VNIs and MACs: incarnation handling (wipe on newer,
   refuse older), MAC uniqueness per VNI including the gateway MAC;
   controller-interface Requirement 4 rewritten (VNI and MAC as reusable

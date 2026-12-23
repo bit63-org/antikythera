@@ -171,8 +171,13 @@ auto SecurityEngine::set_policy(std::uint32_t vni,
         if (policy->vni != vni) {
             return std::unexpected(SetPolicyError::vni_mismatch);
         }
+        // A stream VNI keeps its member source across policy changes.
+        std::shared_ptr<const MemberSource> members;
+        if (const auto it = _policies.find(vni); it != _policies.end()) {
+            members = it->second.members;
+        }
         for (const std::uint64_t nic : local_nics) {
-            const auto groups = member_groups(*policy, nic);
+            const auto groups = members ? members->member_groups(nic) : member_groups(*policy, nic);
             if (groups.empty()) {
                 continue;
             }
@@ -180,7 +185,8 @@ auto SecurityEngine::set_policy(std::uint32_t vni,
                 return std::unexpected(from(ok.error()));
             }
         }
-        _policies.insert_or_assign(vni, VniPolicy{std::move(policy), ++_generation});
+        _policies.insert_or_assign(vni,
+                                   VniPolicy{std::move(policy), ++_generation, std::move(members)});
     } else {
         _policies.erase(vni);
     }
@@ -195,6 +201,44 @@ auto SecurityEngine::set_policy(std::uint32_t vni,
 auto SecurityEngine::policy(std::uint32_t vni) const -> const proto::SecurityPolicy* {
     const auto it = _policies.find(vni);
     return it == _policies.end() ? nullptr : it->second.policy.get();
+}
+
+auto SecurityEngine::groups_of(const VniPolicy& p, std::uint64_t nic)
+    -> std::span<const std::uint64_t> {
+    if (p.members) {
+        return p.members->member_groups(nic);
+    }
+    return p.policy ? member_groups(*p.policy, nic) : std::span<const std::uint64_t>{};
+}
+
+auto SecurityEngine::check_members(const proto::SecurityPolicy& policy, const MemberSource& members,
+                                   std::span<const std::uint64_t> local_nics)
+    -> std::expected<void, SetPolicyError> {
+    for (const std::uint64_t nic : local_nics) {
+        const auto groups = members.member_groups(nic);
+        if (groups.empty()) {
+            continue;
+        }
+        if (auto ok = naive::check(policy, groups); !ok) {
+            return std::unexpected(from(ok.error()));
+        }
+    }
+    return {};
+}
+
+auto SecurityEngine::set_members(std::uint32_t vni, std::shared_ptr<const MemberSource> members,
+                                 std::span<const std::uint64_t> local_nics) -> void {
+    auto& p = _policies[vni];
+    p.members = std::move(members);
+    p.generation = ++_generation;
+    if (!p.policy && !p.members) {
+        _policies.erase(vni);
+    }
+    for (const std::uint64_t nic : local_nics) {
+        if (const auto it = _nics.find(nic); it != _nics.end()) {
+            sync(nic, it->second, vni);
+        }
+    }
 }
 
 auto SecurityEngine::attach(std::uint64_t nic) -> void {
@@ -249,8 +293,10 @@ auto SecurityEngine::sync(std::uint64_t nic, NicState& n, std::uint32_t vni) -> 
     if (n.synced && n.vni == vni && n.generation == generation) {
         return;
     }
-    const auto groups =
-        policy == nullptr ? std::span<const std::uint64_t>{} : member_groups(*policy, nic);
+    // Without a policy there are no rules, so no group can be served.
+    const auto groups = it == _policies.end() || policy == nullptr
+                            ? std::span<const std::uint64_t>{}
+                            : groups_of(it->second, nic);
     if (!n.synced || n.vni != vni || !std::ranges::equal(groups, n.groups)) {
         flush(n);  // membership changed: Requirement 2.8
         n.groups.assign(groups.begin(), groups.end());
@@ -272,8 +318,8 @@ auto SecurityEngine::remote_groups(std::uint32_t vni, std::uint64_t owner) const
     if (owner == 0) {
         return {};
     }
-    const proto::SecurityPolicy* const p = policy(vni);
-    return p == nullptr ? std::span<const std::uint64_t>{} : member_groups(*p, owner);
+    const auto it = _policies.find(vni);
+    return it == _policies.end() ? std::span<const std::uint64_t>{} : groups_of(it->second, owner);
 }
 
 auto SecurityEngine::count(NicState& n, Direction d, Verdict v) -> Verdict {

@@ -59,6 +59,13 @@
 //                       for its NIC and serve them under
 //                       /latest/instance-secrets/ (cold-start Requirement
 //                       5.4); clean_function wipes them with the record
+//   vpc_stream          decode the controller's VpcStream frame (a snapshot
+//                       part or a delta), verify it like a map_update (it
+//                       names no server: one frame serves every server of
+//                       the VPC) and hand it to the StreamApplier, which
+//                       publishes the VNI's VniState to the MappingTable and
+//                       the VSwitch (fleet-scale-networking task 6); frames
+//                       fetched over the bulk channel go the same way
 //
 // Volume keys and volumes are not the network role's: deliver_key, drop_key
 // and the volume requests answer unsupported.
@@ -123,6 +130,21 @@
 // previous ones in place). The GroupPolicy's max_groups_per_nic reaches
 // the VSwitch with the rest of the policy.
 //
+// vpc_stream: a VNI described by a stream has no MapUpdate, VpcConfig,
+// SecurityPolicy, GroupPolicy or GroupMembers. Its NICs are looked up in
+// the published VniState through the MappingTable, the ARP/ND proxy and
+// the IP checks read its addresses, and the security engine reads its
+// memberships; the VpcConfig, the security groups and rules, and the
+// group policies and lists are compiled from its records and set in the
+// VSwitch only when a change touches their record types. A change is
+// published only when it passes StreamApplier's checks and the role's:
+// no NIC of it mapped in another VNI, and every attached local NIC's
+// groups listed and within the rule cap. Until task 8 (frames and streams
+// side by side) a VNI holding a MapUpdate refuses stream frames
+// (stream_frame_vni). The frame's cell_scope is not checked here: the
+// signature's key already says which cells may sign for this role
+// (hull/cell_keys.hpp).
+//
 // security_policy is checked the same way: this server, a controller
 // signature, then the version per VNI (the version applied answers ok
 // untouched, an older one fails). The VSwitch refuses the whole frame when
@@ -173,6 +195,7 @@
 #include "oar/net/mtu.hpp"
 #include "oar/net/tunnel.hpp"
 #include "oar/net/credentials.hpp"
+#include "oar/net/stream_applier.hpp"
 #include "oar/net/tunnel_peers.hpp"
 #include "oar/net/udp_endpoint.hpp"
 #include "oar/net/virtio_net.hpp"
@@ -323,6 +346,17 @@ struct RoleCounters {
     std::uint64_t security_bad_signature{0};
     std::uint64_t security_stale{0};
     std::uint64_t security_rejected{0};  // a local NIC's group missing or over the rule bound
+    // VpcStream frames (fleet-scale-networking task 6): taken by the
+    // StreamApplier (whose counters say what it did with them), refused
+    // before it, or refused by the role's own checks on a change.
+    std::uint64_t stream_frames{0};
+    std::uint64_t stream_undecodable{0};
+    std::uint64_t stream_bad_signature{0};
+    std::uint64_t stream_frame_vni{0};         // the VNI holds a MapUpdate (until task 8)
+    std::uint64_t frame_for_stream_vni{0};     // a per-VPC frame for a stream VNI (until task 8)
+    std::uint64_t stream_security_refused{0};  // a local NIC's groups the rules cannot serve
+    std::uint64_t stream_config_rejected{0};   // the VSwitch refused a checked config: a bug
+    std::uint64_t stream_group_rejected{0};    // the VSwitch refused group policies or lists
 };
 
 // The identity a function carries between attachments: never in any
@@ -369,6 +403,8 @@ public:
     // A frame to fetch over the bulk channel: decoded, then handed to the
     // bulk worker when the channel is up, or kept for OarLink delivery.
     auto frame_notice(std::span<const std::byte> notice) -> helm::oar::Status override;
+    auto vpc_stream(std::span<const std::byte> frame) -> helm::oar::Status override;
+    [[nodiscard]] auto streams() const noexcept -> const StreamApplier& { return _streams; }
     static constexpr std::size_t max_pending_notices = 1024;
     // Notices whose frames must come over OarLink instead, oldest first:
     // those that arrived with no bulk channel, and those the fetcher gave
@@ -495,6 +531,12 @@ private:
     // mapping and the config give the same table in either order. False if
     // the VSwitch refused them (it then holds none for the VNI).
     auto refresh_neighbors(std::uint32_t vni) -> bool;
+    // StreamApplier's hooks: the role's checks on a change, and publishing
+    // it to the MappingTable and VSwitch.
+    auto check_stream(const StreamChange& change) -> std::expected<void, StreamRefusal>;
+    auto publish_stream(const StreamChange& change) -> void;
+    // The attached NICs `state` makes local to this VTEP, ascending.
+    [[nodiscard]] auto stream_locals(const VniState& state) const -> std::vector<std::uint64_t>;
     // The VSwitch's meters as group_usage entries (UsagePager's snapshot).
     auto usage_snapshot() -> helm::oar::UsagePager::Snapshot;
     // The VSwitch's security meters (SecurityUsagePager's snapshot).
@@ -539,6 +581,7 @@ private:
     std::unique_ptr<AliasTable> _aliases;
     std::unique_ptr<MetadataServer> _md_server;
     std::unique_ptr<MetadataTap> _md_tap;
+    StreamApplier _streams;
     RoleCounters _counters;
 };
 

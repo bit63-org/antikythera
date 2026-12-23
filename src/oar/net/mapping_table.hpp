@@ -22,6 +22,17 @@
 // is_local() means "owned by this VTEP": a NIC whose owner_vtep is the
 // address this table was built with. In split placement every oar-net board
 // is its own VTEP (Requirement 7.2), so ownership is exactly locality.
+//
+// Stream VNIs (.kiro/specs/fleet-scale-networking/ task 6). A VNI the
+// controller describes as a VpcStream has no MapUpdate: StreamApplier
+// builds its VniState, and publish_stream() puts that state in the next
+// snapshot. The snapshot keeps every stream NIC in one PersistentMap and
+// the frame VNIs behind a shared pointer, so publishing a delta of k NICs
+// copies O(k log n) nodes rather than any table; a frame update copies the
+// frame VNIs as before and shares the stream ones. NIC IDs stay
+// region-unique across both kinds: check_stream() refuses a stream NIC
+// that a frame VNI or another stream VNI holds, and apply() refuses the
+// converse.
 
 #include <atomic>
 #include <cstddef>
@@ -36,9 +47,12 @@
 #include <vector>
 
 #include "oar/net/geneve.hpp"
+#include "oar/net/persistent_map.hpp"
 #include "oar/net/vtep_policy.hpp"
 
 namespace ak::oar::net {
+
+class VniState;
 
 // One entry of a map_update: a NIC in the update's VNI.
 struct MapEntry {
@@ -86,8 +100,20 @@ public:
         -> std::optional<geneve::NicId>;
     // Version applied for `vni`; 0 if no update for it was ever applied.
     [[nodiscard]] auto version(std::uint32_t vni) const -> std::uint64_t;
-    // Entries of `vni` in update order; empty if it has none.
+    // Entries of `vni` in update order; empty if it has none (and for a
+    // stream VNI, whose entries for_each_entry() walks).
     [[nodiscard]] auto entries(std::uint32_t vni) const -> std::span<const MapEntry>;
+    // Calls fn(const MapEntry&) for every NIC of `vni`, frame or stream.
+    template<class Fn> auto for_each_entry(std::uint32_t vni, Fn&& fn) const -> void {
+        for (const MapEntry& e : entries(vni)) {
+            fn(e);
+        }
+        for_each_stream_entry(vni, [&fn](const MapEntry& e) { fn(e); });
+    }
+    // The stream state of `vni`, or null for a frame VNI or none.
+    [[nodiscard]] auto stream(std::uint32_t vni) const -> const VniState*;
+    [[nodiscard]] auto stream_ptr(std::uint32_t vni) const -> std::shared_ptr<const VniState>;
+    [[nodiscard]] auto stream_count() const noexcept -> std::size_t { return _streams.size(); }
     // The other VTEPs this VTEP exchanges traffic with: every owner VTEP,
     // other than this one, of a VNI that has at least one NIC of this VTEP.
     // Sorted, without duplicates. The Vtep keeps OAM keepalives running to
@@ -95,7 +121,9 @@ public:
     [[nodiscard]] auto peer_vteps() const -> std::vector<Ipv6Address>;
     // Number of VNIs with at least one NIC.
     [[nodiscard]] auto vni_count() const noexcept -> std::size_t;
-    [[nodiscard]] auto nic_count() const noexcept -> std::size_t { return _nics.size(); }
+    [[nodiscard]] auto nic_count() const noexcept -> std::size_t {
+        return _frames->nics.size() + _stream_nics.size();
+    }
     [[nodiscard]] auto local_vtep() const noexcept -> const Ipv6Address& { return _local_vtep; }
 
 private:
@@ -111,12 +139,20 @@ private:
         std::uint64_t version{0};
         std::vector<MapEntry> entries;
     };
+    struct Frames {
+        // Every VNI that has ever had an update applied, including emptied
+        // ones, so a replayed older update for a removed VNI is still refused.
+        std::unordered_map<std::uint32_t, Vpc> vpcs;
+        std::unordered_map<geneve::NicId, NicBinding, NicIdHash> nics;
+    };
+
+    auto for_each_stream_entry(std::uint32_t vni,
+                               const std::function<void(const MapEntry&)>& fn) const -> void;
 
     Ipv6Address _local_vtep;
-    // Every VNI that has ever had an update applied, including emptied ones,
-    // so a replayed older update for a removed VNI is still refused.
-    std::unordered_map<std::uint32_t, Vpc> _vpcs;
-    std::unordered_map<geneve::NicId, NicBinding, NicIdHash> _nics;
+    std::shared_ptr<const Frames> _frames{std::make_shared<const Frames>()};
+    PersistentMap<std::uint64_t, NicBinding> _stream_nics;  // every stream VNI's NICs
+    PersistentMap<std::uint32_t, std::shared_ptr<const VniState>> _streams;
 };
 
 class MappingTable final : public MappingView {
@@ -132,6 +168,17 @@ public:
     // version, which helm reports to the controller. Updates are serialized;
     // readers are never blocked.
     auto apply(const MapUpdate& update) -> std::expected<std::uint64_t, MapUpdateError>;
+
+    // Whether `next` may replace stream VNI next.vni()'s state: none of the
+    // NICs it holds (all of them when `whole`, else the NIC keys it
+    // touched) is mapped in another VNI. Pure.
+    [[nodiscard]] auto check_stream(const VniState& next, std::span<const std::uint64_t> nics,
+                                    bool whole) const -> bool;
+    // Publishes `next` as its VNI's stream state. `nics` are the NIC IDs
+    // the change touched, or all of them are replaced when `whole` (a
+    // snapshot). Null `next` removes the VNI's stream state.
+    auto publish_stream(std::uint32_t vni, std::shared_ptr<const VniState> next,
+                        std::span<const std::uint64_t> nics, bool whole) -> void;
 
     [[nodiscard]] auto lookup(geneve::NicId id) const -> std::optional<NicBinding> override;
     [[nodiscard]] auto is_local(geneve::NicId id) const -> bool override;

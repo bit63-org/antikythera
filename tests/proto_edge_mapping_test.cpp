@@ -611,14 +611,23 @@ BOOST_AUTO_TEST_CASE(strict_framing) {
         BOOST_TEST((decode_error(b) == DecodeError::bad_version));
     }
     const std::size_t e0 = off_entries;
-    for (const std::size_t off : {std::size_t{0x11}, std::size_t{0x16}, std::size_t{0x17},
-                                  std::size_t{0x34}, std::size_t{0x37}, e0 + 0x42, e0 + 0x47}) {
+    // 0x34 was reserved until fleet-scale-networking task 14 made it
+    // edge_group_id.
+    for (const std::size_t off :
+         {std::size_t{0x11}, std::size_t{0x16}, std::size_t{0x17}, e0 + 0x42, e0 + 0x47}) {
         BOOST_TEST_CONTEXT("offset " << off) {
             b = good;
             b[off] = std::byte{1};
             BOOST_TEST((decode_error(b) == DecodeError::reserved_not_zero));
         }
     }
+    b = good;
+    b[0x34] = std::byte{7};
+    b[0x37] = std::byte{1};
+    const auto grouped = proto::decode_edge_mapping(b);
+    BOOST_REQUIRE(grouped.has_value());
+    BOOST_TEST(grouped->edge_group_id == 0x0100'0007U);
+    BOOST_TEST((proto::encode_edge_mapping(*grouped).value() == b));
     b = good;
     b[off_kind] = std::byte{3};
     BOOST_TEST((decode_error(b) == DecodeError::unknown_value));

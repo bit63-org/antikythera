@@ -220,6 +220,7 @@ ak_add_test(harbor_controller_test SOURCES harbor_controller_test.cpp LIBS ak::h
 ak_add_test(bulk_fetch_test SOURCES bulk_fetch_test.cpp LIBS ak::oar_net_bulk ak::harbor_controller OpenSSL::Crypto)
 ak_add_test(vpc_stream_test SOURCES vpc_stream_test.cpp LIBS ak::proto)
 ak_add_test(lookup_entry_test SOURCES lookup_entry_test.cpp LIBS ak::proto)
+ak_add_test(edge_group_test SOURCES edge_group_test.cpp LIBS ak::proto)
 ak_add_test(stream_applier_test SOURCES stream_applier_test.cpp LIBS ak::oar_net)
 ak_add_test(lookup_cache_test SOURCES lookup_cache_test.cpp LIBS ak::oar_net)
 ak_add_test(key_store_test     SOURCES key_store_test.cpp     LIBS ak::helm)

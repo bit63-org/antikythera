@@ -56,6 +56,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "helm/oar_link.hpp"
@@ -105,6 +106,14 @@ struct EdgeRoleCounters {
     std::uint64_t host_frame_too_big{0};  // inner frames over the frame buffer
     std::uint64_t tunnel_keys_refused{0};
     std::uint64_t credentials_refused{0};
+    // Edge groups (fleet-scale-networking task 14): EdgeGroup frames
+    // taken, no newer than the one held, undecodable or badly signed; and
+    // EdgeMappings for a group other than the role's.
+    std::uint64_t group_applied{0};
+    std::uint64_t group_redelivered{0};
+    std::uint64_t group_undecodable{0};
+    std::uint64_t group_bad_signature{0};
+    std::uint64_t mapping_wrong_group{0};
 };
 
 class EdgeRole final : public helm::OarHandler {
@@ -137,6 +146,15 @@ public:
         -> helm::oar::Status override;
     auto tunnel_peers(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto vtep_credential(std::span<const std::byte> frame) -> helm::oar::Status override;
+    // The role's edge group (task 14): the newest EdgeGroup listing this
+    // VTEP makes it a member, after which only EdgeMappings for that
+    // group (or the whole region, edge_group_id 0) are taken. One that
+    // does not list it leaves the role in no group, taking only 0's.
+    auto edge_group(std::span<const std::byte> frame) -> helm::oar::Status override;
+    // The group this role serves, if any.
+    [[nodiscard]] auto group_id() const noexcept -> std::optional<std::uint32_t> {
+        return _group_id;
+    }
     auto credential_revocations(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto edge_mapping(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto edge_status() -> std::expected<helm::oar::EdgeStatus, helm::oar::Status> override;
@@ -180,6 +198,8 @@ private:
 
     EdgeRoleConfig _config;
     MapVerifier _verifier;
+    std::optional<std::uint32_t> _group_id;                         // the group listing this VTEP
+    std::optional<std::pair<std::uint32_t, std::uint64_t>> _group;  // last applied (id, version)
     MappingTable _mappings;  // always empty: an edge maps no NICs
     std::unique_ptr<Tunnel> _tunnel;
     std::unique_ptr<TunnelPeerSet> _peer_set;

@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "helm/oar_link.hpp"
+#include "proto/edge_group.hpp"
 #include "proto/edge_mapping.hpp"
 #include "proto/volume_layout.hpp"
 #include "test_support.hpp"
@@ -844,6 +845,11 @@ public:
         vpc_streams.emplace_back(frame.begin(), frame.end());
         return oar::Status::ok;
     }
+    std::vector<std::vector<std::byte>> edge_groups;
+    auto edge_group(std::span<const std::byte> frame) -> oar::Status override {
+        edge_groups.emplace_back(frame.begin(), frame.end());
+        return oar::Status::ok;
+    }
     auto group_usage(std::uint16_t cursor) -> std::expected<oar::UsagePage, oar::Status> override {
         return _pager.page(cursor, [this] {
             ++snapshots;
@@ -1505,6 +1511,42 @@ BOOST_AUTO_TEST_CASE(vpc_config_is_forwarded_whole_in_chunks) {
     OarLink other_link{*helm_c, config()};
     const Server server{other, fake};
     const auto refused = other_link.vpc_config(smallest);
+    BOOST_REQUIRE(!refused.has_value());
+    BOOST_TEST((refused.error().status == oar::Status::unsupported));
+}
+
+// fleet-scale-networking task 14: vendor type 0x35 carries an EdgeGroup
+// whole, in chunks, from an empty group to the largest.
+BOOST_AUTO_TEST_CASE(edge_groups_are_forwarded_whole_in_chunks) {
+    BOOST_TEST(static_cast<int>(mctp::VendorType::edge_group) == 0x35);
+    static_assert(oar::min_edge_group_frame == ak::proto::min_edge_group_size);
+    static_assert(oar::max_edge_group_frame == ak::proto::max_edge_group_size);
+    auto [helm_b, oar_b] = InProcessBinding::make_pair();
+    MeterRole role;
+    OarEndpoint endpoint{*oar_b, oar_config()};
+    OarLink link{*helm_b, config()};
+    const auto smallest = pattern(oar::min_edge_group_frame);
+    const auto largest = pattern(oar::max_edge_group_frame);
+    {
+        const Server server{endpoint, role};
+        BOOST_TEST(link.edge_group(smallest).has_value());
+        BOOST_TEST(link.edge_group(largest).has_value());
+        BOOST_TEST(
+            (link.edge_group(std::span{smallest}.first(10)).error().code == LinkErrc::bad_request));
+        BOOST_TEST((link.edge_group(pattern(oar::max_edge_group_frame + 1)).error().code ==
+                    LinkErrc::bad_request));
+    }
+    BOOST_REQUIRE(role.edge_groups.size() == 2U);
+    BOOST_TEST(role.edge_groups[0] == smallest);
+    BOOST_TEST(role.edge_groups[1] == largest);
+
+    // A role built before task 14 (the default) answers unsupported.
+    auto [helm_c, oar_c] = InProcessBinding::make_pair();
+    FakeOar fake;
+    OarEndpoint other{*oar_c, oar_config()};
+    OarLink other_link{*helm_c, config()};
+    const Server server{other, fake};
+    const auto refused = other_link.edge_group(smallest);
     BOOST_REQUIRE(!refused.has_value());
     BOOST_TEST((refused.error().status == oar::Status::unsupported));
 }

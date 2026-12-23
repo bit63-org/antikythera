@@ -69,7 +69,10 @@ The parts that make the system a VPC at all are built:
   destination on first use, holding the packet briefly while it asks;
   the signed answers are cached for at most a minute and dropped as soon
   as a delta changes them, and the receiving role looks up an unknown
-  sender the same way before it judges the packet (task 13).
+  sender the same way before it judges the packet (task 13). The
+  internet edge splits into edge groups: each host sends outbound only
+  to its group's edge roles, listed in a signed `EdgeGroup`, and each
+  edge role holds only its group's slice of the edge table (task 14).
 
 What the fabric gives a tenant today is one flat L2 segment per VPC: every
 NIC can reach every other NIC in the VPC, nothing outside it can reach in,

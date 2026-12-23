@@ -657,4 +657,20 @@ inline constexpr std::string_view lookup93 =
 inline constexpr std::string_view lookup93_signature =
     "95ba98a8b56b489bde31991bc7cab99fd92e78f94a29634d999cade6370e0ef07ddcba105ad60f848a9312a3"
     "b820ae592f10ca16d5de16cd8d22153d2f8df602";
+
+// Vector 94: an EdgeGroup (format v1, .kiro/specs/fleet-scale-networking/
+// design "Edge groups") signed with key 1 (key_id 1): group 0x51 at
+// version 2 in cell 3, edge roles fd00::1 and fd00::2, public prefixes
+// 198.51.100.0/24 and 2001:db8:7::/48.
+inline constexpr std::uint16_t edgegroup94_key_id = 1;
+inline constexpr std::uint32_t edgegroup94_group_id = 0x51;
+inline constexpr std::string_view edgegroup94 =
+    "414b454701000100030000005100000002000000000000000200020000000000fd0000000000000000000000"
+    "000000010000000000000000fd00000000000000000000000000000200000000000000000418000000000000"
+    "c6336400000000000000000000000000063000000000000020010db8000700000000000000000000c53af98a"
+    "5751b07a44b406ad2d20184328497b09c6cb2c6a41522e339c037de1f4380347451c921cafa1eb0647fc25ba"
+    "927daf3ba6745f9f6e6378208b1c1b02";
+inline constexpr std::string_view edgegroup94_signature =
+    "c53af98a5751b07a44b406ad2d20184328497b09c6cb2c6a41522e339c037de1f4380347451c921cafa1eb06"
+    "47fc25ba927daf3ba6745f9f6e6378208b1c1b02";
 }  // namespace ak::proto::vectors

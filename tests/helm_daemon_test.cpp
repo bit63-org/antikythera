@@ -68,6 +68,7 @@
 #include "proto/volume_layout.hpp"
 #include "proto/security_policy.hpp"
 #include "proto/vpc_config.hpp"
+#include "edge_group_support.hpp"
 #include "test_support.hpp"
 #include "vpc_stream_support.hpp"
 #include "tls_test_support.hpp"
@@ -257,6 +258,18 @@ public:
         const std::scoped_lock lock{_mutex};
         _notices.emplace_back(notice.begin(), notice.end());
         return notice_status.load();
+    }
+    // fleet-scale-networking task 14: EdgeGroup frames, exactly as sent,
+    // answered with group_status.
+    std::atomic<oar::Status> group_status{oar::Status::ok};
+    [[nodiscard]] auto edge_groups() const -> std::vector<std::vector<std::byte>> {
+        const std::scoped_lock lock{_mutex};
+        return _edge_groups;
+    }
+    auto edge_group(std::span<const std::byte> frame) -> oar::Status override {
+        const std::scoped_lock lock{_mutex};
+        _edge_groups.emplace_back(frame.begin(), frame.end());
+        return group_status.load();
     }
     // fleet-scale-networking task 5: VPC stream frames, exactly as sent.
     std::atomic<oar::Status> stream_status{oar::Status::ok};
@@ -576,6 +589,7 @@ private:
     std::vector<std::vector<std::byte>> _credentials;
     std::vector<std::vector<std::byte>> _notices;
     std::vector<std::vector<std::byte>> _streams;
+    std::vector<std::vector<std::byte>> _edge_groups;
     std::vector<std::vector<std::byte>> _revocation_lists;
     std::vector<std::vector<std::byte>> _cell_keys;
     std::vector<oar::PrepareFunction> _prepared;
@@ -2315,6 +2329,80 @@ BOOST_AUTO_TEST_CASE(vpc_streams_reach_network_roles_in_order) {
     r.drain();
     BOOST_TEST(r.daemon.stats().vpc_streams == 4U);
     BOOST_TEST(r.daemon.stats().vpc_streams_refused == 1U);
+}
+
+// fleet-scale-networking task 14: the server's EdgeGroup goes,
+// unmodified, to its network and edge roles and to no other; a version of
+// the same group no newer than the one kept is dropped, another group
+// replaces it, and a restarted role gets the kept one again.
+BOOST_AUTO_TEST_CASE(edge_groups_reach_network_and_edge_roles) {
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [](helm::DaemonConfig& c) {
+              c.slots.push_back({.slot = edge_slot,
+                                 .link = {.address = helm_side(edge_slot),
+                                          .mtu = ak::helm::mctp::baseline_mtu,
+                                          .timeout = sideband_timeout}});
+          }};
+    (void)r.daemon.boot();
+    BOOST_REQUIRE(r.daemon.attached(edge_slot));
+    r.daemon.run_once(0ms);
+    const auto frame = [](std::uint32_t id, std::uint64_t version) {
+        auto g = ak::test::edge_group::group(id, version, {1, 2});
+        auto f = proto::encode_edge_group(g);
+        BOOST_REQUIRE(f.has_value());
+        return std::pair{g, *f};
+    };
+    const auto [g2, f2] = frame(5, 2);
+    const auto [g1, f1] = frame(5, 1);
+    const auto [h1, h1_frame] = frame(6, 1);
+    std::thread{[&] { r.daemon.on_edge_group(g2, f2); }}.join();
+    r.daemon.on_edge_group(g1, f1);  // older: dropped
+    r.daemon.on_edge_group(g2, f2);  // repeated: dropped
+    r.daemon.run_once(0ms);
+    r.drain();
+    std::vector<std::vector<std::byte>> want{f2};
+    BOOST_TEST((r.net.role.edge_groups() == want));
+    BOOST_TEST((r.edge.role.edge_groups() == want));
+    BOOST_TEST(r.blk.role.edge_groups().empty());
+    BOOST_TEST(r.daemon.stats().edge_groups == 1U);
+    BOOST_TEST(r.daemon.stats().edge_groups_stale == 2U);
+
+    // Another group, even at a lower version, replaces it.
+    r.daemon.on_edge_group(h1, h1_frame);
+    r.daemon.run_once(0ms);
+    r.drain();
+    want.push_back(h1_frame);
+    BOOST_TEST((r.net.role.edge_groups() == want));
+    BOOST_TEST(r.daemon.stats().edge_groups == 2U);
+
+    // A refusal counts once per frame; unsupported (a role built before
+    // task 14) does not.
+    r.edge.role.group_status = oar::Status::unsupported;
+    r.net.role.group_status = oar::Status::failed;
+    const auto [h2, h2_frame] = frame(6, 2);
+    r.daemon.on_edge_group(h2, h2_frame);
+    r.daemon.run_once(0ms);
+    r.drain();
+    BOOST_TEST(r.daemon.stats().edge_groups_refused == 1U);
+    r.net.role.group_status = oar::Status::ok;
+    r.edge.role.group_status = oar::Status::ok;
+
+    // A restarted role gets the kept group again.
+    const auto before = r.net.role.edge_groups().size();
+    r.daemon.on_slot_recovered(net_slot);
+    const auto after = r.net.role.edge_groups();
+    BOOST_REQUIRE(after.size() == before + 1);
+    BOOST_TEST((after.back() == h2_frame));
+    BOOST_TEST(r.edge.role.edge_groups().size() == 3U);
 }
 
 // fleet-scale-networking task 11 (Requirement 6.4): a lease grant reaches

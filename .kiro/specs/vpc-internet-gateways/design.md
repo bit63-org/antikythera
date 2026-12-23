@@ -138,7 +138,9 @@ EdgeMapping {                 // controller -> helm (edge server) -> edge role,
   0x18 snapshot_id u64        // snapshot: non-zero, same in every part; delta: 0
   0x20 from_sequence u64      // delta: first sequence covered; snapshot: 0
   0x28 to_sequence u64        // snapshot: consistent at; delta: last covered
-  0x30 entry_count u32 (<= 4096), 0x34 reserved u32
+  0x30 entry_count u32 (<= 4096)
+  0x34 edge_group_id u32      // 0: the whole region (reserved before
+                              // fleet-scale-networking task 14)
   0x38 entries x entry_count, 72 bytes {
     op u8 (1 put, 2 remove; snapshots put only) |
     kind u8 (1 pool, 2 internet gateway, 3 egress-only gateway,
@@ -804,10 +806,20 @@ upstream router VM.
 - **BGP and BFD.** The edge server announces the pools to upstream and
   withdraws when its roles are unhealthy; static routes need upstream
   health checks to fail over in routed mode.
-- **Edge groups.** Past 2,047 hosts per edge (the `TunnelPeers` cap),
-  hosts are split over edge groups for outbound, and inbound needs
-  either peer sets past the cap or a second hop.
-- **Sharding by public prefix,** if the regional table outgrows one
-  board: each edge group announces and holds only its prefixes.
+- **Edge groups** (built in fleet-scale-networking task 14, see its
+  design "Edge groups"). Each edge role belongs to one group and each
+  host to one group for outbound: the host's edge peers are the roles in
+  its group's signed `EdgeGroup` (link record 34, OarLink 0x35), in
+  place of `TunnelPeers`' edge flag. Certified peers lift the
+  `TunnelPeers` cap, so a group is limited by active peers and packet
+  rate. Inbound for an address served by another group is forwarded
+  between groups or re-homed (fleet-scale-networking task 15).
+- **Sharding by public prefix** (same task). Each group lists its
+  public prefixes; `EdgeMapping` carries `edge_group_id` at 0x34 and the
+  controller sends each group only its slice (its prefixes' addresses
+  and gateways, its hosts' NAT blocks), which edge roles enforce. Group
+  0 is the whole regional table, so one group per region still works.
+  Announcing each group's prefixes upstream stays with the operator's
+  routing until BGP lands.
 - **DPDK,** only if AF_XDP falls short (see "Packet I/O"), and
   per-address DDoS limits beyond the token bucket.

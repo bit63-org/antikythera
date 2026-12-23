@@ -9,6 +9,7 @@
 #include <random>
 #include <utility>
 
+#include "proto/edge_group.hpp"
 #include "proto/edge_mapping.hpp"
 
 namespace ak::oar::net::edge {
@@ -252,6 +253,26 @@ auto EdgeRole::credential_revocations(std::span<const std::byte> frame) -> oar::
     return oar::Status::ok;
 }
 
+auto EdgeRole::edge_group(std::span<const std::byte> frame) -> oar::Status {
+    auto g = proto::decode_edge_group(frame);
+    if (!g) {
+        ++_counters.group_undecodable;
+        return oar::Status::failed;
+    }
+    if (!_verifier(proto::edge_group_signed_bytes(frame), g->signature, g->key_id)) {
+        ++_counters.group_bad_signature;
+        return oar::Status::failed;
+    }
+    if (_group && _group->first == g->group_id && g->group_version <= _group->second) {
+        ++_counters.group_redelivered;
+        return oar::Status::ok;
+    }
+    _group = std::pair{g->group_id, g->group_version};
+    _group_id = g->has_role(_config.vtep) ? std::optional{g->group_id} : std::nullopt;
+    ++_counters.group_applied;
+    return oar::Status::ok;
+}
+
 auto EdgeRole::edge_mapping(std::span<const std::byte> frame) -> oar::Status {
     auto m = proto::decode_edge_mapping(frame);
     if (!m) {
@@ -264,6 +285,12 @@ auto EdgeRole::edge_mapping(std::span<const std::byte> frame) -> oar::Status {
     }
     if (!_verifier(proto::edge_mapping_signed_bytes(frame), m->signature, m->key_id)) {
         ++_counters.mapping_bad_signature;
+        return oar::Status::failed;
+    }
+    // Only this role's group's slice (Requirement 8.3), or the regional
+    // table every group may hold.
+    if (m->edge_group_id != 0 && m->edge_group_id != _group_id) {
+        ++_counters.mapping_wrong_group;
         return oar::Status::failed;
     }
     if (!_table.submit(*m)) {

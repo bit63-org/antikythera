@@ -148,7 +148,7 @@ tasks 14-15. Phases A, B and C can run in parallel.
 
 ### Phase E: edge groups
 
-- [ ] 14. `EdgeGroup` frame (link record 34, vendor type 0x35), hosts
+- [x] 14. `EdgeGroup` frame (link record 34, vendor type 0x35), hosts
   choosing edge roles from it, `edge_group_id` in `EdgeMapping`,
   per-group table slices; vpc-internet-gateways design updated (its
   "Edge groups" and "Sharding by public prefix" items).

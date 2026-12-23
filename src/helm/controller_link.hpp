@@ -218,6 +218,11 @@ public:
     // the network roles unmodified. The default drops it.
     virtual auto on_vpc_stream(const proto::VpcStream& /*stream*/,
                                std::span<const std::byte> /*frame*/) -> void {}
+    // The edge group this server belongs to (fleet-scale-networking task
+    // 14); `frame` is its exact encoding, which helm forwards to the
+    // network and edge roles unmodified. The default drops it.
+    virtual auto on_edge_group(const proto::EdgeGroup& /*group*/,
+                               std::span<const std::byte> /*frame*/) -> void {}
 };
 
 enum class SessionError : std::uint8_t {

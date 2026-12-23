@@ -715,6 +715,31 @@ EdgeGroup {                   // controller link record 34, per cell, signed
   any other: put in the new group, wait for `edge_applied`, update the
   hosts' `EdgeGroup`, then remove from the old group.
 
+As built (task 14): the frame is `proto::EdgeGroup` in
+`src/proto/edge_group.hpp` (signing vector 94). Roles are strictly
+ascending by VTEP with `flags` zero; prefixes strictly ascending by
+(family, prefix, length) with no host bits; a group with no roles is
+valid (its hosts have no edge peers). The controller sends each server
+its group as link record 34, and helm keeps the newest (a frame for the
+same group no newer than the kept one is dropped as stale; another group
+replaces it at any version) and sends it on vendor type 0x35 to every
+network and edge role, and again to a role that restarts, right after
+its tunnel is provisioned. Roles built before task 14 answer
+`unsupported`, which helm does not count as a refusal. A network role
+checks the signature, then takes the group's roles as its edge set and
+its Vtep's keepalive peers, in place of `TunnelPeers`' edge flag, which
+it ignores from then on; rendezvous over the healthy ones is unchanged.
+An edge role checks the signature and is in the group when its own VTEP
+is listed; `EdgeMapping`'s former reserved u32 at 0x34 is now
+`edge_group_id` (0: the whole regional table), and an edge role takes
+only frames for its group or group 0, so one group per region (every
+frame 0) stays valid (8.6). Edge roles built before task 14 still read
+the field as reserved and refuse a nonzero one, so the controller sends
+grouped slices only once its edge roles are upgraded. Announcing a
+group's prefixes upstream (8.2) stays with the operator's routing, as
+the internet-gateway design already leaves it; the prefixes in the frame
+are what the controller slices the table by.
+
 ## Observability
 
 `stream_status` (report kind 30, paged like `group_usage`): per network

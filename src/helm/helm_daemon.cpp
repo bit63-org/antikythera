@@ -1156,6 +1156,13 @@ auto HelmDaemon::on_vpc_stream(const proto::VpcStream& stream, std::span<const s
     enqueue(StreamFrame{.vni = stream.vni, .frame = {frame.begin(), frame.end()}});
 }
 
+auto HelmDaemon::on_edge_group(const proto::EdgeGroup& group, std::span<const std::byte> frame)
+    -> void {
+    enqueue(EdgeGroupFrame{.group_id = group.group_id,
+                           .group_version = group.group_version,
+                           .frame = {frame.begin(), frame.end()}});
+}
+
 auto HelmDaemon::on_vtep_credential(const proto::VtepCredential& credential,
                                     std::span<const std::byte> frame) -> void {
     enqueue(CredentialFrame{.credential = credential, .frame = {frame.begin(), frame.end()}});
@@ -1381,6 +1388,8 @@ auto HelmDaemon::handle(Item& item) -> void {
         forward_notice(*notice);
     } else if (auto* stream = std::get_if<StreamFrame>(&item)) {
         forward_stream(*stream);
+    } else if (auto* group = std::get_if<EdgeGroupFrame>(&item)) {
+        keep_edge_group(*group);
     }
 }
 
@@ -1918,6 +1927,50 @@ auto HelmDaemon::forward_stream(StreamFrame& stream) -> void {
     }
 }
 
+auto HelmDaemon::keep_edge_group(EdgeGroupFrame& group) -> void {
+    // One group per server: a frame for another group moves the server
+    // (Requirement 8.6), one for the same group must be newer.
+    if (_edge_group && _edge_group->group_id == group.group_id &&
+        group.group_version <= _edge_group->group_version) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.edge_groups_stale;
+        return;
+    }
+    _edge_group = std::move(group);
+    {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.edge_groups;
+    }
+    auto counted = std::make_shared<bool>(false);  // refused by any role counts once
+    for (auto& [n, slot] : _slots) {
+        if (is_net(*slot)) {
+            slot->link->send_frame(mctp::VendorType::edge_group, _edge_group->frame,
+                                   [this, counted](const auto& r) {
+                                       // unsupported: a role built before task 14.
+                                       if (!r && !*counted &&
+                                           (r.error().code != LinkErrc::refused ||
+                                            r.error().status != oar::Status::unsupported)) {
+                                           *counted = true;
+                                           const std::scoped_lock lock{_inbox_mutex};
+                                           ++_stats.edge_groups_refused;
+                                       }
+                                   });
+        }
+    }
+}
+
+auto HelmDaemon::send_edge_group(SlotState& slot) -> void {
+    if (!_edge_group || !is_net(slot)) {
+        return;
+    }
+    if (const auto r = slot.link->edge_group(_edge_group->frame);
+        !r &&
+        (r.error().code != LinkErrc::refused || r.error().status != oar::Status::unsupported)) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.edge_groups_refused;
+    }
+}
+
 auto HelmDaemon::send_credentials(SlotState& slot) -> void {
     if (!is_net(slot)) {
         return;
@@ -2410,6 +2463,7 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
     slot.reported_csr.clear();  // a restarted role's request is reported afresh
     slot.health.reset();
     provision_tunnel(slot);  // network roles: before any NIC is prepared on it
+    send_edge_group(slot);   // network and edge roles: their edge peers
     poll_identity(slot);
     if (inv->role == oar::Role::hold) {
         replay_configs(slot);  // a hold role has no functions for the router

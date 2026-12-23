@@ -525,6 +525,12 @@ struct DaemonStats {
     // refused by one (until task 6 a role answers unsupported).
     std::uint64_t vpc_streams{0};
     std::uint64_t vpc_streams_refused{0};
+    // The server's EdgeGroup (task 14): kept (a new group, or a newer
+    // version of the one held) and sent to every network and edge role,
+    // dropped as no newer, and refused by a role.
+    std::uint64_t edge_groups{0};
+    std::uint64_t edge_groups_stale{0};
+    std::uint64_t edge_groups_refused{0};
 };
 
 class HelmDaemon final : public ControllerSink, public ReportSink, public SequencerObserver {
@@ -671,6 +677,8 @@ public:
     auto on_frame_notice(const proto::FrameNotice& notice) -> void override;
     auto on_vpc_stream(const proto::VpcStream& stream, std::span<const std::byte> frame)
         -> void override;
+    auto on_edge_group(const proto::EdgeGroup& group, std::span<const std::byte> frame)
+        -> void override;
     auto on_vtep_credential(const proto::VtepCredential& credential,
                             std::span<const std::byte> frame) -> void override;
     auto on_cell_key_certificate(const proto::CellKeyCertificate& certificate,
@@ -764,6 +772,11 @@ private:
         std::uint32_t vni{0};
         std::vector<std::byte> frame;
     };
+    struct EdgeGroupFrame {
+        std::uint32_t group_id{0};
+        std::uint64_t group_version{0};
+        std::vector<std::byte> frame;
+    };
     struct LayoutFrame {
         std::uint64_t volume_id{0};
         std::uint64_t epoch{0};
@@ -803,12 +816,14 @@ private:
         std::optional<Clock::time_point> media_deadline;
         Clock::time_point next_media{};
     };
-    using Item = std::variant<
-        proto::Envelope, MapFrame, mailbox::Slot, ConfigFrame, OpFrame, proto::LeaseGrant, KeyFrame,
-        proto::RoleCertificate, PeersFrame, ImageKeyFrame, VpcFrame, PolicyFrame, MembersFrame,
-        MetadataFrame, LayoutFrame, proto::SelfTest, PowerPolicyFrame, StandingSetFrame,
-        BootImageFrame, HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
-        RevocationsFrame, SecurityFrame, CellKeyFrame, EdgeFrame, proto::FrameNotice, StreamFrame>;
+    using Item =
+        std::variant<proto::Envelope, MapFrame, mailbox::Slot, ConfigFrame, OpFrame,
+                     proto::LeaseGrant, KeyFrame, proto::RoleCertificate, PeersFrame, ImageKeyFrame,
+                     VpcFrame, PolicyFrame, MembersFrame, MetadataFrame, LayoutFrame,
+                     proto::SelfTest, PowerPolicyFrame, StandingSetFrame, BootImageFrame,
+                     HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
+                     RevocationsFrame, SecurityFrame, CellKeyFrame, EdgeFrame, proto::FrameNotice,
+                     StreamFrame, EdgeGroupFrame>;
     // Where a NIC with a kept record is plugged: its network role's slot
     // and function.
     struct MetadataHome {
@@ -1000,6 +1015,11 @@ private:
     // Frame notices go to every network role at once, as control traffic.
     auto forward_notice(const proto::FrameNotice& notice) -> void;
     auto forward_stream(StreamFrame& stream) -> void;
+    // The server's edge group: kept when it is another group or a newer
+    // version, sent to every network and edge role now and to each one
+    // provisioned later.
+    auto keep_edge_group(EdgeGroupFrame& group) -> void;
+    auto send_edge_group(SlotState& slot) -> void;
     auto send_credentials(SlotState& slot) -> void;
     auto keep_cell_key(CellKeyFrame& frame) -> void;
     auto send_cell_keys(SlotState& slot) -> void;
@@ -1051,6 +1071,7 @@ private:
     std::map<std::uint32_t, RevocationsFrame> _revocations;     // the newest, by cell
     std::map<proto::KeyId, CellKeyFrame> _cell_certificates;    // the newest, by cell_key_id
     std::optional<CellKeyFrame> _cell_revocations;              // the newest list
+    std::optional<EdgeGroupFrame> _edge_group;                  // the server's, newest
     std::map<std::uint64_t, MetadataFrame> _metadata;           // the newest, by NIC ID
     std::map<std::uint64_t, MetadataHome> _metadata_homes;      // by NIC ID
     GroupUsageReporter _groups;

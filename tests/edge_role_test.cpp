@@ -12,11 +12,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "common/wire.hpp"
 #include "edge_fixture.hpp"
+#include "edge_group_support.hpp"
 #include "edge_packets.hpp"
 #include "helm/oar_link.hpp"
 #include "helm/sideband_binding.hpp"
@@ -24,6 +27,7 @@
 #include "oar/net/geneve.hpp"
 #include "oar/net/neighbor.hpp"
 #include "oar/net/packet.hpp"
+#include "proto/edge_group.hpp"
 #include "proto/edge_mapping.hpp"
 #include "test_support.hpp"
 
@@ -258,6 +262,55 @@ BOOST_AUTO_TEST_CASE(edge_mappings_are_checked_then_applied) {
     BOOST_TEST((r.role->edge_mapping(mapping_frame(big)) == oar::Status::failed));
     BOOST_TEST(r.role->counters().mapping_refused == 1U);
     BOOST_TEST(r.role->edge_status()->overflow);
+}
+
+// fleet-scale-networking Requirement 8.3 (task 14): an edge role takes
+// the group that lists its VTEP and then only that group's slice (or the
+// whole region's, group 0); a group that drops it leaves it in none.
+BOOST_AUTO_TEST_CASE(edge_roles_take_only_their_groups_slice) {
+    Rig r;
+    const auto group_frame = [](std::uint32_t id, std::uint64_t version,
+                                std::initializer_list<std::uint8_t> roles, bool good = true) {
+        auto g = ak::test::edge_group::group(id, version, roles);
+        g.signature.fill(good ? good_signature : std::byte{0});
+        auto f = proto::encode_edge_group(g);
+        BOOST_REQUIRE(f.has_value());
+        return *f;
+    };
+    const auto grouped = [](std::uint64_t id, std::uint32_t group) {
+        auto m = snapshot(id, id * 10);
+        m.edge_group_id = group;
+        return m;
+    };
+    // No group yet: group 7's slice is refused, the regional table taken.
+    BOOST_TEST(!r.role->group_id().has_value());
+    BOOST_TEST((r.role->edge_mapping(mapping_frame(grouped(1, 7))) == oar::Status::failed));
+    BOOST_TEST(r.role->counters().mapping_wrong_group == 1U);
+    BOOST_TEST((r.role->edge_mapping(mapping_frame(grouped(2, 0))) == oar::Status::ok));
+
+    // vtep(1) is this role: group 7 lists it.
+    BOOST_TEST((r.role->edge_group(group_frame(7, 1, {1, 2})) == oar::Status::ok));
+    BOOST_TEST((r.role->group_id() == std::optional<std::uint32_t>{7}));
+    BOOST_TEST((r.role->edge_mapping(mapping_frame(grouped(3, 7))) == oar::Status::ok));
+    BOOST_TEST((r.role->edge_mapping(mapping_frame(grouped(4, 8))) == oar::Status::failed));
+    BOOST_TEST(r.role->counters().mapping_wrong_group == 2U);
+    r.role->poll();
+    BOOST_TEST(r.role->edge_status()->snapshot_id == 3U);
+
+    // Forged, or no newer: nothing changes.
+    BOOST_TEST((r.role->edge_group(group_frame(7, 2, {2}, false)) == oar::Status::failed));
+    BOOST_TEST((r.role->edge_group(group_frame(7, 1, {2})) == oar::Status::ok));
+    BOOST_TEST((r.role->group_id() == std::optional<std::uint32_t>{7}));
+    BOOST_TEST(r.role->counters().group_bad_signature == 1U);
+    BOOST_TEST(r.role->counters().group_redelivered == 1U);
+
+    // A newer version without this role: in no group again.
+    BOOST_TEST((r.role->edge_group(group_frame(7, 2, {2})) == oar::Status::ok));
+    BOOST_TEST(!r.role->group_id().has_value());
+    BOOST_TEST((r.role->edge_mapping(mapping_frame(grouped(5, 7))) == oar::Status::failed));
+    BOOST_TEST((r.role->edge_group(std::vector<std::byte>(8)) == oar::Status::failed));
+    BOOST_TEST(r.role->counters().group_undecodable == 1U);
+    BOOST_TEST(r.role->counters().group_applied == 2U);
 }
 
 BOOST_AUTO_TEST_CASE(host_traffic_goes_out_through_the_next_hop) {

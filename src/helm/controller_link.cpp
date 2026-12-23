@@ -425,6 +425,16 @@ auto ControllerSession::handle(const proto::Record& rec) -> std::expected<void, 
             _sink->on_vpc_stream(*stream, rec.payload);
             return {};
         }
+        case proto::RecordType::edge_group: {
+            // Per group, not per server: the signature is the role's to
+            // check, as for vpc_stream.
+            auto group = proto::decode_edge_group(rec.payload);
+            if (!group) {
+                return std::unexpected(SessionError::bad_record);
+            }
+            _sink->on_edge_group(*group, rec.payload);
+            return {};
+        }
         case proto::RecordType::frame_notice: {
             auto notice = proto::decode_frame_notice_record(rec.payload);
             if (!notice) {

@@ -870,4 +870,18 @@ BOOST_AUTO_TEST_CASE(stream92_reproduces_and_verifies) {
         [](std::span<std::byte> b, const auto& sig) { proto::set_vpc_stream_signature(b, sig); });
 }
 
+BOOST_AUTO_TEST_CASE(lookup93_reproduces_and_verifies) {
+    namespace st = ak::test::stream;
+    auto fields = st::lookup_entry(
+        proto::lookup_ipv4({std::byte{10}, std::byte{0}, std::byte{1}, std::byte{5}}));
+    BOOST_TEST(fields.key_id == vec::lookup93_key_id);
+    BOOST_TEST(fields.vni == vec::lookup93_vni);
+    check_signed_vector(
+        vec::lookup93, vec::lookup93_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::LookupEntry& e) { return proto::encode_lookup_entry(e); },
+        [](std::span<const std::byte> b) { return proto::decode_lookup_entry(b); },
+        [](std::span<const std::byte> b) { return proto::lookup_entry_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) { proto::set_lookup_entry_signature(b, sig); });
+}
+
 BOOST_AUTO_TEST_SUITE_END()

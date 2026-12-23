@@ -638,4 +638,23 @@ inline constexpr std::string_view stream92 =
 inline constexpr std::string_view stream92_signature =
     "8df839d248ef1d4374c1e41f43f9ae14647bd9d32e22d58a8356c3434fb1697a2deb0ad3ae68a26e7818b8ed"
     "c9094d472801daa01dfd4e4a8881de9313fb2806";
+
+// Vector 93: a LookupEntry (format v1, .kiro/specs/fleet-scale-networking/
+// design "Lookups for very large VPCs") signed with key 1 (key_id 1): VNI
+// 0xABCD, incarnation 1, current at sequence 9, not after 2027-01-01,
+// answering the IPv4 query 10.0.1.5 with four records:
+//   NIC binding 0x11, subnet 0x5B01, VTEP fd00::1, MAC 02:00:00:00:00:11
+//   IPv4 address 10.0.1.5, IPv6 address fd00::5, membership in group 0x51
+inline constexpr std::uint16_t lookup93_key_id = 1;
+inline constexpr std::uint32_t lookup93_vni = 0xABCD;
+inline constexpr std::string_view lookup93 =
+    "414b4d4501000100cdab000001000000090000000000000000d48bcea201000001000000000000000a000105"
+    "0000000000000000000000000400000074000000010128001100000000000000015b000000000000fd000000"
+    "000000000000000000000001020000000011000002010c000a000105110000000000000003011800fd000000"
+    "00000000000000000000000511000000000000000c0118001100000000000000010000000000000051000000"
+    "0000000095ba98a8b56b489bde31991bc7cab99fd92e78f94a29634d999cade6370e0ef07ddcba105ad60f84"
+    "8a9312a3b820ae592f10ca16d5de16cd8d22153d2f8df602";
+inline constexpr std::string_view lookup93_signature =
+    "95ba98a8b56b489bde31991bc7cab99fd92e78f94a29634d999cade6370e0ef07ddcba105ad60f848a9312a3"
+    "b820ae592f10ca16d5de16cd8d22153d2f8df602";
 }  // namespace ak::proto::vectors

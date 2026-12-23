@@ -609,6 +609,30 @@ packets per destination and 1,024 per role for at most 100 ms, then drop
 same way before `check_ingress` and `rx_drop_route_mismatch` checks, so
 receive never trusts what it cannot verify.
 
+As built (task 13, first part): the record is `proto::LookupEntry` in
+`src/proto/lookup_entry.hpp`, renamed because `proto::MapEntry` is
+already MapUpdate's entry; its magic stays 'AKME'. The header adds the
+query (`query_kind` 1 ipv4, 2 ipv6, 3 mac, 4 nic and a 16-byte
+address) so a negative answer says what it is negative for, and a nic
+kind, which the receiving VTEP needs: it knows the source NIC's ID from
+the Geneve option before it knows anything else. Records reuse the
+VpcStream record encoding, puts only: one NIC binding first, then its
+IPv4 and IPv6 addresses (each strictly ascending, at most 32 a family),
+then at most one membership, every one naming the NIC, and the answer
+must answer the query. Signing vector 93 pins it. The path spells the
+VNI and incarnation in decimal, the kind by name and the address in
+lowercase hex (the wire bytes; a NIC ID as its 16-digit value), one
+spelling per question (`proto::lookup_path`, `parse_lookup_path`).
+harbor's `FrameStore` answers lookup paths with entries a test puts
+(`put_lookup`), 404 otherwise, and gains a `delay` fault;
+`fuzz_frame_request` covers both request kinds and `fuzz_lookup_entry`
+the record. The role side's `LookupWorker`
+(`src/oar/net/lookup_client.*`) runs on its own thread, apart from the
+bulk worker so a lookup never waits behind a large transfer, asks the
+next store in turn up to `attempts` (2) stores with a 500 ms deadline
+each, queues a request once however often it is asked, and hands back
+the raw answer for the role to decode and verify.
+
 ## Edge groups
 
 ```

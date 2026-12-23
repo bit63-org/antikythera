@@ -377,7 +377,7 @@ target_link_libraries(ak_oar_net_role
 # The network role's bulk channel (fleet-scale-networking task 12): a
 # TLS 1.3 HTTP/1.1 client that fetches announced frames from a frame
 # store, checks them against their notice, and falls back to OarLink.
-add_library(ak_oar_net_bulk oar/net/bulk_fetch.cpp)
+add_library(ak_oar_net_bulk oar/net/bulk_fetch.cpp oar/net/lookup_client.cpp)
 add_library(ak::oar_net_bulk ALIAS ak_oar_net_bulk)
 find_package(Threads REQUIRED)
 target_link_libraries(ak_oar_net_bulk

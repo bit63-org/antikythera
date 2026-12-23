@@ -99,6 +99,14 @@ public:
     [[nodiscard]] virtual auto get(const FrameEndpoint& endpoint, std::string_view digest_hex,
                                    std::uint32_t size, tls::Clock::time_point deadline)
         -> std::expected<std::vector<std::byte>, FetchFailure> = 0;
+    // A lookup VNI's answer (task 13): the body at `path` (a
+    // proto::lookup_path), at most `max_size` bytes, by `deadline`.
+    // Sources that serve only frames answer http_status.
+    [[nodiscard]] virtual auto lookup(const FrameEndpoint& /*endpoint*/, std::string_view /*path*/,
+                                      std::size_t /*max_size*/, tls::Clock::time_point /*deadline*/)
+        -> std::expected<std::vector<std::byte>, FetchFailure> {
+        return std::unexpected(FetchFailure::http_status);
+    }
 };
 
 // HTTP/1.1 GET over ak::tls. The configuration must be a client's (the
@@ -111,6 +119,9 @@ public:
     [[nodiscard]] auto get(const FrameEndpoint& endpoint, std::string_view digest_hex,
                            std::uint32_t size, tls::Clock::time_point deadline)
         -> std::expected<std::vector<std::byte>, FetchFailure> override;
+    [[nodiscard]] auto lookup(const FrameEndpoint& endpoint, std::string_view path,
+                              std::size_t max_size, tls::Clock::time_point deadline)
+        -> std::expected<std::vector<std::byte>, FetchFailure> override;
 
     // Takes a renewed role certificate for the next connection; refused
     // (and the old one kept) if it is not a usable client configuration.
@@ -118,6 +129,12 @@ public:
 
 private:
     explicit TlsFrameSource(tls::Config config) : _config{std::move(config)} {}
+    // GET `path`: a body of exactly `exact` bytes when given, else at most
+    // `max_size`.
+    auto fetch(const FrameEndpoint& endpoint, std::string_view path,
+               std::optional<std::size_t> exact, std::size_t max_size,
+               tls::Clock::time_point deadline)
+        -> std::expected<std::vector<std::byte>, FetchFailure>;
     std::mutex _mutex;
     tls::Config _config;  // guarded by _mutex
 };

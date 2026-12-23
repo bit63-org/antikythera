@@ -162,6 +162,19 @@ auto TlsFrameSource::set_config(const tls::Config& config) -> std::expected<void
 auto TlsFrameSource::get(const FrameEndpoint& endpoint, std::string_view digest, std::uint32_t size,
                          tls::Clock::time_point deadline)
     -> std::expected<std::vector<std::byte>, FetchFailure> {
+    return fetch(endpoint, "/v1/frames/" + std::string{digest}, size, size, deadline);
+}
+
+auto TlsFrameSource::lookup(const FrameEndpoint& endpoint, std::string_view path,
+                            std::size_t max_size, tls::Clock::time_point deadline)
+    -> std::expected<std::vector<std::byte>, FetchFailure> {
+    return fetch(endpoint, path, std::nullopt, max_size, deadline);
+}
+
+auto TlsFrameSource::fetch(const FrameEndpoint& endpoint, std::string_view path,
+                           std::optional<std::size_t> exact, std::size_t max_size,
+                           tls::Clock::time_point deadline)
+    -> std::expected<std::vector<std::byte>, FetchFailure> {
     auto cfg = [this] {
         const std::scoped_lock lock{_mutex};
         return _config;
@@ -177,7 +190,7 @@ auto TlsFrameSource::get(const FrameEndpoint& endpoint, std::string_view digest,
     }
     mark_control_class(stream->fd());
     const auto request = std::format(
-        "GET /v1/frames/{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", digest,
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", path,
         endpoint.host.find(':') == std::string::npos ? endpoint.host : "[" + endpoint.host + "]");
     if (auto w = stream->write_all(std::as_bytes(std::span{request}), deadline); !w) {
         return std::unexpected(failure_of(w.error()));
@@ -214,9 +227,10 @@ auto TlsFrameSource::get(const FrameEndpoint& endpoint, std::string_view digest,
     if (!head->content_length || head->content_range) {
         return std::unexpected(FetchFailure::bad_response);
     }
-    if (*head->content_length != size) {
+    if (exact ? *head->content_length != *exact : *head->content_length > max_size) {
         return std::unexpected(FetchFailure::size_mismatch);
     }
+    const auto size = static_cast<std::size_t>(*head->content_length);
     const std::size_t extra = have - head->head_bytes;
     if (extra > size) {
         return std::unexpected(FetchFailure::bad_response);  // more than declared

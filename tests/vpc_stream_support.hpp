@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+#include "proto/lookup_entry.hpp"
 #include "proto/vpc_stream.hpp"
 
 namespace ak::test::stream {
@@ -233,6 +234,21 @@ inline auto member_list4(std::uint8_t last, std::initializer_list<std::uint8_t> 
 
 inline auto lookup_interest(std::uint64_t nic) -> StreamRecord {
     return put(StreamRecordType::lookup_interest, Body{}.le64(nic).take());
+}
+
+// A positive LookupEntry for NIC 0x11 (fd00::1's MAC 02:00:00:00:00:11 in
+// subnet 0x5B01) with 10.0.1.5 and fd00::5, answering `query`
+// (fleet-scale-networking task 13).
+inline auto lookup_entry(proto::LookupQuery query) -> proto::LookupEntry {
+    return {.key_id = 1,
+            .vni = 0xABCD,
+            .incarnation = 1,
+            .sequence = 9,
+            .not_after = 1'798'761'600'000,  // 2027-01-01
+            .query = query,
+            .records = {nic_binding(0x11, 0x5B01, 1, 0x11), ipv4_address({10, 0, 1, 5}, 0x11),
+                        ipv6_address(5, 0x11), membership(0x11, {0x51})},
+            .signature = {}};
 }
 
 // A snapshot part's fields, records to be filled in.

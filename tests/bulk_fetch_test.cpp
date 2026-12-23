@@ -27,10 +27,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "harbor/frame_store.hpp"
 #include "oar/net/bulk_fetch.hpp"
+#include "oar/net/lookup_client.hpp"
 #include "proto/frame_notice.hpp"
 #include "tls/tls.hpp"
 #include "tls_test_support.hpp"
@@ -542,4 +544,106 @@ BOOST_AUTO_TEST_CASE(the_worker_queue_is_bounded) {
     BOOST_TEST(accepted >= net::BulkWorker::max_queued);
     BOOST_TEST(net::to_string(net::FetchFailure::digest_mismatch) ==
                std::string{"digest_mismatch"});
+}
+
+// fleet-scale-networking task 13: the store answers lookups by path, and
+// the lookup worker asks them off thread, a store at a time.
+BOOST_AUTO_TEST_CASE(the_store_parses_lookup_requests) {
+    const auto ok = ak::harbor::parse_store_request(
+        bytes("GET /v1/lookup/43981/1/ipv4/0a000105 HTTP/1.1\r\nHost: x\r\n\r\n"));
+    BOOST_REQUIRE(ok.has_value());
+    const auto* path = std::get_if<proto::LookupPath>(&*ok);
+    BOOST_REQUIRE(path != nullptr);
+    BOOST_TEST(path->vni == 0xABCDU);
+    BOOST_TEST((path->query.kind == proto::LookupKind::ipv4));
+    const std::string digest(64, 'b');
+    const auto frame =
+        ak::harbor::parse_store_request(bytes("GET /v1/frames/" + digest + " HTTP/1.1\r\n\r\n"));
+    BOOST_REQUIRE(frame.has_value());
+    BOOST_TEST(std::get<std::string>(*frame) == digest);
+    const auto bad = ak::harbor::parse_store_request(
+        bytes("GET /v1/lookup/43981/1/ipv4/0A000105 HTTP/1.1\r\n\r\n"));
+    BOOST_TEST((bad.error() == FrameRequestError::not_found));
+}
+
+namespace {
+
+auto lookup_of(std::uint8_t last) -> proto::LookupPath {
+    return {
+        .vni = 0xABCD,
+        .incarnation = 1,
+        .query = proto::lookup_ipv4({std::byte{10}, std::byte{0}, std::byte{1}, std::byte{last}})};
+}
+
+auto wait_results(net::LookupWorker& w, std::size_t n) -> std::vector<net::LookupResult> {
+    std::vector<net::LookupResult> out;
+    const auto deadline = tls::Clock::now() + 20s;
+    while (out.size() < n && tls::Clock::now() < deadline) {
+        pollfd p{.fd = w.fd(), .events = POLLIN, .revents = 0};
+        static_cast<void>(::poll(&p, 1, 50));
+        for (auto& r : w.take()) {
+            out.push_back(std::move(r));
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(lookups_cross_mutual_tls, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const Pki pki;
+    auto slow = start_store(pki);
+    auto fast = start_store(pki);
+    const auto entry = frame_of(300, 3);  // the client does not decode: any bytes
+    for (auto* s : {slow.get(), fast.get()}) {
+        s->put_lookup(lookup_of(5), entry);
+    }
+    // The first store answers late, past the attempt's deadline: the
+    // second answers.
+    slow->set_fault(
+        {.cut_after = std::nullopt, .corrupt = false, .status = 0, .drop = false, .delay = 1500ms},
+        1);
+    auto source = net::TlsFrameSource::create(pki.role_config());
+    BOOST_REQUIRE(source.has_value());
+    auto worker = net::LookupWorker::create(
+        std::move(*source),
+        {.endpoints = {endpoint(*slow), endpoint(*fast)}, .attempts = 2, .attempt_timeout = 500ms});
+    BOOST_REQUIRE(worker.has_value());
+    BOOST_TEST((*worker)->submit(lookup_of(5)));
+    auto got = wait_results(**worker, 1);
+    BOOST_REQUIRE(got.size() == 1U);
+    BOOST_TEST((got[0].request == lookup_of(5)));
+    BOOST_REQUIRE(got[0].answer.has_value());
+    BOOST_TEST((*got[0].answer == entry));
+    auto c = (*worker)->counters();
+    BOOST_TEST(c.attempts == 2U);
+    BOOST_TEST(c.failures.at(static_cast<std::size_t>(net::FetchFailure::timed_out)) == 1U);
+    BOOST_TEST(fast->lookups_served() == 1U);
+
+    // A path no store holds fails on both.
+    BOOST_TEST((*worker)->submit(lookup_of(6)));
+    got = wait_results(**worker, 1);
+    BOOST_REQUIRE(got.size() == 1U);
+    BOOST_TEST(!got[0].answer.has_value());
+    BOOST_TEST((got[0].last_failure == net::FetchFailure::http_status));
+    c = (*worker)->counters();
+    BOOST_TEST(c.failed == 1U);
+    BOOST_TEST(c.answered == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(the_lookup_queue_takes_a_request_once) {
+    // A source with no lookup support answers http_status at once.
+    auto source = std::make_unique<ScriptedSource>();
+    auto worker = net::LookupWorker::create(
+        std::move(source),
+        {.endpoints = {{.host = "x", .port = 1}}, .attempts = 1, .attempt_timeout = 100ms});
+    BOOST_REQUIRE(worker.has_value());
+    std::size_t accepted = 0;
+    for (std::size_t i = 0; i < 4 * net::LookupWorker::max_queued; ++i) {
+        accepted += (*worker)->submit(lookup_of(static_cast<std::uint8_t>(i))) ? 1U : 0U;
+    }
+    BOOST_TEST(accepted >= 256U);  // 256 distinct paths, each accepted however often it repeats
+    const auto got = wait_results(**worker, 256);
+    BOOST_TEST(got.size() <= 4 * net::LookupWorker::max_queued);
+    BOOST_TEST(!got.empty());
 }

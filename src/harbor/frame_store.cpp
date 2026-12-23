@@ -12,7 +12,9 @@
 #include <array>
 #include <chrono>
 #include <format>
+#include <thread>
 #include <utility>
+#include <variant>
 
 namespace ak::harbor {
 
@@ -56,8 +58,11 @@ auto reason(unsigned status) -> std::string_view {
 
 }  // namespace
 
-auto parse_frame_request(std::span<const std::byte> head)
-    -> std::expected<std::string, FrameRequestError> {
+namespace {
+
+// The request line's path, once the head is whole and well formed.
+auto parse_request_path(std::span<const std::byte> head)
+    -> std::expected<std::string_view, FrameRequestError> {
     const std::string_view text{reinterpret_cast<const char*>(head.data()), head.size()};
     const auto end = text.find("\r\n\r\n");
     if (end == std::string_view::npos) {
@@ -94,6 +99,10 @@ auto parse_frame_request(std::span<const std::byte> head)
         std::ranges::any_of(path, [](char c) { return c <= ' ' || c > '~'; })) {
         return std::unexpected(FrameRequestError::bad_request);
     }
+    return path;
+}
+
+auto parse_digest(std::string_view path) -> std::expected<std::string, FrameRequestError> {
     if (!path.starts_with(frames_prefix)) {
         return std::unexpected(FrameRequestError::not_found);
     }
@@ -102,6 +111,37 @@ auto parse_frame_request(std::span<const std::byte> head)
         return std::unexpected(FrameRequestError::not_found);
     }
     return std::string{digest};
+}
+
+}  // namespace
+
+auto parse_frame_request(std::span<const std::byte> head)
+    -> std::expected<std::string, FrameRequestError> {
+    const auto path = parse_request_path(head);
+    if (!path) {
+        return std::unexpected(path.error());
+    }
+    return parse_digest(*path);
+}
+
+auto parse_store_request(std::span<const std::byte> head)
+    -> std::expected<StoreRequest, FrameRequestError> {
+    const auto path = parse_request_path(head);
+    if (!path) {
+        return std::unexpected(path.error());
+    }
+    if (path->starts_with(proto::lookup_path_prefix)) {
+        auto lookup = proto::parse_lookup_path(*path);
+        if (!lookup) {
+            return std::unexpected(FrameRequestError::not_found);
+        }
+        return StoreRequest{*lookup};
+    }
+    auto digest = parse_digest(*path);
+    if (!digest) {
+        return std::unexpected(digest.error());
+    }
+    return StoreRequest{std::move(*digest)};
 }
 
 auto FrameStore::create(const tls::Config& config, const std::string& host, std::uint16_t port)
@@ -148,6 +188,16 @@ auto FrameStore::remove(std::string_view digest_hex) -> void {
     }
 }
 
+auto FrameStore::put_lookup(const proto::LookupPath& path, std::vector<std::byte> entry) -> void {
+    const std::scoped_lock lock{_mutex};
+    _lookups.insert_or_assign(proto::lookup_path(path), std::move(entry));
+}
+
+auto FrameStore::remove_lookup(const proto::LookupPath& path) -> void {
+    const std::scoped_lock lock{_mutex};
+    _lookups.erase(proto::lookup_path(path));
+}
+
 auto FrameStore::set_fault(const FrameStoreFault& fault, std::size_t count) -> void {
     const std::scoped_lock lock{_mutex};
     _fault = fault;
@@ -187,7 +237,7 @@ auto FrameStore::serve(int fd) -> void {
 
     std::vector<std::byte> head;
     std::array<std::byte, 1024> buf{};
-    std::expected<std::string, FrameRequestError> request =
+    std::expected<StoreRequest, FrameRequestError> request =
         std::unexpected(FrameRequestError::incomplete);
     while (!request && request.error() == FrameRequestError::incomplete) {
         const auto n = stream->read_some(buf);
@@ -208,7 +258,10 @@ auto FrameStore::serve(int fd) -> void {
             continue;
         }
         head.insert(head.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(*n));
-        request = parse_frame_request(head);
+        request = parse_store_request(head);
+    }
+    if (fault && fault->delay.count() > 0) {
+        std::this_thread::sleep_for(fault->delay);
     }
 
     unsigned status = 200;
@@ -217,10 +270,20 @@ auto FrameStore::serve(int fd) -> void {
         status = request.error() == FrameRequestError::not_found ? 404 : 400;
     } else {
         const std::scoped_lock lock{_mutex};
-        if (auto it = _frames.find(*request); it != _frames.end()) {
-            body = it->second;
+        if (const auto* digest = std::get_if<std::string>(&*request); digest != nullptr) {
+            if (auto it = _frames.find(*digest); it != _frames.end()) {
+                body = it->second;
+            } else {
+                status = 404;
+            }
         } else {
-            status = 404;
+            const auto key = proto::lookup_path(std::get<proto::LookupPath>(*request));
+            if (auto it = _lookups.find(key); it != _lookups.end()) {
+                body = it->second;
+                ++_lookups_served;
+            } else {
+                status = 404;
+            }
         }
     }
     if (fault && fault->status != 0) {

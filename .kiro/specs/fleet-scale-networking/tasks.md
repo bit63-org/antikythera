@@ -140,6 +140,9 @@ tasks 14-15. Phases A, B and C can run in parallel.
   receiver-side lookups before `check_ingress`; tests with a frame store
   that delays, refuses and answers negatively. _Requirements: 7.1-7.4_
   (cloud)
+  Progress: the `LookupEntry` codec, vector 93 and fuzz target, the
+  frame store's lookup paths and the role's `LookupWorker` are built;
+  the cache, queues and receive-side lookups in the role are next.
 
 ### Phase E: edge groups
 

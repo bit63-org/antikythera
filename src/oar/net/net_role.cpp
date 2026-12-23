@@ -214,13 +214,17 @@ NetRole::NetRole(NetRoleConfig config, MapVerifier verifier)
       _verifier{std::move(verifier)},
       _mappings{_config.vtep},
       _nat_usage{random_epoch()},
-      _streams{StreamApplier::Hooks{
-          .check = [this](const StreamChange& c) { return check_stream(c); },
-          .publish = [this](const StreamChange& c) { publish_stream(c); },
-          .wipe =
-              [this](std::uint32_t vni, const std::shared_ptr<const VniState>& /*previous*/) {
-                  wipe_stream(vni);
-              }}} {}
+      _streams{
+          StreamApplier::Hooks{
+              .check = [this](const StreamChange& c) { return check_stream(c); },
+              .publish = [this](const StreamChange& c) { publish_stream(c); },
+              .wipe =
+                  [this](std::uint32_t vni, const std::shared_ptr<const VniState>& /*previous*/) {
+                      wipe_stream(vni);
+                  }},
+          StreamApplierConfig{.max_held = default_max_held_deltas,
+                              .gap_timeout = default_gap_timeout,
+                              .held_budget = _config.budgets.held_deltas}} {}
 
 NetRole::~NetRole() = default;
 
@@ -567,6 +571,15 @@ auto NetRole::map_update(std::span<const std::byte> frame) -> oar::Status {
         ++_counters.map_redelivered;
         return oar::Status::ok;
     }
+    // The role-wide NIC budget (Requirement 5.5) replaces the per-frame
+    // cap across VNIs: the VNI's entries give way to the update's.
+    if (const auto snap = _mappings.snapshot();
+        update->entries.size() > snap->entries(update->vni).size() &&
+        snap->nic_count() - snap->entries(update->vni).size() + update->entries.size() >
+            _config.budgets.nic_entries) {
+        ++_counters.map_over_budget;
+        return oar::Status::failed;
+    }
     if (!_mappings.apply(to_map_update(*update))) {
         ++_counters.map_rejected;
         return oar::Status::failed;
@@ -734,6 +747,54 @@ auto NetRole::security_snapshot() -> oar::SecurityUsagePager::Snapshot {
 auto NetRole::security_usage(std::uint16_t cursor)
     -> std::expected<oar::SecurityUsagePage, oar::Status> {
     return _security_usage.page(cursor, [this] { return security_snapshot(); });
+}
+
+auto NetRole::stream_status(std::uint32_t cursor)
+    -> std::expected<oar::StreamStatusPage, oar::Status> {
+    return _stream_status.page(cursor, [this] {
+        const auto clamp = [](std::size_t v) {
+            return static_cast<std::uint32_t>(
+                std::min<std::size_t>(v, std::numeric_limits<std::uint32_t>::max()));
+        };
+        oar::StreamStatusPager::Snapshot out;
+        const auto& sc = _streams.counters();
+        auto& r = out.role;
+        r.bulk_up = _bulk_worker != nullptr;
+        r.nic_entries = {.use = clamp(_mappings.snapshot()->nic_count()),
+                         .budget = clamp(_config.budgets.nic_entries)};
+        r.held_deltas = {.use = clamp(_streams.held_count()),
+                         .budget = clamp(_streams.config().held_budget)};
+        if (_tunnel) {
+            const auto& cache = _tunnel->credential_cache();
+            std::size_t certified = 0;
+            for (const auto& p : _tunnel->peers()) {
+                certified += p.certified ? 1 : 0;
+            }
+            r.certified_peers = {.use = clamp(certified), .budget = clamp(cache.capacity())};
+            r.credentials = {.use = clamp(cache.size()), .budget = clamp(cache.capacity())};
+        }
+        r.pending_notices = clamp(_notices.size());
+        r.refused = sc.refused;
+        r.over_budget = sc.refused_over_budget + sc.held_over_budget + _counters.map_over_budget;
+        r.deltas_dropped = sc.deltas_dropped;
+        r.bulk_fallbacks = _counters.bulk_fallbacks;
+        const auto snap = _mappings.snapshot();
+        for (const auto& st : _streams.status(_config.clock ? _config.clock() : VtepClock::now())) {
+            const auto bit = [](bool on, std::uint8_t b) { return on ? b : std::uint8_t{0}; };
+            const auto flags = static_cast<std::uint8_t>(
+                bit(st.gap, proto::stream_vni_gap) |
+                bit(st.need_snapshot, proto::stream_vni_need_snapshot) |
+                bit(st.lookup, proto::stream_vni_lookup) |
+                bit(snap->stream(st.vni) != nullptr, proto::stream_vni_serving));
+            out.vnis.push_back(
+                {.vni = st.vni,
+                 .incarnation = st.incarnation,
+                 .sequence = st.sequence,
+                 .flags = flags,
+                 .oldest_hold_ms = clamp(static_cast<std::size_t>(st.oldest_hold.count()))});
+        }
+        return out;
+    });
 }
 
 auto NetRole::nat_usage(std::uint32_t cursor) -> std::expected<oar::NatUsagePage, oar::Status> {
@@ -1070,6 +1131,19 @@ auto NetRole::stream_locals(const VniState& state) const -> std::vector<std::uin
 auto NetRole::check_stream(const StreamChange& c) -> std::expected<void, StreamRefusal> {
     if (!_mappings.check_stream(*c.next, c.nics, c.whole)) {
         return std::unexpected(StreamRefusal::nic_in_other_vni);
+    }
+    // The role-wide NIC budget (Requirement 5.5): the VNI's NICs now (its
+    // stream's, and its frames' when a snapshot replaces them) give way to
+    // the change's.
+    const auto snap = _mappings.snapshot();
+    std::size_t leaving = c.previous ? c.previous->nic_count() : 0;
+    if (c.whole) {
+        leaving += snap->entries(c.vni).size();
+    }
+    if (c.next->nic_count() > leaving &&
+        snap->nic_count() - leaving + c.next->nic_count() > _config.budgets.nic_entries) {
+        ++_counters.stream_over_budget;
+        return std::unexpected(StreamRefusal::over_budget);
     }
     // The security engine's own checks, against the state being published:
     // every local NIC's groups listed, within the rule cap (vpc-security-

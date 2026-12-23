@@ -127,6 +127,7 @@ add_library(ak_helm
   helm/command_router.cpp
   helm/group_usage.cpp
   helm/nat_usage.cpp
+  helm/stream_status.cpp
   helm/security_usage.cpp
   helm/controller_link.cpp
   helm/device_pool.cpp

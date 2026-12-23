@@ -123,7 +123,11 @@
 // same interval and detaches and reports them as security_usage reports
 // (vpc-security-groups task 9). A NatUsageReporter reads every network
 // role's NAT gateway meters each nat_usage_interval and reports what moved
-// as nat_usage reports (vpc-internet-gateways task 8).
+// as nat_usage reports (vpc-internet-gateways task 8). A
+// StreamStatusReporter reads every network role's stream_status each
+// stream_status_interval and reports a changed reading as stream_status
+// reports; the inventory carries each role's NIC budget from it
+// (fleet-scale-networking task 9).
 //
 // Edge roles (vpc-internet-gateways task 6). An edge role is keyed,
 // peered and credentialed like a network role, but has no functions, so
@@ -220,6 +224,7 @@
 #include "helm/edge_feed.hpp"
 #include "helm/group_usage.hpp"
 #include "helm/nat_usage.hpp"
+#include "helm/stream_status.hpp"
 #include "helm/security_usage.hpp"
 #include "helm/key_store.hpp"
 #include "helm/mailbox.hpp"
@@ -306,6 +311,10 @@ struct DaemonConfig {
     // reported (vpc-internet-gateways design: every 10 seconds, so the
     // controller grants a block before the gateway's ports run out).
     std::chrono::milliseconds nat_usage_interval{std::chrono::seconds{10}};
+    // How often network roles' stream_status is read (fleet-scale-networking
+    // design "Observability": every second, a changed reading reported at
+    // most once per interval per role).
+    std::chrono::milliseconds stream_status_interval{std::chrono::seconds{1}};
     // Each slot's tunnel key epoch (helm's state file; empty: all 1, kept
     // in memory), and how long a network role keeps its old key after a
     // rotation (Requirement 1.3: 10 minutes).
@@ -600,6 +609,9 @@ public:
     [[nodiscard]] auto nat_usage() const noexcept -> const NatUsageStats& {
         return _nat_usage.stats();
     }
+    [[nodiscard]] auto stream_status() const noexcept -> const StreamStatusStats& {
+        return _stream_status.stats();
+    }
     [[nodiscard]] auto edge_feed() const noexcept -> const EdgeFeed& { return _edges; }
 
     // ---- any thread ---------------------------------------------------------
@@ -838,6 +850,7 @@ private:
         auto edge_status() -> std::expected<oar::EdgeStatus, LinkError> override;
         auto edge_usage() -> std::expected<std::vector<proto::EdgeUsageEntry>, LinkError> override;
         auto nat_usage() -> std::expected<proto::NatUsage, LinkError> override;
+        auto stream_status() -> std::expected<proto::StreamStatus, LinkError> override;
         auto group_members(std::span<const std::byte> frame)
             -> std::expected<void, LinkError> override;
         auto group_membership(std::optional<std::uint32_t> since)
@@ -1043,6 +1056,7 @@ private:
     GroupUsageReporter _groups;
     SecurityUsageReporter _security_usage;
     NatUsageReporter _nat_usage;
+    StreamStatusReporter _stream_status;
     EdgeFeed _edges;
 
     mutable std::mutex _inbox_mutex;

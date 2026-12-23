@@ -713,6 +713,33 @@ auto OarLink::nat_usage() -> std::expected<proto::NatUsage, LinkError> {
     return out;
 }
 
+auto OarLink::stream_status() -> std::expected<proto::StreamStatus, LinkError> {
+    proto::StreamStatus out;
+    std::uint32_t total = 0;
+    std::uint32_t cursor = 0;
+    do {
+        auto body = oar::encode_stream_status_request(cursor);
+        auto response = transact(mctp::VendorType::stream_status, body);
+        if (!response) {
+            return std::unexpected(response.error());
+        }
+        auto page = oar::decode_stream_status_page(*response, cursor);
+        if (!page || (cursor != 0 && (page->total != total || page->role != out.role))) {
+            return std::unexpected(bad_response());
+        }
+        total = page->total;
+        out.role = page->role;
+        // Each page continues the order of the last.
+        if (!out.vnis.empty() && !page->entries.empty() &&
+            page->entries.front().vni <= out.vnis.back().vni) {
+            return std::unexpected(bad_response());
+        }
+        out.vnis.insert(out.vnis.end(), page->entries.begin(), page->entries.end());
+        cursor = static_cast<std::uint32_t>(out.vnis.size());
+    } while (cursor < total);
+    return out;
+}
+
 auto OarLink::vpc_config(std::span<const std::byte> frame) -> std::expected<void, LinkError> {
     if (frame.size() < oar::min_vpc_config_frame || frame.size() > oar::max_vpc_config_frame) {
         return std::unexpected(bad_request());
@@ -1110,6 +1137,18 @@ auto OarEndpoint::dispatch(OarHandler& handler, mctp::VendorType type,
                                                                    : page.error());
             }
             return with_body(oar::encode_nat_usage_page(*page, *cursor));
+        }
+        case mctp::VendorType::stream_status: {
+            auto cursor = oar::decode_stream_status_request(body);
+            if (!cursor) {
+                return status_only(oar::Status::bad_request);
+            }
+            auto page = handler.stream_status(*cursor);
+            if (!page) {
+                return status_only(page.error() == oar::Status::ok ? oar::Status::failed
+                                                                   : page.error());
+            }
+            return with_body(oar::encode_stream_status_page(*page, *cursor));
         }
         case mctp::VendorType::group_membership: {
             auto req = oar::decode_membership_request(body);

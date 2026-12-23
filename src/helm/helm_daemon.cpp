@@ -207,6 +207,13 @@ auto HelmDaemon::SlotPort::edge_usage()
     return _slot->link->edge_usage();
 }
 
+auto HelmDaemon::SlotPort::stream_status() -> std::expected<proto::StreamStatus, LinkError> {
+    if (!_slot->link) {
+        return disconnected();
+    }
+    return _slot->link->stream_status();
+}
+
 auto HelmDaemon::SlotPort::nat_usage() -> std::expected<proto::NatUsage, LinkError> {
     if (!_slot->link) {
         return disconnected();
@@ -270,6 +277,7 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
               *this},
       _security_usage{{.interval = _config.group_usage_interval, .clock = _config.clock}, *this},
       _nat_usage{{.interval = _config.nat_usage_interval, .clock = _config.clock}, *this},
+      _stream_status{{.interval = _config.stream_status_interval, .clock = _config.clock}, *this},
       _edges{{.status_interval = _config.edge_status_interval,
               .usage_interval = _config.edge_usage_interval,
               .max_delta_bytes = _config.edge_delta_bytes,
@@ -951,6 +959,7 @@ auto HelmDaemon::run_once(std::chrono::milliseconds wait) -> void {
     _groups.poll();
     _security_usage.poll();
     _nat_usage.poll();
+    _stream_status.poll();
     _edges.poll();
     publish();
 }
@@ -2423,6 +2432,7 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
         _groups.add_slot(slot.number, slot.port);
         _security_usage.add_slot(slot.number, slot.port);
         _nat_usage.add_slot(slot.number, slot.port);
+        _stream_status.add_slot(slot.number, slot.port);
     }
     replay_layouts(slot);  // blk roles: before an attach can need one
     _router.add_slot(slot.number, slot.port, *inv);
@@ -2438,6 +2448,7 @@ auto HelmDaemon::detach(SlotState& slot) noexcept -> void {
     _groups.remove_slot(slot.number);
     _security_usage.remove_slot(slot.number);
     _nat_usage.remove_slot(slot.number);
+    _stream_status.remove_slot(slot.number);
     _edges.remove_slot(slot.number);
     slot.link.reset();
     slot.binding.reset();
@@ -2533,6 +2544,21 @@ auto HelmDaemon::publish() -> void {
         auto& t = inv.tunnels[static_cast<std::size_t>(at - inv.vteps.begin())];
         if (t.public_key == *slot->credential_held) {
             t.flags |= proto::tunnel_flag_certified;
+        }
+    }
+    // Each network role's NIC budget, from its last stream_status reading
+    // (fleet-scale-networking task 9).
+    for (const auto& [n, slot] : _slots) {
+        const proto::StreamStatus* const reading =
+            is_net(*slot) && slot->inventory ? _stream_status.reading(n) : nullptr;
+        if (reading == nullptr || inv.tunnels.size() != inv.vteps.size()) {
+            continue;
+        }
+        proto::VtepAddress v{};
+        std::ranges::copy(slot->inventory->vtep, v.begin());
+        if (const auto at = std::ranges::find(inv.vteps, v); at != inv.vteps.end()) {
+            inv.tunnels[static_cast<std::size_t>(at - inv.vteps.begin())].nic_budget =
+                reading->role.nic_entries.budget;
         }
     }
     // Read before the inventory goes out: the session sends this reading

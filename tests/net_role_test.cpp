@@ -432,7 +432,8 @@ enum class Encryption : std::uint8_t {
 // driver per function.
 struct Board {
     explicit Board(std::uint64_t server, std::uint8_t tail, Encryption enc = Encryption::none,
-                   bool metadata = false, net::security::FlowTableConfig flows = {}) {
+                   bool metadata = false, net::security::FlowTableConfig flows = {},
+                   net::NetRoleConfig::Budgets budgets = {}) {
         std::optional<net::NetRoleConfig::Metadata> plumbing;
         if (metadata) {
             // The role's TUN is one end of a datagram pair; the test is the kernel.
@@ -463,7 +464,8 @@ struct Board {
              .mtu_grace = {},
              .clock = {},
              .metadata = plumbing,
-             .flows = flows},
+             .flows = flows,
+             .budgets = budgets},
             raw, verifier(), wire, nullptr);
         BOOST_REQUIRE_MESSAGE(r.has_value(), r.error());
         role = std::move(*r);
@@ -3224,4 +3226,54 @@ BOOST_AUTO_TEST_CASE(a_vni_moves_between_frames_and_its_stream,
     BOOST_TEST(snap->entries(vpc).empty());
     BOOST_TEST(!snap->lookup(NicId{nic_a}).has_value());
     BOOST_TEST(snap->lookup(NicId{nic_c}).has_value());
+}
+
+// fleet-scale-networking task 9: the role reports its streams and
+// budgets, and refuses a frame or stream change past its NIC budget.
+BOOST_AUTO_TEST_CASE(the_role_reports_and_keeps_its_budgets,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Board board{
+        server_one, self_tail, Encryption::none,
+        false,      {},        net::NetRoleConfig::Budgets{.nic_entries = 2, .held_deltas = 1}};
+    auto& role = *board.role;
+    auto empty = role.stream_status(0);
+    BOOST_REQUIRE(empty.has_value());
+    BOOST_TEST(empty->total == 0U);
+    BOOST_TEST(!empty->role.bulk_up);
+    BOOST_TEST(empty->role.nic_entries.budget == 2U);
+    BOOST_TEST(empty->role.held_deltas.budget == 1U);
+
+    BOOST_REQUIRE((role.vpc_stream(stream_snapshot()) == Status::ok));
+    BOOST_TEST((role.vpc_stream(stream_delta(13, {})) == Status::ok));      // held: 11, 12 missing
+    BOOST_TEST((role.vpc_stream(stream_delta(15, {})) == Status::failed));  // past the held budget
+    auto page = role.stream_status(0);
+    BOOST_REQUIRE(page.has_value());
+    BOOST_TEST(page->total == 1U);
+    BOOST_TEST(page->role.nic_entries.use == 2U);
+    BOOST_TEST(page->role.held_deltas.use == 1U);
+    BOOST_TEST(page->role.deltas_dropped == 1U);
+    BOOST_TEST(page->role.over_budget == 1U);
+    BOOST_REQUIRE(page->entries.size() == 1U);
+    BOOST_TEST(page->entries[0].vni == vpc);
+    BOOST_TEST(page->entries[0].sequence == 10U);
+    BOOST_TEST((page->entries[0].flags & proto::stream_vni_serving) != 0);
+    BOOST_TEST((page->entries[0].flags & proto::stream_vni_gap) != 0);
+
+    // A third NIC, by stream or by frame on another VNI, is over budget.
+    BOOST_TEST((role.vpc_stream(stream_delta(
+                    11, {st::nic_binding(0x44, vpc_subnet, peer_tail, 0x44)})) == Status::failed));
+    BOOST_TEST(role.counters().stream_over_budget == 1U);
+    BOOST_TEST(role.mappings().snapshot()->nic_count() == 2U);
+
+    // A MapUpdate past the budget is refused whole; one within it applies.
+    Board framed{
+        server_two, peer_tail, Encryption::none,
+        false,      {},        net::NetRoleConfig::Budgets{.nic_entries = 2, .held_deltas = 1}};
+    BOOST_TEST((framed.role->map_update(signed_map(
+                    server_two, 1, {{nic_a, self_tail}, {nic_b, self_tail}, {nic_c, peer_tail}})) ==
+                Status::failed));
+    BOOST_TEST(framed.role->counters().map_over_budget == 1U);
+    BOOST_TEST((framed.role->map_update(signed_map(
+                    server_two, 1, {{nic_a, self_tail}, {nic_c, peer_tail}})) == Status::ok));
+    BOOST_TEST(framed.role->stream_status(0)->role.over_budget == 1U);
 }

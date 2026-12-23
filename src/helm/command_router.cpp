@@ -140,6 +140,10 @@ auto OarLinkPort::nat_usage() -> std::expected<proto::NatUsage, LinkError> {
     return _link->nat_usage();
 }
 
+auto OarLinkPort::stream_status() -> std::expected<proto::StreamStatus, LinkError> {
+    return _link->stream_status();
+}
+
 auto OarLinkPort::group_usage() -> std::expected<std::vector<oar::UsageEntry>, LinkError> {
     return _link->group_usage();
 }

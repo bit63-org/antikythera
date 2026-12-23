@@ -80,9 +80,14 @@ enum class StreamSubmit : std::uint8_t {
 
 [[nodiscard]] auto to_string(StreamSubmit s) noexcept -> const char*;
 
+inline constexpr std::size_t default_held_budget = 4096;
+
 struct StreamApplierConfig {
-    std::size_t max_held{default_max_held_deltas};
+    std::size_t max_held{default_max_held_deltas};  // per VNI
     std::chrono::milliseconds gap_timeout{default_gap_timeout};
+    // Held deltas across every VNI (the role's held-delta budget,
+    // Requirement 5.5): a delta that would hold past it is dropped.
+    std::size_t held_budget{default_held_budget};
 };
 
 // What the role hears about one published change.
@@ -129,6 +134,7 @@ public:
         std::uint64_t refused_bad_config{0};
         std::uint64_t refused_nic_in_other_vni{0};
         std::uint64_t refused_over_budget{0};
+        std::uint64_t held_over_budget{0};    // deltas dropped past the held budget
         std::uint64_t stale_incarnations{0};  // frames of an older incarnation
         std::uint64_t wipes{0};               // VNIs started over for a newer one
     };
@@ -156,10 +162,15 @@ public:
     auto forget(std::uint32_t vni) -> void;
 
     [[nodiscard]] auto state(std::uint32_t vni) const -> std::shared_ptr<const VniState>;
-    [[nodiscard]] auto status() const -> std::vector<VniStatus>;
-    [[nodiscard]] auto status(std::uint32_t vni) const -> std::optional<VniStatus>;
+    // Every VNI's status, oldest_hold measured to `now`.
+    [[nodiscard]] auto status(Clock::time_point now = Clock::now()) const -> std::vector<VniStatus>;
+    [[nodiscard]] auto status(std::uint32_t vni, Clock::time_point now = Clock::now()) const
+        -> std::optional<VniStatus>;
     [[nodiscard]] auto counters() const noexcept -> const Counters& { return _counters; }
     [[nodiscard]] auto vni_count() const noexcept -> std::size_t { return _vnis.size(); }
+    // Deltas held across every VNI.
+    [[nodiscard]] auto held_count() const noexcept -> std::size_t;
+    [[nodiscard]] auto config() const noexcept -> const StreamApplierConfig& { return _config; }
 
 private:
     struct Assembly {

@@ -91,6 +91,7 @@
 //   edge_status         (empty)
 //   edge_usage          0  cursor u32 | 4  reserved u32
 //   nat_usage           0  cursor u32 | 4  reserved u32
+//   stream_status       0  cursor u32 | 4  reserved u32
 //   frame_notice        0  one proto::FrameNotice (frame_notice_body bytes, unsigned):
 //                          a frame to fetch over the bulk channel
 //                          (fleet-scale-networking task 11); a single
@@ -176,6 +177,11 @@
 // drop counters are cumulative since then and helm must tell a restart
 // from a reset. A snapshot clears the gateways' pressure marks, so helm
 // reads every page of it.
+//
+// stream_status goes to a host network role (fleet-scale-networking
+// design "Observability", task 9): its budgets and use, stream counters
+// and each stream VNI's incarnation, sequence and gap state, paged like
+// nat_usage with cursor 0 taking a fresh snapshot.
 //
 // tunnel_peers forwards one controller TunnelPeers frame
 // (src/proto/tunnel_peers.hpp: the signed public keys of one VTEP's
@@ -318,6 +324,14 @@
 //                       18 count x 40 (the proto nat_usage report entry)
 //                       entries [cursor, cursor + count) of the snapshot, which
 //                       is in strictly increasing gateway_id order
+//   stream_status       2  total u32 | 6  count u16 | 8  flags u8 (bit 0: bulk
+//                       channel up) | 9  reserved u8
+//                       10 the proto stream_status report's budgets, pending
+//                       notices, reserved u32 and counters (80 bytes)
+//                       90 count x 24 (the proto stream_status entry)
+//                       entries [cursor, cursor + count) of the snapshot, which
+//                       is in strictly increasing VNI order; every page
+//                       repeats the snapshot's head
 //   group_membership    2  generation u32 | 6  total u16 | 8  count u16
 //                       10 flags u8 (bit 0: unchanged) | 11 reserved [3]
 //                       14 count x 32 (the proto group_membership report entry):
@@ -458,6 +472,11 @@ inline constexpr std::size_t nat_usage_request_size = 8;
 inline constexpr std::size_t nat_usage_head_size = 16;
 inline constexpr std::size_t nat_usage_entry_size = 40;
 inline constexpr std::size_t max_nat_usage_page = 101;  // 4058 bytes: one message
+inline constexpr std::size_t stream_status_request_size = 8;
+inline constexpr std::size_t stream_status_head_size = 88;
+inline constexpr std::size_t max_stream_status_page = 165;  // 4050 bytes: one message
+// Every VNI a role could hold.
+inline constexpr std::size_t max_stream_status_total = std::size_t{1} << 24U;
 // One host role meters at most this many NAT gateways (16 per VPC).
 inline constexpr std::size_t max_nat_usage_total = std::size_t{1} << 16U;
 // proto::ReplicaConfig frames, mirrored (one member and no attachment, five
@@ -1143,6 +1162,40 @@ private:
     bool _open{false};
 };
 
+struct StreamStatusPage {
+    std::uint32_t total{0};  // VNIs in the whole snapshot
+    proto::StreamRoleStatus role;
+    std::vector<proto::StreamVniStatus> entries;
+
+    friend auto operator==(const StreamStatusPage&, const StreamStatusPage&) -> bool = default;
+};
+
+// The role's side of stream_status paging, like NatUsagePager: `snapshot`
+// is called on cursor 0 and returns the role's head and every VNI; later
+// cursors page through it, each page repeating the head.
+class StreamStatusPager {
+public:
+    struct Snapshot {
+        proto::StreamRoleStatus role;
+        std::vector<proto::StreamVniStatus> vnis;
+    };
+
+    template<typename F>
+    auto page(std::uint32_t cursor, F&& snapshot) -> std::expected<StreamStatusPage, Status> {
+        if (cursor == 0) {
+            take(std::forward<F>(snapshot)());
+        }
+        return serve(cursor);
+    }
+
+private:
+    auto take(Snapshot fresh) -> void;
+    auto serve(std::uint32_t cursor) -> std::expected<StreamStatusPage, Status>;
+
+    Snapshot _snapshot;
+    bool _open{false};
+};
+
 // One NIC's snooped join of one multicast group (oar-net VSwitch
 // Membership), as group_membership lists it.
 struct MembershipEntry {
@@ -1281,6 +1334,15 @@ struct ResponseView {
     -> std::expected<std::vector<std::byte>, BodyError>;
 [[nodiscard]] auto decode_nat_usage_page(std::span<const std::byte> body, std::uint32_t cursor)
     -> std::expected<NatUsagePage, BodyError>;
+// stream_status bodies. decode_stream_status_page checks the page against
+// the cursor it answers.
+[[nodiscard]] auto encode_stream_status_request(std::uint32_t cursor) -> std::vector<std::byte>;
+[[nodiscard]] auto decode_stream_status_request(std::span<const std::byte> body) noexcept
+    -> std::expected<std::uint32_t, BodyError>;
+[[nodiscard]] auto encode_stream_status_page(const StreamStatusPage& page, std::uint32_t cursor)
+    -> std::expected<std::vector<std::byte>, BodyError>;
+[[nodiscard]] auto decode_stream_status_page(std::span<const std::byte> body, std::uint32_t cursor)
+    -> std::expected<StreamStatusPage, BodyError>;
 // group_membership bodies. decode_membership_page checks the page against
 // the cursor that asked for it.
 [[nodiscard]] auto encode_membership_request(const MembershipRequest& request)

@@ -174,6 +174,11 @@ auto StreamApplier::submit_delta(Vni& v, const proto::VpcStream& frame, Clock::t
             ++_counters.deltas_dropped;
             return StreamSubmit::delta_dropped;
         }
+        if (held_count() >= _config.held_budget) {
+            ++_counters.held_over_budget;
+            ++_counters.deltas_dropped;
+            return StreamSubmit::delta_dropped;
+        }
         if (!v.held.try_emplace(frame.from_sequence, frame).second) {
             return StreamSubmit::delta_held;  // already holding one starting there
         }
@@ -272,6 +277,15 @@ auto StreamApplier::tick(Clock::time_point now) -> bool {
     return raised;
 }
 
+auto StreamApplier::held_count() const noexcept -> std::size_t {
+    // Walked only when a delta is about to be held, which is rare.
+    std::size_t n = 0;
+    for (const auto& [vni, v] : _vnis) {
+        n += v.held.size();
+    }
+    return n;
+}
+
 auto StreamApplier::forget(std::uint32_t vni) -> void {
     _vnis.erase(vni);
 }
@@ -281,13 +295,13 @@ auto StreamApplier::state(std::uint32_t vni) const -> std::shared_ptr<const VniS
     return it == _vnis.end() ? nullptr : it->second.state;
 }
 
-auto StreamApplier::status(std::uint32_t vni) const -> std::optional<VniStatus> {
+auto StreamApplier::status(std::uint32_t vni, Clock::time_point now) const
+    -> std::optional<VniStatus> {
     const auto it = _vnis.find(vni);
     if (it == _vnis.end()) {
         return std::nullopt;
     }
     const Vni& v = it->second;
-    const auto now = Clock::now();
     return VniStatus{
         .vni = vni,
         .incarnation = v.incarnation,
@@ -301,11 +315,11 @@ auto StreamApplier::status(std::uint32_t vni) const -> std::optional<VniStatus> 
                         : std::chrono::milliseconds{0}};
 }
 
-auto StreamApplier::status() const -> std::vector<VniStatus> {
+auto StreamApplier::status(Clock::time_point now) const -> std::vector<VniStatus> {
     std::vector<VniStatus> out;
     out.reserve(_vnis.size());
     for (const auto& [vni, v] : _vnis) {
-        if (auto s = status(vni); s) {
+        if (auto s = status(vni, now); s) {
             out.push_back(*s);
         }
     }

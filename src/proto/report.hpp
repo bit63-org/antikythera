@@ -31,7 +31,7 @@
 //     0x20 function_count u16 | vm_count u16 | volume_count u16 | network_count u16
 //     0x28 vteps      vtep_count x 48:
 //                       address [16] (IPv6 underlay) | tunnel_modes u8
-//                       tunnel_flags u8 | rsvd [6]
+//                       tunnel_flags u8 | rsvd u16 | nic_budget u32
 //                       tunnel_key [32]
 //          functions  function_count x 16:
 //                       slot u8 | type u8 | function u16 | state u8 | rsvd [3] | owner_vm u64
@@ -160,7 +160,7 @@
 //     zero = none, and no previous without an LKG)
 //     standing_generation u64 | policy_version u64 (0 = none stored)
 //     store_free_bytes u64 | store_total_bytes u64 (free <= total)
-//   Kinds 29 and 30 belong to other specs still being built, so
+//   Kind 29 belongs to another spec still being built, so
 //   the known kinds are not one contiguous range: report_kind() maps each
 //   body to its kind.
 //
@@ -244,9 +244,31 @@
 //   credential_request  -- kind 31: certify the VTEP's current tunnel key
 //     slot u8 | rsvd [3] | key_epoch u32 (1..65535) | vtep [16] (unicast)
 //     public_key [32] (never all zero)
-//   The controller answers with a vtep_credential link record. Kinds 29
-//   and 30 belong to specs still being built (30 is this spec's
-//   stream_status); report_kind() maps each body to its kind.
+//   The controller answers with a vtep_credential link record. Kind 29
+//   belongs to a spec still being built; report_kind() maps each body to
+//   its kind.
+//
+// VPC streams (.kiro/specs/fleet-scale-networking/ Requirement 9, design
+// "Observability", task 9), from helm for one network role (`slot`),
+// whenever the role's reading changed, at most once a second:
+//   stream_status  -- kind 30, the role's budgets and every stream VNI
+//     slot u8 | flags u8 (bit 0: bulk channel up) | count u16 | page u16
+//     pages u16 (1..; page < pages)
+//     budgets, each use u32 then budget u32 (0: none):
+//       nic entries (every VNI, frames and streams) | held deltas |
+//       certified peers | cached credentials | lookup cache
+//     pending_notices u32 (frames the bulk channel gave up on, for OarLink)
+//     rsvd u32
+//     refused u64 (stream changes refused whole) | over_budget u64
+//     deltas_dropped u64 | bulk_fallbacks u64
+//     entries  count x 24, strictly increasing vni across the pages:
+//       vni u32 (1..max_vni) | incarnation u32 | sequence u64 (0: no
+//       snapshot yet) | flags u8 (bit 0 gap, 1 need_snapshot, 2 lookup,
+//       3 serving: the VNI is in stream mode) | rsvd [3]
+//       oldest_hold_ms u32 (how long the gap has been open; 0 without one)
+//   A role with more than max_stream_status_entries VNIs sends `pages`
+//   reports, each with the same head; the controller takes the reading
+//   once it holds every page of it.
 //
 // The controller seals every VolumeKey for this server to the newest
 // transport key it holds. A cert_request's CSR is the role's own key pair
@@ -288,7 +310,10 @@
 // `certified`, the VTEP's role holds a current controller credential for
 // tunnel_key and admits certified peers; it needs the wireguard bit and a
 // key. The controller stops sending TunnelPeers to a VTEP only when it and
-// every VTEP it shares a VNI with set it.
+// every VTEP it shares a VNI with set it. nic_budget (fleet-scale-networking
+// Requirement 5.5, task 9, in what were reserved bytes) is the VTEP's role
+// NIC budget, the most NIC entries it maps across every VNI; 0 means not
+// reported (a role built before task 9, or not read yet).
 //
 // Enum values are shared with helm (FunctionType, FunctionState) and the
 // mailbox (Status, ExitReason, FaultCode); tests/proto_report_test.cpp
@@ -430,13 +455,25 @@ inline constexpr std::size_t max_nat_usage_entries = 1024;
 inline constexpr std::size_t max_nat_usage_size =
     nat_usage_fixed_size + (max_nat_usage_entries * nat_usage_entry_size);
 inline constexpr std::uint8_t nat_usage_pressure = 0x01;
+inline constexpr std::size_t stream_status_fixed_size = 88;
+inline constexpr std::size_t stream_status_entry_size = 24;
+inline constexpr std::size_t max_stream_status_entries = 4096;
+inline constexpr std::size_t max_stream_status_size =
+    stream_status_fixed_size + (max_stream_status_entries * stream_status_entry_size);
+inline constexpr std::uint8_t stream_status_bulk_up = 0x01;
+inline constexpr std::uint8_t stream_vni_gap = 0x01;
+inline constexpr std::uint8_t stream_vni_need_snapshot = 0x02;
+inline constexpr std::uint8_t stream_vni_lookup = 0x04;
+inline constexpr std::uint8_t stream_vni_serving = 0x08;
+inline constexpr std::uint8_t known_stream_vni_flags =
+    stream_vni_gap | stream_vni_need_snapshot | stream_vni_lookup | stream_vni_serving;
 inline constexpr std::uint16_t max_nat_usage_blocks = 16;
 
 inline constexpr std::size_t max_report_size =
     report_header_size +
     std::max({max_inventory_size, max_group_usage_size, max_security_usage_size,
               max_replica_status_size, max_group_status_size, max_hardware_identity_size,
-              max_edge_usage_size});
+              max_edge_usage_size, max_stream_status_size});
 
 // Values are part of the wire protocol: never renumber.
 enum class ReportKind : std::uint16_t {
@@ -468,6 +505,7 @@ enum class ReportKind : std::uint16_t {
     decommission_progress = 26,
     cold_start = 27,
     boot_cache = 28,
+    stream_status = 30,
     credential_request = 31,
 };
 
@@ -732,7 +770,8 @@ inline constexpr std::uint8_t known_tunnel_flags = tunnel_flag_certified;
 struct VtepTunnel {
     TunnelModes modes{0};
     TunnelPublicKey public_key{};
-    std::uint8_t flags{0};  // tunnel_flag_* bits
+    std::uint8_t flags{0};        // tunnel_flag_* bits
+    std::uint32_t nic_budget{0};  // the role's NIC budget; 0: not reported
     friend auto operator==(const VtepTunnel&, const VtepTunnel&) -> bool = default;
 };
 
@@ -1164,6 +1203,49 @@ struct NatUsage {
     friend auto operator==(const NatUsage&, const NatUsage&) -> bool = default;
 };
 
+// One budget of a network role: what it uses and may use (0: no budget).
+struct StreamBudget {
+    std::uint32_t use{0};
+    std::uint32_t budget{0};
+    friend auto operator==(const StreamBudget&, const StreamBudget&) -> bool = default;
+};
+
+// A network role's budgets and stream counters (stream_status's head,
+// less the slot and paging).
+struct StreamRoleStatus {
+    bool bulk_up{false};
+    StreamBudget nic_entries;
+    StreamBudget held_deltas;
+    StreamBudget certified_peers;
+    StreamBudget credentials;
+    StreamBudget lookup_cache;
+    std::uint32_t pending_notices{0};
+    std::uint64_t refused{0};
+    std::uint64_t over_budget{0};
+    std::uint64_t deltas_dropped{0};
+    std::uint64_t bulk_fallbacks{0};
+    friend auto operator==(const StreamRoleStatus&, const StreamRoleStatus&) -> bool = default;
+};
+
+// One VNI's place in its stream.
+struct StreamVniStatus {
+    std::uint32_t vni{0};
+    std::uint32_t incarnation{0};
+    std::uint64_t sequence{0};
+    std::uint8_t flags{0};  // stream_vni_* bits
+    std::uint32_t oldest_hold_ms{0};
+    friend auto operator==(const StreamVniStatus&, const StreamVniStatus&) -> bool = default;
+};
+
+struct StreamStatus {
+    std::uint8_t slot{0};
+    std::uint16_t page{0};
+    std::uint16_t pages{1};
+    StreamRoleStatus role;
+    std::vector<StreamVniStatus> vnis;  // strictly increasing vni
+    friend auto operator==(const StreamStatus&, const StreamStatus&) -> bool = default;
+};
+
 struct CertRequest {
     std::uint8_t slot{0};
     StorageRole role{StorageRole::hold};
@@ -1177,7 +1259,7 @@ using ReportBody =
                  DemotionConfirmed, OpOutcome, SnapshotProgress, Enrollment, CertRequest,
                  GroupMembership, GroupStatus, Capacity, GroupFault, ConversionProgress, ColdStart,
                  BootCache, HardwareIdentity, DecommissionProgress, CredentialRequest,
-                 SecurityUsage, EdgeApplied, EdgeUsage, NatUsage>;
+                 SecurityUsage, EdgeApplied, EdgeUsage, NatUsage, StreamStatus>;
 
 struct Report {
     std::uint64_t server_id{0};
@@ -1194,7 +1276,7 @@ inline constexpr std::array report_kinds_after_contiguous{
     ReportKind::hardware_identity,  ReportKind::decommission_progress,
     ReportKind::credential_request, ReportKind::security_usage,
     ReportKind::edge_applied,       ReportKind::edge_usage,
-    ReportKind::nat_usage};
+    ReportKind::nat_usage,          ReportKind::stream_status};
 [[nodiscard]] inline auto report_kind(const ReportBody& body) noexcept -> ReportKind {
     constexpr auto contiguous = static_cast<std::size_t>(ReportKind::conversion_progress);
     if (body.index() < contiguous) {
@@ -1817,6 +1899,29 @@ namespace detail {
     return {};
 }
 
+[[nodiscard]] inline auto check_body(const StreamStatus& s) noexcept
+    -> std::expected<void, DecodeError> {
+    if (s.pages == 0 || s.page >= s.pages) {
+        return std::unexpected(DecodeError::unknown_value);
+    }
+    if (s.vnis.size() > max_stream_status_entries) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    for (const auto& v : s.vnis) {
+        if (v.vni == 0 || v.vni > max_vni) {
+            return std::unexpected(DecodeError::bad_vni);
+        }
+        if ((v.flags & ~known_stream_vni_flags) != 0) {
+            return std::unexpected(DecodeError::unknown_value);
+        }
+    }
+    if (std::ranges::adjacent_find(
+            s.vnis, [](const auto& a, const auto& b) { return a.vni >= b.vni; }) != s.vnis.end()) {
+        return std::unexpected(DecodeError::not_ascending);
+    }
+    return {};
+}
+
 [[nodiscard]] inline auto check_body(const NatUsage& u) noexcept
     -> std::expected<void, DecodeError> {
     if (u.epoch == 0) {
@@ -2004,7 +2109,8 @@ private:
         in.bytes(inv.vteps[i]);
         inv.tunnels[i].modes = in.u8();
         inv.tunnels[i].flags = in.u8();
-        zero = in.zeros(6) && zero;
+        zero = in.zeros(2) && zero;
+        inv.tunnels[i].nic_budget = in.le32();
         in.bytes(inv.tunnels[i].public_key);
     }
     if (std::ranges::all_of(inv.tunnels, [](const VtepTunnel& t) { return t == VtepTunnel{}; })) {
@@ -2063,12 +2169,12 @@ inline auto write_inventory(wire::Writer& w, const Inventory& inv) -> void {
     w.le16(static_cast<std::uint16_t>(inv.volumes.size()));
     w.le16(static_cast<std::uint16_t>(inv.networks.size()));
     for (std::size_t i = 0; i < inv.vteps.size(); ++i) {
-        constexpr std::array<std::byte, 6> rsvd{};
         const VtepTunnel t = inv.tunnels.empty() ? VtepTunnel{} : inv.tunnels[i];
         w.bytes(inv.vteps[i]);
         w.u8(t.modes);
         w.u8(t.flags);
-        w.bytes(rsvd);
+        w.le16(0);
+        w.le32(t.nic_budget);
         w.bytes(t.public_key);
     }
     for (const auto& f : inv.functions) {
@@ -2731,6 +2837,87 @@ inline auto write_volume_event(wire::Writer& w, const ConversionProgress& b) -> 
     return u;
 }
 
+[[nodiscard]] inline auto decode_stream_status(std::span<const std::byte> body)
+    -> std::expected<StreamStatus, DecodeError> {
+    BodyReader in{.r = wire::Reader{body}};
+    StreamStatus s;
+    s.slot = in.u8();
+    const std::uint8_t flags = in.u8();
+    bool zero = (flags & ~stream_status_bulk_up) == 0;
+    s.role.bulk_up = (flags & stream_status_bulk_up) != 0;
+    const std::size_t count = in.le16();
+    s.page = in.le16();
+    s.pages = in.le16();
+    for (StreamBudget* b : {&s.role.nic_entries, &s.role.held_deltas, &s.role.certified_peers,
+                            &s.role.credentials, &s.role.lookup_cache}) {
+        b->use = in.le32();
+        b->budget = in.le32();
+    }
+    s.role.pending_notices = in.le32();
+    zero = in.zeros(4) && zero;
+    s.role.refused = in.le64();
+    s.role.over_budget = in.le64();
+    s.role.deltas_dropped = in.le64();
+    s.role.bulk_fallbacks = in.le64();
+    if (!in.ok) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (count > max_stream_status_entries) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    const std::size_t want = stream_status_fixed_size + (count * stream_status_entry_size);
+    if (body.size() < want) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (body.size() > want) {
+        return std::unexpected(DecodeError::trailing_bytes);
+    }
+    s.vnis.resize(count);
+    for (auto& v : s.vnis) {
+        v.vni = in.le32();
+        v.incarnation = in.le32();
+        v.sequence = in.le64();
+        v.flags = in.u8();
+        zero = in.zeros(3) && zero;
+        v.oldest_hold_ms = in.le32();
+    }
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = check_body(s); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return s;
+}
+
+inline auto write_edge_body(wire::Writer& w, const StreamStatus& s) -> void {
+    w.u8(s.slot);
+    w.u8(s.role.bulk_up ? stream_status_bulk_up : std::uint8_t{0});
+    w.le16(static_cast<std::uint16_t>(s.vnis.size()));
+    w.le16(s.page);
+    w.le16(s.pages);
+    for (const StreamBudget* b : {&s.role.nic_entries, &s.role.held_deltas, &s.role.certified_peers,
+                                  &s.role.credentials, &s.role.lookup_cache}) {
+        w.le32(b->use);
+        w.le32(b->budget);
+    }
+    w.le32(s.role.pending_notices);
+    w.le32(0);
+    w.le64(s.role.refused);
+    w.le64(s.role.over_budget);
+    w.le64(s.role.deltas_dropped);
+    w.le64(s.role.bulk_fallbacks);
+    for (const auto& v : s.vnis) {
+        w.le32(v.vni);
+        w.le32(v.incarnation);
+        w.le64(v.sequence);
+        w.u8(v.flags);
+        w.u8(0);
+        w.le16(0);
+        w.le32(v.oldest_hold_ms);
+    }
+}
+
 inline auto write_edge_body(wire::Writer& w, const NatUsage& u) -> void {
     w.u8(u.slot);
     w.u8(0);
@@ -3314,7 +3501,7 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
                 w.bytes(b.vtep);
                 w.bytes(b.public_key);
             } else if constexpr (std::is_same_v<T, EdgeApplied> || std::is_same_v<T, EdgeUsage> ||
-                                 std::is_same_v<T, NatUsage>) {
+                                 std::is_same_v<T, NatUsage> || std::is_same_v<T, StreamStatus>) {
                 write_edge_body(w, b);
             } else if constexpr (std::is_same_v<T, CertRequest>) {
                 w.u8(b.slot);
@@ -3440,6 +3627,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
             return wrap(detail::decode_edge_usage(body));
         case ReportKind::nat_usage:
             return wrap(detail::decode_nat_usage(body));
+        case ReportKind::stream_status:
+            return wrap(detail::decode_stream_status(body));
     }
     return std::unexpected(DecodeError::unknown_value);
 }

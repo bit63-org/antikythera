@@ -35,9 +35,12 @@
 //     stream_status reports (task 9) and the controller answers with a
 //     snapshot. Installing a snapshot clears both.
 //
-// Incarnations (task 7 refines this): a frame whose incarnation differs
-// from the VNI's is taken only as a snapshot part, which starts the VNI
-// over; deltas of another incarnation are dropped.
+// Incarnations (Requirement 4.4): a VNI is a reusable handle, and each
+// reuse is a new incarnation. The first frame of a newer incarnation, of
+// either kind, wipes the VNI (its state through Hooks::wipe, the
+// snapshot being collected and every held delta) and the VNI waits for
+// that incarnation's snapshot. A frame of an older incarnation is
+// refused (stale_incarnation) and changes nothing.
 //
 // Not thread-safe: the role's control thread calls submit() and tick().
 // What it publishes (Hooks::publish) is immutable and may be read from any
@@ -63,16 +66,16 @@ inline constexpr std::chrono::milliseconds default_gap_timeout{5000};
 
 // What submit() did with a frame.
 enum class StreamSubmit : std::uint8_t {
-    part_stored,       // a snapshot part kept; the snapshot is not complete yet
-    snapshot_applied,  // the last part arrived and the snapshot was published
-    snapshot_stale,    // complete, but older than the sequence applied; ignored
-    delta_applied,     // followed the applied sequence (held deltas may have followed it)
-    delta_replay,      // ends at or below the applied sequence; ignored
-    delta_held,        // past the next sequence; held, gap flagged
-    delta_dropped,     // past the next sequence with the hold full, overlapping, or
-                       // of another incarnation; gap flagged unless the latter
-    refused,           // the delta or snapshot failed a check; the state is unchanged
-    part_mismatch,     // a part disagreeing with its snapshot's count or sequence
+    part_stored,        // a snapshot part kept; the snapshot is not complete yet
+    snapshot_applied,   // the last part arrived and the snapshot was published
+    snapshot_stale,     // complete, but older than the sequence applied; ignored
+    delta_applied,      // followed the applied sequence (held deltas may have followed it)
+    delta_replay,       // ends at or below the applied sequence; ignored
+    delta_held,         // past the next sequence; held, gap flagged
+    delta_dropped,      // past the next sequence with the hold full, or overlapping
+    refused,            // the delta or snapshot failed a check; the state is unchanged
+    part_mismatch,      // a part disagreeing with its snapshot's count or sequence
+    stale_incarnation,  // of an older incarnation than the VNI's; ignored
 };
 
 [[nodiscard]] auto to_string(StreamSubmit s) noexcept -> const char*;
@@ -102,6 +105,9 @@ public:
         std::function<std::expected<void, StreamRefusal>(const StreamChange&)> check;
         // Publishes a change that passed every check.
         std::function<void(const StreamChange&)> publish;
+        // Removes a published VNI that a newer incarnation wiped.
+        std::function<void(std::uint32_t vni, const std::shared_ptr<const VniState>& previous)>
+            wipe;
     };
 
     struct Counters {
@@ -123,7 +129,8 @@ public:
         std::uint64_t refused_bad_config{0};
         std::uint64_t refused_nic_in_other_vni{0};
         std::uint64_t refused_over_budget{0};
-        std::uint64_t other_incarnation{0};
+        std::uint64_t stale_incarnations{0};  // frames of an older incarnation
+        std::uint64_t wipes{0};               // VNIs started over for a newer one
     };
 
     // One VNI's place in its stream (stream_status, task 9).
@@ -159,7 +166,6 @@ private:
         std::uint64_t snapshot_id{0};
         std::uint16_t part_count{0};
         std::uint64_t to_sequence{0};
-        std::uint32_t incarnation{0};
         std::vector<bool> received;
         std::size_t count{0};
         std::shared_ptr<VniState> building;
@@ -167,6 +173,7 @@ private:
     struct Vni {
         std::shared_ptr<const VniState> state;  // null before the first snapshot
         std::uint32_t incarnation{0};
+        bool seen{false};  // a frame set the incarnation
         std::optional<Assembly> assembly;
         std::map<std::uint64_t, proto::VpcStream> held;  // by from_sequence
         std::optional<Clock::time_point> gap_since;
@@ -177,6 +184,7 @@ private:
     auto submit_delta(Vni& v, const proto::VpcStream& frame, Clock::time_point now) -> StreamSubmit;
     auto apply_delta(Vni& v, const proto::VpcStream& frame) -> bool;
     auto release_held(Vni& v) -> void;
+    auto wipe(std::uint32_t vni, Vni& v) -> void;
     auto commit(Vni& v, std::shared_ptr<VniState> next, bool whole) -> bool;
     auto count(StreamRefusal r) -> void;
     [[nodiscard]] auto sequence(const Vni& v) const noexcept -> std::uint64_t {

@@ -45,7 +45,7 @@ them. It is a full snapshot of the VPC's mapping, not a delta, so applying
 one is idempotent and a server that missed versions catches up from the
 newest alone. Entries are in strictly increasing NIC ID order (a canonical
 encoding with no duplicates), MACs must be locally administered unicast
-(Requirement 4.2), owner VTEPs must be unicast IPv6 (IPv4-mapped allowed),
+(Requirement 4.3), owner VTEPs must be unicast IPv6 (IPv4-mapped allowed),
 and a frame holds at most 4096 entries; a larger VPC needs a new format
 version.
 

@@ -68,10 +68,22 @@ EC2 concepts map onto it.
 
 #### Acceptance Criteria
 
-1. VM IDs, volume IDs, VPC IDs (VNIs) and NIC IDs SHALL be allocated by the
-   controller, unique across the whole region, and never reused.
-2. MAC addresses SHALL be allocated by the controller from a locally
-   administered range.
+1. VM IDs, volume IDs, VPC IDs and NIC IDs SHALL be allocated by the
+   controller, unique across the whole region, and never reused. A VPC ID
+   is 64-bit and is not a VNI.
+2. A VNI SHALL be a reusable 24-bit wire handle for one VPC at a time.
+   The controller SHALL free a VNI only after every server has reported
+   no longer holding it and a quarantine (default 24 hours) has passed,
+   and SHALL give each reuse a higher incarnation. VPC stream frames
+   carry both the VPC ID and the incarnation, and a role wipes a VNI's
+   state on a newer incarnation and refuses an older one; per-VPC frames
+   (MapUpdate and the rest) rely on the quarantine
+   (fleet-scale-networking Requirements 4.3 and 4.4).
+3. MAC addresses SHALL be allocated by the controller per VPC from the
+   whole locally administered space, unique within the VNI (NICs and the
+   VPC's gateway MAC), and reusable once freed (fleet-scale-networking
+   Requirement 4.5). A network role SHALL refuse state that gives two
+   NICs of one VNI, or a NIC and the gateway, the same MAC.
 
 ### Requirement 5: Mapping distribution
 
@@ -295,7 +307,7 @@ every server answers the same way (oar-net Requirement 12).
 
 1. The controller SHALL keep one configuration per VPC (until subnets
    exist; then per subnet): the gateway MAC, allocated from the MAC pool of
-   Requirement 4.2 so it never collides with a NIC; the IPv4 prefix and
+   Requirement 4.3 so it never collides with a NIC; the IPv4 prefix and
    gateway address; an optional IPv6 /64; up to four DNS servers per
    family; a domain name; the DHCPv4 lease time; and the route table.
 2. Each route SHALL name a destination prefix (IPv4 or IPv6, a default

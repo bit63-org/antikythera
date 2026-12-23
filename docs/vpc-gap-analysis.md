@@ -55,7 +55,10 @@ The parts that make the system a VPC at all are built:
   VNI in persistent tables, refuses any delta that would leave the VPC
   inconsistent, and reads its neighbour, DHCP and security-group answers
   straight from those tables, so a change costs its own size rather than
-  the VPC's. The controller does not produce streams yet (kythira
+  the VPC's. VNIs and MACs are reusable handles: a stream's newer
+  incarnation wipes what a role held for the VNI's old VPC, and no NIC
+  may share the gateway's MAC (task 7). The controller does not produce
+  streams yet (kythira
   `ec2-controller-scale`), and a VNI cannot yet switch between frames
   and a stream (task 8).
 

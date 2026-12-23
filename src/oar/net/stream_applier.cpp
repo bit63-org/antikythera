@@ -28,6 +28,8 @@ auto to_string(StreamSubmit s) noexcept -> const char* {
             return "refused";
         case StreamSubmit::part_mismatch:
             return "part_mismatch";
+        case StreamSubmit::stale_incarnation:
+            return "stale_incarnation";
     }
     return "unknown";
 }
@@ -67,28 +69,45 @@ auto StreamApplier::count(StreamRefusal r) -> void {
 
 auto StreamApplier::submit(const proto::VpcStream& frame, Clock::time_point now) -> StreamSubmit {
     Vni& v = _vnis[frame.vni];
+    if (v.seen && frame.incarnation < v.incarnation) {
+        ++_counters.stale_incarnations;
+        return StreamSubmit::stale_incarnation;
+    }
+    if (v.seen && frame.incarnation > v.incarnation) {
+        wipe(frame.vni, v);
+    }
+    v.seen = true;
+    v.incarnation = frame.incarnation;
     if (frame.kind == proto::StreamKind::snapshot) {
         return submit_part(v, frame, now);
-    }
-    if (v.state && frame.incarnation != v.incarnation) {
-        ++_counters.other_incarnation;
-        ++_counters.deltas_dropped;
-        return StreamSubmit::delta_dropped;
     }
     return submit_delta(v, frame, now);
 }
 
+auto StreamApplier::wipe(std::uint32_t vni, Vni& v) -> void {
+    // The controller reuses a VNI only once every server reported not
+    // holding it, so whatever is left here is stale: drop it whole.
+    std::shared_ptr<const VniState> previous = std::move(v.state);
+    v.state.reset();
+    v.assembly.reset();
+    v.held.clear();
+    v.gap_since.reset();
+    v.need_snapshot = false;
+    ++_counters.wipes;
+    if (previous && _hooks.wipe) {
+        _hooks.wipe(vni, previous);
+    }
+}
+
 auto StreamApplier::submit_part(Vni& v, const proto::VpcStream& frame, Clock::time_point now)
     -> StreamSubmit {
-    if (!v.assembly || v.assembly->snapshot_id != frame.snapshot_id ||
-        v.assembly->incarnation != frame.incarnation) {
+    if (!v.assembly || v.assembly->snapshot_id != frame.snapshot_id) {
         // A new snapshot replaces one still being collected: the controller
         // only starts another when it gave up on the old one.
         v.assembly = Assembly{
             .snapshot_id = frame.snapshot_id,
             .part_count = frame.part_count,
             .to_sequence = frame.to_sequence,
-            .incarnation = frame.incarnation,
             .received = std::vector<bool>(frame.part_count, false),
             .count = 0,
             .building = std::make_shared<VniState>(frame.vni, frame.incarnation, frame.lookup)};
@@ -114,10 +133,9 @@ auto StreamApplier::submit_part(Vni& v, const proto::VpcStream& frame, Clock::ti
     }
 
     std::shared_ptr<VniState> next = std::move(a.building);
-    const std::uint32_t incarnation = a.incarnation;
     const std::uint64_t to = a.to_sequence;
     v.assembly.reset();
-    if (v.state && incarnation == v.incarnation && to < sequence(v)) {
+    if (v.state && to < sequence(v)) {
         ++_counters.snapshots_stale;
         return StreamSubmit::snapshot_stale;
     }
@@ -127,15 +145,9 @@ auto StreamApplier::submit_part(Vni& v, const proto::VpcStream& frame, Clock::ti
         count(ok.error());
         return StreamSubmit::refused;
     }
-    if (v.state && incarnation != v.incarnation) {
-        // Another incarnation starts over: nothing of the old VNI is kept,
-        // held deltas included.
-        v.held.clear();
-    }
     if (!commit(v, std::move(next), true)) {
         return StreamSubmit::refused;
     }
-    v.incarnation = incarnation;
     ++_counters.snapshots_applied;
     v.need_snapshot = false;
     release_held(v);
@@ -230,9 +242,8 @@ auto StreamApplier::release_held(Vni& v) -> void {
     while (!v.held.empty()) {
         auto first = v.held.begin();
         const std::uint64_t applied = sequence(v);
-        if (first->second.to_sequence <= applied || first->first <= applied ||
-            first->second.incarnation != v.incarnation) {
-            // Covered since (a replay), overlapping, or of an old incarnation.
+        if (first->second.to_sequence <= applied || first->first <= applied) {
+            // Covered since (a replay), or overlapping.
             v.held.erase(first);
             continue;
         }

@@ -3161,3 +3161,25 @@ BOOST_AUTO_TEST_CASE(a_stream_vpc_enforces_its_security_groups,
                 Status::failed));
     BOOST_TEST(right.role->streams().counters().refused_missing_reference == 1U);
 }
+
+// fleet-scale-networking task 7: a newer incarnation of a stream VNI
+// wipes what the role held for the old VPC before its snapshot arrives.
+BOOST_AUTO_TEST_CASE(a_reused_stream_vni_is_wiped_first,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Board left{server_one, self_tail};
+    BOOST_REQUIRE(left.role->vpc_stream(stream_snapshot()) == Status::ok);
+    BOOST_REQUIRE(left.role->vswitch().vpc_config(vpc) != nullptr);
+    BOOST_REQUIRE(left.role->mappings().snapshot()->lookup(NicId{nic_c}).has_value());
+
+    auto next = st::delta(2, 2);
+    next.incarnation = 2;
+    BOOST_TEST((left.role->vpc_stream(signed_stream(next)) == Status::ok));  // held
+    BOOST_TEST(left.role->counters().stream_wipes == 1U);
+    BOOST_TEST(left.role->vswitch().vpc_config(vpc) == nullptr);
+    BOOST_TEST(!left.role->mappings().snapshot()->lookup(NicId{nic_c}).has_value());
+    BOOST_TEST(left.role->mappings().snapshot()->stream(vpc) == nullptr);
+
+    // The old incarnation is refused.
+    BOOST_TEST((left.role->vpc_stream(stream_delta(11, {})) == Status::failed));
+    BOOST_TEST(left.role->streams().counters().stale_incarnations == 1U);
+}

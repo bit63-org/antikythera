@@ -1,6 +1,6 @@
 # Implementation Plan — Network control at fleet scale
 
-## Status: 7/18 tasks complete
+## Status: 8/18 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -61,10 +61,17 @@ tasks 14-15. Phases A, B and C can run in parallel.
   a VNI fixed to one mode until task 8 (`frame_for_stream_vni`,
   `stream_frame_vni`). Role tests carry traffic and enforce groups over
   a stream VPC. _Requirements: 4.2, 5.2, 5.4_ (cloud)
-- [ ] 7. Reused VNIs and MACs: incarnation handling (wipe on newer,
+- [x] 7. Reused VNIs and MACs: incarnation handling (wipe on newer,
   refuse older), MAC uniqueness per VNI including the gateway MAC;
   controller-interface Requirement 4 rewritten (VNI and MAC as reusable
-  handles, VPC ID separate). _Requirements: 4.3-4.6_ (cloud)
+  handles, VPC ID separate). As built: the first frame of a newer
+  incarnation, delta or snapshot part, wipes the VNI (`Hooks::wipe`;
+  the role clears its mapping, VpcConfig, security and group state) and
+  the VNI waits for that incarnation's snapshot; older frames are
+  `stale_incarnation`. `gateway_mac` refuses a NIC on the gateway MAC
+  and settings moving the gateway onto a NIC's MAC. Per-VPC frames keep
+  relying on the controller's VNI quarantine. _Requirements: 4.3-4.6_
+  (cloud)
 - [ ] 8. Frames and streams side by side: per-VNI `frames`/`stream`
   mode, both switches, and a network-namespace test moving a live VPC
   each way. _Requirements: 5.6, 10.3_ (cloud)

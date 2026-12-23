@@ -207,9 +207,13 @@ NetRole::NetRole(NetRoleConfig config, MapVerifier verifier)
       _verifier{std::move(verifier)},
       _mappings{_config.vtep},
       _nat_usage{random_epoch()},
-      _streams{
-          StreamApplier::Hooks{.check = [this](const StreamChange& c) { return check_stream(c); },
-                               .publish = [this](const StreamChange& c) { publish_stream(c); }}} {}
+      _streams{StreamApplier::Hooks{
+          .check = [this](const StreamChange& c) { return check_stream(c); },
+          .publish = [this](const StreamChange& c) { publish_stream(c); },
+          .wipe =
+              [this](std::uint32_t vni, const std::shared_ptr<const VniState>& /*previous*/) {
+                  wipe_stream(vni);
+              }}} {}
 
 NetRole::~NetRole() = default;
 
@@ -990,9 +994,22 @@ auto NetRole::vpc_stream(std::span<const std::byte> frame) -> oar::Status {
         case StreamSubmit::delta_dropped:
         case StreamSubmit::refused:
         case StreamSubmit::part_mismatch:
+        case StreamSubmit::stale_incarnation:
             return oar::Status::failed;
     }
     return oar::Status::failed;
+}
+
+auto NetRole::wipe_stream(std::uint32_t vni) -> void {
+    // A newer incarnation reuses the VNI (Requirement 4.4): nothing of the
+    // old VPC may answer for the new one while its snapshot is on the way.
+    ++_counters.stream_wipes;
+    _mappings.publish_stream(vni, nullptr, {}, true);
+    _vswitch->clear_vpc_config(vni);
+    _vswitch->set_security_members(vni, nullptr);
+    static_cast<void>(_vswitch->set_security_policy(vni, nullptr));
+    static_cast<void>(_vswitch->set_subnet_group_policies(vni, {}));
+    static_cast<void>(_vswitch->set_group_members(vni, GroupMembers{}));
 }
 
 auto NetRole::stream_locals(const VniState& state) const -> std::vector<std::uint64_t> {

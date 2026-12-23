@@ -224,7 +224,8 @@ NetRole::NetRole(NetRoleConfig config, MapVerifier verifier)
                   }},
           StreamApplierConfig{.max_held = default_max_held_deltas,
                               .gap_timeout = default_gap_timeout,
-                              .held_budget = _config.budgets.held_deltas}} {}
+                              .held_budget = _config.budgets.held_deltas}},
+      _lookups{_config.lookups} {}
 
 NetRole::~NetRole() = default;
 
@@ -296,6 +297,28 @@ auto NetRole::create(NetRoleConfig config, const std::vector<NetTransport*>& tra
     role->_vtep = std::move(*vtep);
     role->_vswitch = std::make_unique<VSwitch>(role->_mappings, *role->_vtep, VSwitch::Clock::now,
                                                role->_config.flows);
+    NetRole* const self = role.get();
+    role->_vswitch->set_lookup_handlers(
+        {.transmit =
+             [self](const LookupMiss& m, const TxFrame& f) {
+                 return self->hold_lookup(m, HeldPacket{.receive = false,
+                                                        .source = f.source,
+                                                        .vni = m.vni,
+                                                        .protocol = geneve::protocol_ethernet,
+                                                        .nics = std::nullopt,
+                                                        .outer_src = {},
+                                                        .frame = {f.frame.begin(), f.frame.end()}});
+             },
+         .receive =
+             [self](const LookupMiss& m, const geneve::Packet& p, const Ipv6Address& outer) {
+                 return self->hold_lookup(m, HeldPacket{.receive = true,
+                                                        .source = {},
+                                                        .vni = p.vni,
+                                                        .protocol = p.protocol,
+                                                        .nics = p.nics,
+                                                        .outer_src = outer,
+                                                        .frame = {p.inner.begin(), p.inner.end()}});
+             }});
     role->_started = role->_config.clock();
     role->_slots.resize(transports.size());
     // One record per NIC the role can host; the same controller keys sign
@@ -774,6 +797,7 @@ auto NetRole::stream_status(std::uint32_t cursor)
             r.certified_peers = {.use = clamp(certified), .budget = clamp(cache.capacity())};
             r.credentials = {.use = clamp(cache.size()), .budget = clamp(cache.capacity())};
         }
+        r.lookup_cache = {.use = clamp(_lookups.size()), .budget = clamp(_config.lookups.entries)};
         r.pending_notices = clamp(_notices.size());
         r.refused = sc.refused;
         r.over_budget = sc.refused_over_budget + sc.held_over_budget + _counters.map_over_budget;
@@ -1119,6 +1143,7 @@ auto NetRole::frame_mode(std::uint32_t vni, std::uint64_t version, std::uint64_t
 }
 
 auto NetRole::clear_stream(std::uint32_t vni) -> void {
+    _lookups.forget(vni);
     _mappings.publish_stream(vni, nullptr, {}, true);
     _vswitch->clear_vpc_config(vni);
     _vswitch->set_security_members(vni, nullptr);
@@ -1154,6 +1179,8 @@ auto NetRole::check_stream(const StreamChange& c) -> std::expected<void, StreamR
     if (c.whole) {
         leaving += snap->entries(c.vni).size();
     }
+    // Cached lookup entries have their own budget.
+    leaving += _lookups.size();
     if (c.next->nic_count() > leaving &&
         snap->nic_count() - leaving + c.next->nic_count() > _config.budgets.nic_entries) {
         ++_counters.stream_over_budget;
@@ -1179,7 +1206,10 @@ auto NetRole::publish_stream(const StreamChange& c) -> void {
     // mapping swaps the entries in one snapshot, and the whole change
     // below replaces every derived frame the VSwitch held.
     const bool from_frames = c.previous == nullptr && _mappings.snapshot()->version(c.vni) != 0;
-    _mappings.publish_stream(c.vni, c.next, c.nics, c.whole);
+    // A lookup VNI is published as its stream state with its cached
+    // answers on top (task 13); the cache drops those the change touched.
+    const LookupPublish view = _lookups.on_stream(c);
+    _mappings.publish_stream(c.vni, view.state, view.nics, view.whole);
     _left_streams.erase(c.vni);
     if (from_frames) {
         ++_counters.vnis_to_stream;
@@ -1194,8 +1224,8 @@ auto NetRole::publish_stream(const StreamChange& c) -> void {
             ++_counters.stream_config_rejected;
         }
     }
-    if ((c.types & touched_bit(T::membership)) != 0) {
-        _vswitch->set_security_members(c.vni, c.next);
+    if ((c.types & touched_bit(T::membership)) != 0 || view.state != c.next) {
+        _vswitch->set_security_members(c.vni, view.state);
     }
     if ((c.types & touched_security_types) != 0 || c.previous == nullptr) {
         if (!_vswitch->set_security_policy(c.vni, c.next->security_policy())) {
@@ -1212,6 +1242,136 @@ auto NetRole::publish_stream(const StreamChange& c) -> void {
             ++_counters.stream_group_rejected;
         }
     }
+    // Packets held for a destination the change now places go on.
+    if (_lookups.held_count() != 0) {
+        reinject(_lookups.release(c.vni, *view.state));
+    }
+}
+
+auto NetRole::wall_ms() const -> std::uint64_t {
+    if (_config.wall_ms) {
+        return _config.wall_ms();
+    }
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::system_clock::now().time_since_epoch())
+                                          .count());
+}
+
+auto NetRole::hold_lookup(const LookupMiss& miss, HeldPacket packet) -> bool {
+    if (_reinjecting) {
+        return false;  // answered and still unplaced: dropped where it missed
+    }
+    if (!_lookup_worker) {
+        ++_counters.no_lookup;
+        return false;
+    }
+    const auto now = _config.clock ? _config.clock() : VtepClock::now();
+    const LookupDestination d{.vni = miss.vni, .query = miss.query};
+    if (_lookups.negative(d, now)) {
+        ++_counters.lookup_negative_hits;
+        return false;
+    }
+    const auto stream = _streams.state(miss.vni);
+    if (!stream) {
+        return false;
+    }
+    switch (_lookups.hold(d, std::move(packet), now)) {
+        case LookupCache::Hold::first:
+            if (!_lookup_worker->submit(
+                    {.vni = miss.vni, .incarnation = stream->incarnation(), .query = miss.query})) {
+                ++_counters.lookup_submit_refused;
+                static_cast<void>(_lookups.drop(d));
+                return false;
+            }
+            ++_counters.lookups_asked;
+            return true;
+        case LookupCache::Hold::joined:
+            return true;
+        case LookupCache::Hold::dropped:
+            break;  // lookup_queue_drop
+    }
+    return false;
+}
+
+auto NetRole::take_lookups() -> void {
+    const auto now = _config.clock ? _config.clock() : VtepClock::now();
+    for (auto& r : _lookup_worker->take()) {
+        const LookupDestination d{.vni = r.request.vni, .query = r.request.query};
+        if (!r.answer) {
+            ++_counters.lookups_failed;
+            static_cast<void>(_lookups.drop(d));
+            continue;
+        }
+        const auto entry = proto::decode_lookup_entry(*r.answer);
+        if (!entry) {
+            ++_counters.lookups_undecodable;
+            static_cast<void>(_lookups.drop(d));
+            continue;
+        }
+        // The store and the path are not trusted: the controller's
+        // signature, and the answer to the question asked.
+        if (!_verifier(proto::lookup_entry_signed_bytes(*r.answer), entry->signature,
+                       entry->key_id)) {
+            ++_counters.lookups_bad_signature;
+            static_cast<void>(_lookups.drop(d));
+            continue;
+        }
+        if (entry->vni != r.request.vni || entry->incarnation != r.request.incarnation ||
+            entry->query != r.request.query) {
+            ++_counters.lookups_wrong_answer;
+            static_cast<void>(_lookups.drop(d));
+            continue;
+        }
+        ++_counters.lookups_answered;
+        // NIC IDs are region-unique: one mapped in another VNI here is a
+        // conflict, as a stream's would be.
+        if (!entry->negative()) {
+            const auto other = _mappings.snapshot()->lookup(
+                geneve::NicId{proto::detail::stream_le64(entry->records.front().body, 0)});
+            if (other && other->vni != entry->vni) {
+                ++_counters.lookups_refused.at(static_cast<std::size_t>(LookupRefusal::conflict));
+                static_cast<void>(_lookups.drop(d));
+                continue;
+            }
+        }
+        auto published = _lookups.accept(*entry, _streams.state(d.vni), now, wall_ms());
+        if (!published) {
+            ++_counters.lookups_refused.at(static_cast<std::size_t>(published.error()));
+            if (published.error() != LookupRefusal::held) {
+                static_cast<void>(_lookups.drop(d));
+                continue;
+            }
+        } else {
+            for (const auto& p : *published) {
+                publish_lookup(p);
+            }
+        }
+        // The packets waiting on this question go on: placed now, or (a
+        // negative answer) dropped where they missed.
+        if (const auto state = _mappings.snapshot()->stream_ptr(d.vni); state) {
+            reinject(_lookups.release(d.vni, *state, d.query));
+        } else {
+            static_cast<void>(_lookups.drop(d));
+        }
+    }
+}
+
+auto NetRole::publish_lookup(const LookupPublish& p) -> void {
+    _mappings.publish_stream(p.vni, p.state, p.nics, p.whole);
+    _vswitch->set_security_members(p.vni, p.state);
+}
+
+auto NetRole::reinject(std::vector<HeldPacket> packets) -> void {
+    _reinjecting = true;
+    for (const HeldPacket& p : packets) {
+        ++_counters.lookups_released;
+        if (p.receive) {
+            static_cast<void>(_vswitch->receive(p.packet(), p.outer_src));
+        } else {
+            _vswitch->transmit({.source = p.source, .frame = p.frame});
+        }
+    }
+    _reinjecting = false;
 }
 
 auto NetRole::route_notice(const proto::FrameNotice& n) -> void {
@@ -1249,7 +1409,8 @@ auto NetRole::start_bulk() -> void {
         return;
     }
     if (_bulk_source != nullptr) {
-        if (!_bulk_source->set_config(*_bulk_tls)) {
+        if (!_bulk_source->set_config(*_bulk_tls) ||
+            (_lookup_source != nullptr && !_lookup_source->set_config(*_bulk_tls))) {
             ++_counters.bulk_setup_failed;  // keeps the certificate it had
         }
         return;
@@ -1270,6 +1431,30 @@ auto NetRole::start_bulk() -> void {
     }
     set_bulk_worker(std::move(*worker), _bulk_config->probe_interval);
     _bulk_source = raw;
+    start_lookups();
+}
+
+auto NetRole::start_lookups() -> void {
+    if (_lookup_worker) {
+        return;  // a worker the caller supplied
+    }
+    // Lookups ask the same stores on a connection of their own.
+    auto source = TlsFrameSource::create(*_bulk_tls);
+    if (!source) {
+        ++_counters.bulk_setup_failed;
+        return;
+    }
+    auto* raw = source->get();
+    auto worker = LookupWorker::create(
+        std::move(*source), LookupClientConfig{.endpoints = _bulk_config->endpoints,
+                                               .attempts = 2,
+                                               .attempt_timeout = std::chrono::milliseconds{500}});
+    if (!worker) {
+        ++_counters.bulk_setup_failed;
+        return;
+    }
+    _lookup_worker = std::move(*worker);
+    _lookup_source = raw;
 }
 
 auto NetRole::set_bulk_worker(std::unique_ptr<BulkWorker> worker,
@@ -1327,6 +1512,14 @@ auto NetRole::bulk_poll_fds(std::vector<pollfd>& out) const -> void {
     if (_bulk_worker) {
         out.push_back({.fd = _bulk_worker->fd(), .events = POLLIN, .revents = 0});
     }
+    if (_lookup_worker) {
+        out.push_back({.fd = _lookup_worker->fd(), .events = POLLIN, .revents = 0});
+    }
+}
+
+auto NetRole::set_lookup_worker(std::unique_ptr<LookupWorker> worker) -> void {
+    _lookup_source = nullptr;
+    _lookup_worker = std::move(worker);
 }
 
 auto NetRole::take_fetched() -> std::vector<FetchResult> {
@@ -1439,6 +1632,9 @@ auto NetRole::poll() -> bool {
             }
         }
     }
+    if (_lookup_worker) {
+        take_lookups();
+    }
     for (auto& s : _slots) {
         more = s.function->pci().poll() || more;
     }
@@ -1463,6 +1659,13 @@ auto NetRole::tick(VtepClock::time_point now) -> VtepClock::time_point {
     static_cast<void>(_streams.tick(now));
     probe_bulk(now);
     next = std::min(next, now + vswitch_poll_interval);
+    for (const auto& p : _lookups.expire(now)) {
+        publish_lookup(p);
+    }
+    static_cast<void>(_lookups.expire_held(now));
+    if (const auto due = _lookups.next_deadline(); due) {
+        next = std::min(next, *due);
+    }
     track_mtu(now);
     refresh_edges();
     return next;

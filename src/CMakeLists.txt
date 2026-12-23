@@ -49,6 +49,7 @@ add_library(ak_oar_net
   oar/net/tunnel.cpp
   oar/net/tunnel_peers.cpp
   oar/net/credentials.cpp
+  oar/net/lookup_cache.cpp
   oar/net/stream_applier.cpp
   oar/net/udp_endpoint.cpp
   oar/net/virtio_net.cpp

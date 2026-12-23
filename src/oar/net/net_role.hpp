@@ -208,6 +208,8 @@
 #include "oar/net/mtu.hpp"
 #include "oar/net/tunnel.hpp"
 #include "oar/net/credentials.hpp"
+#include "oar/net/lookup_cache.hpp"
+#include "oar/net/lookup_client.hpp"
 #include "oar/net/stream_applier.hpp"
 #include "oar/net/tunnel_peers.hpp"
 #include "oar/net/udp_endpoint.hpp"
@@ -301,6 +303,13 @@ struct NetRoleConfig {
         std::size_t held_deltas{4096};
     };
     Budgets budgets{};
+    // Lookup VNIs (task 13): the cache's budget (its `entries`, reported as
+    // the lookup cache budget, apart from nic_entries), lifetimes and the
+    // bounds on held packets.
+    LookupCacheConfig lookups{};
+    // Unix milliseconds, for a lookup answer's not_after. Empty:
+    // system_clock.
+    std::function<std::uint64_t()> wall_ms{};
 };
 
 struct RoleCounters {
@@ -392,6 +401,25 @@ struct RoleCounters {
     std::uint64_t stream_config_rejected{0};   // the VSwitch refused a checked config: a bug
     std::uint64_t stream_group_rejected{0};    // the VSwitch refused group policies or lists
     std::uint64_t stream_wipes{0};             // stream VNIs wiped for a newer incarnation
+    // Lookups (task 13; the cache's own counters say what it kept, dropped
+    // and held). Asked: a lookup went to the worker; submit_refused: its
+    // queue was full (the packet dropped); no_lookup: a miss with no
+    // lookup channel; negative_hits: a miss a cached negative answered.
+    // An answer is undecodable, badly signed, for another question than
+    // asked, or refused by the cache (by LookupRefusal); `failed`: every
+    // store attempt failed. Released: held packets put back through the
+    // VSwitch once their answer came.
+    std::uint64_t lookups_asked{0};
+    std::uint64_t lookups_answered{0};
+    std::uint64_t lookups_failed{0};
+    std::uint64_t lookup_submit_refused{0};
+    std::uint64_t no_lookup{0};
+    std::uint64_t lookup_negative_hits{0};
+    std::uint64_t lookups_undecodable{0};
+    std::uint64_t lookups_bad_signature{0};
+    std::uint64_t lookups_wrong_answer{0};
+    std::array<std::uint64_t, 6> lookups_refused{};  // by LookupRefusal
+    std::uint64_t lookups_released{0};
 };
 
 // The identity a function carries between attachments: never in any
@@ -464,9 +492,17 @@ public:
                          std::chrono::milliseconds probe_interval = std::chrono::seconds{60})
         -> void;
     [[nodiscard]] auto bulk_worker() noexcept -> BulkWorker* { return _bulk_worker.get(); }
-    // Appends the worker's eventfd, so the caller's poll wakes for
-    // finished fetches; poll() then takes them.
+    // Appends the bulk and lookup workers' eventfds, so the caller's poll
+    // wakes for finished fetches and lookups; poll() then takes them.
     auto bulk_poll_fds(std::vector<pollfd>& out) const -> void;
+    // Lookup VNIs (task 13): the role asks `worker` (made with the bulk
+    // channel's stores by start_bulk, or a test's) about destinations its
+    // lookup VNIs do not hold, caches the verified answers and puts the
+    // packets that waited back through the VSwitch. Without a worker a
+    // lookup VNI's misses are dropped where they missed (no_lookup).
+    auto set_lookup_worker(std::unique_ptr<LookupWorker> worker) -> void;
+    [[nodiscard]] auto lookup_worker() noexcept -> LookupWorker* { return _lookup_worker.get(); }
+    [[nodiscard]] auto lookups() const noexcept -> const LookupCache& { return _lookups; }
     // True while the channel is configured and its last fetch did not fall
     // back (stream_status' bulk flag): the controller sends notices only
     // then. A fallback counts it down until a fetch succeeds again, which
@@ -566,6 +602,8 @@ private:
     // Starts the bulk channel (or hands the source a renewed certificate)
     // once both its configuration and a certificate are present.
     auto start_bulk() -> void;
+    // The lookup worker, on the bulk channel's stores, once that started.
+    auto start_lookups() -> void;
     // Submits a notice to the channel, or keeps it for OarLink delivery.
     auto route_notice(const proto::FrameNotice& n) -> void;
     auto keep_for_oarlink(const proto::FrameNotice& n) -> void;
@@ -588,6 +626,13 @@ private:
     auto check_stream(const StreamChange& change) -> std::expected<void, StreamRefusal>;
     auto publish_stream(const StreamChange& change) -> void;
     auto wipe_stream(std::uint32_t vni) -> void;
+    // Lookups: a VSwitch miss to hold; the worker's answers; a changed
+    // view to publish; held packets to put back through the VSwitch.
+    auto hold_lookup(const LookupMiss& miss, HeldPacket packet) -> bool;
+    auto take_lookups() -> void;
+    auto publish_lookup(const LookupPublish& p) -> void;
+    auto reinject(std::vector<HeldPacket> packets) -> void;
+    [[nodiscard]] auto wall_ms() const -> std::uint64_t;
     auto clear_stream(std::uint32_t vni) -> void;
     // Whether a per-VPC frame of `version`, its kind last applied at
     // `applied` (0 for never), goes on: always for a frame VNI; for a
@@ -618,6 +663,9 @@ private:
     std::optional<VtepClock::time_point> _next_probe;
     std::chrono::milliseconds _probe_interval{std::chrono::seconds{60}};
     std::deque<FetchResult> _fetched;
+    std::unique_ptr<LookupWorker> _lookup_worker;
+    TlsFrameSource* _lookup_source{nullptr};  // owned by _lookup_worker, when start_bulk made it
+    bool _reinjecting{false};                 // held packets going back: a miss now drops
     std::unique_ptr<Vtep> _vtep;
     std::unique_ptr<VSwitch> _vswitch;
     std::map<std::uint32_t, std::uint64_t> _vpc_versions;      // applied config version, by VNI
@@ -652,6 +700,7 @@ private:
     std::unique_ptr<MetadataServer> _md_server;
     std::unique_ptr<MetadataTap> _md_tap;
     StreamApplier _streams;
+    LookupCache _lookups;  // after _config, which sizes it
     RoleCounters _counters;
 };
 

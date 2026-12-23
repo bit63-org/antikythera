@@ -203,7 +203,7 @@ auto StreamApplier::apply_delta(Vni& v, const proto::VpcStream& frame) -> bool {
         count(ok.error());
         return false;
     }
-    if (!commit(v, std::move(next), false)) {
+    if (!commit(v, std::move(next), false, frame.records)) {
         return false;
     }
     _counters.records_applied += frame.records.size();
@@ -211,13 +211,15 @@ auto StreamApplier::apply_delta(Vni& v, const proto::VpcStream& frame) -> bool {
     return true;
 }
 
-auto StreamApplier::commit(Vni& v, std::shared_ptr<VniState> next, bool whole) -> bool {
+auto StreamApplier::commit(Vni& v, std::shared_ptr<VniState> next, bool whole,
+                           std::span<const proto::StreamRecord> records) -> bool {
     StreamChange change{.vni = next->vni(),
                         .next = nullptr,
                         .previous = v.state,
                         .whole = whole,
                         .types = whole ? ~TouchedTypes{0} : next->touched_types(),
-                        .nics = {}};
+                        .nics = {},
+                        .records = records};
     if (!whole) {
         for (const TouchedKey& k : next->touched()) {
             if (k.type == proto::StreamRecordType::nic_binding) {

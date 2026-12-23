@@ -53,6 +53,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -98,6 +99,9 @@ struct StreamChange {
     bool whole{false};                         // a snapshot: everything changed
     TouchedTypes types{0};                     // record types touched (all for a snapshot)
     std::vector<std::uint64_t> nics;           // NIC IDs touched (not for a snapshot)
+    // A delta's records, valid only during the hooks (empty for a
+    // snapshot): the lookup cache applies them to its own view (task 13).
+    std::span<const proto::StreamRecord> records;
 };
 
 class StreamApplier {
@@ -196,7 +200,8 @@ private:
     auto apply_delta(Vni& v, const proto::VpcStream& frame) -> bool;
     auto release_held(Vni& v) -> void;
     auto wipe(std::uint32_t vni, Vni& v) -> void;
-    auto commit(Vni& v, std::shared_ptr<VniState> next, bool whole) -> bool;
+    auto commit(Vni& v, std::shared_ptr<VniState> next, bool whole,
+                std::span<const proto::StreamRecord> records = {}) -> bool;
     auto count(StreamRefusal r) -> void;
     [[nodiscard]] auto sequence(const Vni& v) const noexcept -> std::uint64_t {
         return v.state ? v.state->sequence() : 0;

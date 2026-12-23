@@ -257,6 +257,7 @@
 #include "oar/net/security_engine.hpp"
 #include "oar/net/virtio_net.hpp"
 #include "oar/net/vtep_policy.hpp"
+#include "proto/lookup_entry.hpp"
 
 namespace ak::oar::net {
 
@@ -685,6 +686,27 @@ struct SwitchCounters {
     std::uint64_t rx_nat{0};                    // translated back and delivered to a local NIC
     std::uint64_t rx_drop_nat_no_flow{0};       // for a NAT gateway, with no NAT flow
     std::uint64_t deliver_failed{0};            // a port refused a frame (it counts why)
+    // Lookup VNIs (fleet-scale-networking task 13): packets the lookup
+    // handler held for an unknown destination, or received from an
+    // unknown source NIC. A miss it does not hold ends at the counter the
+    // miss would have reached anyway.
+    std::uint64_t tx_lookup_held{0};
+    std::uint64_t rx_lookup_held{0};
+};
+
+// A destination of a `lookup` VNI the VSwitch could not place
+// (fleet-scale-networking Requirement 7.3): the question to ask.
+struct LookupMiss {
+    std::uint32_t vni{0};
+    proto::LookupQuery query;
+};
+
+// Who holds a lookup VNI's missed packets while their answer is fetched.
+// Each returns true if it took the packet (a copy: the spans are only
+// valid during the call); false drops it where the miss was.
+struct LookupHandlers {
+    std::function<bool(const LookupMiss&, const TxFrame&)> transmit;
+    std::function<bool(const LookupMiss&, const geneve::Packet&, const Ipv6Address&)> receive;
 };
 
 class VSwitch final : public FrameSink {
@@ -829,6 +851,16 @@ public:
 
     [[nodiscard]] auto counters() const noexcept -> const SwitchCounters& { return _counters; }
 
+    // Lookup VNIs (fleet-scale-networking task 13). In a VNI whose stream
+    // state is flagged lookup, a miss goes to these handlers instead of
+    // straight to its drop: a unicast MAC no NIC holds (mac), an ARP or
+    // NS for an on-link address no NIC owns (ipv4, ipv6), a routed
+    // destination no NIC owns (ipv4, ipv6) or a NIC route's target that is
+    // not mapped (nic), and, received, a source NIC this VTEP does not
+    // map (nic), asked before check_ingress so receive judges only
+    // mappings it holds and verified (Requirement 7.4). Never flooded.
+    auto set_lookup_handlers(LookupHandlers handlers) -> void { _lookup = std::move(handlers); }
+
 private:
     struct NicIdHash {
         auto operator()(geneve::NicId id) const noexcept -> std::size_t;
@@ -873,6 +905,11 @@ private:
         std::map<neighbor::Ipv4Address, geneve::NicId> ipv4;
         std::map<Ipv6Address, geneve::NicId> ipv6;
     };
+
+    // A transmit miss in a lookup VNI: true if the handler held it.
+    auto lookup_miss(std::uint32_t vni, const proto::LookupQuery& query, geneve::NicId src,
+                     std::span<const std::byte> frame) -> bool;
+    [[nodiscard]] auto lookup_vni(std::uint32_t vni) const -> bool;
 
     // True if the frame was an ARP or ND frame fully handled here (answered
     // or dropped); false to forward it normally.
@@ -995,6 +1032,11 @@ private:
     // Whether two NICs share a link: the same VNI and, once the VNI has a
     // config, the same subnet.
     [[nodiscard]] auto same_subnet(const NicBinding& a, const NicBinding& b) const -> bool;
+    // Whether an address is inside the NIC's own subnet (an ARP or NS
+    // target a lookup VNI may ask about).
+    [[nodiscard]] auto on_link4(const NicBinding& binding, const neighbor::Ipv4Address& ip) const
+        -> bool;
+    [[nodiscard]] auto on_link6(const NicBinding& binding, const Ipv6Address& ip) const -> bool;
 
     const MappingTable* _mappings;
     Underlay* _underlay;
@@ -1020,6 +1062,7 @@ private:
     std::vector<Ipv6Address> _edges;          // ascending
     std::vector<Ipv6Address> _healthy_edges;  // ascending, a subset of _edges
     SwitchCounters _counters;
+    LookupHandlers _lookup;
 };
 
 }  // namespace ak::oar::net

@@ -221,6 +221,7 @@ ak_add_test(bulk_fetch_test SOURCES bulk_fetch_test.cpp LIBS ak::oar_net_bulk ak
 ak_add_test(vpc_stream_test SOURCES vpc_stream_test.cpp LIBS ak::proto)
 ak_add_test(lookup_entry_test SOURCES lookup_entry_test.cpp LIBS ak::proto)
 ak_add_test(stream_applier_test SOURCES stream_applier_test.cpp LIBS ak::oar_net)
+ak_add_test(lookup_cache_test SOURCES lookup_cache_test.cpp LIBS ak::oar_net)
 ak_add_test(key_store_test     SOURCES key_store_test.cpp     LIBS ak::helm)
 ak_add_test(sealed_store_test SOURCES sealed_store_test.cpp LIBS ak::helm)
 ak_add_test(image_cache_test SOURCES image_cache_test.cpp LIBS ak::helm OpenSSL::Crypto)

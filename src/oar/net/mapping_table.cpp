@@ -281,6 +281,21 @@ auto MappingTable::publish_stream(std::uint32_t vni, std::shared_ptr<const VniSt
             }
         }
     }
+    if (next && whole) {
+        // A frame VNI moving to its stream (task 8) loses its frame entries
+        // in the same snapshot, so no reader sees both or neither. The
+        // version stays, so only a newer MapUpdate can move it back.
+        if (const auto it = current->_frames->vpcs.find(vni);
+            it != current->_frames->vpcs.end() && !it->second.entries.empty()) {
+            auto frames = std::make_shared<MappingSnapshot::Frames>(*current->_frames);
+            auto& vpc = frames->vpcs.at(vni);
+            for (const MapEntry& old : vpc.entries) {
+                frames->nics.erase(old.nic_id);
+            }
+            vpc.entries.clear();
+            snap->_frames = std::move(frames);
+        }
+    }
     if (next) {
         snap->_streams.set(vni, std::move(next));
     } else {

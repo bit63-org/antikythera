@@ -59,8 +59,9 @@ The parts that make the system a VPC at all are built:
   incarnation wipes what a role held for the VNI's old VPC, and no NIC
   may share the gateway's MAC (task 7). The controller does not produce
   streams yet (kythira
-  `ec2-controller-scale`), and a VNI cannot yet switch between frames
-  and a stream (task 8).
+  `ec2-controller-scale`). A VNI moves between frames and a stream
+  live, in either direction, so the fleet can switch VPC by VPC
+  (task 8).
 
 What the fabric gives a tenant today is one flat L2 segment per VPC: every
 NIC can reach every other NIC in the VPC, nothing outside it can reach in,

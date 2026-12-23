@@ -396,9 +396,8 @@ As built (task 6):
   check subnet containment at lookup time, so an address change never
   rebuilds anything. The SecurityEngine takes memberships from a
   `MemberSource`, which a stream VNI's `VniState` is.
-- Until task 8 a VNI is one mode for good: per-VNI frames for a stream
-  VNI are refused (`frame_for_stream_vni`), and a stream for a VNI that
-  has a MapUpdate is refused (`stream_frame_vni`).
+- As first built a VNI kept its first mode; task 8 made it switch
+  (below).
 - `over_budget` is reserved for task 9.
 - `fuzz_stream_applier` drives scripts over a small key space and
   compares every accept, refuse, record and lookup with a naive applier
@@ -412,6 +411,35 @@ A VNI is in one of two modes in the role: `frames` (today's
 to `stream` and discards frame state; a snapshot frame whose version is
 higher than the last applied frame version moves it back. The controller
 chooses per VNI, so a fleet moves VPC by VPC and can move back.
+
+As built (task 8):
+- **To stream.** Stream frames are accepted for a frame VNI. The first
+  published state (a complete snapshot that passes every check) moves
+  the VNI: `MappingTable::publish_stream` empties the VNI's MapUpdate
+  entries in the same mapping snapshot that adds the stream's NICs
+  (keeping the MapUpdate version), so no packet sees both or neither;
+  the whole change then replaces the VpcConfig, security policy and
+  members, and group policies and lists in the VSwitch, and the frames'
+  neighbour tables are dropped. Counted as `vnis_to_stream`.
+- **Back to frames.** Every frame kind's applied version is kept while
+  the VNI is a stream. A MapUpdate, VpcConfig, SecurityPolicy,
+  GroupPolicy or GroupMembers for a stream VNI with a version above its
+  kind's wipes and forgets the stream state, then applies as on a frame
+  VNI (`vnis_to_frames`); the controller re-sends every kind at higher
+  versions, and the VNI serves only what has arrived until it has. A
+  frame at or below its kind's version is refused
+  (`frame_for_stream_vni`), so a late frame cannot flip the VNI.
+- **No flapping on late stream frames.** The role remembers where it
+  left the stream (incarnation, sequence). Until a stream snapshot past
+  that point (or a newer incarnation) arrives, older snapshots and every
+  delta are refused (`stream_stale_for_frames`): deltas could not apply
+  before a snapshot anyway, and held ones would raise `need_snapshot`
+  for a VNI the controller now serves with frames.
+- `tests/stream_netns.sh` runs three roles with guests, moves the VPC
+  to its stream one role at a time under ping (so for a while roles
+  disagree on the mode), back to frames, and to the stream again, with
+  no loss beyond noise. `vpc_netns_role` gained `stream`, `frames` and
+  `mode` control verbs; kernel-interop runs it.
 
 ### Reused VNIs and MACs
 

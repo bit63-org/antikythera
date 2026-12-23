@@ -42,6 +42,16 @@
 //   status ID     "status ID certified=C list=L sessions=S": the tunnel's
 //                 peers by kind, and how many can send
 //
+// and (fleet-scale-networking task 8, tests/stream_netns.sh) moves the
+// live VPC between frames and a stream:
+//
+//   stream ID     applies a VpcStream snapshot describing the same VPC
+//                 (without --security or edges), each a newer sequence;
+//                 the VNI moves to stream mode; "done ID"
+//   frames ID     applies the MapUpdate and VpcConfig again at the next
+//                 versions; the VNI moves back to frames; "done ID"
+//   mode ID       "mode ID stream" or "mode ID frames"
+//
 // The VPC (tests/vpc_netns.sh uses the same values):
 //
 //   VNI 0xAB0001, gateway MAC 02:00:00:00:00:fe, blocks 10.0.0.0/16 and
@@ -123,7 +133,9 @@
 #include "proto/security_policy.hpp"
 #include "proto/tunnel_peers.hpp"
 #include "proto/vpc_config.hpp"
+#include "proto/vpc_stream.hpp"
 #include "proto/vtep_credential.hpp"
+#include "vpc_stream_support.hpp"
 
 namespace {
 
@@ -243,13 +255,13 @@ auto private_key(int role) -> net::wg::Key {
 
 // `vteps` holds role N's VTEP at N - 1; NICs of roles not running are left
 // out.
-auto map_frame(std::uint64_t server, const std::vector<net::Ipv6Address>& vteps, bool security)
-    -> std::optional<std::vector<std::byte>> {
+auto map_frame(std::uint64_t server, const std::vector<net::Ipv6Address>& vteps, bool security,
+               std::uint64_t version = 1) -> std::optional<std::vector<std::byte>> {
     proto::MapUpdate m{};
     m.server_id = server;
     m.key_id = key_id;
     m.vni = vni;
-    m.map_version = 1;
+    m.map_version = version;
     for (const Nic& n : nics) {  // ascending IDs
         if (static_cast<std::size_t>(n.role) > vteps.size()) {
             continue;
@@ -275,13 +287,13 @@ auto map_frame(std::uint64_t server, const std::vector<net::Ipv6Address>& vteps,
     return *bytes;
 }
 
-auto vpc_frame(std::uint64_t server, bool security, int gateway_role)
+auto vpc_frame(std::uint64_t server, bool security, int gateway_role, std::uint64_t version = 1)
     -> std::optional<std::vector<std::byte>> {
     proto::VpcConfigFrame c{};
     c.server_id = server;
     c.key_id = key_id;
     c.vni = vni;
-    c.config_version = 1;
+    c.config_version = version;
     c.gateway_mac = mac_of(0xFE);
     c.ipv4_blocks = {{.prefix = {std::byte{10}, std::byte{0}, std::byte{0}, std::byte{0}},
                       .length = block_length}};
@@ -362,6 +374,104 @@ auto vpc_frame(std::uint64_t server, bool security, int gateway_role)
         return std::nullopt;
     }
     proto::set_vpc_config_signature(*bytes, signer().sign(proto::vpc_config_signed_bytes(*bytes)));
+    return *bytes;
+}
+
+// The plain VPC (no security, no gateways) of map_frame() and vpc_frame()
+// as one VpcStream snapshot ending at `sequence`. It names no server.
+auto stream_frame(const std::vector<net::Ipv6Address>& vteps, std::uint64_t sequence)
+    -> std::optional<std::vector<std::byte>> {
+    namespace st = ak::test::stream;
+    using T = proto::StreamRecordType;
+    constexpr std::string_view domain = "ec2.internal";
+    const auto local = static_cast<std::uint8_t>(proto::StreamRouteKind::local);
+    const auto gateway = mac_of(0xFE);
+    net::VniState records{vni, 1, false};  // sorts the snapshot's records
+    const auto put = [&records](T type, std::vector<std::byte> body) {
+        records.apply({.type = type, .op = proto::StreamOp::put, .body = std::move(body)});
+    };
+    put(T::vpc_settings, st::Body{}
+                             .bytes(gateway)
+                             .u8(1)  // one IPv4 block
+                             .u8(1)  // an IPv6 block
+                             .u8(1)  // one DNS server
+                             .u8(0)
+                             .u8(domain.size())
+                             .u8(0)
+                             .le32(lease_seconds)
+                             .le32(0)
+                             .bytes(ula(0))
+                             .bytes({10, 0, 0, 0})
+                             .u8(block_length)
+                             .zero(3)
+                             .bytes({10, 0, 0, 2})
+                             .text(domain)
+                             .take());
+    put(T::route_table, st::Body{}.le16(main_table).u8(proto::vpc_table_flag_main).zero(5).take());
+    put(T::route, st::Body{}
+                      .le16(main_table)
+                      .u8(static_cast<std::uint8_t>(proto::RouteFamily::ipv4))
+                      .u8(block_length)
+                      .bytes({10, 0, 0, 0})
+                      .zero(12)
+                      .u8(local)
+                      .zero(3)
+                      .le64(0)
+                      .take());
+    put(T::route, st::Body{}
+                      .le16(main_table)
+                      .u8(static_cast<std::uint8_t>(proto::RouteFamily::ipv6))
+                      .u8(ula_length)
+                      .bytes(ula(0))
+                      .u8(local)
+                      .zero(3)
+                      .le64(0)
+                      .take());
+    for (const std::uint8_t sub : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}}) {
+        put(T::subnet, st::Body{}
+                           .le64(subnet_id(sub))
+                           .bytes({10, 0, sub, 0})
+                           .le16(main_table)
+                           .u8(proto::vpc_subnet_flag_ipv6)
+                           .u8(subnet_length)
+                           .bytes(ula(sub))
+                           .take());
+    }
+    for (const Nic& n : nics) {
+        if (static_cast<std::size_t>(n.role) > vteps.size()) {
+            continue;
+        }
+        const std::uint8_t flags = n.id == appliance ? proto::map_entry_no_source_dest_check : 0;
+        put(T::nic_binding, st::Body{}
+                                .le64(n.id)
+                                .le64(subnet_id(n.subnet))
+                                .bytes(vteps.at(static_cast<std::size_t>(n.role - 1)))
+                                .bytes(mac_of(n.id))
+                                .u8(flags)
+                                .u8(0)
+                                .take());
+        put(T::ipv4_address, st::Body{}.bytes(ipv4_of(n)).le64(n.id).take());
+        put(T::ipv6_address, st::Body{}.bytes(ipv6_of(n)).le64(n.id).take());
+    }
+    proto::VpcStream f{.key_id = key_id,
+                       .vpc_id = vni,
+                       .vni = vni,
+                       .incarnation = 1,
+                       .cell_scope = 0,
+                       .kind = proto::StreamKind::snapshot,
+                       .lookup = false,
+                       .part = 0,
+                       .part_count = 1,
+                       .snapshot_id = sequence,
+                       .from_sequence = 0,
+                       .to_sequence = sequence,
+                       .records = records.records(),
+                       .signature = {}};
+    auto bytes = proto::encode_vpc_stream(f);
+    if (!bytes) {
+        return std::nullopt;
+    }
+    proto::set_vpc_stream_signature(*bytes, signer().sign(proto::vpc_stream_signed_bytes(*bytes)));
     return *bytes;
 }
 
@@ -933,6 +1043,9 @@ auto main(int argc, char** argv) -> int {
         }
     }
     std::string pending;
+    std::uint64_t frame_version = 1;
+    std::uint64_t stream_sequence = 0;
+    constexpr std::uint64_t stream_step = 10;
     const auto command = [&](std::string_view line) {
         const auto space = line.find(' ');
         const auto verb = line.substr(0, space);
@@ -965,6 +1078,31 @@ auto main(int argc, char** argv) -> int {
             }
             std::println("status {} certified={} list={} sessions={}", id, certified, listed,
                          sessions);
+        } else if (verb == "stream") {
+            const auto frame = opts->security || opts->edge1
+                                   ? std::nullopt
+                                   : stream_frame(vteps, stream_sequence += stream_step);
+            if (!frame || (*role)->vpc_stream(*frame) != Status::ok ||
+                (*role)->mappings().snapshot()->stream(vni) == nullptr) {
+                std::println("refused {}", id);
+                return;
+            }
+            std::println("done {}", id);
+        } else if (verb == "frames") {
+            ++frame_version;
+            const auto m = map_frame(server, vteps, opts->security, frame_version);
+            const auto v =
+                vpc_frame(server, opts->security, opts->edge1 ? opts->role : 0, frame_version);
+            if (!m || !v || (*role)->map_update(*m) != Status::ok ||
+                (*role)->vpc_config(*v) != Status::ok) {
+                std::println("refused {}", id);
+                return;
+            }
+            std::println("done {}", id);
+        } else if (verb == "mode") {
+            std::println(
+                "mode {} {}", id,
+                (*role)->mappings().snapshot()->stream(vni) != nullptr ? "stream" : "frames");
         } else {
             std::println("unknown {}", line);
         }

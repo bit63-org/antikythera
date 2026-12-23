@@ -317,6 +317,12 @@ set_tests_properties(vpc_netns_edge PROPERTIES TIMEOUT 400 SKIP_RETURN_CODE 77)
 add_test(NAME certified_netns
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/certified_netns.sh $<TARGET_FILE:vpc_netns_role>)
 set_tests_properties(certified_netns PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+# Frames and streams side by side (fleet-scale-networking task 8): three
+# roles move a live VPC to its stream and back under traffic. Root only,
+# like vpc_netns; CI runs tests/stream_netns.sh under sudo.
+add_test(NAME stream_netns
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/stream_netns.sh $<TARGET_FILE:vpc_netns_role>)
+set_tests_properties(stream_netns PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 # dpu-profiles task 3: the Ethernet mailbox through AF_PACKET on a veth
 # pair. Root only, like vpc_netns; CI runs tests/ethernet_mailbox_netns.sh
 # under sudo.

@@ -3107,17 +3107,6 @@ BOOST_AUTO_TEST_CASE(a_stream_vpc_carries_traffic_between_roles,
     BOOST_TEST(left.role->streams().counters().refused_still_referenced == 1U);
     BOOST_TEST(left.role->mappings().snapshot()->lookup(NicId{nic_a}).has_value());
 
-    // Per-VPC frames for a stream VNI are refused, and stream frames for a
-    // frame VNI, until task 8 lets a VNI move between the two.
-    BOOST_TEST(
-        (left.role->map_update(signed_map(server_one, 1, {{nic_a, self_tail}})) == Status::failed));
-    BOOST_TEST(left.role->counters().frame_for_stream_vni == 1U);
-    One fresh;
-    BOOST_REQUIRE(fresh.role->map_update(signed_map(server_one, 1, {{nic_a, self_tail}})) ==
-                  Status::ok);
-    BOOST_TEST((fresh.role->vpc_stream(snapshot) == Status::failed));
-    BOOST_TEST(fresh.role->counters().stream_frame_vni == 1U);
-
     // A frame signed by no controller key is refused before anything.
     auto forged = snapshot;
     forged.back() ^= std::byte{1};
@@ -3182,4 +3171,57 @@ BOOST_AUTO_TEST_CASE(a_reused_stream_vni_is_wiped_first,
     // The old incarnation is refused.
     BOOST_TEST((left.role->vpc_stream(stream_delta(11, {})) == Status::failed));
     BOOST_TEST(left.role->streams().counters().stale_incarnations == 1U);
+}
+
+// fleet-scale-networking task 8, Requirement 5.6: the controller moves a
+// VNI from frames to a stream and back, and nothing late flips it.
+BOOST_AUTO_TEST_CASE(a_vni_moves_between_frames_and_its_stream,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    One one_role;
+    auto& role = *one_role.role;
+    BOOST_REQUIRE(role.map_update(signed_map(server_one, 1, {{nic_a, self_tail}})) == Status::ok);
+    BOOST_REQUIRE(role.mappings().snapshot()->entries(vpc).size() == 1U);
+
+    // The stream's first snapshot replaces the frames in one mapping.
+    BOOST_TEST((role.vpc_stream(stream_snapshot()) == Status::ok));
+    BOOST_TEST(role.counters().vnis_to_stream == 1U);
+    auto snap = role.mappings().snapshot();
+    BOOST_TEST(snap->entries(vpc).empty());
+    BOOST_TEST(snap->version(vpc) == 1U);  // kept, to judge the next MapUpdate
+    BOOST_REQUIRE(snap->stream(vpc) != nullptr);
+    BOOST_TEST(snap->lookup(NicId{nic_c}).has_value());
+    BOOST_TEST(role.vswitch().vpc_config(vpc) != nullptr);
+
+    // A late frame of the version the stream replaced is refused...
+    BOOST_TEST(
+        (role.map_update(signed_map(server_one, 1, {{nic_a, self_tail}})) == Status::failed));
+    BOOST_TEST(role.counters().frame_for_stream_vni == 1U);
+    BOOST_TEST(role.mappings().snapshot()->stream(vpc) != nullptr);
+
+    // ...and a newer one moves the VNI back to frames.
+    BOOST_TEST((role.map_update(signed_map(server_one, 2, {{nic_a, self_tail}})) == Status::ok));
+    BOOST_TEST(role.counters().vnis_to_frames == 1U);
+    snap = role.mappings().snapshot();
+    BOOST_TEST(snap->stream(vpc) == nullptr);
+    BOOST_TEST(snap->entries(vpc).size() == 1U);
+    BOOST_TEST(!snap->lookup(NicId{nic_c}).has_value());
+    BOOST_TEST(role.streams().state(vpc) == nullptr);
+
+    // Stream frames from before the move are refused, snapshot or delta.
+    BOOST_TEST((role.vpc_stream(stream_delta(11, {})) == Status::failed));
+    BOOST_TEST((role.vpc_stream(stream_snapshot()) == Status::failed));
+    BOOST_TEST(role.counters().stream_stale_for_frames == 2U);
+    BOOST_TEST(role.mappings().snapshot()->entries(vpc).size() == 1U);
+
+    // A newer snapshot moves it to the stream again.
+    auto later = st::snapshot(20);
+    later.snapshot_id = 0x77;
+    later.records = {st::nic_binding(nic_c, vpc_subnet, peer_tail, nic_c), st::vpc_settings(),
+                     st::subnet(vpc_subnet, 0, 1), st::route_table(1, true)};
+    BOOST_TEST((role.vpc_stream(signed_stream(later)) == Status::ok));
+    BOOST_TEST(role.counters().vnis_to_stream == 2U);
+    snap = role.mappings().snapshot();
+    BOOST_TEST(snap->entries(vpc).empty());
+    BOOST_TEST(!snap->lookup(NicId{nic_a}).has_value());
+    BOOST_TEST(snap->lookup(NicId{nic_c}).has_value());
 }

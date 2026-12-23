@@ -1,6 +1,6 @@
 # Implementation Plan — Network control at fleet scale
 
-## Status: 8/18 tasks complete
+## Status: 9/18 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -58,8 +58,7 @@ tasks 14-15. Phases A, B and C can run in parallel.
   reference counts so a delta is checked in its own size, derived
   VpcConfig and SG policy rebuilt only for touched record types (whole
   VNI, not per subnet), neighbour lookups straight from `VniState`, and
-  a VNI fixed to one mode until task 8 (`frame_for_stream_vni`,
-  `stream_frame_vni`). Role tests carry traffic and enforce groups over
+  a VNI fixed to its first mode (lifted by task 8). Role tests carry traffic and enforce groups over
   a stream VPC. _Requirements: 4.2, 5.2, 5.4_ (cloud)
 - [x] 7. Reused VNIs and MACs: incarnation handling (wipe on newer,
   refuse older), MAC uniqueness per VNI including the gateway MAC;
@@ -72,9 +71,14 @@ tasks 14-15. Phases A, B and C can run in parallel.
   and settings moving the gateway onto a NIC's MAC. Per-VPC frames keep
   relying on the controller's VNI quarantine. _Requirements: 4.3-4.6_
   (cloud)
-- [ ] 8. Frames and streams side by side: per-VNI `frames`/`stream`
+- [x] 8. Frames and streams side by side: per-VNI `frames`/`stream`
   mode, both switches, and a network-namespace test moving a live VPC
-  each way. _Requirements: 5.6, 10.3_ (cloud)
+  each way. As built: the move to stream is one mapping snapshot (frame
+  entries emptied, version kept); any per-VPC frame kind newer than its
+  kept version moves the VNI back; after a move back only a stream
+  snapshot past where it was left takes the VNI again.
+  `tests/stream_netns.sh` (kernel-interop) moves three roles each way
+  under ping. _Requirements: 5.6, 10.3_ (cloud)
 - [ ] 9. Budgets and `stream_status`: role-wide budgets replacing the
   per-frame caps for stream VNIs, refusals counted, report kind 30 and
   vendor type 0x34, helm polling and coalescing; inventory budget

@@ -139,9 +139,22 @@
 // VSwitch only when a change touches their record types. A change is
 // published only when it passes StreamApplier's checks and the role's:
 // no NIC of it mapped in another VNI, and every attached local NIC's
-// groups listed and within the rule cap. Until task 8 (frames and streams
-// side by side) a VNI holding a MapUpdate refuses stream frames
-// (stream_frame_vni). The frame's cell_scope is not checked here: the
+// groups listed and within the rule cap.
+//
+// A VNI is in frames mode or stream mode (task 8, Requirement 5.6). The
+// first stream snapshot published for a frame VNI moves it to stream:
+// the snapshot replaces the MapUpdate entries in one mapping snapshot
+// and its derived VpcConfig, policies and lists replace the frames'.
+// The frame versions applied are kept, and a per-VPC frame (MapUpdate,
+// VpcConfig, SecurityPolicy, GroupPolicy, GroupMembers) for a stream VNI
+// with a version above its kind's moves the VNI back: the stream state
+// is wiped and forgotten and the frame applies as on a frame VNI. A
+// frame at or below that version is refused (frame_for_stream_vni). Once
+// back, the VNI takes only a stream snapshot past where its stream was
+// left (or a newer incarnation's frames); older snapshots and every delta
+// are refused (stream_stale_for_frames). So neither a late frame nor a
+// late stream frame flips the VNI. The controller sends every frame kind
+// anew when it moves a VNI back. The frame's cell_scope is not checked here: the
 // signature's key already says which cells may sign for this role
 // (hull/cell_keys.hpp).
 //
@@ -352,8 +365,10 @@ struct RoleCounters {
     std::uint64_t stream_frames{0};
     std::uint64_t stream_undecodable{0};
     std::uint64_t stream_bad_signature{0};
-    std::uint64_t stream_frame_vni{0};         // the VNI holds a MapUpdate (until task 8)
-    std::uint64_t frame_for_stream_vni{0};     // a per-VPC frame for a stream VNI (until task 8)
+    std::uint64_t stream_stale_for_frames{0};  // a stream frame no newer than the stream left
+    std::uint64_t frame_for_stream_vni{0};     // an old per-VPC frame for a stream VNI
+    std::uint64_t vnis_to_stream{0};           // frame VNIs moved to their stream
+    std::uint64_t vnis_to_frames{0};           // stream VNIs moved back to frames
     std::uint64_t stream_security_refused{0};  // a local NIC's groups the rules cannot serve
     std::uint64_t stream_config_rejected{0};   // the VSwitch refused a checked config: a bug
     std::uint64_t stream_group_rejected{0};    // the VSwitch refused group policies or lists
@@ -537,6 +552,11 @@ private:
     auto check_stream(const StreamChange& change) -> std::expected<void, StreamRefusal>;
     auto publish_stream(const StreamChange& change) -> void;
     auto wipe_stream(std::uint32_t vni) -> void;
+    auto clear_stream(std::uint32_t vni) -> void;
+    // Whether a per-VPC frame of `version`, its kind last applied at
+    // `applied` (0 for never), goes on: always for a frame VNI; for a
+    // stream VNI only when newer, which moves the VNI back to frames.
+    auto frame_mode(std::uint32_t vni, std::uint64_t version, std::uint64_t applied) -> bool;
     // The attached NICs `state` makes local to this VTEP, ascending.
     [[nodiscard]] auto stream_locals(const VniState& state) const -> std::vector<std::uint64_t>;
     // The VSwitch's meters as group_usage entries (UsagePager's snapshot).
@@ -561,6 +581,12 @@ private:
     std::unique_ptr<VSwitch> _vswitch;
     std::map<std::uint32_t, std::uint64_t> _vpc_versions;      // applied config version, by VNI
     std::map<std::uint32_t, NeighborUpdate> _guest_addresses;  // last map_update's, by VNI
+    // Where each VNI moved back to frames left its stream.
+    struct LeftStream {
+        std::uint32_t incarnation{0};
+        std::uint64_t sequence{0};
+    };
+    std::map<std::uint32_t, LeftStream> _left_streams;
     std::vector<Slot> _slots;
     NetRoleConfig::Clock::time_point _started;
     // Up peers without mtu_ok, with when tick() first saw them so, and the

@@ -33,6 +33,11 @@
 // region-unique across both kinds: check_stream() refuses a stream NIC
 // that a frame VNI or another stream VNI holds, and apply() refuses the
 // converse.
+//
+// A VNI moves between the kinds (task 8): a whole publish_stream()
+// empties the VNI's frame entries in the same snapshot, keeping its
+// version, and a MapUpdate after publish_stream(vni, nullptr) restores
+// them.
 
 #include <atomic>
 #include <cstddef>
@@ -176,7 +181,8 @@ public:
                                     bool whole) const -> bool;
     // Publishes `next` as its VNI's stream state. `nics` are the NIC IDs
     // the change touched, or all of them are replaced when `whole` (a
-    // snapshot). Null `next` removes the VNI's stream state.
+    // snapshot), which also empties the VNI's MapUpdate entries (keeping
+    // its version). Null `next` removes the VNI's stream state.
     auto publish_stream(std::uint32_t vni, std::shared_ptr<const VniState> next,
                         std::span<const std::uint64_t> nics, bool whole) -> void;
 

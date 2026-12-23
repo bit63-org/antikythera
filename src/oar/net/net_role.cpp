@@ -53,6 +53,13 @@ constexpr std::size_t mac_board = 3;
 constexpr std::size_t mac_fn_high = 4;
 constexpr std::size_t mac_fn_low = 5;
 
+// The version of a per-VPC frame kind applied for `vni`; 0 for none.
+auto applied_version(const std::map<std::uint32_t, std::uint64_t>& versions, std::uint32_t vni)
+    -> std::uint64_t {
+    const auto it = versions.find(vni);
+    return it == versions.end() ? 0 : it->second;
+}
+
 // The VSwitch's config from a decoded VpcConfig version 3 frame.
 // decode_vpc_config already checked every value; the VSwitch checks the
 // result again.
@@ -508,8 +515,8 @@ auto NetRole::vpc_config(std::span<const std::byte> frame) -> oar::Status {
         ++_counters.vpc_bad_signature;
         return oar::Status::failed;
     }
-    if (_mappings.snapshot()->stream(config->vni) != nullptr) {
-        ++_counters.frame_for_stream_vni;  // the VNI is a stream's (until task 8)
+    if (!frame_mode(config->vni, config->config_version,
+                    applied_version(_vpc_versions, config->vni))) {
         return oar::Status::failed;
     }
     // Versions are looked at only after the signature, as for map_update.
@@ -551,8 +558,7 @@ auto NetRole::map_update(std::span<const std::byte> frame) -> oar::Status {
         ++_counters.map_bad_signature;
         return oar::Status::failed;
     }
-    if (_mappings.snapshot()->stream(update->vni) != nullptr) {
-        ++_counters.frame_for_stream_vni;  // the VNI is a stream's (until task 8)
+    if (!frame_mode(update->vni, update->map_version, _mappings.snapshot()->version(update->vni))) {
         return oar::Status::failed;
     }
     // Checked after the signature, so an unsigned frame cannot probe which
@@ -633,8 +639,8 @@ auto NetRole::group_policy(std::span<const std::byte> frame) -> oar::Status {
         ++_counters.group_bad_signature;
         return oar::Status::failed;
     }
-    if (_mappings.snapshot()->stream(policy->vni) != nullptr) {
-        ++_counters.frame_for_stream_vni;  // the VNI is a stream's (until task 8)
+    if (!frame_mode(policy->vni, policy->policy_version,
+                    applied_version(_group_versions, policy->vni))) {
         return oar::Status::failed;
     }
     // Versions are looked at only after the signature, as for map_update.
@@ -762,8 +768,8 @@ auto NetRole::group_members(std::span<const std::byte> frame) -> oar::Status {
         ++_counters.members_bad_signature;
         return oar::Status::failed;
     }
-    if (_mappings.snapshot()->stream(members->vni) != nullptr) {
-        ++_counters.frame_for_stream_vni;  // the VNI is a stream's (until task 8)
+    if (!frame_mode(members->vni, members->members_version,
+                    applied_version(_members_versions, members->vni))) {
         return oar::Status::failed;
     }
     const auto applied = _members_versions.find(members->vni);
@@ -800,8 +806,8 @@ auto NetRole::security_policy(std::span<const std::byte> frame) -> oar::Status {
         ++_counters.security_bad_signature;
         return oar::Status::failed;
     }
-    if (_mappings.snapshot()->stream(policy->vni) != nullptr) {
-        ++_counters.frame_for_stream_vni;  // the VNI is a stream's (until task 8)
+    if (!frame_mode(policy->vni, policy->policy_version,
+                    applied_version(_security_versions, policy->vni))) {
         return oar::Status::failed;
     }
     const auto applied = _security_versions.find(policy->vni);
@@ -978,9 +984,19 @@ auto NetRole::vpc_stream(std::span<const std::byte> frame) -> oar::Status {
         ++_counters.stream_bad_signature;
         return oar::Status::failed;
     }
-    if (_mappings.snapshot()->version(stream->vni) != 0) {
-        ++_counters.stream_frame_vni;
-        return oar::Status::failed;
+    if (const auto left = _left_streams.find(stream->vni); left != _left_streams.end()) {
+        // Moved back to frames: only a newer snapshot may take the VNI
+        // again. Deltas wait for it (none could apply before it, and held
+        // ones would raise need_snapshot for a VNI the controller serves
+        // with frames).
+        const LeftStream& l = left->second;
+        const bool newer_snapshot = stream->kind == proto::StreamKind::snapshot &&
+                                    stream->incarnation == l.incarnation &&
+                                    stream->to_sequence > l.sequence;
+        if (stream->incarnation <= l.incarnation && !newer_snapshot) {
+            ++_counters.stream_stale_for_frames;
+            return oar::Status::failed;
+        }
     }
     ++_counters.stream_frames;
     switch (_streams.submit(*stream, _config.clock ? _config.clock() : VtepClock::now())) {
@@ -1004,6 +1020,30 @@ auto NetRole::wipe_stream(std::uint32_t vni) -> void {
     // A newer incarnation reuses the VNI (Requirement 4.4): nothing of the
     // old VPC may answer for the new one while its snapshot is on the way.
     ++_counters.stream_wipes;
+    clear_stream(vni);
+}
+
+auto NetRole::frame_mode(std::uint32_t vni, std::uint64_t version, std::uint64_t applied) -> bool {
+    if (_mappings.snapshot()->stream(vni) == nullptr) {
+        return true;
+    }
+    if (version <= applied) {
+        ++_counters.frame_for_stream_vni;  // older than the frames the stream replaced
+        return false;
+    }
+    // Back to frames (Requirement 5.6). The frame's own kind applies next;
+    // the others follow as the controller re-sends them.
+    if (const auto status = _streams.status(vni); status) {
+        _left_streams.insert_or_assign(
+            vni, LeftStream{.incarnation = status->incarnation, .sequence = status->sequence});
+    }
+    _streams.forget(vni);
+    clear_stream(vni);
+    ++_counters.vnis_to_frames;
+    return true;
+}
+
+auto NetRole::clear_stream(std::uint32_t vni) -> void {
     _mappings.publish_stream(vni, nullptr, {}, true);
     _vswitch->clear_vpc_config(vni);
     _vswitch->set_security_members(vni, nullptr);
@@ -1047,7 +1087,19 @@ auto NetRole::check_stream(const StreamChange& c) -> std::expected<void, StreamR
 
 auto NetRole::publish_stream(const StreamChange& c) -> void {
     using T = proto::StreamRecordType;
+    // A frame VNI's first stream state moves it to stream (task 8): the
+    // mapping swaps the entries in one snapshot, and the whole change
+    // below replaces every derived frame the VSwitch held.
+    const bool from_frames = c.previous == nullptr && _mappings.snapshot()->version(c.vni) != 0;
     _mappings.publish_stream(c.vni, c.next, c.nics, c.whole);
+    _left_streams.erase(c.vni);
+    if (from_frames) {
+        ++_counters.vnis_to_stream;
+    }
+    if (_guest_addresses.erase(c.vni) != 0) {
+        // Stream addresses are read from the VniState; drop the frames'.
+        static_cast<void>(_vswitch->set_neighbors({.vni = c.vni, .ipv4 = {}, .ipv6 = {}}));
+    }
     if ((c.types & touched_config_types) != 0) {
         if (const auto config = c.next->vpc_config(_config.server_id);
             !config || !_vswitch->set_vpc_config(c.vni, *config)) {

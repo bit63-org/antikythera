@@ -131,6 +131,12 @@ jobs:
       - name: Certified VTEPs in network namespaces
         run: sudo tests/certified_netns.sh build/tests/vpc_netns_role
 
+      # tests/stream_netns.sh: three network roles move a live VPC from
+      # per-VPC frames to its VpcStream one at a time under ping, back,
+      # and to the stream again (fleet-scale-networking task 8).
+      - name: Frames and streams in network namespaces
+        run: sudo tests/stream_netns.sh build/tests/vpc_netns_role
+
       # tests/ethernet_mailbox_netns.sh: helm's and hull's Ethernet mailbox
       # ends through AF_PACKET on a veth pair (dpu-profiles task 3).
       - name: Ethernet mailbox on a veth pair

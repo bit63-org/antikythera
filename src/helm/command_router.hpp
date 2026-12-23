@@ -370,6 +370,11 @@ public:
         return std::unexpected(
             LinkError{.code = LinkErrc::refused, .status = oar::Status::unsupported});
     }
+    // A network role's stream_status (OarLink::stream_status).
+    virtual auto stream_status() -> std::expected<proto::StreamStatus, LinkError> {
+        return std::unexpected(
+            LinkError{.code = LinkErrc::refused, .status = oar::Status::unsupported});
+    }
     // A host network role's NAT gateway meters (OarLink::nat_usage).
     virtual auto nat_usage() -> std::expected<proto::NatUsage, LinkError> {
         return std::unexpected(
@@ -420,6 +425,7 @@ public:
     auto edge_status() -> std::expected<oar::EdgeStatus, LinkError> override;
     auto edge_usage() -> std::expected<std::vector<proto::EdgeUsageEntry>, LinkError> override;
     auto nat_usage() -> std::expected<proto::NatUsage, LinkError> override;
+    auto stream_status() -> std::expected<proto::StreamStatus, LinkError> override;
     auto replica_config(std::span<const std::byte> frame)
         -> std::expected<void, LinkError> override;
     auto eject(const oar::Eject& request) -> std::expected<oar::EjectState, LinkError> override;

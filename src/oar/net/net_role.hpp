@@ -291,6 +291,16 @@ struct NetRoleConfig {
     // (vpc-security-groups Requirement 4.1; task 10 sizes the budget per
     // board class).
     security::FlowTableConfig flows{};
+    // Role-wide budgets (fleet-scale-networking Requirement 5.5, task 9),
+    // reported in stream_status and the inventory. nic_entries counts
+    // every NIC mapped here, frame and stream VNIs alike; a change that
+    // would pass it is refused whole. held_deltas caps the stream deltas
+    // held for gaps across every VNI.
+    struct Budgets {
+        std::size_t nic_entries{1'048'576};
+        std::size_t held_deltas{4096};
+    };
+    Budgets budgets{};
 };
 
 struct RoleCounters {
@@ -369,6 +379,8 @@ struct RoleCounters {
     std::uint64_t frame_for_stream_vni{0};     // an old per-VPC frame for a stream VNI
     std::uint64_t vnis_to_stream{0};           // frame VNIs moved to their stream
     std::uint64_t vnis_to_frames{0};           // stream VNIs moved back to frames
+    std::uint64_t map_over_budget{0};          // MapUpdates past the NIC budget
+    std::uint64_t stream_over_budget{0};       // stream changes past the NIC budget
     std::uint64_t stream_security_refused{0};  // a local NIC's groups the rules cannot serve
     std::uint64_t stream_config_rejected{0};   // the VSwitch refused a checked config: a bug
     std::uint64_t stream_group_rejected{0};    // the VSwitch refused group policies or lists
@@ -479,6 +491,8 @@ public:
         -> std::expected<helm::oar::SecurityUsagePage, helm::oar::Status> override;
     auto nat_usage(std::uint32_t cursor)
         -> std::expected<helm::oar::NatUsagePage, helm::oar::Status> override;
+    auto stream_status(std::uint32_t cursor)
+        -> std::expected<helm::oar::StreamStatusPage, helm::oar::Status> override;
     auto instance_metadata(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto instance_secrets(const helm::oar::InstanceSecrets& secrets) -> helm::oar::Status override;
     auto group_membership(const helm::oar::MembershipRequest& request)
@@ -604,6 +618,7 @@ private:
     std::map<std::uint64_t, std::uint32_t> _security_nic_vnis;
     helm::oar::SecurityUsagePager _security_usage;
     helm::oar::NatUsagePager _nat_usage;
+    helm::oar::StreamStatusPager _stream_status;
     helm::oar::MembershipPager _membership;
     std::unique_ptr<MetadataStore> _metadata;
     std::unique_ptr<AliasTable> _aliases;

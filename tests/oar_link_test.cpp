@@ -1978,3 +1978,100 @@ BOOST_AUTO_TEST_CASE(names) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+// fleet-scale-networking task 9: a network role's stream_status crosses
+// OarLink in pages that agree on the total, the head and the order.
+class StreamFake final : public OarHandler {
+public:
+    ak::proto::StreamRoleStatus role{.bulk_up = true,
+                                     .nic_entries = {.use = 7, .budget = 1'048'576},
+                                     .held_deltas = {.use = 2, .budget = 4096},
+                                     .certified_peers = {},
+                                     .credentials = {},
+                                     .lookup_cache = {},
+                                     .pending_notices = 1,
+                                     .refused = 3,
+                                     .over_budget = 0,
+                                     .deltas_dropped = 4,
+                                     .bulk_fallbacks = 5};
+    std::vector<ak::proto::StreamVniStatus> vnis;
+    bool change_head{false};  // pages after the first claim another head
+    int snapshots{0};
+
+    auto function_inventory() -> std::expected<oar::Inventory, oar::Status> override {
+        return std::unexpected(oar::Status::failed);
+    }
+    auto prepare_function(const oar::PrepareFunction&) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto clean_function(const oar::CleanFunction&) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto deliver_key(const oar::DeliverKey&) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto drop_key(const oar::DropKey&) -> oar::Status override { return oar::Status::unsupported; }
+    auto map_update(std::span<const std::byte>) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto health() -> std::expected<oar::Health, oar::Status> override { return oar::Health{}; }
+    auto stream_status(std::uint32_t cursor)
+        -> std::expected<oar::StreamStatusPage, oar::Status> override {
+        auto page = _pager.page(cursor, [this] {
+            ++snapshots;
+            return oar::StreamStatusPager::Snapshot{.role = role, .vnis = vnis};
+        });
+        if (page && cursor != 0 && change_head) {
+            ++page->role.refused;
+        }
+        return page;
+    }
+
+private:
+    oar::StreamStatusPager _pager;
+};
+
+BOOST_AUTO_TEST_CASE(stream_status_crosses) {
+    auto [helm_b, oar_b] = InProcessBinding::make_pair();
+    StreamFake role;
+    for (std::uint32_t v = 400; v >= 1; --v) {  // three pages, out of order
+        role.vnis.push_back({.vni = v,
+                             .incarnation = 1,
+                             .sequence = v * 10ULL,
+                             .flags = v == 9 ? ak::proto::stream_vni_gap : std::uint8_t{0},
+                             .oldest_hold_ms = v == 9 ? 700U : 0U});
+    }
+    OarEndpoint endpoint{*oar_b, oar_config()};
+    OarLink link{*helm_b, config()};
+    {
+        const Server server{endpoint, role};
+        auto status = link.stream_status();
+        BOOST_REQUIRE(status.has_value());
+        BOOST_TEST((status->role == role.role));
+        BOOST_REQUIRE(status->vnis.size() == 400U);
+        BOOST_TEST(status->vnis.front().vni == 1U);
+        BOOST_TEST(status->vnis.back().sequence == 4000U);
+        BOOST_TEST(status->vnis[8].oldest_hold_ms == 700U);
+        BOOST_TEST(role.snapshots == 1);
+
+        // A head that changes part way is a bad response.
+        role.change_head = true;
+        BOOST_TEST((link.stream_status().error().code == LinkErrc::bad_response));
+
+        // A role with no stream VNIs still reports its head.
+        role.change_head = false;
+        role.vnis.clear();
+        auto none = link.stream_status();
+        BOOST_REQUIRE(none.has_value());
+        BOOST_TEST(none->vnis.empty());
+        BOOST_TEST(none->role.nic_entries.use == 7U);
+    }
+
+    // Roles built before task 9 answer unsupported.
+    auto [helm_c, oar_c] = InProcessBinding::make_pair();
+    FakeOar fake;
+    OarEndpoint other{*oar_c, oar_config()};
+    OarLink other_link{*helm_c, config()};
+    const Server server{other, fake};
+    BOOST_TEST((other_link.stream_status().error().status == oar::Status::unsupported));
+}

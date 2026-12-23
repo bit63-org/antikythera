@@ -211,6 +211,10 @@ public:
     // it). Pages that disagree on the total or epoch or break the order are
     // a bad_response.
     auto nat_usage() -> std::expected<proto::NatUsage, LinkError>;
+    // A network role's stream_status: every page of one snapshot, in VNI
+    // order (slot 0, one page; the caller sets them). Pages that disagree
+    // on the total or head or break the order are a bad_response.
+    auto stream_status() -> std::expected<proto::StreamStatus, LinkError>;
     // Sends one controller VpcStream frame (a snapshot part or delta) in
     // chunks to a network role; fails without sending if it is shorter
     // than oar::min_vpc_stream_frame or longer than oar::max_vpc_stream_frame.
@@ -479,6 +483,12 @@ public:
     // serves them; vpc-internet-gateways task 8).
     virtual auto nat_usage(std::uint32_t /*cursor*/)
         -> std::expected<oar::NatUsagePage, oar::Status> {
+        return std::unexpected(oar::Status::unsupported);
+    }
+    // One page of a network role's stream_status (an oar::StreamStatusPager
+    // serves them; fleet-scale-networking task 9).
+    virtual auto stream_status(std::uint32_t /*cursor*/)
+        -> std::expected<oar::StreamStatusPage, oar::Status> {
         return std::unexpected(oar::Status::unsupported);
     }
     // One VpcStream frame (fleet-scale-networking task 5), which only the

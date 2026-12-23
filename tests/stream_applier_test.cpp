@@ -404,6 +404,41 @@ BOOST_AUTO_TEST_CASE(gaps_hold_deltas_and_raise_need_snapshot,
     BOOST_TEST((rig.submit(old) == StreamSubmit::snapshot_stale));
 }
 
+// fleet-scale-networking task 9: the held budget bounds the deltas held
+// across every VNI, not only one.
+BOOST_AUTO_TEST_CASE(the_held_budget_spans_vnis, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    std::vector<net::StreamChange> published;
+    net::StreamApplier applier{
+        net::StreamApplier::Hooks{
+            .check = [](const net::StreamChange& /*c*/) -> std::expected<void, net::StreamRefusal> {
+                return {};
+            },
+            .publish = [&](const net::StreamChange& c) { published.push_back(c); },
+            .wipe = [](std::uint32_t /*vni*/,
+                       const std::shared_ptr<const net::VniState>& /*previous*/) {}},
+        {.held_budget = 3}};
+    BOOST_TEST(applier.config().held_budget == 3U);
+    const net::StreamApplier::Clock::time_point now{};
+    auto on = [](std::uint32_t vni, std::uint64_t seq) {
+        auto d = delta_of(seq, seq, {});
+        d.vni = vni;
+        return d;
+    };
+    BOOST_TEST((applier.submit(on(0xABCD, 20), now) == StreamSubmit::delta_held));
+    BOOST_TEST((applier.submit(on(0xABCD, 21), now) == StreamSubmit::delta_held));
+    BOOST_TEST((applier.submit(on(0xABCE, 30), now) == StreamSubmit::delta_held));
+    BOOST_TEST(applier.held_count() == 3U);
+    BOOST_TEST((applier.submit(on(0xABCE, 31), now) == StreamSubmit::delta_dropped));
+    BOOST_TEST(applier.counters().held_over_budget == 1U);
+    BOOST_TEST(applier.counters().deltas_dropped == 1U);
+    // A snapshot past the held deltas frees their room.
+    BOOST_TEST(
+        (applier.submit(snapshot_of(base_records(), 40), now) == StreamSubmit::snapshot_applied));
+    BOOST_TEST(applier.held_count() == 1U);
+    BOOST_TEST((applier.submit(on(0xABCE, 32), now) == StreamSubmit::delta_held));
+    BOOST_TEST(applier.counters().held_over_budget == 1U);
+}
+
 BOOST_AUTO_TEST_CASE(snapshot_parts_must_agree, *boost::unit_test::timeout(unit_timeout_seconds)) {
     Rig rig;
     auto p0 = snapshot_of(base_records());

@@ -638,6 +638,25 @@ counters; then per VNI `vni u32 | incarnation u32 | sequence u64 | flags
 every second and reports changes, coalesced to at most one report per
 second per role.
 
+As built (task 9): the report is `slot u8 | flags u8 | count u16 | page
+u16 | pages u16` (flag bit 0: bulk channel up), then the role block (use
+and budget pairs for NIC entries, held deltas, certified peers, cached
+credentials and lookup cache; pending frame notices; refused,
+over-budget, dropped-delta and bulk-fallback counters), then 24-byte VNI
+entries sorted by VNI, at most 4,096 a report; a larger role is several
+pages that repeat the role block. Flags are `gap`, `need_snapshot`,
+`lookup` and `serving` (the mapping serves the VNI from its stream).
+OarLink vendor type 0x34 reads the same block in pages of 165 entries
+from one snapshot taken at cursor 0, and helm refuses a read whose pages
+disagree on the total or the role block. Roles built before task 9
+answer `unsupported` and are skipped. helm also copies each role's NIC
+budget into its VTEP's inventory entry (`tunnel_flags u8 | rsvd u16 |
+nic_budget u32`), so the controller can place VPCs without reading the
+reports. Budgets are role-wide: `MapUpdate` and stream changes both
+count against the NIC budget, the VNI's own entries giving way to the
+change's, and deltas held past the budget are dropped like those past
+the per-VNI hold.
+
 ## Number reservations
 
 Checked against `main` and the open drafts on 2026-11-27, leaving gaps

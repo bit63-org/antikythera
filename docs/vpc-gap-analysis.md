@@ -61,7 +61,10 @@ The parts that make the system a VPC at all are built:
   streams yet (kythira
   `ec2-controller-scale`). A VNI moves between frames and a stream
   live, in either direction, so the fleet can switch VPC by VPC
-  (task 8).
+  (task 8). Each role keeps role-wide budgets (about a million NIC
+  entries across frames and streams) and helm reports every second how
+  far behind each stream VNI is and how close the role is to its
+  budgets (task 9).
 
 What the fabric gives a tenant today is one flat L2 segment per VPC: every
 NIC can reach every other NIC in the VPC, nothing outside it can reach in,

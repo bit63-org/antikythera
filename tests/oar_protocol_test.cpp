@@ -1879,3 +1879,121 @@ BOOST_AUTO_TEST_CASE(names) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+// fleet-scale-networking task 9.
+namespace {
+
+auto stream_entry(std::uint32_t vni) -> ak::proto::StreamVniStatus {
+    return {.vni = vni,
+            .incarnation = 2,
+            .sequence = vni * 100ULL,
+            .flags = ak::proto::stream_vni_serving,
+            .oldest_hold_ms = 0};
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(stream_status_request_and_page) {
+    const auto req = oar::encode_stream_status_request(300);
+    BOOST_TEST(req.size() == oar::stream_status_request_size);
+    BOOST_TEST(oar::decode_stream_status_request(req).value() == 300U);
+    auto r = req;
+    r[7] = std::byte{1};
+    BOOST_TEST((oar::decode_stream_status_request(r).error() == BodyError::reserved_not_zero));
+    BOOST_TEST((oar::decode_stream_status_request(std::span{req}.first(4)).error() ==
+                BodyError::truncated));
+    BOOST_TEST(
+        (oar::decode_stream_status_request(oar::encode_stream_status_request(0x1000001)).error() ==
+         BodyError::bad_chunk));
+
+    oar::StreamStatusPage page{.total = 302, .role = {}, .entries = {}};
+    page.role.bulk_up = true;
+    page.role.nic_entries = {.use = 9, .budget = 1'048'576};
+    page.role.refused = 0x55;
+    page.entries = {stream_entry(5), stream_entry(6)};
+    auto body = oar::encode_stream_status_page(page, 300);
+    BOOST_REQUIRE(body.has_value());
+    BOOST_TEST(body->size() ==
+               oar::stream_status_head_size + (2 * ak::proto::stream_status_entry_size));
+    BOOST_TEST(std::to_integer<int>((*body)[6]) == 1);      // bulk up
+    BOOST_TEST(std::to_integer<int>((*body)[8]) == 9);      // NIC entries in use
+    BOOST_TEST(std::to_integer<int>((*body)[56]) == 0x55);  // refused
+    BOOST_TEST((oar::decode_stream_status_page(*body, 300).value() == page));
+    BOOST_TEST((oar::decode_stream_status_page(*body, 301).error() == BodyError::bad_chunk));
+    BOOST_TEST(
+        (oar::encode_stream_status_page({.total = 2, .role = {}, .entries = {}}, 0).error() ==
+         BodyError::bad_chunk));
+    BOOST_TEST(
+        oar::encode_stream_status_page({.total = 0, .role = {}, .entries = {}}, 0).has_value());
+    // One full page fits one message.
+    oar::StreamStatusPage full{.total = 1000, .role = {}, .entries = {}};
+    for (std::uint32_t v = 1; v <= oar::max_stream_status_page; ++v) {
+        full.entries.push_back(stream_entry(v));
+    }
+    BOOST_TEST(oar::encode_stream_status_page(full, 0).value().size() <= 4056U);
+
+    auto bad = page;
+    std::swap(bad.entries[0], bad.entries[1]);
+    BOOST_TEST((oar::encode_stream_status_page(bad, 300).error() == BodyError::not_increasing));
+    bad = page;
+    bad.entries[0].vni = 0;
+    BOOST_TEST((oar::encode_stream_status_page(bad, 300).error() == BodyError::bad_vni));
+    bad = page;
+    bad.entries[0].flags = 0x40;
+    BOOST_TEST((oar::encode_stream_status_page(bad, 300).error() == BodyError::reserved_not_zero));
+    full.entries.push_back(stream_entry(0x2000));
+    BOOST_TEST((oar::encode_stream_status_page(full, 0).error() == BodyError::too_many_entries));
+
+    auto b = *body;
+    b[6] = std::byte{2};  // unknown head flag
+    BOOST_TEST((oar::decode_stream_status_page(b, 300).error() == BodyError::reserved_not_zero));
+    b = *body;
+    b[7] = std::byte{1};  // reserved head byte
+    BOOST_TEST((oar::decode_stream_status_page(b, 300).error() == BodyError::reserved_not_zero));
+    b = *body;
+    b[52] = std::byte{1};  // reserved after the pending notices
+    BOOST_TEST((oar::decode_stream_status_page(b, 300).error() == BodyError::reserved_not_zero));
+    b = *body;
+    b[oar::stream_status_head_size + 17] = std::byte{1};  // entry reserved
+    BOOST_TEST((oar::decode_stream_status_page(b, 300).error() == BodyError::reserved_not_zero));
+    b = *body;
+    b[oar::stream_status_head_size + ak::proto::stream_status_entry_size] = std::byte{4};  // 6 -> 4
+    BOOST_TEST((oar::decode_stream_status_page(b, 300).error() == BodyError::not_increasing));
+    b = *body;
+    b.pop_back();
+    BOOST_TEST((oar::decode_stream_status_page(b, 300).error() == BodyError::truncated));
+    b = *body;
+    b.push_back(std::byte{0});
+    BOOST_TEST((oar::decode_stream_status_page(b, 300).error() == BodyError::trailing_bytes));
+}
+
+BOOST_AUTO_TEST_CASE(stream_status_pager_pages_one_snapshot) {
+    oar::StreamStatusPager pager;
+    int calls = 0;
+    oar::StreamStatusPager::Snapshot fresh;
+    fresh.role.refused = 3;
+    for (std::uint32_t v = 200; v >= 1; --v) {
+        fresh.vnis.push_back(stream_entry(v));
+    }
+    fresh.vnis.push_back(stream_entry(9));  // a duplicate is dropped
+    const auto snap = [&] {
+        ++calls;
+        return fresh;
+    };
+    BOOST_TEST((pager.page(1, snap).error() == Status::bad_request));
+    auto p0 = pager.page(0, snap).value();
+    BOOST_TEST(p0.total == 200U);
+    BOOST_TEST(p0.role.refused == 3U);
+    BOOST_TEST(p0.entries.size() == oar::max_stream_status_page);
+    BOOST_TEST(p0.entries.front().vni == 1U);
+    auto p1 = pager.page(oar::max_stream_status_page, snap).value();
+    BOOST_TEST(p1.entries.size() == 200U - oar::max_stream_status_page);
+    BOOST_TEST(p1.entries.back().vni == 200U);
+    BOOST_TEST(p1.role.refused == 3U);  // every page repeats the head
+    BOOST_TEST(calls == 1);
+    BOOST_TEST((pager.page(oar::max_stream_status_page, snap).error() == Status::bad_request));
+    fresh.vnis.clear();
+    auto empty = pager.page(0, snap).value();
+    BOOST_TEST(empty.total == 0U);
+    BOOST_TEST(empty.entries.empty());
+}

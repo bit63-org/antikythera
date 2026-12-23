@@ -201,6 +201,7 @@ ak_add_test(proto_edge_mapping_test SOURCES proto_edge_mapping_test.cpp LIBS ak:
 ak_add_test(group_usage_test SOURCES group_usage_test.cpp LIBS ak::helm)
 ak_add_test(security_usage_test SOURCES security_usage_test.cpp LIBS ak::helm)
 ak_add_test(nat_usage_test SOURCES nat_usage_test.cpp LIBS ak::helm)
+ak_add_test(stream_status_test SOURCES stream_status_test.cpp LIBS ak::helm)
 ak_add_test(edge_feed_test SOURCES edge_feed_test.cpp LIBS ak::helm)
 ak_add_test(proto_tunnel_peers_test SOURCES proto_tunnel_peers_test.cpp LIBS ak::proto)
 ak_add_test(proto_cold_start_test SOURCES proto_cold_start_test.cpp LIBS ak::proto ak::helm ak::hull)

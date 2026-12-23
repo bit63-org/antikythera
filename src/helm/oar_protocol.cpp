@@ -1750,6 +1750,189 @@ auto decode_edge_usage_page(std::span<const std::byte> body, std::uint32_t curso
     return page;
 }
 
+// ---- stream_status ----------------------------------------------------------
+
+namespace {
+
+// The proto stream_status rules (VNI range, known flags, strictly
+// increasing VNI) applied to a page.
+auto check_stream_entries(std::span<const proto::StreamVniStatus> entries)
+    -> std::expected<void, BodyError> {
+    const proto::StreamStatus probe{
+        .slot = 0, .page = 0, .pages = 1, .role = {}, .vnis = {entries.begin(), entries.end()}};
+    auto ok = proto::detail::check_body(probe);
+    if (ok) {
+        return {};
+    }
+    switch (ok.error()) {
+        case proto::DecodeError::not_ascending:
+            return std::unexpected(BodyError::not_increasing);
+        case proto::DecodeError::bad_vni:
+            return std::unexpected(BodyError::bad_vni);
+        case proto::DecodeError::unknown_value:
+            return std::unexpected(BodyError::reserved_not_zero);
+        default:
+            return std::unexpected(BodyError::too_many_entries);
+    }
+}
+
+auto write_stream_role(wire::Writer& w, const proto::StreamRoleStatus& role) -> void {
+    for (const proto::StreamBudget* b :
+         {&role.nic_entries, &role.held_deltas, &role.certified_peers, &role.credentials,
+          &role.lookup_cache}) {
+        w.le32(b->use);
+        w.le32(b->budget);
+    }
+    w.le32(role.pending_notices);
+    w.le32(0);
+    w.le64(role.refused);
+    w.le64(role.over_budget);
+    w.le64(role.deltas_dropped);
+    w.le64(role.bulk_fallbacks);
+}
+
+}  // namespace
+
+auto StreamStatusPager::take(Snapshot fresh) -> void {
+    std::ranges::sort(fresh.vnis, {}, &proto::StreamVniStatus::vni);
+    const auto dup = std::ranges::unique(fresh.vnis, {}, &proto::StreamVniStatus::vni);
+    fresh.vnis.erase(dup.begin(), dup.end());
+    if (fresh.vnis.size() > max_stream_status_total) {
+        fresh.vnis.resize(max_stream_status_total);
+    }
+    _snapshot = std::move(fresh);
+    _open = true;
+}
+
+auto StreamStatusPager::serve(std::uint32_t cursor) -> std::expected<StreamStatusPage, Status> {
+    const std::size_t total = _snapshot.vnis.size();
+    if (!_open || cursor > total || (cursor == total && cursor != 0)) {
+        return std::unexpected(Status::bad_request);
+    }
+    const std::size_t count = std::min(max_stream_status_page, total - cursor);
+    StreamStatusPage page{
+        .total = static_cast<std::uint32_t>(total), .role = _snapshot.role, .entries = {}};
+    const auto first = _snapshot.vnis.begin() + static_cast<std::ptrdiff_t>(cursor);
+    page.entries.assign(first, first + static_cast<std::ptrdiff_t>(count));
+    if (cursor + count == total) {
+        _open = false;
+    }
+    return page;
+}
+
+auto encode_stream_status_request(std::uint32_t cursor) -> std::vector<std::byte> {
+    std::vector<std::byte> out;
+    out.reserve(stream_status_request_size);
+    wire::Writer w{out};
+    w.le32(cursor);
+    w.le32(0);
+    return out;
+}
+
+auto decode_stream_status_request(std::span<const std::byte> body) noexcept
+    -> std::expected<std::uint32_t, BodyError> {
+    if (auto ok = check_size(body, stream_status_request_size); !ok) {
+        return std::unexpected(ok.error());
+    }
+    wire::Reader r{body};
+    const std::uint32_t cursor = r.le32().value_or(0);
+    if (r.le32().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    if (cursor > max_stream_status_total) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    return cursor;
+}
+
+auto encode_stream_status_page(const StreamStatusPage& page, std::uint32_t cursor)
+    -> std::expected<std::vector<std::byte>, BodyError> {
+    if (page.total > max_stream_status_total || page.entries.size() > max_stream_status_page) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    if (std::size_t{cursor} + page.entries.size() > page.total ||
+        (page.entries.empty() && page.total != 0)) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    if (auto ok = check_stream_entries(page.entries); !ok) {
+        return std::unexpected(ok.error());
+    }
+    std::vector<std::byte> out;
+    out.reserve(stream_status_head_size + (page.entries.size() * proto::stream_status_entry_size));
+    wire::Writer w{out};
+    w.le32(page.total);
+    w.le16(static_cast<std::uint16_t>(page.entries.size()));
+    w.u8(page.role.bulk_up ? proto::stream_status_bulk_up : std::uint8_t{0});
+    w.u8(0);
+    write_stream_role(w, page.role);
+    for (const auto& e : page.entries) {
+        w.le32(e.vni);
+        w.le32(e.incarnation);
+        w.le64(e.sequence);
+        w.u8(e.flags);
+        w.u8(0);
+        w.le16(0);
+        w.le32(e.oldest_hold_ms);
+    }
+    return out;
+}
+
+auto decode_stream_status_page(std::span<const std::byte> body, std::uint32_t cursor)
+    -> std::expected<StreamStatusPage, BodyError> {
+    if (body.size() < stream_status_head_size) {
+        return std::unexpected(BodyError::truncated);
+    }
+    wire::Reader r{body};
+    StreamStatusPage page;
+    page.total = r.le32().value_or(0);
+    const std::size_t count = r.le16().value_or(0);
+    const auto flags = r.u8().value_or(0xFF);
+    if ((flags & ~proto::stream_status_bulk_up) != 0 || r.u8().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    page.role.bulk_up = (flags & proto::stream_status_bulk_up) != 0;
+    for (proto::StreamBudget* b :
+         {&page.role.nic_entries, &page.role.held_deltas, &page.role.certified_peers,
+          &page.role.credentials, &page.role.lookup_cache}) {
+        b->use = r.le32().value_or(0);
+        b->budget = r.le32().value_or(0);
+    }
+    page.role.pending_notices = r.le32().value_or(0);
+    if (r.le32().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    page.role.refused = r.le64().value_or(0);
+    page.role.over_budget = r.le64().value_or(0);
+    page.role.deltas_dropped = r.le64().value_or(0);
+    page.role.bulk_fallbacks = r.le64().value_or(0);
+    if (page.total > max_stream_status_total || count > max_stream_status_page) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    if (auto ok =
+            check_size(body, stream_status_head_size + (count * proto::stream_status_entry_size));
+        !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (std::size_t{cursor} + count > page.total || (count == 0 && page.total != 0)) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    page.entries.resize(count);
+    for (auto& e : page.entries) {
+        e.vni = r.le32().value_or(0);
+        e.incarnation = r.le32().value_or(0);
+        e.sequence = r.le64().value_or(0);
+        e.flags = r.u8().value_or(0);
+        if (r.u8().value_or(1) != 0 || r.le16().value_or(1) != 0) {
+            return std::unexpected(BodyError::reserved_not_zero);
+        }
+        e.oldest_hold_ms = r.le32().value_or(0);
+    }
+    if (auto ok = check_stream_entries(page.entries); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return page;
+}
+
 // ---- nat_usage --------------------------------------------------------------
 
 namespace {

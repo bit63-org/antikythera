@@ -398,6 +398,32 @@ auto nat_entry(std::uint64_t gateway) -> proto::NatUsageEntry {
             .drop_nat_protocol = 6};
 }
 
+auto stream_vni(std::uint32_t vni) -> proto::StreamVniStatus {
+    return {.vni = vni,
+            .incarnation = 3,
+            .sequence = 0x1122'3344,
+            .flags = vni == 0x200 ? std::uint8_t{proto::stream_vni_gap | proto::stream_vni_serving}
+                                  : proto::stream_vni_serving,
+            .oldest_hold_ms = vni == 0x200 ? 1500U : 0U};
+}
+
+auto sample_stream_status() -> proto::StreamStatus {
+    proto::StreamStatus s{.slot = 2, .page = 0, .pages = 1, .role = {}, .vnis = {}};
+    s.role = {.bulk_up = true,
+              .nic_entries = {.use = 10, .budget = 1'048'576},
+              .held_deltas = {.use = 1, .budget = 4096},
+              .certified_peers = {.use = 3, .budget = 65'536},
+              .credentials = {.use = 4, .budget = 65'536},
+              .lookup_cache = {},
+              .pending_notices = 5,
+              .refused = 6,
+              .over_budget = 7,
+              .deltas_dropped = 8,
+              .bulk_fallbacks = 9};
+    s.vnis = {stream_vni(0x100), stream_vni(0x200)};
+    return s;
+}
+
 auto sample_nat_usage() -> proto::NatUsage {
     return {.slot = 1, .epoch = 0x5566, .entries = {nat_entry(0x9001), nat_entry(0x9002)}};
 }
@@ -538,6 +564,7 @@ auto every_body() -> std::vector<proto::ReportBody> {
     all.emplace_back(sample_edge_usage());
     all.emplace_back(proto::EdgeUsage{.slot = 0, .epoch = 1, .entries = {}});
     all.emplace_back(sample_nat_usage());
+    all.emplace_back(sample_stream_status());
     all.emplace_back(proto::NatUsage{.slot = 0, .epoch = 1, .entries = {}});
     return all;
 }
@@ -801,6 +828,26 @@ BOOST_AUTO_TEST_CASE(inventory_carries_the_certified_flag) {
     auto bad = b;
     bad[entry0 + proto::inventory_vtep_size + 17] = std::byte{0x01};
     BOOST_TEST((decode_error(bad) == DecodeError::bad_public_key));
+}
+
+// fleet-scale-networking task 9: each VTEP's NIC budget, after the flags
+// and two reserved bytes.
+BOOST_AUTO_TEST_CASE(inventory_carries_the_nic_budget) {
+    auto inv = sample_inventory();
+    inv.tunnels[0].nic_budget = 0x00100000;
+    inv.tunnels[1].nic_budget = 7;
+    const auto b = encoded(make_report(inv));
+    const std::size_t entry0 = body + proto::inventory_fixed_size;
+    BOOST_TEST((b[entry0 + 22] == std::byte{0x10}));
+    BOOST_TEST((b[entry0 + proto::inventory_vtep_size + 20] == std::byte{0x07}));
+    auto back = proto::decode_report(b);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((back->body == proto::ReportBody{inv}));
+    for (const std::size_t off : {entry0 + 18, entry0 + 19}) {
+        auto bad = b;
+        bad[off] = std::byte{1};
+        BOOST_TEST((decode_error(bad) == DecodeError::reserved_not_zero), "offset " << off);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(inventory_reserved_bytes_must_be_zero) {
@@ -1778,6 +1825,67 @@ BOOST_AUTO_TEST_CASE(credential_request_rules_are_enforced_both_ways) {
     c = sample_credential_request();
     c.public_key = {};
     BOOST_TEST((encode_error(make_report(c)) == DecodeError::bad_public_key));
+}
+
+// fleet-scale-networking task 9 (Requirement 9.1).
+BOOST_AUTO_TEST_CASE(stream_status_layout_and_rules) {
+    BOOST_TEST(static_cast<std::uint16_t>(proto::report_kind(sample_stream_status())) == 30U);
+    auto b = encoded(make_report(sample_stream_status()));
+    BOOST_TEST(std::to_integer<int>(b[off_kind]) == 30);
+    BOOST_TEST(b.size() ==
+               body + proto::stream_status_fixed_size + 2 * proto::stream_status_entry_size);
+    BOOST_TEST(std::to_integer<int>(b[body]) == 2);      // slot
+    BOOST_TEST(std::to_integer<int>(b[body + 1]) == 1);  // bulk channel up
+    BOOST_TEST(std::to_integer<int>(b[body + 2]) == 2);  // count
+    BOOST_TEST(std::to_integer<int>(b[body + 6]) == 1);  // pages
+    BOOST_TEST(le64_at(b, body + 8) == (std::uint64_t{1'048'576} << 32U | 10U));
+    BOOST_TEST(std::to_integer<int>(b[body + 48]) == 5);  // pending notices
+    BOOST_TEST(le64_at(b, body + 56) == 6U);              // refused
+    BOOST_TEST(le64_at(b, body + 80) == 9U);              // bulk fallbacks
+    const std::size_t e1 = body + proto::stream_status_fixed_size + proto::stream_status_entry_size;
+    BOOST_TEST(le64_at(b, e1 + 8) == 0x1122'3344U);
+    BOOST_TEST(std::to_integer<int>(b[e1 + 16]) == 0x09);  // gap, serving
+    BOOST_TEST(le64_at(b, e1 + 16) == (std::uint64_t{1500} << 32U | 0x09U));
+
+    using S = proto::StreamStatus;
+    struct Case {
+        void (*mutate)(S&);
+        DecodeError want;
+    };
+    const Case cases[] = {
+        {[](S& s) { s.pages = 0; }, DecodeError::unknown_value},
+        {[](S& s) { s.page = 1; }, DecodeError::unknown_value},
+        {[](S& s) { s.vnis[0].vni = 0; }, DecodeError::bad_vni},
+        {[](S& s) { s.vnis[0].vni = 0x0100'0000; }, DecodeError::bad_vni},
+        {[](S& s) { s.vnis[0].flags = 0x10; }, DecodeError::unknown_value},
+        {[](S& s) { std::swap(s.vnis[0], s.vnis[1]); }, DecodeError::not_ascending},
+        {[](S& s) { s.vnis[1] = s.vnis[0]; }, DecodeError::not_ascending},
+        {[](S& s) { s.vnis.resize(proto::max_stream_status_entries + 1); },
+         DecodeError::too_many_entries},
+    };
+    for (const auto& [mutate, want] : cases) {
+        auto s = sample_stream_status();
+        mutate(s);
+        BOOST_TEST((encode_error(make_report(s)) == want));
+    }
+    S full = sample_stream_status();
+    full.vnis.clear();
+    for (std::uint32_t v = 1; v <= proto::max_stream_status_entries; ++v) {
+        full.vnis.push_back(stream_vni(v));
+    }
+    BOOST_TEST(encoded(make_report(full)).size() <= proto::max_report_size);
+    auto res = encoded(make_report(sample_stream_status()));
+    res[body + 1] = std::byte{2};  // an unknown head flag
+    BOOST_TEST((decode_error(res) == DecodeError::reserved_not_zero));
+    res = encoded(make_report(sample_stream_status()));
+    res[body + 52] = std::byte{1};
+    BOOST_TEST((decode_error(res) == DecodeError::reserved_not_zero));
+    res = encoded(make_report(sample_stream_status()));
+    res[e1 + 17] = std::byte{1};
+    BOOST_TEST((decode_error(res) == DecodeError::reserved_not_zero));
+    auto trunc = encoded(make_report(sample_stream_status()));
+    trunc.pop_back();
+    BOOST_TEST((proto::decode_report(trunc).has_value() == false));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

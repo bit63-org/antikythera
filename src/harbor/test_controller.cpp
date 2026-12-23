@@ -1504,6 +1504,7 @@ constexpr std::array kind_names{
     std::pair{"edge_applied", proto::ReportKind::edge_applied},
     std::pair{"edge_usage", proto::ReportKind::edge_usage},
     std::pair{"nat_usage", proto::ReportKind::nat_usage},
+    std::pair{"stream_status", proto::ReportKind::stream_status},
 };
 
 template<typename T, std::size_t N>
@@ -2149,6 +2150,17 @@ auto to_string(const proto::Report& report) -> std::string {
                        << ",flows=" << e.flows_in_use << ",busiest=" << e.busiest_ports
                        << ",drop_ports=" << e.drop_nat_ports
                        << ",drop_protocol=" << e.drop_nat_protocol << ",pressure=" << e.pressure;
+                }
+            } else if constexpr (std::is_same_v<T, proto::StreamStatus>) {
+                const auto& r = b.role;
+                os << " slot=" << int{b.slot} << " page=" << b.page << "/" << b.pages
+                   << " bulk=" << r.bulk_up << " nics=" << r.nic_entries.use << "/"
+                   << r.nic_entries.budget << " held=" << r.held_deltas.use << "/"
+                   << r.held_deltas.budget << " refused=" << r.refused
+                   << " over_budget=" << r.over_budget;
+                for (const auto& v : b.vnis) {
+                    os << " vni=" << v.vni << ":inc=" << v.incarnation << ",seq=" << v.sequence
+                       << ",flags=" << int{v.flags} << ",hold_ms=" << v.oldest_hold_ms;
                 }
             } else {
                 static_assert(std::is_same_v<T, proto::SnapshotProgress>);

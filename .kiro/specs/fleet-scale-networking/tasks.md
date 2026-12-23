@@ -1,6 +1,6 @@
 # Implementation Plan — Network control at fleet scale
 
-## Status: 9/18 tasks complete
+## Status: 10/18 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -79,10 +79,19 @@ tasks 14-15. Phases A, B and C can run in parallel.
   snapshot past where it was left takes the VNI again.
   `tests/stream_netns.sh` (kernel-interop) moves three roles each way
   under ping. _Requirements: 5.6, 10.3_ (cloud)
-- [ ] 9. Budgets and `stream_status`: role-wide budgets replacing the
+- [x] 9. Budgets and `stream_status`: role-wide budgets replacing the
   per-frame caps for stream VNIs, refusals counted, report kind 30 and
   vendor type 0x34, helm polling and coalescing; inventory budget
-  fields. _Requirements: 5.5, 9.1-9.3_ (cloud)
+  fields. As built: `NetRoleConfig::budgets` (1,048,576 NIC entries
+  across frames and streams, 4,096 held deltas across VNIs) refuse a
+  stream change or `MapUpdate` that would pass them, counted apart;
+  OarLink 0x34 pages the role's reading like `nat_usage` (165 VNIs a
+  page, every page repeats the role block); helm's
+  `StreamStatusReporter` reads each network role every second and
+  reports a reading only when it changed, paged at 4,096 VNIs; the
+  inventory's VTEP entry carries `nic_budget` in the bytes after the
+  tunnel flags. Lookup cache use stays 0 until task 13.
+  _Requirements: 5.5, 9.1-9.3_ (cloud)
 
 ### Phase C: bulk frames over Ethernet
 

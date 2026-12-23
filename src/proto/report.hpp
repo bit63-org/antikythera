@@ -261,6 +261,8 @@
 //     rsvd u32
 //     refused u64 (stream changes refused whole) | over_budget u64
 //     deltas_dropped u64 | bulk_fallbacks u64
+//     bulk_bytes u64 | bulk_fetch_ms u64 | bulk_failures u64 (the bulk
+//       channel's bytes fetched, time spent fetching, failed attempts)
 //     entries  count x 24, strictly increasing vni across the pages:
 //       vni u32 (1..max_vni) | incarnation u32 | sequence u64 (0: no
 //       snapshot yet) | flags u8 (bit 0 gap, 1 need_snapshot, 2 lookup,
@@ -455,7 +457,7 @@ inline constexpr std::size_t max_nat_usage_entries = 1024;
 inline constexpr std::size_t max_nat_usage_size =
     nat_usage_fixed_size + (max_nat_usage_entries * nat_usage_entry_size);
 inline constexpr std::uint8_t nat_usage_pressure = 0x01;
-inline constexpr std::size_t stream_status_fixed_size = 88;
+inline constexpr std::size_t stream_status_fixed_size = 112;
 inline constexpr std::size_t stream_status_entry_size = 24;
 inline constexpr std::size_t max_stream_status_entries = 4096;
 inline constexpr std::size_t max_stream_status_size =
@@ -1224,6 +1226,11 @@ struct StreamRoleStatus {
     std::uint64_t over_budget{0};
     std::uint64_t deltas_dropped{0};
     std::uint64_t bulk_fallbacks{0};
+    // The bulk channel's fetches (fleet-scale-networking Requirement 6.6):
+    // bytes delivered, time spent fetching them, and failed attempts.
+    std::uint64_t bulk_bytes{0};
+    std::uint64_t bulk_fetch_ms{0};
+    std::uint64_t bulk_failures{0};
     friend auto operator==(const StreamRoleStatus&, const StreamRoleStatus&) -> bool = default;
 };
 
@@ -2859,6 +2866,9 @@ inline auto write_volume_event(wire::Writer& w, const ConversionProgress& b) -> 
     s.role.over_budget = in.le64();
     s.role.deltas_dropped = in.le64();
     s.role.bulk_fallbacks = in.le64();
+    s.role.bulk_bytes = in.le64();
+    s.role.bulk_fetch_ms = in.le64();
+    s.role.bulk_failures = in.le64();
     if (!in.ok) {
         return std::unexpected(DecodeError::truncated);
     }
@@ -2907,6 +2917,9 @@ inline auto write_edge_body(wire::Writer& w, const StreamStatus& s) -> void {
     w.le64(s.role.over_budget);
     w.le64(s.role.deltas_dropped);
     w.le64(s.role.bulk_fallbacks);
+    w.le64(s.role.bulk_bytes);
+    w.le64(s.role.bulk_fetch_ms);
+    w.le64(s.role.bulk_failures);
     for (const auto& v : s.vnis) {
         w.le32(v.vni);
         w.le32(v.incarnation);

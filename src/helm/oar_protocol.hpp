@@ -327,8 +327,8 @@
 //   stream_status       2  total u32 | 6  count u16 | 8  flags u8 (bit 0: bulk
 //                       channel up) | 9  reserved u8
 //                       10 the proto stream_status report's budgets, pending
-//                       notices, reserved u32 and counters (80 bytes)
-//                       90 count x 24 (the proto stream_status entry)
+//                       notices, reserved u32 and counters (104 bytes)
+//                       114 count x 24 (the proto stream_status entry)
 //                       entries [cursor, cursor + count) of the snapshot, which
 //                       is in strictly increasing VNI order; every page
 //                       repeats the snapshot's head
@@ -473,8 +473,8 @@ inline constexpr std::size_t nat_usage_head_size = 16;
 inline constexpr std::size_t nat_usage_entry_size = 40;
 inline constexpr std::size_t max_nat_usage_page = 101;  // 4058 bytes: one message
 inline constexpr std::size_t stream_status_request_size = 8;
-inline constexpr std::size_t stream_status_head_size = 88;
-inline constexpr std::size_t max_stream_status_page = 165;  // 4050 bytes: one message
+inline constexpr std::size_t stream_status_head_size = 112;
+inline constexpr std::size_t max_stream_status_page = 164;  // 4048 bytes: one message
 // Every VNI a role could hold.
 inline constexpr std::size_t max_stream_status_total = std::size_t{1} << 24U;
 // One host role meters at most this many NAT gateways (16 per VPC).

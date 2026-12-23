@@ -419,7 +419,10 @@ auto sample_stream_status() -> proto::StreamStatus {
               .refused = 6,
               .over_budget = 7,
               .deltas_dropped = 8,
-              .bulk_fallbacks = 9};
+              .bulk_fallbacks = 9,
+              .bulk_bytes = 0x123456,
+              .bulk_fetch_ms = 77,
+              .bulk_failures = 6};
     s.vnis = {stream_vni(0x100), stream_vni(0x200)};
     return s;
 }

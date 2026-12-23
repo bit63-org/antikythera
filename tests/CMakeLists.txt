@@ -298,7 +298,7 @@ set_tests_properties(vswitch_bench PROPERTIES TIMEOUT 120)
 # connection idle for 65 seconds). Root only, so an ordinary ctest run
 # skips it; CI runs tests/vpc_netns.sh under sudo.
 add_executable(vpc_netns_role vpc_netns_role.cpp)
-target_link_libraries(vpc_netns_role PRIVATE ak::oar_net_role ak::hull ak::warnings)
+target_link_libraries(vpc_netns_role PRIVATE ak::oar_net_role ak::hull ak::harbor_controller ak::warnings)
 add_test(NAME vpc_netns
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/vpc_netns.sh $<TARGET_FILE:vpc_netns_role>)
 set_tests_properties(vpc_netns PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
@@ -324,6 +324,13 @@ set_tests_properties(certified_netns PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 add_test(NAME stream_netns
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/stream_netns.sh $<TARGET_FILE:vpc_netns_role>)
 set_tests_properties(stream_netns PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+# The bulk channel's fallback (fleet-scale-networking task 12a): a role
+# with a frame store moves from SMBus-only frames to the bulk channel and
+# back as the store cuts transfers and its link goes down. Root only;
+# CI runs tests/bulk_netns.sh under sudo.
+add_test(NAME bulk_netns
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/bulk_netns.sh $<TARGET_FILE:vpc_netns_role>)
+set_tests_properties(bulk_netns PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
 # dpu-profiles task 3: the Ethernet mailbox through AF_PACKET on a veth
 # pair. Root only, like vpc_netns; CI runs tests/ethernet_mailbox_netns.sh
 # under sudo.

@@ -26,6 +26,7 @@
 #include <expected>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <span>
@@ -3276,4 +3277,122 @@ BOOST_AUTO_TEST_CASE(the_role_reports_and_keeps_its_budgets,
     BOOST_TEST((framed.role->map_update(signed_map(
                     server_two, 1, {{nic_a, self_tail}, {nic_c, peer_tail}})) == Status::ok));
     BOOST_TEST(framed.role->stream_status(0)->role.over_budget == 1U);
+}
+
+namespace {
+
+// Frames by digest, which the test may add while the worker runs.
+class SwitchableFrames final : public net::FrameSource {
+public:
+    auto put(std::span<const std::byte> frame, const proto::FrameNotice& n) -> void {
+        const std::scoped_lock lock{_mutex};
+        _frames.insert_or_assign(net::digest_hex(n.sha256),
+                                 std::vector<std::byte>{frame.begin(), frame.end()});
+    }
+    auto get(const net::FrameEndpoint& /*endpoint*/, std::string_view digest,
+             std::uint32_t /*size*/, ak::tls::Clock::time_point /*deadline*/)
+        -> std::expected<std::vector<std::byte>, net::FetchFailure> override {
+        const std::scoped_lock lock{_mutex};
+        const auto it = _frames.find(digest);
+        if (it == _frames.end()) {
+            return std::unexpected(net::FetchFailure::connect);
+        }
+        return it->second;
+    }
+
+private:
+    std::mutex _mutex;
+    std::map<std::string, std::vector<std::byte>, std::less<>> _frames;
+};
+
+auto stream_notice(std::span<const std::byte> frame, std::uint64_t seq) -> proto::FrameNotice {
+    auto n = notice_of(frame, seq);
+    n.kind = proto::FrameKind::vpc_stream;
+    n.vni_or_scope = vpc;
+    return n;
+}
+
+// Polls the role until `done` holds (or 20 s pass).
+template<typename Done> auto settle(Board& b, Done done) -> bool {
+    std::vector<pollfd> fds;
+    b.role->bulk_poll_fds(fds);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+    while (!done() && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(::poll(fds.data(), fds.size(), 50));
+        static_cast<void>(b.role->poll());
+    }
+    return done();
+}
+
+}  // namespace
+
+// fleet-scale-networking task 12a: a fallback counts the channel down,
+// so the controller sends frames inline; a notice is let go once its
+// stream gets there inline; a probe finds the channel back, and the
+// notices still needed go to it again.
+BOOST_AUTO_TEST_CASE(a_bulk_channel_falls_back_and_comes_back,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    One b;
+    auto& role = *b.role;
+    BOOST_REQUIRE((role.vpc_stream(stream_snapshot()) == Status::ok));
+    auto source = std::make_unique<SwitchableFrames>();
+    auto* frames = source.get();
+    net::BulkFetchConfig c;
+    c.endpoints = {{.host = "store", .port = 443}};
+    c.fallback_after = 2;
+    c.sleep = [](std::chrono::milliseconds /*d*/) {};
+    auto worker = net::BulkWorker::create(std::move(source), c);
+    BOOST_REQUIRE(worker.has_value());
+    role.set_bulk_worker(std::move(*worker), std::chrono::seconds{5});
+    BOOST_TEST(role.bulk_up());
+    const auto sequence = [&] { return role.streams().state(vpc)->sequence(); };
+
+    // Over the channel.
+    const auto d11 = stream_delta(11, {st::nic_binding(0x66, vpc_subnet, peer_tail, 0x66)});
+    frames->put(d11, stream_notice(d11, 11));
+    BOOST_TEST((role.frame_notice(proto::encode_frame_notice(stream_notice(d11, 11)).value()) ==
+                Status::ok));
+    BOOST_REQUIRE(settle(b, [&] { return sequence() == 11U; }));
+    auto status = role.stream_status(0).value();
+    BOOST_TEST(status.role.bulk_up);
+    BOOST_TEST(status.role.bulk_bytes == d11.size());
+
+    // The store cannot serve 12: it falls back and the channel is down.
+    const auto d12 = stream_delta(12, {st::nic_binding(0x77, vpc_subnet, peer_tail, 0x77)});
+    BOOST_TEST((role.frame_notice(proto::encode_frame_notice(stream_notice(d12, 12)).value()) ==
+                Status::ok));
+    BOOST_REQUIRE(settle(b, [&] { return !role.bulk_up(); }));
+    BOOST_TEST(role.counters().bulk_down == 1U);
+    const auto attempts = role.bulk_worker()->counters().attempts;
+    // A notice while it is down is kept without an attempt.
+    const auto d13 = stream_delta(13, {});
+    BOOST_TEST((role.frame_notice(proto::encode_frame_notice(stream_notice(d13, 13)).value()) ==
+                Status::ok));
+    BOOST_TEST(role.bulk_worker()->counters().attempts == attempts);
+    status = role.stream_status(0).value();
+    BOOST_TEST(!status.role.bulk_up);
+    BOOST_TEST(status.role.pending_notices == 2U);
+    BOOST_TEST(status.role.bulk_failures == 2U);
+    BOOST_TEST(status.role.bulk_fallbacks == 1U);
+
+    // The controller sends 12 inline; its notice is let go.
+    BOOST_TEST((role.vpc_stream(d12) == Status::ok));
+    status = role.stream_status(0).value();
+    BOOST_TEST(status.role.pending_notices == 1U);
+    BOOST_TEST(role.counters().notices_superseded == 1U);
+
+    // The store comes back. No probe before the interval; then one finds
+    // the channel up, and 13 goes over it.
+    frames->put(d12, stream_notice(d12, 12));
+    frames->put(d13, stream_notice(d13, 13));
+    const auto now = net::VtepClock::now();
+    static_cast<void>(role.tick(now));
+    BOOST_TEST(role.counters().bulk_probes == 0U);
+    static_cast<void>(role.tick(now + std::chrono::seconds{6}));
+    BOOST_TEST(role.counters().bulk_probes == 1U);
+    BOOST_REQUIRE(settle(b, [&] { return sequence() == 13U; }));
+    BOOST_TEST(role.bulk_up());
+    BOOST_TEST(role.counters().bulk_up_again == 1U);
+    BOOST_TEST(role.pending_notices().empty());
+    BOOST_TEST(role.streams().state(vpc)->nic(0x77) != nullptr);
 }

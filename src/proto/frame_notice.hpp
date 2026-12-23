@@ -55,6 +55,10 @@ inline constexpr std::size_t frame_digest_size = 32;
 // Largest frame a notice may announce: a full VPC stream snapshot, with
 // room to spare (design "VPC streams").
 inline constexpr std::uint32_t max_notice_frame_size = 64U * 1024U * 1024U;
+// Frames up to this size always travel inline over OarLink, never by
+// notice (fleet-scale-networking Requirement 6.3): the controller's rule,
+// which the tests' controllers follow too.
+inline constexpr std::size_t max_inline_frame_size = 16U * 1024U;
 inline constexpr std::uint32_t max_notice_vni = (1U << 24U) - 1U;
 
 // Values are part of the wire protocol: never renumber.

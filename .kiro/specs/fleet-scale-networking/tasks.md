@@ -1,6 +1,6 @@
 # Implementation Plan — Network control at fleet scale
 
-## Status: 10/18 tasks complete
+## Status: 11/18 tasks complete
 
 Tasks are in priority order: take the first open one whose prerequisites
 are done. "cloud" tasks build and test in a cloud container; "tikhov"
@@ -85,7 +85,7 @@ tasks 14-15. Phases A, B and C can run in parallel.
   fields. As built: `NetRoleConfig::budgets` (1,048,576 NIC entries
   across frames and streams, 4,096 held deltas across VNIs) refuse a
   stream change or `MapUpdate` that would pass them, counted apart;
-  OarLink 0x34 pages the role's reading like `nat_usage` (165 VNIs a
+  OarLink 0x34 pages the role's reading like `nat_usage` (164 VNIs a
   page, every page repeats the role block); helm's
   `StreamStatusReporter` reads each network role every second and
   reports a reading only when it changed, paged at 4,096 VNIs; the
@@ -112,11 +112,25 @@ tasks 14-15. Phases A, B and C can run in parallel.
   a verify refusal dropped). The namespace test moved to 12a, since no
   frame kind has a consumer and helm cannot resend a fallback until
   `stream_status` exists. _Requirements: 6.1, 6.2, 6.5_ (cloud)
-- [ ] 12a. Bulk fallback end to end: the role reports fallback notices
+- [x] 12a. Bulk fallback end to end: the role reports fallback notices
   and its bulk counters in `stream_status`, helm resends those frames
   in OarLink chunks, frames of 16 KiB or less always go by chunks; a
   network-namespace test moving from SMBus-only to the bulk channel and
   back, with the channel cut mid-transfer. Needs tasks 6 and 9.
+  As built: helm never holds a noticed frame's bytes (link record 33
+  carries only the notice), so the resend is the controller's, inline
+  through helm's OarLink chunks as any frame: the role counts its
+  channel down at the first fallback and reports it, with pending
+  notices, bulk bytes, time and failed attempts, in `stream_status`;
+  the controller then sends every frame inline and resends what the
+  role's sequences show missing. A down channel takes no notices but
+  a probe (the last fallen-back notice, every `probe_interval`, 60 s),
+  and the notices still needed go to it once a probe succeeds. A
+  vpc_stream notice is let go when its stream reaches its sequence by
+  any path. `proto::max_inline_frame_size` (16 KiB) names the
+  inline rule. `tests/bulk_netns.sh` (kernel-interop) runs one role
+  with a frame store through SMBus only, bulk, a mid-transfer cut, a
+  probe, and a store link cut, under ping.
   _Requirements: 6.3, 6.6, 10.3_ (cloud)
 
 ### Phase D: lookups

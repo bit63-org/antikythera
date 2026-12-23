@@ -145,6 +145,10 @@ struct BulkFetchConfig {
     // True once the owner is shutting down: no further attempt starts and
     // the notice comes back as a fallback. Empty: never.
     std::function<bool()> cancelled;
+    // After a notice falls back, the role counts the channel down and
+    // every frame goes by OarLink. This often it fetches the last notice
+    // that fell back again to see whether the channel is back (task 12a).
+    std::chrono::milliseconds probe_interval{std::chrono::seconds{60}};
 };
 
 // Requirement 6.6: bulk fetches by outcome, bytes and time, reported in

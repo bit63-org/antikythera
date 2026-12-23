@@ -2157,7 +2157,9 @@ auto to_string(const proto::Report& report) -> std::string {
                    << " bulk=" << r.bulk_up << " nics=" << r.nic_entries.use << "/"
                    << r.nic_entries.budget << " held=" << r.held_deltas.use << "/"
                    << r.held_deltas.budget << " refused=" << r.refused
-                   << " over_budget=" << r.over_budget;
+                   << " over_budget=" << r.over_budget << " pending=" << r.pending_notices
+                   << " fallbacks=" << r.bulk_fallbacks << " bulk_bytes=" << r.bulk_bytes
+                   << " bulk_ms=" << r.bulk_fetch_ms << " bulk_failures=" << r.bulk_failures;
                 for (const auto& v : b.vnis) {
                     os << " vni=" << v.vni << ":inc=" << v.incarnation << ",seq=" << v.sequence
                        << ",flags=" << int{v.flags} << ",hold_ms=" << v.oldest_hold_ms;

@@ -1993,7 +1993,10 @@ public:
                                      .refused = 3,
                                      .over_budget = 0,
                                      .deltas_dropped = 4,
-                                     .bulk_fallbacks = 5};
+                                     .bulk_fallbacks = 5,
+                                     .bulk_bytes = 1 << 20,
+                                     .bulk_fetch_ms = 12,
+                                     .bulk_failures = 2};
     std::vector<ak::proto::StreamVniStatus> vnis;
     bool change_head{false};  // pages after the first claim another head
     int snapshots{0};

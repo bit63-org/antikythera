@@ -759,7 +759,8 @@ auto NetRole::stream_status(std::uint32_t cursor)
         oar::StreamStatusPager::Snapshot out;
         const auto& sc = _streams.counters();
         auto& r = out.role;
-        r.bulk_up = _bulk_worker != nullptr;
+        prune_notices();
+        r.bulk_up = bulk_up();
         r.nic_entries = {.use = clamp(_mappings.snapshot()->nic_count()),
                          .budget = clamp(_config.budgets.nic_entries)};
         r.held_deltas = {.use = clamp(_streams.held_count()),
@@ -778,6 +779,14 @@ auto NetRole::stream_status(std::uint32_t cursor)
         r.over_budget = sc.refused_over_budget + sc.held_over_budget + _counters.map_over_budget;
         r.deltas_dropped = sc.deltas_dropped;
         r.bulk_fallbacks = _counters.bulk_fallbacks;
+        if (_bulk_worker) {
+            const auto bc = _bulk_worker->counters();
+            r.bulk_bytes = bc.bytes;
+            r.bulk_fetch_ms = bc.fetch_ms;
+            for (const auto f : bc.failures) {
+                r.bulk_failures += f;
+            }
+        }
         const auto snap = _mappings.snapshot();
         for (const auto& st : _streams.status(_config.clock ? _config.clock() : VtepClock::now())) {
             const auto bit = [](bool on, std::uint8_t b) { return on ? b : std::uint8_t{0}; };
@@ -1060,7 +1069,12 @@ auto NetRole::vpc_stream(std::span<const std::byte> frame) -> oar::Status {
         }
     }
     ++_counters.stream_frames;
-    switch (_streams.submit(*stream, _config.clock ? _config.clock() : VtepClock::now())) {
+    const auto submitted =
+        _streams.submit(*stream, _config.clock ? _config.clock() : VtepClock::now());
+    if (!_notices.empty()) {
+        prune_notices();  // a frame sent inline may stand in for a notice
+    }
+    switch (submitted) {
         case StreamSubmit::part_stored:
         case StreamSubmit::snapshot_applied:
         case StreamSubmit::snapshot_stale:
@@ -1201,10 +1215,12 @@ auto NetRole::publish_stream(const StreamChange& c) -> void {
 }
 
 auto NetRole::route_notice(const proto::FrameNotice& n) -> void {
-    if (_bulk_worker && _bulk_worker->submit(n)) {
+    // A channel counted down takes only its probe: the rest wait for
+    // OarLink, or for the channel to come back.
+    if (bulk_up() && _bulk_worker->submit(n)) {
         return;
     }
-    if (_bulk_worker) {
+    if (bulk_up()) {
         ++_counters.bulk_fallbacks;  // the worker's queue is full
     }
     keep_for_oarlink(n);
@@ -1252,19 +1268,58 @@ auto NetRole::start_bulk() -> void {
         ++_counters.bulk_setup_failed;
         return;
     }
-    set_bulk_worker(std::move(*worker));
+    set_bulk_worker(std::move(*worker), _bulk_config->probe_interval);
     _bulk_source = raw;
 }
 
-auto NetRole::set_bulk_worker(std::unique_ptr<BulkWorker> worker) -> void {
+auto NetRole::set_bulk_worker(std::unique_ptr<BulkWorker> worker,
+                              std::chrono::milliseconds probe_interval) -> void {
+    _probe_interval = probe_interval;
     _bulk_source = nullptr;
     _bulk_worker = std::move(worker);
+    _bulk_healthy = true;
+    _probe.reset();
+    _probe_in_flight = false;
+    _next_probe.reset();
     if (!_bulk_worker) {
         return;
     }
+    prune_notices();
     auto waiting = std::exchange(_notices, {});
     for (const auto& n : waiting) {
         route_notice(n);
+    }
+}
+
+auto NetRole::prune_notices() -> void {
+    std::erase_if(_notices, [this](const proto::FrameNotice& n) {
+        if (n.kind != proto::FrameKind::vpc_stream) {
+            return false;
+        }
+        const auto state = _streams.state(n.vni_or_scope);
+        if (!state || state->sequence() < n.sequence_or_version) {
+            return false;
+        }
+        ++_counters.notices_superseded;
+        return true;
+    });
+}
+
+auto NetRole::probe_bulk(VtepClock::time_point now) -> void {
+    if (!_bulk_worker || _bulk_healthy || !_probe || _probe_in_flight) {
+        return;
+    }
+    if (!_next_probe) {
+        _next_probe = now + _probe_interval;
+        return;
+    }
+    if (now < *_next_probe) {
+        return;
+    }
+    _next_probe = now + _probe_interval;
+    if (_bulk_worker->submit(*_probe)) {
+        _probe_in_flight = true;
+        ++_counters.bulk_probes;
     }
 }
 
@@ -1331,10 +1386,21 @@ auto NetRole::pump(DatagramEndpoint& endpoint, std::span<std::byte> buffer, std:
 auto NetRole::poll() -> bool {
     bool more = false;
     if (_bulk_worker) {
+        bool back_up = false;
         for (auto& r : _bulk_worker->take()) {
+            if (_probe_in_flight && _probe && r.notice == *_probe) {
+                _probe_in_flight = false;
+            }
             switch (r.outcome) {
                 case FetchOutcome::fetched:
                     ++_counters.bulk_fetched;
+                    if (!_bulk_healthy) {
+                        _bulk_healthy = true;
+                        _probe.reset();
+                        _next_probe.reset();
+                        ++_counters.bulk_up_again;
+                        back_up = true;
+                    }
                     if (r.notice.kind == proto::FrameKind::vpc_stream) {
                         // Applied here, as if helm had sent it in chunks.
                         static_cast<void>(vpc_stream(r.frame));
@@ -1348,11 +1414,28 @@ auto NetRole::poll() -> bool {
                     break;
                 case FetchOutcome::fallback:
                     ++_counters.bulk_fallbacks;
-                    keep_for_oarlink(r.notice);
+                    if (_bulk_healthy) {
+                        _bulk_healthy = false;
+                        ++_counters.bulk_down;
+                    }
+                    _probe = r.notice;
+                    _next_probe =
+                        (_config.clock ? _config.clock() : VtepClock::now()) + _probe_interval;
+                    if (std::ranges::find(_notices, r.notice) == _notices.end()) {
+                        keep_for_oarlink(r.notice);  // a probe's notice is pending already
+                    }
                     break;
                 case FetchOutcome::rejected:
                     ++_counters.bulk_rejected;
                     break;
+            }
+        }
+        if (back_up) {
+            // The notices still needed go to the channel again.
+            prune_notices();
+            auto waiting = std::exchange(_notices, {});
+            for (const auto& n : waiting) {
+                route_notice(n);
             }
         }
     }
@@ -1378,6 +1461,7 @@ auto NetRole::tick(VtepClock::time_point now) -> VtepClock::time_point {
     // timeouts are whole seconds, so once a second is often enough.
     _vswitch->poll();
     static_cast<void>(_streams.tick(now));
+    probe_bulk(now);
     next = std::min(next, now + vswitch_poll_interval);
     track_mtu(now);
     refresh_edges();

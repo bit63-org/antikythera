@@ -41,7 +41,8 @@ jobs:
   kernel-interop:
     name: kernel-interop
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The toolchain install alone has taken 17 minutes on a slow mirror.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -136,6 +137,12 @@ jobs:
       # and to the stream again (fleet-scale-networking task 8).
       - name: Frames and streams in network namespaces
         run: sudo tests/stream_netns.sh build/tests/vpc_netns_role
+
+      # tests/bulk_netns.sh: a network role with a frame store moves from
+      # SMBus-only frames to the bulk channel and back as transfers are cut
+      # and the store's link goes down (fleet-scale-networking task 12a).
+      - name: Bulk channel fallback in network namespaces
+        run: sudo tests/bulk_netns.sh build/tests/vpc_netns_role
 
       # tests/ethernet_mailbox_netns.sh: helm's and hull's Ethernet mailbox
       # ends through AF_PACKET on a veth pair (dpu-profiles task 3).

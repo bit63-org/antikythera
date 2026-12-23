@@ -528,7 +528,23 @@ FrameNotice {                 // controller link record 33 / vendor type 0x33
   helm's chunked resend, come with `stream_status` (task 12a); until
   then the role holds them. No frame kind has a decoder yet, so
   `verify` is empty and tasks 5, 15 and the security-group spec fill it
-  in per kind. harbor's `FrameStore` (`src/harbor/frame_store.*`,
+  in per kind.
+  As built (task 12a): helm has only the notice, never the frame, so a
+  fallback is answered by the controller: the role counts its channel
+  down at the first notice that falls back, `stream_status` says so
+  (bulk flag clear, `pending_notices`, and `bulk_bytes`,
+  `bulk_fetch_ms` and `bulk_failures` beside the fallback count), and
+  the controller sends every frame inline from then on and resends what
+  the role's per-VNI sequences show missing; those reach the role in
+  OarLink chunks like any frame. A down channel is handed no notices
+  except a probe: the last notice that fell back, fetched again every
+  `BulkFetchConfig::probe_interval` (60 s). When a fetch succeeds the
+  channel counts up again and the notices still pending go to it. A
+  pending vpc_stream notice is let go once its VNI's stream reaches the
+  notice's sequence by any path (`notices_superseded`); other kinds wait
+  for their consumers. Frames up to `proto::max_inline_frame_size` (16
+  KiB) always go inline: that is the controller's rule, and the tests'
+  controllers follow it. harbor's `FrameStore` (`src/harbor/frame_store.*`,
   `fuzz_frame_request`) is the test store: `ak-test-controller
   --frame-store HOST:PORT [--store-ca PEM]` serves it, and a script's
   `frame-notice KIND SCOPE SEQUENCE FILE` puts the file there and
@@ -642,11 +658,12 @@ As built (task 9): the report is `slot u8 | flags u8 | count u16 | page
 u16 | pages u16` (flag bit 0: bulk channel up), then the role block (use
 and budget pairs for NIC entries, held deltas, certified peers, cached
 credentials and lookup cache; pending frame notices; refused,
-over-budget, dropped-delta and bulk-fallback counters), then 24-byte VNI
+over-budget, dropped-delta and bulk-fallback counters; from task 12a the
+bulk channel's bytes, fetch time and failed attempts), then 24-byte VNI
 entries sorted by VNI, at most 4,096 a report; a larger role is several
 pages that repeat the role block. Flags are `gap`, `need_snapshot`,
 `lookup` and `serving` (the mapping serves the VNI from its stream).
-OarLink vendor type 0x34 reads the same block in pages of 165 entries
+OarLink vendor type 0x34 reads the same block in pages of 164 entries
 from one snapshot taken at cursor 0, and helm refuses a read whose pages
 disagree on the total or the role block. Roles built before task 9
 answer `unsupported` and are skipped. helm also copies each role's NIC

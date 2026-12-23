@@ -52,6 +52,26 @@
 //                 versions; the VNI moves back to frames; "done ID"
 //   mode ID       "mode ID stream" or "mode ID frames"
 //
+// --bulk-store NETNS@ADDR (fleet-scale-networking task 12a,
+// tests/bulk_netns.sh) runs a frame store (harbor's FrameStore) for this
+// role on ADDR in network namespace NETNS, with a throwaway CA that
+// issues the store's and the role's certificates, and adds the bulk
+// channel's verbs. The process plays the controller's side of
+// Requirement 6.3: a delta over max_inline_frame_size goes by notice
+// while the role reports its channel up, anything else inline.
+//
+//   bulk-on ID    starts the role's bulk channel to the store; "done ID"
+//   send SIZE ID  the next stream delta, SIZE "big" (500 NICs, about 22
+//                 KiB) or "small" (10 NICs): "sent ID notice" when it
+//                 went to the store and by notice, "sent ID inline"
+//   resend ID     the controller's answer to a report of a channel down
+//                 or a stream behind: every delta past the role's
+//                 sequence, inline; "resent ID N"
+//   fault N ID    the store cuts the body of its next N answers mid
+//                 transfer (0 clears); "done ID"
+//   bulk ID       "bulk ID up=U seq=S pending=P fetched=F fallbacks=B
+//                 superseded=X probes=R"
+//
 // The VPC (tests/vpc_netns.sh uses the same values):
 //
 //   VNI 0xAB0001, gateway MAC 02:00:00:00:00:fe, blocks 10.0.0.0/16 and
@@ -94,6 +114,7 @@
 // with the local routes; M keeps the main table.
 
 #include <arpa/inet.h>
+#include <openssl/evp.h>
 #include <fcntl.h>
 #include <linux/if.h>
 #include <linux/if_arp.h>
@@ -115,6 +136,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <optional>
 #include <print>
@@ -133,8 +155,12 @@
 #include "proto/security_policy.hpp"
 #include "proto/tunnel_peers.hpp"
 #include "proto/vpc_config.hpp"
+#include "harbor/frame_store.hpp"
+#include "oar/net/bulk_fetch.hpp"
+#include "proto/frame_notice.hpp"
 #include "proto/vpc_stream.hpp"
 #include "proto/vtep_credential.hpp"
+#include "tls_test_support.hpp"
 #include "vpc_stream_support.hpp"
 
 namespace {
@@ -475,6 +501,53 @@ auto stream_frame(const std::vector<net::Ipv6Address>& vteps, std::uint64_t sequ
     return *bytes;
 }
 
+// A stream delta from `sequence` adding `count` NICs on role 2's VTEP in
+// subnet A, numbered from `first` (no traffic goes to them: they make the
+// frame the size a large VPC's change would be).
+auto stream_delta(const std::vector<net::Ipv6Address>& vteps, std::uint64_t sequence,
+                  std::uint32_t first, std::uint32_t count)
+    -> std::optional<std::vector<std::byte>> {
+    namespace st = ak::test::stream;
+    proto::VpcStream f{.key_id = key_id,
+                       .vpc_id = vni,
+                       .vni = vni,
+                       .incarnation = 1,
+                       .cell_scope = 0,
+                       .kind = proto::StreamKind::delta,
+                       .lookup = false,
+                       .part = 0,
+                       .part_count = 1,
+                       .snapshot_id = 0,
+                       .from_sequence = sequence,
+                       .to_sequence = sequence,
+                       .records = {},
+                       .signature = {}};
+    for (std::uint32_t n = first; n < first + count; ++n) {
+        const net::MacAddress mac{std::byte{0x02},
+                                  std::byte{0x10},
+                                  std::byte{0},
+                                  static_cast<std::byte>(n >> 16U),
+                                  static_cast<std::byte>(n >> 8U),
+                                  static_cast<std::byte>(n)};
+        f.records.push_back({.type = proto::StreamRecordType::nic_binding,
+                             .op = proto::StreamOp::put,
+                             .body = st::Body{}
+                                         .le64(0x100000U + n)
+                                         .le64(subnet_id(1))
+                                         .bytes(vteps.at(1))
+                                         .bytes(mac)
+                                         .u8(0)
+                                         .u8(0)
+                                         .take()});
+    }
+    auto bytes = proto::encode_vpc_stream(f);
+    if (!bytes) {
+        return std::nullopt;
+    }
+    proto::set_vpc_stream_signature(*bytes, signer().sign(proto::vpc_stream_signed_bytes(*bytes)));
+    return *bytes;
+}
+
 auto rule(std::uint8_t protocol, std::uint16_t from, std::uint16_t to, std::uint8_t family,
           std::uint8_t length) -> proto::SecurityRule {
     proto::SecurityRule r{.protocol = protocol,
@@ -738,6 +811,66 @@ auto open_tap_in(const std::string& netns, const std::string& name) -> std::opti
     return fd;
 }
 
+// The frame store for --bulk-store: listening on `addr` in `netns` (the
+// socket stays there whatever namespace this process is in), with
+// certificates from a throwaway CA that also issues the role's.
+struct BulkStore {
+    ak::test::TestCa ca{"netns role CA"};
+    std::unique_ptr<ak::harbor::FrameStore> store;
+    ak::tls::Config role_tls;
+    std::string addr;
+};
+
+auto start_store(const std::string& netns, const std::string& addr) -> std::unique_ptr<BulkStore> {
+    auto out = std::make_unique<BulkStore>();
+    const auto store_pem = out->ca.issue("frame-store", "IP:" + addr);
+    const auto role_pem = out->ca.issue("oar-net", "IP:" + addr);
+    out->addr = addr;
+    out->role_tls = {.role = ak::tls::Role::client,
+                     .ca_pem = out->ca.cert_pem(),
+                     .cert_pem = role_pem.cert,
+                     .key_pem = role_pem.key,
+                     .peer_name = {}};
+    const ak::tls::Config server{.role = ak::tls::Role::server,
+                                 .ca_pem = out->ca.cert_pem(),
+                                 .cert_pem = store_pem.cert,
+                                 .key_pem = store_pem.key,
+                                 .peer_name = {}};
+    const int self = ::open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
+    const int other = ::open(("/run/netns/" + netns).c_str(), O_RDONLY | O_CLOEXEC);
+    if (self >= 0 && other >= 0 && ::setns(other, CLONE_NEWNET) == 0) {
+        auto s = ak::harbor::FrameStore::create(server, addr, 0);
+        if (::setns(self, CLONE_NEWNET) != 0) {
+            std::println(stderr, "{}: cannot return to this namespace", log_name);
+            std::abort();
+        }
+        if (s) {
+            out->store = std::move(*s);
+        } else {
+            std::println(stderr, "{}: frame store: {}", log_name, s.error());
+        }
+    }
+    for (const int f : {self, other}) {
+        if (f >= 0) {
+            ::close(f);
+        }
+    }
+    return out->store ? std::move(out) : nullptr;
+}
+
+auto notice_for(std::span<const std::byte> frame, std::uint64_t sequence) -> proto::FrameNotice {
+    proto::FrameNotice n{.kind = proto::FrameKind::vpc_stream,
+                         .vni_or_scope = vni,
+                         .sequence_or_version = sequence,
+                         .size = static_cast<std::uint32_t>(frame.size()),
+                         .sha256 = {}};
+    unsigned len = 0;
+    static_cast<void>(EVP_Digest(frame.data(), frame.size(),
+                                 reinterpret_cast<unsigned char*>(n.sha256.data()), &len,
+                                 EVP_sha256(), nullptr));
+    return n;
+}
+
 volatile std::sig_atomic_t stop = 0;
 
 auto on_signal(int /*sig*/) -> void {
@@ -833,6 +966,8 @@ struct Options {
     std::optional<net::Ipv6Address> edge1;
     std::optional<net::Ipv6Address> edge2;
     std::string control;
+    std::string store_netns;  // --bulk-store NETNS@ADDR
+    std::string store_addr;
     struct Tap {
         std::string name;
         std::uint64_t nic{0};
@@ -865,6 +1000,14 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             }
         } else if (arg == "--control") {
             o.control = value;
+        } else if (arg == "--bulk-store") {
+            const auto at = value.find('@');
+            if (at == std::string::npos || at == 0 || value.find('/') != std::string::npos ||
+                !parse_ipv6(value.substr(at + 1))) {
+                return std::nullopt;
+            }
+            o.store_netns = value.substr(0, at);
+            o.store_addr = value.substr(at + 1);
         } else if (arg == "--security") {
             if (value != "on") {
                 return std::nullopt;
@@ -1045,6 +1188,17 @@ auto main(int argc, char** argv) -> int {
     std::string pending;
     std::uint64_t frame_version = 1;
     std::uint64_t stream_sequence = 0;
+    // The controller's side of the stream past its last snapshot: every
+    // delta it made, by sequence, for resend.
+    std::map<std::uint64_t, std::vector<std::byte>> deltas;
+    std::uint32_t next_fake_nic = 1;
+    std::unique_ptr<BulkStore> bulk;
+    if (!opts->store_netns.empty()) {
+        bulk = start_store(opts->store_netns, opts->store_addr);
+        if (!bulk) {
+            return EXIT_FAILURE;
+        }
+    }
     constexpr std::uint64_t stream_step = 10;
     const auto command = [&](std::string_view line) {
         const auto space = line.find(' ');
@@ -1087,6 +1241,7 @@ auto main(int argc, char** argv) -> int {
                 std::println("refused {}", id);
                 return;
             }
+            deltas.clear();
             std::println("done {}", id);
         } else if (verb == "frames") {
             ++frame_version;
@@ -1099,6 +1254,79 @@ auto main(int argc, char** argv) -> int {
                 return;
             }
             std::println("done {}", id);
+        } else if (bulk && verb == "bulk-on") {
+            net::BulkFetchConfig c;
+            c.endpoints = {{.host = bulk->addr, .port = bulk->store->port()}};
+            c.fallback_after = 2;
+            c.attempt_timeout = std::chrono::seconds{2};
+            c.backoff_initial = std::chrono::milliseconds{50};
+            c.backoff_max = std::chrono::milliseconds{200};
+            c.probe_interval = std::chrono::seconds{2};
+            c.verify = [](proto::FrameKind kind, std::span<const std::byte> f) {
+                return kind == proto::FrameKind::vpc_stream &&
+                       proto::decode_vpc_stream(f).has_value();
+            };
+            (*role)->set_bulk_tls(bulk->role_tls);
+            (*role)->set_bulk_channel(std::move(c));
+            std::println("{} {}", (*role)->bulk_up() ? "done" : "refused", id);
+        } else if (bulk && verb == "send") {
+            // "send SIZE ID": the argument first, the ID last.
+            const auto words = id.find(' ');
+            const auto size = id.substr(0, words);
+            const auto tag =
+                words == std::string_view::npos ? std::string_view{} : id.substr(words + 1);
+            const std::uint32_t count = size == "big" ? 500 : 10;
+            const std::uint64_t seq =
+                deltas.empty() ? stream_sequence + 1 : deltas.rbegin()->first + 1;
+            auto frame = stream_delta(vteps, seq, next_fake_nic, count);
+            if (stream_sequence == 0 || (size != "big" && size != "small") || !frame) {
+                std::println("refused {}", tag);
+                return;
+            }
+            next_fake_nic += count;
+            deltas.emplace(seq, *frame);
+            if (frame->size() > proto::max_inline_frame_size && (*role)->bulk_up()) {
+                const auto n = notice_for(*frame, seq);
+                static_cast<void>(bulk->store->put(*frame));
+                const auto ok = (*role)->frame_notice(proto::encode_frame_notice(n).value());
+                std::println("{} {} notice", ok == Status::ok ? "sent" : "refused", tag);
+                return;
+            }
+            std::println("{} {} inline",
+                         (*role)->vpc_stream(*frame) == Status::ok ? "sent" : "refused", tag);
+        } else if (bulk && verb == "resend") {
+            const auto state = (*role)->streams().state(vni);
+            const std::uint64_t have = state != nullptr ? state->sequence() : 0;
+            std::size_t sent = 0;
+            for (auto it = deltas.upper_bound(have); it != deltas.end(); ++it) {
+                if ((*role)->vpc_stream(it->second) == Status::ok) {
+                    ++sent;
+                }
+            }
+            std::println("resent {} {}", id, sent);
+        } else if (bulk && verb == "fault") {
+            // "fault N ID".
+            const auto words = id.find(' ');
+            const auto text = id.substr(0, words);
+            const auto tag =
+                words == std::string_view::npos ? std::string_view{} : id.substr(words + 1);
+            std::size_t n = 0;
+            if (std::from_chars(text.data(), text.data() + text.size(), n).ec != std::errc{}) {
+                std::println("refused {}", tag);
+                return;
+            }
+            bulk->store->set_fault(
+                {.cut_after = 1000, .corrupt = false, .status = 0, .drop = false}, n);
+            std::println("done {}", tag);
+        } else if (bulk && verb == "bulk") {
+            const auto state = (*role)->streams().state(vni);
+            const auto& c = (*role)->counters();
+            std::println(
+                "bulk {} up={} seq={} pending={} fetched={} fallbacks={} superseded={} "
+                "probes={}",
+                id, (*role)->bulk_up() ? 1 : 0, state != nullptr ? state->sequence() : 0,
+                (*role)->pending_notices().size(), c.bulk_fetched, c.bulk_fallbacks,
+                c.notices_superseded, c.bulk_probes);
         } else if (verb == "mode") {
             std::println(
                 "mode {} {}", id,
@@ -1123,6 +1351,7 @@ auto main(int argc, char** argv) -> int {
         for (const auto& t : taps) {
             fds.push_back({.fd = t->fd, .events = POLLIN, .revents = 0});
         }
+        (*role)->bulk_poll_fds(fds);  // after the TAPs, before the control FIFO
         if (control >= 0) {
             fds.push_back({.fd = control, .events = POLLIN, .revents = 0});
         }

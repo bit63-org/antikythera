@@ -1910,14 +1910,16 @@ BOOST_AUTO_TEST_CASE(stream_status_request_and_page) {
     page.role.bulk_up = true;
     page.role.nic_entries = {.use = 9, .budget = 1'048'576};
     page.role.refused = 0x55;
+    page.role.bulk_failures = 0x66;
     page.entries = {stream_entry(5), stream_entry(6)};
     auto body = oar::encode_stream_status_page(page, 300);
     BOOST_REQUIRE(body.has_value());
     BOOST_TEST(body->size() ==
                oar::stream_status_head_size + (2 * ak::proto::stream_status_entry_size));
-    BOOST_TEST(std::to_integer<int>((*body)[6]) == 1);      // bulk up
-    BOOST_TEST(std::to_integer<int>((*body)[8]) == 9);      // NIC entries in use
-    BOOST_TEST(std::to_integer<int>((*body)[56]) == 0x55);  // refused
+    BOOST_TEST(std::to_integer<int>((*body)[6]) == 1);       // bulk up
+    BOOST_TEST(std::to_integer<int>((*body)[8]) == 9);       // NIC entries in use
+    BOOST_TEST(std::to_integer<int>((*body)[56]) == 0x55);   // refused
+    BOOST_TEST(std::to_integer<int>((*body)[104]) == 0x66);  // failed bulk attempts
     BOOST_TEST((oar::decode_stream_status_page(*body, 300).value() == page));
     BOOST_TEST((oar::decode_stream_status_page(*body, 301).error() == BodyError::bad_chunk));
     BOOST_TEST(

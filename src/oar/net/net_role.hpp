@@ -344,6 +344,13 @@ struct RoleCounters {
     std::uint64_t bulk_rejected{0};
     std::uint64_t bulk_fetched_dropped{0};
     std::uint64_t bulk_setup_failed{0};
+    // Task 12a: the channel counted down after a fallback and up again
+    // after a fetch succeeded, probes of a down channel, and pending
+    // notices let go because their stream got there another way.
+    std::uint64_t bulk_down{0};
+    std::uint64_t bulk_up_again{0};
+    std::uint64_t bulk_probes{0};
+    std::uint64_t notices_superseded{0};
     // GroupPolicy frames (task 13), counted like map_updates.
     std::uint64_t group_applied{0};
     std::uint64_t group_redelivered{0};
@@ -436,8 +443,11 @@ public:
     static constexpr std::size_t max_pending_notices = 1024;
     // Notices whose frames must come over OarLink instead, oldest first:
     // those that arrived with no bulk channel, and those the fetcher gave
-    // up on (at most max_pending_notices; the oldest goes first). helm
-    // learns of them through stream_status (task 12a).
+    // up on (at most max_pending_notices; the oldest goes first). The
+    // controller learns of them through stream_status (task 12a), which
+    // also reports the channel down, and sends their frames inline;
+    // a vpc_stream notice is let go once its VNI's stream reaches its
+    // sequence by any path.
     [[nodiscard]] auto pending_notices() const noexcept -> const std::deque<proto::FrameNotice>& {
         return _notices;
     }
@@ -448,12 +458,21 @@ public:
     // present; a renewed certificate is used from the next connection.
     // Notices already pending when it starts are submitted at once.
     auto set_bulk_channel(BulkFetchConfig config) -> void;
-    // Uses `worker` as the channel instead (tests, with a fake source).
-    auto set_bulk_worker(std::unique_ptr<BulkWorker> worker) -> void;
+    // Uses `worker` as the channel instead (tests, with a fake source),
+    // probing it every `probe_interval` once it is counted down.
+    auto set_bulk_worker(std::unique_ptr<BulkWorker> worker,
+                         std::chrono::milliseconds probe_interval = std::chrono::seconds{60})
+        -> void;
     [[nodiscard]] auto bulk_worker() noexcept -> BulkWorker* { return _bulk_worker.get(); }
     // Appends the worker's eventfd, so the caller's poll wakes for
     // finished fetches; poll() then takes them.
     auto bulk_poll_fds(std::vector<pollfd>& out) const -> void;
+    // True while the channel is configured and its last fetch did not fall
+    // back (stream_status' bulk flag): the controller sends notices only
+    // then. A fallback counts it down until a fetch succeeds again, which
+    // a probe of the last fallen-back notice tries every probe_interval;
+    // the notices still needed then go to the channel again.
+    [[nodiscard]] auto bulk_up() const noexcept -> bool { return _bulk_worker && _bulk_healthy; }
     // Frames fetched and verified, oldest first, for the stream applier
     // (task 6); at most max_pending_notices are kept.
     [[nodiscard]] auto take_fetched() -> std::vector<FetchResult>;
@@ -550,6 +569,9 @@ private:
     // Submits a notice to the channel, or keeps it for OarLink delivery.
     auto route_notice(const proto::FrameNotice& n) -> void;
     auto keep_for_oarlink(const proto::FrameNotice& n) -> void;
+    // Drops pending vpc_stream notices their VNI's stream has reached.
+    auto prune_notices() -> void;
+    auto probe_bulk(VtepClock::time_point now) -> void;
     // Notes which up peers still lack mtu_ok, and since when.
     auto track_mtu(VtepClock::time_point now) -> void;
     // Hands the VSwitch the edge peers and the healthy ones (those the
@@ -590,6 +612,11 @@ private:
     std::optional<BulkFetchConfig> _bulk_config;
     std::unique_ptr<BulkWorker> _bulk_worker;
     TlsFrameSource* _bulk_source{nullptr};  // owned by _bulk_worker, when it made it
+    bool _bulk_healthy{true};
+    std::optional<proto::FrameNotice> _probe;  // the last notice that fell back
+    bool _probe_in_flight{false};
+    std::optional<VtepClock::time_point> _next_probe;
+    std::chrono::milliseconds _probe_interval{std::chrono::seconds{60}};
     std::deque<FetchResult> _fetched;
     std::unique_ptr<Vtep> _vtep;
     std::unique_ptr<VSwitch> _vswitch;

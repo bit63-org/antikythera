@@ -1789,6 +1789,9 @@ auto write_stream_role(wire::Writer& w, const proto::StreamRoleStatus& role) -> 
     w.le64(role.over_budget);
     w.le64(role.deltas_dropped);
     w.le64(role.bulk_fallbacks);
+    w.le64(role.bulk_bytes);
+    w.le64(role.bulk_fetch_ms);
+    w.le64(role.bulk_failures);
 }
 
 }  // namespace
@@ -1905,6 +1908,9 @@ auto decode_stream_status_page(std::span<const std::byte> body, std::uint32_t cu
     page.role.over_budget = r.le64().value_or(0);
     page.role.deltas_dropped = r.le64().value_or(0);
     page.role.bulk_fallbacks = r.le64().value_or(0);
+    page.role.bulk_bytes = r.le64().value_or(0);
+    page.role.bulk_fetch_ms = r.le64().value_or(0);
+    page.role.bulk_failures = r.le64().value_or(0);
     if (page.total > max_stream_status_total || count > max_stream_status_page) {
         return std::unexpected(BodyError::too_many_entries);
     }

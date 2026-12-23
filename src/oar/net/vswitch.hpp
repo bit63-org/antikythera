@@ -268,7 +268,19 @@ struct RemoteFrame {
     std::uint32_t vni{0};
     geneve::NicPair nics{};  // dst is nic_broadcast for head-end replication
     std::span<const std::byte> frame;
+    // Set for a transit frame between edge groups (task 15): vni 0, no
+    // NIC pair.
+    std::optional<geneve::Transit> transit{};
 };
+
+// Of `edges`, the one with the highest rendezvous score of (vni,
+// protocol, addresses, ports) and the edge: hosts pick their edge this way
+// (VSwitch::pick_edge), and edge roles a forward target in another edge
+// group (vni 0, fleet-scale-networking task 15). Fragments hash without
+// ports. None if `edges` is empty.
+[[nodiscard]] auto rendezvous_edge(std::uint32_t vni, const packet::ParsedPacket& p,
+                                   std::span<const Ipv6Address> edges)
+    -> std::optional<Ipv6Address>;
 
 // The Vtep side: encapsulates and sends (task 9).
 class Underlay {

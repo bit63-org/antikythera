@@ -328,8 +328,93 @@ auto EdgeForwarder::from_outside(std::span<std::byte> frame, EdgeClock::time_poi
     inbound(frame, now, false);
 }
 
-auto EdgeForwarder::inbound(std::span<std::byte> frame, EdgeClock::time_point now, bool hairpin)
+auto EdgeForwarder::from_transit(std::span<std::byte> frame, const geneve::Transit& transit,
+                                 EdgeClock::time_point now) -> void {
+    const auto p = packet::parse(frame);
+    if (!p || frame.size() < eth_size) {
+        ++_counters.edge_drop_malformed;
+        return;
+    }
+    // The option names the destination the sender looked up; anything else
+    // is not what it forwarded.
+    const bool v4 = p->family == packet::IpFamily::ipv4;
+    const auto key = v4 ? v4_key(p->dst4) : v6_key(p->dst6);
+    if (transit.family != key.family || transit.address != key.address) {
+        ++_counters.edge_drop_transit;
+        return;
+    }
+    ++_counters.edge_transit_in;
+    inbound(frame, now, false, true);
+}
+
+auto EdgeForwarder::set_transit_groups(
+    std::uint32_t own_group, std::unordered_map<std::uint32_t, std::vector<Ipv6Address>> live)
     -> void {
+    _own_group = own_group;
+    _transit = std::move(live);
+}
+
+auto EdgeForwarder::forward(std::span<std::byte> frame, const packet::ParsedPacket& p,
+                            std::uint32_t group, EdgeClock::time_point now) -> void {
+    if (group == _own_group) {
+        ++_counters.edge_drop_loop;
+        return;
+    }
+    const auto it = _transit.find(group);
+    const auto target = it == _transit.end() ? std::nullopt : rendezvous_edge(0, p, it->second);
+    if (!target) {
+        ++_counters.edge_drop_no_transit;
+        return;
+    }
+    const bool v4 = p.family == packet::IpFamily::ipv4;
+    const auto key = v4 ? v4_key(p.dst4) : v6_key(p.dst6);
+    const geneve::Transit transit{.family = key.family, .address = key.address};
+    // The transit option is four bytes longer than the NIC pair the inner
+    // MTU was planned for: fragment or answer here, as inbound() would.
+    const std::size_t limit =
+        _config.inner_mtu - (geneve::transit_option_size - geneve::nic_pair_option_size);
+    if (p.ip.size() > limit) {
+        if (!v4 || ipv4_dont_fragment(frame)) {
+            ++_counters.edge_drop_too_big;
+            if (!take(_outside_bucket, _config.icmp_outside, now)) {
+                ++_counters.edge_icmp_rate_limited;
+                return;
+            }
+            const ReplyAddresses outside_macs{.dst_mac = _config.next_hop_mac,
+                                              .src_mac = _config.outside_mac};
+            const auto mtu = static_cast<std::uint32_t>(limit);
+            auto reply = v4                 ? icmp4_error(outside_macs, _config.outside4, frame,
+                                                          packet::icmp_destination_unreachable,
+                                                          icmp_code_fragmentation_needed, mtu)
+                         : _config.outside6 ? icmp6_error(outside_macs, *_config.outside6, frame,
+                                                          packet::icmpv6_packet_too_big, 0, mtu)
+                                            : std::vector<std::byte>{};
+            if (!reply.empty()) {
+                ++_counters.edge_ptb_sent;
+                send_outside(reply);
+            }
+            return;
+        }
+        auto pieces = fragment_ipv4(frame, limit);
+        if (pieces.empty()) {
+            ++_counters.edge_drop_too_big;
+            return;
+        }
+        ++_counters.edge_frag;
+        for (const auto& piece : pieces) {
+            _hosts->send(RemoteFrame{
+                .vtep = *target, .vni = 0, .nics = {}, .frame = piece, .transit = transit});
+            ++_counters.edge_forwarded;
+        }
+        return;
+    }
+    _hosts->send(
+        RemoteFrame{.vtep = *target, .vni = 0, .nics = {}, .frame = frame, .transit = transit});
+    ++_counters.edge_forwarded;
+}
+
+auto EdgeForwarder::inbound(std::span<std::byte> frame, EdgeClock::time_point now, bool hairpin,
+                            bool transit) -> void {
     const auto p = packet::parse(frame);
     if (!p || frame.size() < eth_size) {
         ++_counters.edge_drop_malformed;
@@ -361,6 +446,14 @@ auto EdgeForwarder::inbound(std::span<std::byte> frame, EdgeClock::time_point no
     const auto key = v4 ? v4_key(p->dst4) : v6_key(p->dst6);
     const auto* e = st.address(key);
     if (e == nullptr) {
+        if (const auto group = st.forward(key); group) {
+            if (transit) {
+                ++_counters.edge_drop_loop;  // never forwarded twice
+            } else {
+                forward(frame, *p, *group, now);
+            }
+            return;
+        }
         ++_counters.edge_drop_no_entry;
         return;
     }

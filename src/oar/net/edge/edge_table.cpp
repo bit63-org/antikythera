@@ -73,7 +73,7 @@ EdgeState::EdgeState(std::size_t capacity, const SipKey& key)
       _gateways(0, Hash{key}) {}
 
 auto EdgeState::size() const noexcept -> std::size_t {
-    return _addresses.size() + _blocks.size() + _gateways.size() + _pools.size();
+    return _addresses.size() + _blocks.size() + _gateways.size() + _pools.size() + _forwards.size();
 }
 
 auto EdgeState::apply(const EdgeEntry& e) -> bool {
@@ -122,6 +122,18 @@ auto EdgeState::apply(const EdgeEntry& e) -> bool {
             } else {
                 present = _addresses.contains(key);
                 accepted = put_address(e);
+            }
+            break;
+        }
+        case EdgeEntryKind::forward: {
+            const EdgeAddress key{.family = e.family, .address = e.public_address};
+            present = _forwards.contains(key);
+            if (!put) {
+                _forwards.erase(key);
+            } else if (present || !full_for_new_key()) {
+                _forwards.insert_or_assign(key, e);
+            } else {
+                accepted = false;
             }
             break;
         }
@@ -272,7 +284,24 @@ auto EdgeState::entries() const -> std::vector<EdgeEntry> {
         return std::pair{a.public_address, a.port} < std::pair{b.public_address, b.port};
     });
     out.insert(out.end(), blocks.begin(), blocks.end());
+    std::vector<EdgeEntry> forwards;
+    forwards.reserve(_forwards.size());
+    for (const auto& [key, e] : _forwards) {
+        forwards.push_back(e);
+    }
+    std::ranges::sort(forwards, [](const EdgeEntry& a, const EdgeEntry& b) {
+        return std::pair{a.family, a.public_address} < std::pair{b.family, b.public_address};
+    });
+    out.insert(out.end(), forwards.begin(), forwards.end());
     return out;
+}
+
+auto EdgeState::forward(const EdgeAddress& public_address) const -> std::optional<std::uint32_t> {
+    const auto it = _forwards.find(public_address);
+    if (it == _forwards.end()) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(it->second.id);
 }
 
 auto to_string(EdgeSubmit s) noexcept -> const char* {

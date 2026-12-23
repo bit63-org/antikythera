@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <span>
 
 #include "oar/net/geneve.hpp"
@@ -51,6 +52,17 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const Table table;
     (void)net::check_ingress(*pkt, net::Ipv6Address{}, table);
 
+    if (pkt->transit) {
+        // A transit frame (task 15): VNI 0, no NIC pair, re-encodable.
+        auto again = geneve::encode({.vni = 0, .nics = {}, .oam = false, .transit = pkt->transit},
+                                    pkt->inner);
+        auto round = again ? geneve::decode(*again) : std::unexpected(geneve::DecodeError{});
+        if (pkt->vni != 0 || pkt->nics || !round || round->transit != pkt->transit ||
+            round->inner.size() != pkt->inner.size()) {
+            std::abort();
+        }
+        return 0;
+    }
     if (!pkt->oam) {
         auto again =
             geneve::encode({.vni = pkt->vni, .nics = *pkt->nics, .oam = false}, pkt->inner);

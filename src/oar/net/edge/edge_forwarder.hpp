@@ -47,6 +47,14 @@
 //      egress-only gateway when it has no internet gateway; the frame
 //      goes through the tunnel with both inner MACs the gateway MAC.
 //
+// Edge groups (fleet-scale-networking task 15, forward mode): an inbound
+// packet whose destination has no address entry but a forward entry is
+// wrapped whole, VNI 0 with the Geneve transit option naming the
+// destination, to an edge role of the owning group, picked by rendezvous
+// over that group's live roles (set_transit_groups). from_transit() takes
+// such a frame from an edge role and runs it inbound from step 2; a
+// forward entry there is a loop and is dropped rather than sent on.
+//
 // NAT gateway fragments: a later fragment has no port, so outbound it is
 // accepted when the tunnel peer owns any block of that address, and
 // inbound it is dropped (edge_drop_no_block): the edge keeps no state to
@@ -142,6 +150,12 @@ struct EdgeCounters {
     std::uint64_t edge_icmp_rate_limited{0};  // an ICMP reply suppressed by its rate limit
     std::uint64_t edge_hairpin{0};
     std::uint64_t tx_failed{0};  // the outside port refused a frame
+    // Forward mode (task 15).
+    std::uint64_t edge_forwarded{0};        // inbound sent on to another group's role
+    std::uint64_t edge_transit_in{0};       // transit frames taken from another role
+    std::uint64_t edge_drop_no_transit{0};  // a forward entry with no live role in its group
+    std::uint64_t edge_drop_loop{0};     // forwarded to this role's own group, or forwarded twice
+    std::uint64_t edge_drop_transit{0};  // a transit frame not for its named destination
 };
 
 // Cumulative per-entry meters (Requirement 10.1), keyed by public address.
@@ -174,6 +188,19 @@ public:
 
     auto from_host(const HostFrame& in, EdgeClock::time_point now) -> void;
     auto from_outside(std::span<std::byte> frame, EdgeClock::time_point now) -> void;
+    // A transit frame from an edge role of another group (the caller
+    // checked the sender is one): `frame` as it arrived outside there.
+    auto from_transit(std::span<std::byte> frame, const geneve::Transit& transit,
+                      EdgeClock::time_point now) -> void;
+    // This role's group (0: none) and the live roles of every group it may
+    // forward to, by group; sorted addresses.
+    auto set_transit_groups(std::uint32_t own_group,
+                            std::unordered_map<std::uint32_t, std::vector<Ipv6Address>> live)
+        -> void;
+    [[nodiscard]] auto transit_groups() const noexcept
+        -> const std::unordered_map<std::uint32_t, std::vector<Ipv6Address>>& {
+        return _transit;
+    }
 
     [[nodiscard]] auto counters() const noexcept -> const EdgeCounters& { return _counters; }
     // The meter of `address`, if it has seen traffic.
@@ -191,7 +218,10 @@ private:
         bool primed{false};
     };
 
-    auto inbound(std::span<std::byte> frame, EdgeClock::time_point now, bool hairpin) -> void;
+    auto inbound(std::span<std::byte> frame, EdgeClock::time_point now, bool hairpin,
+                 bool transit = false) -> void;
+    auto forward(std::span<std::byte> frame, const packet::ParsedPacket& p, std::uint32_t group,
+                 EdgeClock::time_point now) -> void;
     auto send_outside(std::span<const std::byte> frame) -> void;
     auto send_host(const Ipv6Address& vtep, std::uint32_t vni, geneve::NicPair nics,
                    std::span<std::byte> frame) -> void;
@@ -211,6 +241,8 @@ private:
     std::unordered_map<EdgeAddress, Bucket, EdgeAddressHash> _address_buckets;
     std::unordered_map<std::uint64_t, Bucket> _source_buckets;  // by source NIC or NAT gateway
     Bucket _outside_bucket{};
+    std::uint32_t _own_group{0};
+    std::unordered_map<std::uint32_t, std::vector<Ipv6Address>> _transit;
 };
 
 }  // namespace ak::oar::net::edge

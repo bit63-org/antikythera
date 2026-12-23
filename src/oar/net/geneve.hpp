@@ -14,10 +14,18 @@
 //                                   len=4: source NIC ID (64), dest NIC ID (64)
 //   Inner Ethernet frame
 //
+// A transit frame between edge roles of two edge groups
+// (.kiro/specs/fleet-scale-networking/ design "Edge groups", task 15)
+// carries VNI 0 and, in place of the NIC-pair option, a transit option
+// (type=0x82, critical, len=5: family u8 (4, 6) | reserved [3] | public
+// destination [16], IPv4 in the first four bytes and the rest zero). Its
+// inner frame is the packet as it arrived from outside.
+//
 // decode() validates structure only. Whether the NIC IDs are believable for
 // the sending VTEP is checked separately against controller-supplied
 // mappings (vtep_policy.hpp).
 
+#include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -37,10 +45,12 @@ inline constexpr std::uint16_t protocol_ethernet = 0x6558;  // Transparent Ether
 inline constexpr std::uint16_t option_class = 0xFF41;
 inline constexpr std::uint8_t option_type_critical_bit = 0x80;
 inline constexpr std::uint8_t option_type_nic_pair = option_type_critical_bit | 0x01;
+inline constexpr std::uint8_t option_type_transit = option_type_critical_bit | 0x02;
 
 inline constexpr std::size_t bytes_per_word = 4;  // Opt Len and option Length count 4-byte words
 inline constexpr std::size_t base_header_size = 8;
 inline constexpr std::size_t nic_pair_option_size = 20;  // 4-byte option header + 16 bytes data
+inline constexpr std::size_t transit_option_size = 24;   // 4-byte option header + 20 bytes data
 inline constexpr std::size_t ethernet_header_size = 14;
 inline constexpr std::uint32_t vni_max = 0x00FF'FFFF;
 inline constexpr unsigned vni_shift = 8;  // VNI occupies the top 24 bits of its 32-bit word
@@ -61,12 +71,20 @@ struct NicPair {
     friend constexpr bool operator==(const NicPair&, const NicPair&) = default;
 };
 
+// A transit frame's public destination (task 15).
+struct Transit {
+    std::uint8_t family{4};               // 4 or 6
+    std::array<std::byte, 16> address{};  // IPv4 in the first four bytes, the rest zero
+    friend constexpr bool operator==(const Transit&, const Transit&) = default;
+};
+
 // A decoded packet. `inner` aliases the input buffer.
 struct Packet {
     std::uint32_t vni{0};
     bool oam{false};
     std::uint16_t protocol{protocol_ethernet};
-    std::optional<NicPair> nics;  // always present for non-OAM packets
+    std::optional<NicPair> nics;       // present for non-OAM packets but transit ones
+    std::optional<Transit> transit{};  // a transit frame: VNI 0, no NIC pair
     std::span<const std::byte> inner;
 };
 
@@ -82,6 +100,7 @@ enum class DecodeError : std::uint8_t {
     invalid_nic_id,           // src is 0 or broadcast, or dst is 0
     bad_protocol,             // data packet that is not an Ethernet payload
     inner_frame_too_short,    // inner Ethernet frame shorter than its header
+    bad_transit,              // transit option twice, with a NIC pair or a VNI, or a bad family
 };
 
 [[nodiscard]] auto to_string(DecodeError e) noexcept -> const char*;
@@ -96,12 +115,14 @@ struct EncodeParams {
     std::uint32_t vni{0};
     NicPair nics;
     bool oam{false};
+    std::optional<Transit> transit{};  // set: a transit frame (vni 0; nics ignored)
 };
 
 enum class EncodeError : std::uint8_t {
     vni_out_of_range,
     invalid_nic_id,
     inner_frame_too_short,
+    bad_transit,  // a transit frame with a VNI or a bad family or address
 };
 
 [[nodiscard]] auto to_string(EncodeError e) noexcept -> const char*;

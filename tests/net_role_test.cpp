@@ -1242,6 +1242,19 @@ BOOST_AUTO_TEST_CASE(edge_group_roles_are_the_edge_set,
     BOOST_TEST((one.role->vswitch().edges() == want));
     BOOST_REQUIRE(one.role->current_edge_group().has_value());
     BOOST_TEST(one.role->current_edge_group()->group_id == 6U);
+    // A group flagged peer (task 15) is for edge roles: ignored.
+    {
+        auto g = ak::test::edge_group::group(7, 1, {e2});
+        g.key_id = key_id;
+        g.flags = proto::edge_group_flag_peer;
+        auto bytes = proto::encode_edge_group(g);
+        BOOST_REQUIRE(bytes.has_value());
+        proto::set_edge_group_signature(*bytes,
+                                        signer().sign(proto::edge_group_signed_bytes(*bytes)));
+        BOOST_TEST((one.role->edge_group(*bytes) == Status::ok));
+        BOOST_TEST(one.role->counters().edge_group_peer_ignored == 1U);
+        BOOST_TEST(one.role->current_edge_group()->group_id == 6U);
+    }
     // An emptied group leaves the host no edge peers.
     BOOST_TEST((one.role->edge_group(signed_group(6, 2, {})) == Status::ok));
     BOOST_TEST(one.role->vswitch().edges().empty());

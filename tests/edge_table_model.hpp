@@ -65,6 +65,15 @@ public:
                 addresses[key] = e;
                 break;
             }
+            case Kind::forward: {
+                const auto key = std::pair{e.family, e.public_address};
+                if (put) {
+                    forwards[key] = e;
+                } else {
+                    forwards.erase(key);
+                }
+                break;
+            }
             case Kind::nat_block: {
                 const auto key = std::pair{e.public_address, e.port};
                 if (put) {
@@ -78,7 +87,7 @@ public:
     }
 
     [[nodiscard]] auto size() const -> std::size_t {
-        return pools.size() + gateways.size() + addresses.size() + blocks.size();
+        return pools.size() + gateways.size() + addresses.size() + blocks.size() + forwards.size();
     }
 
     // Every entry as a put, in EdgeState::entries() order.
@@ -101,6 +110,9 @@ public:
         for (const auto& [k, e] : blocks) {
             out.push_back(e);
         }
+        for (const auto& [k, e] : forwards) {
+            out.push_back(e);
+        }
         return out;
     }
 
@@ -110,7 +122,8 @@ public:
                                const std::vector<Entry>& probes = {}) const -> bool {
         if (state.size() != size() || state.address_count() != addresses.size() ||
             state.block_count() != blocks.size() || state.gateway_count() != gateways.size() ||
-            state.pool_count() != pools.size() || state.entries() != entries()) {
+            state.pool_count() != pools.size() || state.forward_count() != forwards.size() ||
+            state.entries() != entries()) {
             return false;
         }
         auto all = entries();
@@ -127,6 +140,7 @@ public:
     std::map<std::pair<std::uint32_t, Kind>, std::uint64_t> gateways;
     std::map<std::pair<std::uint8_t, proto::Ipv6Address>, Entry> addresses;
     std::map<std::pair<proto::Ipv6Address, std::uint16_t>, Entry> blocks;
+    std::map<std::pair<std::uint8_t, proto::Ipv6Address>, Entry> forwards;
 
 private:
     static auto v4(const proto::Ipv6Address& a) -> proto::Ipv4Address {
@@ -140,6 +154,13 @@ private:
         const auto a = addresses.find({p.family, p.public_address});
         const auto* sa = state.address(pub);
         if ((a == addresses.end()) != (sa == nullptr) || (sa != nullptr && *sa != a->second)) {
+            return false;
+        }
+        // forward()
+        const auto f = forwards.find({p.family, p.public_address});
+        const auto sf = state.forward(pub);
+        if ((f == forwards.end()) != !sf.has_value() ||
+            (sf && *sf != static_cast<std::uint32_t>(f->second.id))) {
             return false;
         }
         // by_private()

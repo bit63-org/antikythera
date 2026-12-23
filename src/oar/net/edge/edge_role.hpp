@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -114,7 +115,15 @@ struct EdgeRoleCounters {
     std::uint64_t group_undecodable{0};
     std::uint64_t group_bad_signature{0};
     std::uint64_t mapping_wrong_group{0};
+    // Forward mode (task 15): peer groups taken, refused past
+    // max_peer_groups, and transit frames from a sender in no known group.
+    std::uint64_t peer_groups_applied{0};
+    std::uint64_t peer_groups_refused{0};
+    std::uint64_t transit_refused{0};
 };
+
+// The most other edge groups an edge role keeps for forward mode.
+inline constexpr std::size_t max_peer_groups = 256;
 
 class EdgeRole final : public helm::OarHandler {
 public:
@@ -155,6 +164,12 @@ public:
     [[nodiscard]] auto group_id() const noexcept -> std::optional<std::uint32_t> {
         return _group_id;
     }
+    // Forward mode (task 15): a frame flagged peer is another group of the
+    // cell, kept (newest version per group) as a forward target; it never
+    // changes this role's own group.
+    [[nodiscard]] auto peer_group_count() const noexcept -> std::size_t {
+        return _peer_groups.size();
+    }
     auto credential_revocations(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto edge_mapping(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto edge_status() -> std::expected<helm::oar::EdgeStatus, helm::oar::Status> override;
@@ -191,6 +206,8 @@ private:
 
     // Every installed peer and the configured LAN edges, as Vtep peers.
     auto refresh_peers() -> void;
+    auto refresh_transit() -> void;
+    [[nodiscard]] auto group_role(const Ipv6Address& vtep) const -> bool;
     auto usage_snapshot() -> helm::oar::EdgeUsagePager::Snapshot;
     // A datagram the tunnel opened (or the clear one): Vtep, then forwarder.
     auto deliver(std::span<const std::byte> payload, const Ipv6Address& src,
@@ -200,6 +217,12 @@ private:
     MapVerifier _verifier;
     std::optional<std::uint32_t> _group_id;                         // the group listing this VTEP
     std::optional<std::pair<std::uint32_t, std::uint64_t>> _group;  // last applied (id, version)
+    std::vector<Ipv6Address> _group_roles;                          // own group's, sorted
+    struct PeerGroup {
+        std::uint64_t version{0};
+        std::vector<Ipv6Address> roles;  // sorted
+    };
+    std::map<std::uint32_t, PeerGroup> _peer_groups;
     MappingTable _mappings;  // always empty: an edge maps no NICs
     std::unique_ptr<Tunnel> _tunnel;
     std::unique_ptr<TunnelPeerSet> _peer_set;

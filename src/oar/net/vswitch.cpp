@@ -2064,6 +2064,11 @@ auto VSwitch::set_edges(std::vector<Ipv6Address> edges, std::vector<Ipv6Address>
 
 auto VSwitch::pick_edge(std::uint32_t vni, const packet::ParsedPacket& p) const
     -> std::optional<Ipv6Address> {
+    return rendezvous_edge(vni, p, _healthy_edges);
+}
+
+auto rendezvous_edge(std::uint32_t vni, const packet::ParsedPacket& p,
+                     std::span<const Ipv6Address> edges) -> std::optional<Ipv6Address> {
     constexpr std::size_t flow_bytes = 4 + 1 + 16 + 16 + 2 + 2;
     std::array<std::byte, flow_bytes + 16> b{};
     std::size_t at = 0;
@@ -2092,7 +2097,7 @@ auto VSwitch::pick_edge(std::uint32_t vni, const packet::ParsedPacket& p) const
     put16(ports ? p.l4->dst_port : 0);
     std::optional<Ipv6Address> best;
     std::uint64_t best_score = 0;
-    for (const Ipv6Address& edge : _healthy_edges) {
+    for (const Ipv6Address& edge : edges) {
         std::ranges::copy(edge, b.begin() + static_cast<std::ptrdiff_t>(flow_bytes));
         const std::uint64_t score = siphash24(edge_hash_key, b);
         if (!best || score > best_score) {

@@ -25,7 +25,10 @@
 //                             same group no newer than the one it holds
 //   0x18  role_count     u16  at most max_edge_group_roles
 //   0x1A  prefix_count   u16  at most max_edge_group_prefixes
-//   0x1C  reserved       u32  zero
+//   0x1C  flags          u32  bit 0 peer: a group sent to an edge server
+//                             so its edge roles can forward to it (task
+//                             15), not the receiver's own group; other
+//                             bits zero
 //   0x20  roles          role_count x 24 bytes, strictly ascending by vtep:
 //           +0x00 vtep [16] (a unicast IPv6 underlay address)
 //           +0x10 flags u8 (zero: none defined yet)
@@ -64,6 +67,7 @@ inline constexpr std::size_t edge_group_role_size = 24;
 inline constexpr std::size_t edge_group_prefix_size = 24;
 inline constexpr std::size_t max_edge_group_roles = 1024;
 inline constexpr std::size_t max_edge_group_prefixes = 4096;
+inline constexpr std::uint32_t edge_group_flag_peer = 0x1;
 
 struct EdgeGroupRole {
     VtepAddress vtep{};
@@ -83,6 +87,7 @@ struct EdgeGroup {
     std::uint32_t cell_id{0};
     std::uint32_t group_id{0};
     std::uint64_t group_version{0};
+    std::uint32_t flags{0};                 // edge_group_flag_peer
     std::vector<EdgeGroupRole> roles;       // strictly ascending by vtep
     std::vector<EdgeGroupPrefix> prefixes;  // strictly ascending
     Ed25519Signature signature{};
@@ -137,6 +142,9 @@ namespace detail {
     if (g.key_id == no_key_id) {
         return std::unexpected(DecodeError::bad_key_id);
     }
+    if ((g.flags & ~edge_group_flag_peer) != 0) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
     if (g.group_id == 0 || g.group_version == 0) {
         return std::unexpected(DecodeError::bad_edge_group);
     }
@@ -189,9 +197,9 @@ namespace detail {
     auto group_version = r.le64();
     auto role_count = r.le16();
     auto prefix_count = r.le16();
-    auto reserved = r.le32();
+    auto flags = r.le32();
     if (!magic || !version || !key_id || !cell_id || !group_id || !group_version || !role_count ||
-        !prefix_count || !reserved) {
+        !prefix_count || !flags) {
         return std::unexpected(DecodeError::truncated);
     }
     if (*magic != edge_group_magic) {
@@ -200,7 +208,7 @@ namespace detail {
     if (*version != edge_group_version) {
         return std::unexpected(DecodeError::bad_version);
     }
-    if (*reserved != 0) {
+    if ((*flags & ~edge_group_flag_peer) != 0) {
         return std::unexpected(DecodeError::reserved_not_zero);
     }
     // Bound the counts before allocating, so a hostile one costs nothing.
@@ -217,21 +225,22 @@ namespace detail {
                   .cell_id = *cell_id,
                   .group_id = *group_id,
                   .group_version = *group_version,
+                  .flags = *flags,
                   .roles = {},
                   .prefixes = {},
                   .signature = {}};
     out.roles.reserve(*role_count);
     for (std::uint16_t i = 0; i < *role_count; ++i) {
         auto vtep = r.bytes(vtep_address_size);
-        auto flags = r.u8();
+        auto role_flags = r.u8();
         auto rsvd = r.bytes(7);
-        if (!vtep || !flags || !rsvd) {
+        if (!vtep || !role_flags || !rsvd) {
             return std::unexpected(DecodeError::truncated);
         }
         if (!detail::all_zero(*rsvd)) {
             return std::unexpected(DecodeError::reserved_not_zero);
         }
-        EdgeGroupRole role{.vtep = {}, .flags = *flags};
+        EdgeGroupRole role{.vtep = {}, .flags = *role_flags};
         std::ranges::copy(*vtep, role.vtep.begin());
         out.roles.push_back(role);
     }
@@ -280,7 +289,7 @@ namespace detail {
     w.le64(g.group_version);
     w.le16(static_cast<std::uint16_t>(g.roles.size()));
     w.le16(static_cast<std::uint16_t>(g.prefixes.size()));
-    w.le32(0);
+    w.le32(g.flags);
     for (const auto& r : g.roles) {
         w.bytes(r.vtep);
         w.u8(r.flags);

@@ -144,6 +144,14 @@ jobs:
       - name: Bulk channel fallback in network namespaces
         run: sudo tests/bulk_netns.sh build/tests/vpc_netns_role
 
+      # tests/edge_groups_netns.sh: two edge roles go from one edge group
+      # to two (forward mode, then a re-home) and back while downloads run
+      # (fleet-scale-networking task 15).
+      - name: Edge groups in network namespaces
+        run: |
+          sudo tests/edge_groups_netns.sh build/tests/vpc_netns_role \
+            build/tests/vpc_netns_edge
+
       # tests/ethernet_mailbox_netns.sh: helm's and hull's Ethernet mailbox
       # ends through AF_PACKET on a veth pair (dpu-profiles task 3).
       - name: Ethernet mailbox on a veth pair

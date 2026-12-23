@@ -10,6 +10,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "edge_fixture.hpp"
@@ -38,12 +40,13 @@ struct Sent {
     std::uint32_t vni;
     geneve::NicPair nics;
     std::vector<std::byte> frame;
+    std::optional<geneve::Transit> transit;
 };
 
 struct FakeHosts final : net::Underlay {
     std::vector<Sent> sent;
     auto send(const net::RemoteFrame& f) -> void override {
-        sent.push_back({f.vtep, f.vni, f.nics, {f.frame.begin(), f.frame.end()}});
+        sent.push_back({f.vtep, f.vni, f.nics, {f.frame.begin(), f.frame.end()}, f.transit});
     }
 };
 
@@ -103,6 +106,19 @@ struct Rig {
                       now);
     }
     auto in(std::vector<std::byte> frame) -> void { fwd.from_outside(frame, now); }
+    auto delta(std::vector<EdgeEntry> es) -> void {
+        proto::EdgeMapping m{};
+        m.server_id = 7;
+        m.key_id = 1;
+        m.kind = proto::EdgeMappingKind::delta;
+        m.part_count = 1;
+        m.from_sequence = ++sequence;
+        m.to_sequence = sequence;
+        m.entries = std::move(es);
+        BOOST_REQUIRE(table.submit(m).has_value());
+        table.poll();
+    }
+    std::uint64_t sequence{1};
     auto c() const -> const edge::EdgeCounters& { return fwd.counters(); }
 };
 
@@ -389,6 +405,130 @@ BOOST_AUTO_TEST_CASE(outside_refusals_counted) {
     r.host(tcp4(nic_priv, remote, 1, 2), 0x11, igw);
     BOOST_TEST(r.c().tx_failed == 1U);
     BOOST_TEST(r.c().out_packets == 0U);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// fleet-scale-networking task 15, forward mode: a forward entry sends the
+// packet whole to a live role of the owning group, picked by rendezvous;
+// the receiving role translates and delivers it, and never sends it on.
+BOOST_AUTO_TEST_SUITE(forward_mode, *boost::unit_test::timeout(unit_timeout_seconds))
+
+namespace {
+
+const auto moved_pub = ep::ip4(203, 0, 113, 40);
+
+auto forward_entry(const ep::Ip4& pub, std::uint32_t group) -> EdgeEntry {
+    EdgeEntry e{};
+    e.kind = EdgeEntryKind::forward;
+    e.family = proto::edge_family_ipv4;
+    e.length = 32;
+    e.public_address = pad(pub);
+    e.id = group;
+    return e;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(inbound_for_another_group_goes_to_one_of_its_roles) {
+    Rig r;
+    r.delta({forward_entry(moved_pub, 9)});
+    // No live role in group 9 yet.
+    r.in(tcp4(remote, moved_pub, 443, 40000));
+    BOOST_TEST(r.c().edge_drop_no_transit == 1U);
+    r.fwd.set_transit_groups(5, {{9, {vtep(0x91), vtep(0x92)}}});
+    const auto pkt = tcp4(remote, moved_pub, 443, 40000);
+    r.in(pkt);
+    BOOST_REQUIRE(r.hosts.sent.size() == 1U);
+    const auto s = r.hosts.sent[0];  // a copy: more sends follow
+    BOOST_TEST((s.vtep == vtep(0x91) || s.vtep == vtep(0x92)));
+    BOOST_TEST(s.vni == 0U);
+    BOOST_REQUIRE(s.transit.has_value());
+    BOOST_TEST(s.transit->family == 4U);
+    BOOST_TEST((s.transit->address == pad(moved_pub)));
+    BOOST_TEST((s.frame == pkt));  // whole, untranslated
+    BOOST_TEST(r.c().edge_forwarded == 1U);
+    // The same flow keeps its role; a lost role moves only its flows.
+    r.in(pkt);
+    BOOST_TEST((r.hosts.sent[1].vtep == s.vtep));
+    const auto chosen = s.vtep;
+    r.fwd.set_transit_groups(5, {{9, {chosen == vtep(0x91) ? vtep(0x92) : vtep(0x91)}}});
+    r.in(pkt);
+    BOOST_TEST((r.hosts.sent[2].vtep != chosen));
+    // Flows spread over the group.
+    r.fwd.set_transit_groups(5, {{9, {vtep(0x91), vtep(0x92)}}});
+    std::size_t to_first = 0;
+    for (std::uint16_t port = 1000; port < 1064; ++port) {
+        r.in(tcp4(remote, moved_pub, 443, port));
+        to_first += r.hosts.sent.back().vtep == vtep(0x91) ? 1U : 0U;
+    }
+    BOOST_TEST(to_first > 8U);
+    BOOST_TEST(to_first < 56U);
+    // A forward to this role's own group is a loop.
+    r.delta({forward_entry(moved_pub, 5)});
+    r.in(pkt);
+    BOOST_TEST(r.c().edge_drop_loop == 1U);
+    // An address entry for the key wins over a forward one (re-homed).
+    r.delta({forward_entry(nic_pub, 9)});
+    r.in(tcp4(remote, nic_pub, 443, 40000));
+    BOOST_TEST((r.hosts.sent.back().vtep == vtep(2)));
+    BOOST_TEST(!r.hosts.sent.back().transit.has_value());
+}
+
+// The transit option is four bytes longer than the NIC pair: a packet
+// that fits the hosts but not the transit frame is fragmented (IPv4
+// without DF) or answered with the smaller MTU.
+BOOST_AUTO_TEST_CASE(a_forwarded_packet_fits_the_transit_frame) {
+    edge::EdgeForwarderConfig c = config();
+    c.inner_mtu = 1400;
+    Rig r{c};
+    r.delta({forward_entry(moved_pub, 9)});
+    r.fwd.set_transit_groups(5, {{9, {vtep(0x91)}}});
+    const std::size_t limit = 1400 - 4;
+    // DF set: answered with the transit MTU.
+    r.in(ep::ethernet(ep::ipv4_packet(remote, moved_pub, pk::ipproto_udp,
+                                      ep::udp(1, 2, limit - 20 - 8 + 2), 63, 0x4000)));
+    BOOST_TEST(r.hosts.sent.empty());
+    BOOST_TEST(r.c().edge_ptb_sent == 1U);
+    BOOST_REQUIRE(r.outside.sent.size() == 1U);
+    // Without DF: fragmented to fit.
+    r.in(ep::ethernet(ep::ipv4_packet(remote, moved_pub, pk::ipproto_udp,
+                                      ep::udp(1, 2, limit - 20 - 8 + 2), 63)));
+    BOOST_REQUIRE(r.hosts.sent.size() == 2U);
+    for (const auto& s : r.hosts.sent) {
+        BOOST_TEST(s.transit.has_value());
+        BOOST_TEST(parsed(s.frame).ip.size() <= limit);
+    }
+    BOOST_TEST(r.c().edge_frag == 1U);
+    // Exactly the limit goes whole.
+    r.in(ep::ethernet(
+        ep::ipv4_packet(remote, moved_pub, pk::ipproto_udp, ep::udp(1, 2, limit - 20 - 8), 63)));
+    BOOST_TEST(r.hosts.sent.size() == 3U);
+}
+
+BOOST_AUTO_TEST_CASE(a_transit_frame_is_delivered_like_one_from_outside) {
+    Rig r;
+    const geneve::Transit to_nic{.family = 4, .address = pad(nic_pub)};
+    auto pkt = tcp4(remote, nic_pub, 443, 40000, 50);
+    r.fwd.from_transit(pkt, to_nic, r.now);
+    BOOST_REQUIRE(r.hosts.sent.size() == 1U);
+    const auto& s = r.hosts.sent[0];
+    BOOST_TEST((s.vtep == vtep(2)));
+    BOOST_TEST(s.vni == vpc);
+    BOOST_TEST(s.nics.dst.value == 0x11U);
+    BOOST_TEST((parsed(s.frame).dst4 == nic_priv));
+    BOOST_TEST(r.c().edge_transit_in == 1U);
+    // Not for the destination it names: dropped.
+    pkt = tcp4(remote, other_pub, 443, 40000, 50);
+    r.fwd.from_transit(pkt, to_nic, r.now);
+    BOOST_TEST(r.c().edge_drop_transit == 1U);
+    // A forward entry here too: never sent on a second time.
+    r.fwd.set_transit_groups(5, {{9, {vtep(0x91)}}});
+    r.delta({forward_entry(moved_pub, 9)});
+    pkt = tcp4(remote, moved_pub, 443, 40000, 50);
+    r.fwd.from_transit(pkt, geneve::Transit{.family = 4, .address = pad(moved_pub)}, r.now);
+    BOOST_TEST(r.c().edge_drop_loop == 1U);
+    BOOST_TEST(r.hosts.sent.size() == 1U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

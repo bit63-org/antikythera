@@ -3,6 +3,9 @@
 
 #include "oar/net/geneve.hpp"
 
+#include <algorithm>
+#include <array>
+
 #include "common/wire.hpp"
 
 namespace ak::oar::net::geneve {
@@ -15,6 +18,20 @@ constexpr std::uint8_t flag_oam = 0x80;
 constexpr std::uint8_t flag_critical = 0x40;
 constexpr std::uint8_t option_length_mask = 0x1F;
 constexpr std::uint8_t nic_pair_length_words = 4;  // 16 bytes of data
+constexpr std::uint8_t transit_length_words = 5;   // 20 bytes of data
+constexpr std::size_t transit_reserved = 3;
+
+constexpr auto valid_transit(const Transit& t) noexcept -> bool {
+    if (t.family == 4) {
+        for (std::size_t i = 4; i < t.address.size(); ++i) {
+            if (t.address.at(i) != std::byte{0}) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return t.family == 6;
+}
 
 constexpr auto valid_src(NicId id) noexcept -> bool {
     return id != nic_invalid && id != nic_broadcast;
@@ -49,6 +66,8 @@ auto to_string(DecodeError e) noexcept -> const char* {
             return "bad_protocol";
         case DecodeError::inner_frame_too_short:
             return "inner_frame_too_short";
+        case DecodeError::bad_transit:
+            return "bad_transit";
     }
     return "unknown";
 }
@@ -61,6 +80,8 @@ auto to_string(EncodeError e) noexcept -> const char* {
             return "invalid_nic_id";
         case EncodeError::inner_frame_too_short:
             return "inner_frame_too_short";
+        case EncodeError::bad_transit:
+            return "bad_transit";
     }
     return "unknown";
 }
@@ -129,6 +150,22 @@ auto decode(std::span<const std::byte> udp_payload) noexcept -> std::expected<Pa
                 return std::unexpected(DecodeError::invalid_nic_id);
             }
             pkt.nics = NicPair{src, dst};
+        } else if (*cls == option_class && *type == option_type_transit) {
+            if (data_len != std::size_t{transit_length_words} * bytes_per_word) {
+                return std::unexpected(DecodeError::bad_option_length);
+            }
+            if (pkt.transit) {
+                return std::unexpected(DecodeError::bad_transit);
+            }
+            wire::Reader d{*data};
+            Transit t{.family = *d.u8(), .address = {}};  // length checked above
+            const auto reserved = *d.bytes(transit_reserved);
+            std::ranges::copy(*d.bytes(t.address.size()), t.address.begin());
+            if (!valid_transit(t) ||
+                std::ranges::any_of(reserved, [](std::byte b) { return b != std::byte{0}; })) {
+                return std::unexpected(DecodeError::bad_transit);
+            }
+            pkt.transit = t;
         } else if (critical) {
             return std::unexpected(DecodeError::unknown_critical_option);
         }
@@ -141,8 +178,11 @@ auto decode(std::span<const std::byte> udp_payload) noexcept -> std::expected<Pa
 
     pkt.inner = r.rest();
 
+    if (pkt.transit && (oam || pkt.nics || pkt.vni != 0)) {
+        return std::unexpected(DecodeError::bad_transit);
+    }
     if (!oam) {
-        if (!pkt.nics) {
+        if (!pkt.nics && !pkt.transit) {
             return std::unexpected(DecodeError::missing_nic_pair);
         }
         if (pkt.protocol != protocol_ethernet) {
@@ -159,6 +199,30 @@ auto encode(const EncodeParams& params, std::span<const std::byte> inner_frame)
     -> std::expected<std::vector<std::byte>, EncodeError> {
     if (params.vni > vni_max) {
         return std::unexpected(EncodeError::vni_out_of_range);
+    }
+    if (params.transit) {
+        if (params.vni != 0 || params.oam || !valid_transit(*params.transit)) {
+            return std::unexpected(EncodeError::bad_transit);
+        }
+        if (inner_frame.size() < ethernet_header_size) {
+            return std::unexpected(EncodeError::inner_frame_too_short);
+        }
+        std::vector<std::byte> out;
+        out.reserve(base_header_size + transit_option_size + inner_frame.size());
+        wire::Writer w{out};
+        constexpr auto words = static_cast<std::uint8_t>(transit_option_size / bytes_per_word);
+        w.u8(words);
+        w.u8(flag_critical);
+        w.be16(protocol_ethernet);
+        w.be32(0);
+        w.be16(option_class);
+        w.u8(option_type_transit);
+        w.u8(transit_length_words);
+        w.u8(params.transit->family);
+        w.bytes(std::array<std::byte, transit_reserved>{});
+        w.bytes(params.transit->address);
+        w.bytes(inner_frame);
+        return out;
     }
     if (!valid_src(params.nics.src) || !valid_dst(params.nics.dst)) {
         return std::unexpected(EncodeError::invalid_nic_id);

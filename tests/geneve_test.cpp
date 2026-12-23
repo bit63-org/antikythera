@@ -307,3 +307,73 @@ BOOST_AUTO_TEST_CASE(oam_packet_needs_no_nic_pair,
     BOOST_TEST(d->oam);
     BOOST_TEST(!d->nics.has_value());
 }
+
+// fleet-scale-networking task 15: a transit frame carries VNI 0 and the
+// transit option in place of the NIC pair, and decodes back to its
+// destination; anything else around the option is refused.
+BOOST_AUTO_TEST_CASE(transit_frames_round_trip_and_are_strict,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    geneve::Transit t{.family = 4, .address = {}};
+    t.address[0] = std::byte{203};
+    t.address[3] = std::byte{9};
+    const auto frame = ethernet_frame();
+    auto pkt = geneve::encode({.vni = 0, .nics = {}, .oam = false, .transit = t}, frame);
+    BOOST_REQUIRE(pkt.has_value());
+    BOOST_TEST(pkt->size() ==
+               geneve::base_header_size + geneve::transit_option_size + frame.size());
+    BOOST_TEST(std::to_integer<int>((*pkt)[0]) == 6);  // Opt Len 6 words
+    BOOST_TEST(std::to_integer<int>((*pkt)[10]) == geneve::option_type_transit);
+    auto d = geneve::decode(*pkt);
+    BOOST_REQUIRE(d.has_value());
+    BOOST_TEST(d->vni == 0U);
+    BOOST_TEST(!d->nics.has_value());
+    BOOST_REQUIRE(d->transit.has_value());
+    BOOST_TEST((*d->transit == t));
+    BOOST_TEST(std::ranges::equal(d->inner, frame));
+
+    // Encoder: a VNI, OAM, a bad family or an IPv4 tail.
+    BOOST_TEST((geneve::encode({.vni = 5, .nics = {}, .oam = false, .transit = t}, frame).error() ==
+                geneve::EncodeError::bad_transit));
+    BOOST_TEST((geneve::encode({.vni = 0, .nics = {}, .oam = true, .transit = t}, frame).error() ==
+                geneve::EncodeError::bad_transit));
+    auto bad = t;
+    bad.family = 5;
+    BOOST_TEST(
+        (geneve::encode({.vni = 0, .nics = {}, .oam = false, .transit = bad}, frame).error() ==
+         geneve::EncodeError::bad_transit));
+    bad = t;
+    bad.address[8] = std::byte{1};
+    BOOST_TEST(
+        (geneve::encode({.vni = 0, .nics = {}, .oam = false, .transit = bad}, frame).error() ==
+         geneve::EncodeError::bad_transit));
+    geneve::Transit t6{.family = 6, .address = {}};
+    t6.address[0] = std::byte{0x20};
+    BOOST_TEST(
+        geneve::encode({.vni = 0, .nics = {}, .oam = false, .transit = t6}, frame).has_value());
+
+    // Decoder: a VNI, a reserved byte, a bad family, the wrong length.
+    auto b = *pkt;
+    b[6] = std::byte{1};  // VNI low bits
+    BOOST_TEST((decode_error(b) == DecodeError::bad_transit));
+    b = *pkt;
+    b[13] = std::byte{1};  // reserved
+    BOOST_TEST((decode_error(b) == DecodeError::bad_transit));
+    b = *pkt;
+    b[12] = std::byte{7};  // family
+    BOOST_TEST((decode_error(b) == DecodeError::bad_transit));
+    b = *pkt;
+    b[11] = std::byte{4};  // option length 4 words
+    BOOST_TEST((decode_error(b) == DecodeError::bad_option_length));
+    // Alongside a NIC pair: refused.
+    auto with_pair = geneve::encode(params(), frame);
+    BOOST_REQUIRE(with_pair.has_value());
+    std::vector<std::byte> both(with_pair->begin(), with_pair->begin() + 8);
+    both[0] = std::byte{static_cast<std::uint8_t>(5 + 6)};
+    both[4] = both[5] = both[6] = std::byte{0};  // VNI 0
+    both.insert(both.end(), with_pair->begin() + 8,
+                with_pair->begin() + 8 + static_cast<long>(geneve::nic_pair_option_size));
+    both.insert(both.end(), pkt->begin() + 8,
+                pkt->begin() + 8 + static_cast<long>(geneve::transit_option_size));
+    both.insert(both.end(), frame.begin(), frame.end());
+    BOOST_TEST((decode_error(both) == DecodeError::bad_transit));
+}

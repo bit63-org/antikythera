@@ -57,6 +57,7 @@
 #include "proto/vpc_config.hpp"
 #include "test_support.hpp"
 #include "virtio_driver_support.hpp"
+#include "vpc_stream_support.hpp"
 
 namespace net = ak::oar::net;
 namespace oar = ak::helm::oar;
@@ -2902,8 +2903,10 @@ public:
     }
 };
 
+// An edge_mapping notice: the role keeps those fetched for the edge table,
+// where a vpc_stream frame goes straight to its stream applier.
 auto notice_of(std::span<const std::byte> frame, std::uint64_t seq) -> proto::FrameNotice {
-    proto::FrameNotice n{.kind = proto::FrameKind::vpc_stream,
+    proto::FrameNotice n{.kind = proto::FrameKind::edge_mapping,
                          .vni_or_scope = 0xAB0001,
                          .sequence_or_version = seq,
                          .size = static_cast<std::uint32_t>(frame.size()),
@@ -2918,9 +2921,9 @@ auto notice_of(std::span<const std::byte> frame, std::uint64_t seq) -> proto::Fr
 }  // namespace
 
 // fleet-scale-networking task 12: with a bulk channel, notices go to the
-// worker (those already pending at once), fetched frames wait for the
-// stream applier, and notices the fetcher gives up on are kept for
-// OarLink delivery.
+// worker (those already pending at once), fetched frames of kinds the role
+// does not apply itself wait for their consumer, and notices the fetcher
+// gives up on are kept for OarLink delivery.
 BOOST_AUTO_TEST_CASE(a_bulk_channel_takes_notices_and_hands_back_failures,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     One b;
@@ -3011,4 +3014,150 @@ BOOST_AUTO_TEST_CASE(the_bulk_channel_starts_with_a_certificate,
     b.role->set_bulk_tls(broken);
     BOOST_TEST(b.role->bulk_worker() == started);
     BOOST_TEST(b.role->counters().bulk_setup_failed == 1U);
+}
+
+namespace {
+
+namespace st = ak::test::stream;
+
+// A VpcStream frame for `vpc`, signed like the controller signs it.
+auto signed_stream(proto::VpcStream s) -> std::vector<std::byte> {
+    s.vni = vpc;
+    auto bytes = proto::encode_vpc_stream(s);
+    BOOST_REQUIRE(bytes.has_value());
+    const auto sig = signer().sign(proto::vpc_stream_signed_bytes(*bytes));
+    proto::set_vpc_stream_signature(*bytes, sig);
+    return *bytes;
+}
+
+auto stream_ip(std::uint64_t nic) -> std::array<std::uint8_t, 4> {
+    return {10, 0, 0, static_cast<std::uint8_t>(nic)};
+}
+
+// vpc as a stream: 10.0.0.0/16 with vpc_subnet 10.0.0.0/24, a on the first
+// VTEP and c on the second, each with its guest_ip().
+auto stream_snapshot() -> std::vector<std::byte> {
+    auto s = st::snapshot(10);
+    s.records = {st::nic_binding(nic_a, vpc_subnet, self_tail, nic_a),
+                 st::nic_binding(nic_c, vpc_subnet, peer_tail, nic_c),
+                 st::ipv4_address(stream_ip(nic_a), nic_a),
+                 st::ipv4_address(stream_ip(nic_c), nic_c),
+                 st::vpc_settings(),
+                 st::subnet(vpc_subnet, 0, 1),
+                 st::route_table(1, true)};
+    return signed_stream(s);
+}
+
+auto stream_delta(std::uint64_t seq, std::vector<proto::StreamRecord> records)
+    -> std::vector<std::byte> {
+    auto d = st::delta(seq, seq);
+    d.records = std::move(records);
+    return signed_stream(d);
+}
+
+}  // namespace
+
+// fleet-scale-networking task 6: a VPC described only by a stream carries
+// traffic, and a delta changes what the VSwitch allows at once.
+BOOST_AUTO_TEST_CASE(a_stream_vpc_carries_traffic_between_roles,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Board left{server_one, self_tail};
+    Board right{server_two, peer_tail};
+    // The same frame for both servers: it names none.
+    const auto snapshot = stream_snapshot();
+    BOOST_REQUIRE(left.role->vpc_stream(snapshot) == Status::ok);
+    BOOST_REQUIRE(right.role->vpc_stream(snapshot) == Status::ok);
+    BOOST_TEST(left.role->streams().counters().snapshots_applied == 1U);
+    BOOST_REQUIRE(left.role->vswitch().vpc_config(vpc) != nullptr);
+    BOOST_TEST(left.role->vswitch().vpc_config(vpc)->subnets.size() == 1U);
+    const auto mapped = left.role->mappings().snapshot()->lookup(NicId{nic_c});
+    BOOST_REQUIRE(mapped.has_value());
+    BOOST_TEST((mapped->owner_vtep == vtep(peer_tail)));
+    BOOST_TEST(left.role->vtep().peers().size() == 0U);  // peers follow on the next tick
+    static_cast<void>(left.role->tick(net::VtepClock::now()));
+    BOOST_TEST(left.role->vtep().peers().size() == 1U);
+
+    BOOST_REQUIRE(left.prepare(fn0, nic_a) == Status::ok);
+    BOOST_REQUIRE(right.prepare(fn1, nic_c) == Status::ok);
+    left.driver(fn0);
+    right.driver(fn1);
+    auto buf = right.post_rx(fn1);
+    const auto f = frame(nic_c, nic_a);
+    left.send(fn0, f);
+    BOOST_TEST(left.role->vswitch().counters().tx_remote == 1U);
+    BOOST_TEST(deliver(left, right, vtep(self_tail)) == 1U);
+    auto got = right.received(fn1, buf);
+    BOOST_REQUIRE(got.has_value());
+    BOOST_TEST((*got == f));
+
+    // A delta takes c's address away: right no longer delivers to it (the
+    // destination is not c's), and left stops sending a's frames for it.
+    const auto drop = stream_delta(11, {st::remove_of(st::ipv4_address(stream_ip(nic_c), nic_c))});
+    BOOST_REQUIRE(left.role->vpc_stream(drop) == Status::ok);
+    BOOST_REQUIRE(right.role->vpc_stream(drop) == Status::ok);
+    BOOST_TEST(right.role->streams().state(vpc)->sequence() == 11U);
+    left.send(fn0, f);
+    BOOST_TEST(left.role->vswitch().counters().tx_remote == 1U);  // not sent again
+
+    // A delta the role must refuse (a NIC with addresses removed) leaves
+    // everything as it was.
+    const auto refused =
+        stream_delta(12, {st::remove_of(st::nic_binding(nic_a, vpc_subnet, self_tail, nic_a))});
+    BOOST_TEST((left.role->vpc_stream(refused) == Status::failed));
+    BOOST_TEST(left.role->streams().counters().refused_still_referenced == 1U);
+    BOOST_TEST(left.role->mappings().snapshot()->lookup(NicId{nic_a}).has_value());
+
+    // Per-VPC frames for a stream VNI are refused, and stream frames for a
+    // frame VNI, until task 8 lets a VNI move between the two.
+    BOOST_TEST(
+        (left.role->map_update(signed_map(server_one, 1, {{nic_a, self_tail}})) == Status::failed));
+    BOOST_TEST(left.role->counters().frame_for_stream_vni == 1U);
+    One fresh;
+    BOOST_REQUIRE(fresh.role->map_update(signed_map(server_one, 1, {{nic_a, self_tail}})) ==
+                  Status::ok);
+    BOOST_TEST((fresh.role->vpc_stream(snapshot) == Status::failed));
+    BOOST_TEST(fresh.role->counters().stream_frame_vni == 1U);
+
+    // A frame signed by no controller key is refused before anything.
+    auto forged = snapshot;
+    forged.back() ^= std::byte{1};
+    BOOST_TEST((left.role->vpc_stream(forged) == Status::failed));
+    BOOST_TEST(left.role->counters().stream_bad_signature == 1U);
+}
+
+// A stream VNI's security groups come from its records: the rules are
+// compiled when a delta touches groups, rules or tracking, and a NIC's
+// groups are read from the published state.
+BOOST_AUTO_TEST_CASE(a_stream_vpc_enforces_its_security_groups,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Board left{server_one, self_tail};
+    Board right{server_two, peer_tail};
+    for (Board* b : {&left, &right}) {
+        BOOST_REQUIRE(b->role->vpc_stream(stream_snapshot()) == Status::ok);
+    }
+    BOOST_REQUIRE(left.prepare(fn0, nic_a) == Status::ok);
+    BOOST_REQUIRE(right.prepare(fn1, nic_c) == Status::ok);
+    left.driver(fn0);
+    right.driver(fn1);
+
+    // c enforces groups and is in a group with no rule for UDP: right drops a's frame.
+    const auto enforce =
+        stream_delta(11, {st::security_group(0x5600), st::sg_rule_tcp(0x5600, 22, 22),
+                          st::nic_binding(nic_c, vpc_subnet, peer_tail, nic_c,
+                                          proto::map_entry_security_groups_enforced),
+                          st::membership(nic_c, {0x5600})});
+    BOOST_REQUIRE(left.role->vpc_stream(enforce) == Status::ok);
+    BOOST_REQUIRE(right.role->vpc_stream(enforce) == Status::ok);
+    BOOST_REQUIRE(right.role->vswitch().security_policy(vpc) != nullptr);
+    BOOST_TEST(right.role->vswitch().security_policy(vpc)->groups.size() == 1U);
+    const auto buf = right.post_rx(fn1);
+    left.send(fn0, frame(nic_c, nic_a));
+    BOOST_TEST(deliver(left, right, vtep(self_tail)) == 1U);
+    BOOST_TEST(!right.received(fn1, buf).has_value());
+    BOOST_TEST(right.role->vswitch().counters().rx_drop_security == 1U);
+
+    // A delta naming a group that does not exist is refused whole.
+    BOOST_TEST((right.role->vpc_stream(stream_delta(12, {st::membership(nic_c, {0x5601})})) ==
+                Status::failed));
+    BOOST_TEST(right.role->streams().counters().refused_missing_reference == 1U);
 }

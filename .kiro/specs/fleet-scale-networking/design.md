@@ -356,6 +356,55 @@ the new `VniState` root is published to the data-plane thread through the
 existing snapshot pointer. Route tries and rule buckets are rebuilt only
 for the subnets a delta touches.
 
+As built (task 6):
+- **`PersistentMap`** (`src/oar/net/persistent_map.hpp`) is a CHAMP
+  trie: 32-way nodes with separate data and child bitmaps, path copying
+  on every `set` and `erase`, collision nodes once the 64 hash bits run
+  out, and `erase` pulling a lone entry back up so equal contents have
+  equal shapes. Copying a map copies one pointer.
+- **`VniState`** (`src/oar/net/vni_state.*`) keeps NIC bindings, a MAC
+  index, IPv4 and IPv6 owners, each NIC's own addresses, memberships and
+  per-VTEP NIC counts in their own maps, every other record type as
+  bytes keyed by its key, and a reference count per referent (NIC,
+  subnet, route table, gateway, group). `apply` changes the maps and
+  records what it touched; `check` then validates only the touched keys
+  (what they name exists; nothing removed is still named; one NIC per
+  MAC; settings present; the VpcConfig the
+  records describe passes `check_vpc_config`), so a delta costs its own
+  size, not the VNI's. Refusals have reasons (`StreamRefusal`) and each
+  is counted.
+- **The applier works on a copy.** A delta is applied to a copy of the
+  current `VniState`, checked, offered to the role's own checks (a NIC
+  bound in another VNI; memberships naming groups the SecurityEngine
+  lacks), and only then published; a refused delta leaves the old state
+  and sequence. Sequence rules mirror the edge table: replays are
+  dropped, out-of-order deltas held (at most 64, oldest dropped), deltas
+  before the first snapshot held, other incarnations dropped (task 7
+  makes newer ones wipe), and a gap held 5 s marks the VNI
+  `need_snapshot` for `stream_status` (task 9).
+- **Derived frames are rebuilt only for the types a delta touches.**
+  The VSwitch's per-VNI `VpcConfig` (subnets, route tables, gateways,
+  this server's NAT blocks) is rebuilt from `VniState` only when types 4
+  to 9 change, and the `SecurityPolicy`, group policies and member lists
+  only when theirs do. The rebuild is of the whole VNI's config, not per
+  subnet: a route trie per subnet is a later optimisation if task 16's
+  benchmark shows config deltas dominate.
+- **Neighbour lookups read `VniState` directly.** `MappingTable`
+  snapshots hold stream VNIs beside frame VNIs (NIC bindings in one
+  fleet-wide persistent map so a NIC ID stays unique across VNIs); ARP,
+  ND, DHCP and owner lookups for a stream VNI ask the `VniState`, and
+  check subnet containment at lookup time, so an address change never
+  rebuilds anything. The SecurityEngine takes memberships from a
+  `MemberSource`, which a stream VNI's `VniState` is.
+- Until task 8 a VNI is one mode for good: per-VNI frames for a stream
+  VNI are refused (`frame_for_stream_vni`), and a stream for a VNI that
+  has a MapUpdate is refused (`stream_frame_vni`).
+- `gateway_mac` (a NIC on the VPC's gateway MAC) is reserved for task
+  7 and `over_budget` for task 9.
+- `fuzz_stream_applier` drives scripts over a small key space and
+  compares every accept, refuse, record and lookup with a naive applier
+  that checks the whole state from scratch after each delta.
+
 ### Snapshot frames and streams side by side
 
 A VNI is in one of two modes in the role: `frames` (today's

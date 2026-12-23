@@ -49,6 +49,15 @@ The parts that make the system a VPC at all are built:
   (oar-net task 11). Keys are derived from helm's secure element and
   survive a helm restart; the controller rotates them with a grace period
   (fleet-scale-networking task 1).
+- **VPC streams.** Besides the per-VPC frames, a network role can take a
+  VPC as one signed `VpcStream`: a snapshot then ordered deltas of
+  records (fleet-scale-networking tasks 5-6). The role keeps each stream
+  VNI in persistent tables, refuses any delta that would leave the VPC
+  inconsistent, and reads its neighbour, DHCP and security-group answers
+  straight from those tables, so a change costs its own size rather than
+  the VPC's. The controller does not produce streams yet (kythira
+  `ec2-controller-scale`), and a VNI cannot yet switch between frames
+  and a stream (task 8).
 
 What the fabric gives a tenant today is one flat L2 segment per VPC: every
 NIC can reach every other NIC in the VPC, nothing outside it can reach in,

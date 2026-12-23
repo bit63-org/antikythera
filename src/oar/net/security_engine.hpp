@@ -117,6 +117,24 @@ enum class SetPolicyError : std::uint8_t {
 [[nodiscard]] auto flow_key(std::uint16_t index, Direction d,
                             const packet::ParsedPacket& p) noexcept -> FlowKey;
 
+// Where a VNI's memberships come from when not from its policy's member
+// list: a stream VNI's VniState (fleet-scale-networking task 6), which
+// holds every NIC's groups, where a SecurityPolicy frame holds at most
+// max_security_members.
+class MemberSource {
+public:
+    MemberSource() = default;
+    MemberSource(const MemberSource&) = default;
+    MemberSource(MemberSource&&) = default;
+    auto operator=(const MemberSource&) -> MemberSource& = default;
+    auto operator=(MemberSource&&) -> MemberSource& = default;
+    virtual ~MemberSource() = default;
+    // `nic`'s groups, ascending; empty without a membership. Valid while
+    // the source lives.
+    [[nodiscard]] virtual auto member_groups(std::uint64_t nic) const
+        -> std::span<const std::uint64_t> = 0;
+};
+
 class SecurityEngine {
 public:
     SecurityEngine(FlowTableConfig config, const SipKey& key);
@@ -129,6 +147,20 @@ public:
                     std::span<const std::uint64_t> local_nics)
         -> std::expected<void, SetPolicyError>;
     [[nodiscard]] auto policy(std::uint32_t vni) const -> const proto::SecurityPolicy*;
+    // Reads `vni`'s memberships from `members` from now on (null: from the
+    // policy again), and brings `local_nics` up to date. A NIC whose
+    // groups changed loses its flows (Requirement 2.8). The policy's rule
+    // caps are not checked again here: the caller checks them first with
+    // check_members().
+    auto set_members(std::uint32_t vni, std::shared_ptr<const MemberSource> members,
+                     std::span<const std::uint64_t> local_nics) -> void;
+    // Whether every NIC of `local_nics` that `members` puts in a group could
+    // be served by `policy`: its groups listed, its rules within
+    // max_nic_rules_per_direction (set_policy's checks).
+    [[nodiscard]] static auto check_members(const proto::SecurityPolicy& policy,
+                                            const MemberSource& members,
+                                            std::span<const std::uint64_t> local_nics)
+        -> std::expected<void, SetPolicyError>;
 
     // A NIC attached here: its meter starts at zero. Attaching an
     // attached NIC starts it again.
@@ -183,6 +215,7 @@ private:
     struct VniPolicy {
         std::shared_ptr<const proto::SecurityPolicy> policy;
         std::uint64_t generation{0};
+        std::shared_ptr<const MemberSource> members;  // null: the policy's list
     };
     struct NicState {
         std::uint16_t index{0};
@@ -198,6 +231,8 @@ private:
     auto sync(std::uint64_t nic, NicState& n, std::uint32_t vni) -> void;
     auto flush(NicState& n) -> void;
     [[nodiscard]] auto remote_groups(std::uint32_t vni, std::uint64_t owner) const
+        -> std::span<const std::uint64_t>;
+    [[nodiscard]] static auto groups_of(const VniPolicy& p, std::uint64_t nic)
         -> std::span<const std::uint64_t>;
     auto count(NicState& n, Direction d, Verdict v) -> Verdict;
     [[nodiscard]] auto related(const NicState& n, Direction d, const packet::ParsedPacket& p,

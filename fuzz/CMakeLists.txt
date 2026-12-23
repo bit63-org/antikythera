@@ -17,6 +17,7 @@ endfunction()
 
 ak_add_fuzzer(fuzz_geneve  fuzz_geneve.cpp  ak::oar_net)
 ak_add_fuzzer(fuzz_mapping_table fuzz_mapping_table.cpp ak::oar_net)
+ak_add_fuzzer(fuzz_stream_applier fuzz_stream_applier.cpp ak::oar_net)
 ak_add_fuzzer(fuzz_mailbox fuzz_mailbox.cpp ak::helm)
 ak_add_fuzzer(fuzz_mailbox_device fuzz_mailbox_device.cpp ak::helm)
 ak_add_fuzzer(fuzz_mailbox_frame fuzz_mailbox_frame.cpp ak::helm)

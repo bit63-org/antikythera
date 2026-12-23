@@ -206,7 +206,10 @@ NetRole::NetRole(NetRoleConfig config, MapVerifier verifier)
     : _config{std::move(config)},
       _verifier{std::move(verifier)},
       _mappings{_config.vtep},
-      _nat_usage{random_epoch()} {}
+      _nat_usage{random_epoch()},
+      _streams{
+          StreamApplier::Hooks{.check = [this](const StreamChange& c) { return check_stream(c); },
+                               .publish = [this](const StreamChange& c) { publish_stream(c); }}} {}
 
 NetRole::~NetRole() = default;
 
@@ -501,6 +504,10 @@ auto NetRole::vpc_config(std::span<const std::byte> frame) -> oar::Status {
         ++_counters.vpc_bad_signature;
         return oar::Status::failed;
     }
+    if (_mappings.snapshot()->stream(config->vni) != nullptr) {
+        ++_counters.frame_for_stream_vni;  // the VNI is a stream's (until task 8)
+        return oar::Status::failed;
+    }
     // Versions are looked at only after the signature, as for map_update.
     const auto applied = _vpc_versions.find(config->vni);
     if (applied != _vpc_versions.end()) {
@@ -538,6 +545,10 @@ auto NetRole::map_update(std::span<const std::byte> frame) -> oar::Status {
     }
     if (!_verifier(proto::map_update_signed_bytes(frame), update->signature, update->key_id)) {
         ++_counters.map_bad_signature;
+        return oar::Status::failed;
+    }
+    if (_mappings.snapshot()->stream(update->vni) != nullptr) {
+        ++_counters.frame_for_stream_vni;  // the VNI is a stream's (until task 8)
         return oar::Status::failed;
     }
     // Checked after the signature, so an unsigned frame cannot probe which
@@ -616,6 +627,10 @@ auto NetRole::group_policy(std::span<const std::byte> frame) -> oar::Status {
     }
     if (!_verifier(proto::group_policy_signed_bytes(frame), policy->signature, policy->key_id)) {
         ++_counters.group_bad_signature;
+        return oar::Status::failed;
+    }
+    if (_mappings.snapshot()->stream(policy->vni) != nullptr) {
+        ++_counters.frame_for_stream_vni;  // the VNI is a stream's (until task 8)
         return oar::Status::failed;
     }
     // Versions are looked at only after the signature, as for map_update.
@@ -743,6 +758,10 @@ auto NetRole::group_members(std::span<const std::byte> frame) -> oar::Status {
         ++_counters.members_bad_signature;
         return oar::Status::failed;
     }
+    if (_mappings.snapshot()->stream(members->vni) != nullptr) {
+        ++_counters.frame_for_stream_vni;  // the VNI is a stream's (until task 8)
+        return oar::Status::failed;
+    }
     const auto applied = _members_versions.find(members->vni);
     if (applied != _members_versions.end()) {
         if (applied->second == members->members_version) {
@@ -775,6 +794,10 @@ auto NetRole::security_policy(std::span<const std::byte> frame) -> oar::Status {
     }
     if (!_verifier(proto::security_policy_signed_bytes(frame), policy->signature, policy->key_id)) {
         ++_counters.security_bad_signature;
+        return oar::Status::failed;
+    }
+    if (_mappings.snapshot()->stream(policy->vni) != nullptr) {
+        ++_counters.frame_for_stream_vni;  // the VNI is a stream's (until task 8)
         return oar::Status::failed;
     }
     const auto applied = _security_versions.find(policy->vni);
@@ -941,6 +964,99 @@ auto NetRole::frame_notice(std::span<const std::byte> notice) -> oar::Status {
     return oar::Status::ok;
 }
 
+auto NetRole::vpc_stream(std::span<const std::byte> frame) -> oar::Status {
+    auto stream = proto::decode_vpc_stream(frame);
+    if (!stream) {
+        ++_counters.stream_undecodable;
+        return oar::Status::failed;
+    }
+    if (!_verifier(proto::vpc_stream_signed_bytes(frame), stream->signature, stream->key_id)) {
+        ++_counters.stream_bad_signature;
+        return oar::Status::failed;
+    }
+    if (_mappings.snapshot()->version(stream->vni) != 0) {
+        ++_counters.stream_frame_vni;
+        return oar::Status::failed;
+    }
+    ++_counters.stream_frames;
+    switch (_streams.submit(*stream, _config.clock ? _config.clock() : VtepClock::now())) {
+        case StreamSubmit::part_stored:
+        case StreamSubmit::snapshot_applied:
+        case StreamSubmit::snapshot_stale:
+        case StreamSubmit::delta_applied:
+        case StreamSubmit::delta_replay:
+        case StreamSubmit::delta_held:
+            return oar::Status::ok;
+        case StreamSubmit::delta_dropped:
+        case StreamSubmit::refused:
+        case StreamSubmit::part_mismatch:
+            return oar::Status::failed;
+    }
+    return oar::Status::failed;
+}
+
+auto NetRole::stream_locals(const VniState& state) const -> std::vector<std::uint64_t> {
+    std::vector<std::uint64_t> out;
+    for (const auto& s : _slots) {
+        if (!s.nic) {
+            continue;
+        }
+        const StreamNic* const n = state.nic(s.nic->value);
+        if (n != nullptr && n->owner_vtep == _config.vtep) {
+            out.push_back(n->nic_id);
+        }
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
+auto NetRole::check_stream(const StreamChange& c) -> std::expected<void, StreamRefusal> {
+    if (!_mappings.check_stream(*c.next, c.nics, c.whole)) {
+        return std::unexpected(StreamRefusal::nic_in_other_vni);
+    }
+    // The security engine's own checks, against the state being published:
+    // every local NIC's groups listed, within the rule cap (vpc-security-
+    // groups Requirement 5.5).
+    if ((c.types & (touched_security_types | touched_bit(proto::StreamRecordType::membership) |
+                    touched_bit(proto::StreamRecordType::nic_binding))) != 0) {
+        const auto policy = c.next->security_policy();
+        if (!security::SecurityEngine::check_members(*policy, *c.next, stream_locals(*c.next))) {
+            ++_counters.stream_security_refused;
+            return std::unexpected(StreamRefusal::missing_reference);
+        }
+    }
+    return {};
+}
+
+auto NetRole::publish_stream(const StreamChange& c) -> void {
+    using T = proto::StreamRecordType;
+    _mappings.publish_stream(c.vni, c.next, c.nics, c.whole);
+    if ((c.types & touched_config_types) != 0) {
+        if (const auto config = c.next->vpc_config(_config.server_id);
+            !config || !_vswitch->set_vpc_config(c.vni, *config)) {
+            ++_counters.stream_config_rejected;
+        }
+    }
+    if ((c.types & touched_bit(T::membership)) != 0) {
+        _vswitch->set_security_members(c.vni, c.next);
+    }
+    if ((c.types & touched_security_types) != 0 || c.previous == nullptr) {
+        if (!_vswitch->set_security_policy(c.vni, c.next->security_policy())) {
+            ++_counters.stream_security_refused;  // checked first: unreachable
+        }
+    }
+    if ((c.types & touched_bit(T::group_policy)) != 0) {
+        if (!_vswitch->set_subnet_group_policies(c.vni, c.next->group_policies())) {
+            ++_counters.stream_group_rejected;
+        }
+    }
+    if ((c.types & touched_bit(T::group_member_list)) != 0) {
+        if (!_vswitch->set_group_members(c.vni, c.next->group_members())) {
+            ++_counters.stream_group_rejected;
+        }
+    }
+}
+
 auto NetRole::route_notice(const proto::FrameNotice& n) -> void {
     if (_bulk_worker && _bulk_worker->submit(n)) {
         return;
@@ -1076,6 +1192,11 @@ auto NetRole::poll() -> bool {
             switch (r.outcome) {
                 case FetchOutcome::fetched:
                     ++_counters.bulk_fetched;
+                    if (r.notice.kind == proto::FrameKind::vpc_stream) {
+                        // Applied here, as if helm had sent it in chunks.
+                        static_cast<void>(vpc_stream(r.frame));
+                        break;
+                    }
                     if (_fetched.size() >= max_pending_notices) {
                         _fetched.pop_front();
                         ++_counters.bulk_fetched_dropped;
@@ -1113,6 +1234,7 @@ auto NetRole::tick(VtepClock::time_point now) -> VtepClock::time_point {
     // wheel. It reads its own clock and runs whatever is due; flow
     // timeouts are whole seconds, so once a second is often enough.
     _vswitch->poll();
+    static_cast<void>(_streams.tick(now));
     next = std::min(next, now + vswitch_poll_interval);
     track_mtu(now);
     refresh_edges();

@@ -217,6 +217,7 @@
 
 #include "helm/audit_log.hpp"
 #include "helm/card_checks.hpp"
+#include "helm/card_slots.hpp"
 #include "helm/command_router.hpp"
 #include "helm/controller_link.hpp"
 #include "helm/decommission.hpp"
@@ -430,6 +431,14 @@ struct DaemonConfig {
     // Null: hold parks without a restart; cycle and off are refused.
     HostPower* card_power{nullptr};
     std::function<void()> before_host_off;
+    // The card's own image (bluefield2-control-card task 6): boot_image
+    // records of kind card go to card_images (a keeper of kind card) and
+    // then card_updater, which writes the inactive eMMC slot; keep_image
+    // naming the running slot's digest promotes it. Null: card images
+    // are refused and counted. boot() reads the slots. Not owned.
+    BootImageKeeper* card_images{nullptr};
+    CardUpdater* card_updater{nullptr};
+    std::chrono::seconds card_fetch_timeout{300};
     const HostFirmwarePolicy* firmware_policy{nullptr};
     bool firmware_apply_open{false};
     // Empty: steady_clock::now.
@@ -520,10 +529,16 @@ struct DaemonStats {
     std::uint64_t hardware_changes{0};   // reports that differed from the baseline
     std::uint64_t identity_failures{0};  // a role's identity could not be read (not unsupported)
     // BlueField card checks (bluefield2-control-card task 2).
-    std::uint64_t card_host_slots_dropped{0};   // host slots while the card does not serve
-    std::uint64_t card_blk_refused{0};          // oar-blk attaches refused for crypto
-    std::uint64_t card_power_off_failed{0};     // the BMC refused the shutdown after the answer
-    std::uint64_t firmware_applies{0};          // host_firmware_apply staged (or already matching)
+    std::uint64_t card_host_slots_dropped{0};  // host slots while the card does not serve
+    std::uint64_t card_blk_refused{0};         // oar-blk attaches refused for crypto
+    std::uint64_t card_power_off_failed{0};
+    std::uint64_t card_images{0};              // written to the inactive slot, re-armed, or running
+    std::uint64_t card_images_refused{0};      // refused by the keeper or the updater
+    std::uint64_t card_promotions{0};          // keep_image made the running slot the primary
+    std::uint64_t card_promotions_refused{0};  // its trial had ended, or BootOrder failed
+    std::uint64_t card_slots_unread{0};  // boot(): the boot variables did not read     // the BMC
+                                         // refused the shutdown after the answer
+    std::uint64_t firmware_applies{0};   // host_firmware_apply staged (or already matching)
     std::uint64_t firmware_applies_refused{0};  // unsigned, stale, closed, other model, BMC failed
     // Decommission (server-provisioning Requirement 5).
     std::uint64_t decommissions{0};            // accepted (or resumed)

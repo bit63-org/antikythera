@@ -50,7 +50,7 @@ because its answers decide details in them.
     arm64 CI job
   - _Requirements: 2.3-2.5, 4.1-4.3_
 
-- [ ] 6. eMMC layout, slots and updates
+- [x] 6. eMMC layout, slots and updates
   - partitioning, ESP entries, A/B slots with boot counter and fallback;
     card images assigned by `boot_image` kind `card`, written to the
     inactive slot, applied at the next host power cycle only, promoted

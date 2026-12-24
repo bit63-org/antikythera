@@ -73,6 +73,7 @@ enum class PolicyVerdict : std::uint8_t {
     bad_signature,  // does not verify, or no verifier to check it
     corrupt,        // load(): the stored frame does not decode
     store_failed,   // could not be written (or read); the policy held is unchanged
+    wrong_kind,     // a boot_image for the other keeper (hull or card image)
 };
 
 [[nodiscard]] auto to_string(PolicyVerdict v) noexcept -> const char*;

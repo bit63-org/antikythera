@@ -36,6 +36,8 @@ auto to_string(PolicyVerdict v) noexcept -> const char* {
             return "stored policy is corrupt";
         case PolicyVerdict::store_failed:
             return "sealed store failed";
+        case PolicyVerdict::wrong_kind:
+            return "image kind is not this keeper's";
     }
     return "unknown";
 }

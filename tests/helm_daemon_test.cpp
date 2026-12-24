@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,6 +35,10 @@
 #include "ed25519_test_support.hpp"
 #include "harbor/test_controller.hpp"
 #include "helm/audit_log.hpp"
+#include "common/wire.hpp"
+#include "helm/card_slots.hpp"
+#include "helm/efi_vars.hpp"
+#include "proto/card_image.hpp"
 #include "helm/controller_link.hpp"
 #include "helm/hardware_identity.hpp"
 #include "helm/helm_daemon.hpp"
@@ -3306,6 +3311,130 @@ BOOST_AUTO_TEST_CASE(keep_image_promotes_a_held_image) {
     BOOST_TEST((images.digest(helm::ImageSlot::lkg) == d.digest));
     BOOST_TEST(r.daemon.stats().images_promoted == 1U);
     BOOST_TEST(r.daemon.stats().image_promotions_failed == 1U);
+}
+
+// bluefield2-control-card task 6: a boot_image of kind card goes to the
+// card's own keeper and its inactive eMMC slot, never to the host; the
+// host keeps running, and keep_image with the slot's digest promotes it
+// once the card has booted it.
+BOOST_AUTO_TEST_CASE(card_images_go_to_the_inactive_slot_and_keep_image_promotes_them) {
+    struct AcceptAll final : helm::RecordVerifier {
+        [[nodiscard]] auto verify(std::span<const std::byte> /*message*/,
+                                  std::span<const std::byte, proto::ed25519_signature_size> sig,
+                                  std::uint16_t /*key_id*/) const -> bool override {
+            return sig[0] == std::byte{1};
+        }
+    } verifier;
+    struct Efi final : helm::EfiVariables {
+        auto read(std::string_view name)
+            -> std::expected<std::optional<std::vector<std::byte>>, helm::EfiError> override {
+            const auto it = vars.find(std::string{name});
+            return it == vars.end() ? std::optional<std::vector<std::byte>>{}
+                                    : std::optional{it->second};
+        }
+        auto write(std::string_view name, std::span<const std::byte> data)
+            -> std::expected<void, helm::EfiError> override {
+            vars[std::string{name}].assign(data.begin(), data.end());
+            return {};
+        }
+        std::map<std::string, std::vector<std::byte>> vars;
+    } efi;
+    auto option = [](std::string_view d) {
+        std::vector<std::byte> out;
+        ak::wire::Writer w{out};
+        w.le32(1);
+        w.le16(0);
+        for (const char c : d) {
+            w.le16(static_cast<std::uint16_t>(c));
+        }
+        w.le16(0);
+        return out;
+    };
+    auto number = [](std::uint16_t n) {
+        std::vector<std::byte> out;
+        ak::wire::Writer w{out};
+        w.le16(n);
+        return out;
+    };
+    efi.vars["Boot0000"] = option("ak-card-a");
+    efi.vars["Boot0001"] = option("ak-card-b");
+    efi.vars["BootOrder"] = helm::encode_boot_order(std::vector<std::uint16_t>{0, 1});
+    efi.vars["BootCurrent"] = number(0);
+    struct Storage final : helm::CardSlotStorage {
+        auto write_root(proto::CardSlot slot, std::span<const std::byte> root)
+            -> std::expected<void, helm::SlotWriteError> override {
+            written.emplace_back(slot, root.size());
+            return {};
+        }
+        auto write_uki(proto::CardSlot /*slot*/, std::span<const std::byte> /*uki*/)
+            -> std::expected<void, helm::SlotWriteError> override {
+            return {};
+        }
+        std::vector<std::pair<proto::CardSlot, std::size_t>> written;
+    } storage;
+    proto::CardImageHeader h{.flags = 0,
+                             .uki_a_size = 10,
+                             .uki_b_size = 10,
+                             .root_size = 2 * proto::card_root_block,
+                             .hash_offset = proto::card_root_block,
+                             .root_hash = {}};
+    h.root_hash.fill(std::byte{3});
+    auto img = proto::encode_card_image_header(h).value();
+    img.resize(img.size() + 20 + (2 * proto::card_root_block), std::byte{0x11});
+    proto::HostImage d{.key_id = 1,
+                       .image_version = 1,
+                       .size = img.size(),
+                       .kind = proto::HostImageKind::card,
+                       .digest = {},
+                       .signature = {}};
+    SHA256(reinterpret_cast<const unsigned char*>(img.data()), img.size(),
+           reinterpret_cast<unsigned char*>(d.digest.data()));
+    d.signature.fill(std::byte{1});
+
+    helm::CardBootControl control{efi};
+    helm::CardUpdater updater{
+        nullptr, control, storage,
+        [&img](const proto::HostImage&, auto)
+            -> std::expected<std::vector<std::byte>, ak::objstore::FetchError> { return img; }};
+    helm::BootImageKeeper cards{server, nullptr, &verifier, &verifier, proto::HostImageKind::card};
+    helm::PowerPolicyKeeper policies{server, nullptr, &verifier};
+    const auto adjust = [&](helm::DaemonConfig& c) {
+        c.card_images = &cards;
+        c.card_updater = &updater;
+    };
+    Rig r{link_timeout, nullptr, false,   false,   &policies, nullptr,
+          {},           nullptr, nullptr, nullptr, adjust};
+    BOOST_REQUIRE(r.daemon.boot().host_released);
+    BOOST_TEST(r.daemon.stats().card_slots_unread == 0U);
+
+    proto::BootImage assigned{
+        .key_id = 1, .server_id = server, .assignment_version = 1, .image = d, .signature = {}};
+    assigned.signature.fill(std::byte{1});
+    const auto frame = proto::encode_boot_image(assigned).value();
+    r.daemon.on_boot_image(assigned, frame);
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.daemon.stats().card_images == 1U);
+    BOOST_TEST(r.daemon.stats().boot_images == 0U);
+    BOOST_TEST_REQUIRE(storage.written.size() == 1U);
+    BOOST_TEST((storage.written.front().first == proto::CardSlot::b));
+    BOOST_TEST((efi.vars.at("BootNext") == number(1)));
+    BOOST_TEST(r.backplane.host);  // nothing restarted (Requirement 4.6)
+
+    // The card boots slot B at the next host power cycle; the controller
+    // sees it and sends keep_image with its digest.
+    efi.vars.erase("BootNext");
+    efi.vars["BootCurrent"] = number(1);
+    BOOST_REQUIRE(updater.boot(helm::CardUpdater::Clock::now()).has_value());
+    proto::PowerPolicy p = proto::default_power_policy(server);
+    p.key_id = 1;
+    p.policy_version = 1;
+    p.keep_image = d.digest;
+    p.signature.fill(std::byte{1});
+    r.daemon.on_power_policy(p, proto::encode_power_policy(p).value());
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.daemon.stats().card_promotions == 1U);
+    BOOST_TEST(
+        (efi.vars.at("BootOrder") == helm::encode_boot_order(std::vector<std::uint16_t>{1, 0})));
 }
 
 // server-provisioning Requirement 4 and cold-start Requirement 2: helm

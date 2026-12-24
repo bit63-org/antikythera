@@ -244,11 +244,46 @@ The controller assigns a card image with `boot_image` (link 25) and
 `HostImageKind::card = 5`. helm fetches it from the boot layer (or a
 fleet-cells boot cache), verifies it against the compiled-in image keys,
 writes the UKI and root to the inactive slot, and sets that slot as the
-card UEFI's next boot with a three-try boot counter. Nothing happens
+card UEFI's next boot, once (UEFI BootNext; see task 6 below). Nothing happens
 until the next host power cycle, which the controller schedules after
 draining or with `force`. After the card boots the new slot, helm marks
 it good only on the next `keep_image` naming its digest; a slot that
 never reaches the controller falls back by the boot counter.
+
+Task 6 built this in `helm/card_slots` and `helm/efi_vars`.
+
+- Layout: GPT names `ak-esp`, `ak-root-a`, `ak-root-b`, `ak-store`
+  (at least 2 GiB) and `ak-cache`, found from sysfs `PARTNAME=` because
+  the card has no udev. Only the store and cache are written in normal
+  running; the ESP is mounted (vfat) only while a UKI is written.
+- The boot counter is UEFI `BootNext`, not a three-try counter: helm
+  writes the inactive slot (root raw with a read-back, UKI to
+  `EFI/ak/card-<slot>.efi`), then points `BootNext` at its entry
+  (`ak-card-a` or `ak-card-b`, made by the installer). The firmware
+  consumes `BootNext`, so the new slot gets exactly one boot. A retry is
+  the controller assigning the same image again, which re-arms
+  `BootNext` without rewriting. This needs no code before helm to count
+  tries, and a panic (`panic=10`) or watchdog reset during the trial
+  boots the proven slot.
+- The trial: a running slot that is not the first of the two in
+  `BootOrder` is on trial for 300 s from helm's start. `keep_image` with
+  its digest within that time swaps the two entries in `BootOrder`;
+  after it, `keep_image` is refused and the next boot falls back. While
+  a slot is on trial helm refuses to write the other one, which is the
+  only proven slot.
+- Each slot's image descriptor is kept in the sealed store
+  (`helm.card-slot-a` and `-b`); it is removed before a write and
+  recorded after it, so a half-written slot is never taken for an
+  image.
+- `boot_image` now carries kind `card`. The daemon keeps card
+  assignments in a second `BootImageKeeper` of kind card
+  (`helm.card-image`), apart from the host's, and each keeper refuses
+  the other kind (`PolicyVerdict::wrong_kind`). `keep_image` is offered
+  to the card slots first, then to the hull image cache.
+- The card kernel gains vfat, its code pages and efivarfs;
+  ak-card-init mounts efivarfs when booted under UEFI.
+- helm_main does not build the updater yet: like tasks 3 and 4 it waits
+  for the `bluefield2` profile (dpu-profiles tasks 3-5).
 
 ### Factory install and recovery
 

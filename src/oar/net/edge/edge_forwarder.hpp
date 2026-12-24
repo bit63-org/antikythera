@@ -54,6 +54,13 @@
 // over that group's live roles (set_transit_groups). from_transit() takes
 // such a frame from an edge role and runs it inbound from step 2; a
 // forward entry there is a loop and is dropped rather than sent on.
+// A NAT gateway address whose hosts span groups (task 20) is forwarded
+// by port block: a reply whose port is in no nat_block entry of the
+// address but in a forward_block entry goes, the same way, to that
+// group, which holds the block's nat_block entry. Such a reply is never
+// fragmented here, since the receiving role could not place the later
+// fragments: one over the transit limit with DF clear is dropped
+// (edge_drop_too_big), with DF set answered as any forward is.
 //
 // NAT gateway fragments: a later fragment has no port, so outbound it is
 // accepted when the tunnel peer owns any block of that address, and
@@ -220,8 +227,9 @@ private:
 
     auto inbound(std::span<std::byte> frame, EdgeClock::time_point now, bool hairpin,
                  bool transit = false) -> void;
+    // `whole`: never fragment (a NAT block's reply, task 20).
     auto forward(std::span<std::byte> frame, const packet::ParsedPacket& p, std::uint32_t group,
-                 EdgeClock::time_point now) -> void;
+                 EdgeClock::time_point now, bool whole = false) -> void;
     auto send_outside(std::span<const std::byte> frame) -> void;
     auto send_host(const Ipv6Address& vtep, std::uint32_t vni, geneve::NicPair nics,
                    std::span<std::byte> frame) -> void;

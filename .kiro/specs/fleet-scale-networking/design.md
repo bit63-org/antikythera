@@ -700,7 +700,9 @@ EdgeGroup {                   // controller link record 34, per cell, signed
   slice per group: addresses and gateways in the group's prefixes, NAT
   blocks of the group's hosts, and `forward` entries (kind 6: public
   address → owning group) for addresses whose instance is served
-  elsewhere.
+  elsewhere, and `forward_block` entries (kind 7, task 20: a NAT
+  gateway address's port block → the group serving its owner) for the
+  blocks of a shared NAT address held by another group's hosts.
 - **Forward mode**: an edge role receiving inbound traffic for a
   `forward` address wraps the packet (VNI 0, a Geneve option `transit`
   carrying the public destination) to an edge role of the owning group,
@@ -763,6 +765,36 @@ entry and the operator's routing takes the host route.
 tests/edge_groups_netns.sh goes from one group to two (forward mode,
 then a re-home) and back with downloads running (10.3).
 
+As built (task 20): a NAT gateway's address is shared by every host
+holding one of its port blocks, so when those hosts span groups a
+`forward` entry (a whole address) cannot say where a reply goes. The
+replies of the hosts in another group arrive at the group the address's
+pool is routed to, and those hosts take no frames from its edges. The
+fix forwards by port block: entry kind 7 `forward_block`, keyed like a
+`nat_block` (IPv4 address and the block's first port), `id` the group
+serving the block's owner, VNI, private address and owner zero. The
+address's group holds the address entry, a `nat_block` for each block
+its own hosts own and a `forward_block` for each block another group's
+host owns; that group's slice holds the address entry and its own
+hosts' `nat_block`s, as for any NAT gateway. An inbound packet for the
+address whose port is in no `nat_block` but in a `forward_block` goes
+to that group exactly as a `forward` address does (VNI 0, the transit
+option naming the address), and the receiving role runs it inbound
+from the table lookup, finding its own `nat_block`. A `nat_block` for
+the same key wins, so a host moving back overlaps safely; a
+`forward_block` at the receiving role is a loop. A forwarded NAT reply
+is never fragmented by the forwarding role, since the receiving role
+could not place later fragments (they carry no port): over the transit
+limit it is answered (DF set) or dropped (DF clear), counted as too big.
+Moving a host between groups moves its blocks with the same order as
+any edge-table change: the `nat_block` in the new group first, then the
+`forward_block` in the address's group, then the host's `EdgeGroup`.
+Edge roles built before task 20 refuse a frame holding kind 7 as an
+unknown value, so the controller sends `forward_block` entries only to
+upgraded edge roles; until then it keeps a NAT gateway's hosts in one
+group, as task 15 recorded. tests/edge_groups_netns.sh now checks the
+NAT path of the host that moved, forwarded by block, in step 2.
+
 ## Observability
 
 `stream_status` (report kind 30, paged like `group_usage`): per network
@@ -808,7 +840,7 @@ report kinds 27-28):
 | OarLink vendor types | 0x30 `vpc_stream`, 0x31 `vtep_credential`, 0x32 `credential_revocations`, 0x33 `frame_notice`, 0x34 `stream_status`, 0x35 `edge_group` |
 | Tunnel message types | 0x10 `credential` |
 | Geneve options (class 0xFF41) | 0x82 `transit` (task 15) |
-| EdgeMapping entry kinds | 6 `forward` (task 15) |
+| EdgeMapping entry kinds | 6 `forward` (task 15), 7 `forward_block` (task 20) |
 
 The first task to land re-checks them against `main`.
 

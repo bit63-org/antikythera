@@ -96,6 +96,18 @@ auto block(std::uint8_t d, std::uint16_t port, std::uint32_t vni, std::uint64_t 
     return e;
 }
 
+// Block `port` of 203.0.113.d forwarded to edge group `group` (task 20).
+auto forward_block(std::uint8_t d, std::uint16_t port, std::uint32_t group) -> EdgeEntry {
+    EdgeEntry e{};
+    e.kind = EdgeEntryKind::forward_block;
+    e.family = proto::edge_family_ipv4;
+    e.length = 32;
+    e.public_address = a4(203, 0, 113, d);
+    e.id = group;
+    e.port = port;
+    return e;
+}
+
 auto removal(EdgeEntry e) -> EdgeEntry {
     EdgeEntry r{};
     r.op = EdgeOp::remove;
@@ -118,6 +130,7 @@ auto removal(EdgeEntry e) -> EdgeEntry {
             r.public_address = e.public_address;
             break;
         case EdgeEntryKind::nat_block:
+        case EdgeEntryKind::forward_block:
             r.family = e.family;
             r.length = e.length;
             r.public_address = e.public_address;
@@ -217,6 +230,36 @@ BOOST_AUTO_TEST_CASE(state_lookups) {
     BOOST_TEST(s.size() == 1U);
 }
 
+// A NAT gateway address whose hosts span edge groups (task 20): each
+// block is the group's own (nat_block) or forwarded (forward_block), and
+// the two never answer for each other.
+BOOST_AUTO_TEST_CASE(forward_blocks) {
+    net::EdgeState s;
+    BOOST_TEST(s.apply(block(10, 5120, 0xABCD, 0x6003, 2)));
+    BOOST_TEST(s.apply(forward_block(10, 6144, 2)));
+    BOOST_TEST(s.size() == 2U);
+    BOOST_TEST(s.forward_block_count() == 1U);
+    BOOST_TEST(s.block_count() == 1U);
+    BOOST_TEST(s.forward_block(v4(203, 0, 113, 10), 6144).value() == 2U);
+    BOOST_TEST(s.forward_block(v4(203, 0, 113, 10), 7167).value() == 2U);
+    BOOST_TEST(!s.forward_block(v4(203, 0, 113, 10), 7168).has_value());
+    BOOST_TEST(!s.forward_block(v4(203, 0, 113, 10), 5120).has_value());  // the group's own
+    BOOST_TEST(!s.forward_block(v4(203, 0, 113, 10), 80).has_value());    // below the blocks
+    BOOST_TEST(!s.forward_block(v4(203, 0, 113, 11), 6144).has_value());
+    BOOST_TEST(s.block(v4(203, 0, 113, 10), 6144) == nullptr);
+    // A put replaces the group; a remove takes it out by key.
+    BOOST_TEST(s.apply(forward_block(10, 6144, 3)));
+    BOOST_TEST(s.forward_block(v4(203, 0, 113, 10), 6144).value() == 3U);
+    BOOST_TEST(s.apply(removal(forward_block(10, 6144, 0))));
+    BOOST_TEST(!s.forward_block(v4(203, 0, 113, 10), 6144).has_value());
+    BOOST_TEST(s.size() == 1U);
+    // Forwarded blocks count against the capacity like any entry.
+    net::EdgeState small{1};
+    BOOST_TEST(small.apply(forward_block(10, 6144, 2)));
+    BOOST_TEST(!small.apply(forward_block(10, 7168, 2)));
+    BOOST_TEST(small.apply(forward_block(10, 6144, 4)));  // a replacement fits
+}
+
 BOOST_AUTO_TEST_CASE(one_public_per_private) {
     net::EdgeState s;
     BOOST_TEST(s.apply(nic_address(9, 0xABCD, 5, 0x11, 2)));
@@ -260,7 +303,7 @@ BOOST_AUTO_TEST_CASE(state_matches_naive_model) {
     std::vector<EdgeEntry> probes;
     for (int i = 0; i < 3000; ++i) {
         EdgeEntry e{};
-        switch (pick(5)) {
+        switch (pick(6)) {
             case 0:
                 e = pool(proto::edge_family_ipv4,
                          a4(203, 0, static_cast<std::uint8_t>(pick(4) * 64), 0),
@@ -274,6 +317,10 @@ BOOST_AUTO_TEST_CASE(state_matches_naive_model) {
             case 2:
             case 3:
                 e = nic_address(pick(12), 1 + pick(2), pick(6), 0x10 + pick(4), pick(3));
+                break;
+            case 4:
+                e = forward_block(pick(4), static_cast<std::uint16_t>(1024 * (1 + pick(5))),
+                                  1 + pick(3));
                 break;
             default:
                 e = block(pick(4), static_cast<std::uint16_t>(1024 * (1 + pick(5))), 1 + pick(2),

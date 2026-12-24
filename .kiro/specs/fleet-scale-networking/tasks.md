@@ -157,12 +157,10 @@ tasks 14-15. Phases A, B and C can run in parallel.
   entries, the `transit` Geneve option), and moving hosts and prefixes
   between groups; a network-namespace test from one edge group to two
   and back with flows running. _Requirements: 8.4, 8.6, 10.3_ (cloud)
-  Gap left open: a NAT gateway address shared by hosts in two groups.
-  Its replies arrive at the group the pool is routed to, whose edges
-  the other group's hosts refuse, and a `forward` entry covers a whole
-  address rather than one host's port block; the controller should keep
-  a NAT gateway's hosts in one group (or give it an address per group)
-  until forwarding by port block exists.
+  Gap found here, closed by task 20: a NAT gateway address shared by
+  hosts in two groups. Its replies arrive at the group the pool is
+  routed to, whose edges the other group's hosts refuse, and a `forward`
+  entry covers a whole address rather than one host's port block.
 
 ### Phase F: scale and end to end
 
@@ -180,3 +178,15 @@ tasks 14-15. Phases A, B and C can run in parallel.
   revocations, streams, notices, lookups and edge groups; this task is
   done when that spec's matching tasks are. _Requirements: 2.1, 4.3,
   5.1, 7.1, 8.1_ (kythira)
+
+### Follow-ups found while building
+
+- [x] 20. NAT gateways across edge groups: `forward_block` edge entries
+  (kind 7: one NAT port block of an address, `id` the group serving its
+  owner), `EdgeState::forward_block`, and the forwarder sending a reply
+  for such a block to that group whole (transit option, never
+  fragmented); codec, table model, fuzz targets and forwarder tests, and
+  tests/edge_groups_netns.sh checking the moved host's NAT path in step
+  2. The controller keeps a NAT gateway's hosts in one group only while
+  an edge role is older than this task (design "Edge groups", task 20).
+  _Requirements: 8.3, 8.4, 10.3_ (cloud)

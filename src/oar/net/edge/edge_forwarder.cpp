@@ -355,7 +355,7 @@ auto EdgeForwarder::set_transit_groups(
 }
 
 auto EdgeForwarder::forward(std::span<std::byte> frame, const packet::ParsedPacket& p,
-                            std::uint32_t group, EdgeClock::time_point now) -> void {
+                            std::uint32_t group, EdgeClock::time_point now, bool whole) -> void {
     if (group == _own_group) {
         ++_counters.edge_drop_loop;
         return;
@@ -395,7 +395,7 @@ auto EdgeForwarder::forward(std::span<std::byte> frame, const packet::ParsedPack
             }
             return;
         }
-        auto pieces = fragment_ipv4(frame, limit);
+        auto pieces = whole ? std::vector<std::vector<std::byte>>{} : fragment_ipv4(frame, limit);
         if (pieces.empty()) {
             ++_counters.edge_drop_too_big;
             return;
@@ -462,6 +462,17 @@ auto EdgeForwarder::inbound(std::span<std::byte> frame, EdgeClock::time_point no
     if (v4 && all_zero(e->owner_vtep)) {  // a NAT gateway's address: the block's owner
         const auto port = (p->fragment && !p->first_fragment) ? std::nullopt : nat_port(*p, false);
         const auto* b = port ? st.block(p->dst4, *port) : nullptr;
+        if (b == nullptr && port) {
+            // A block whose owner another edge group serves (task 20).
+            if (const auto group = st.forward_block(p->dst4, *port); group) {
+                if (transit) {
+                    ++_counters.edge_drop_loop;  // never forwarded twice
+                } else {
+                    forward(frame, *p, *group, now, true);
+                }
+                return;
+            }
+        }
         if (b == nullptr || b->id != e->id) {
             ++_counters.edge_drop_no_block;
             if (m != nullptr) {

@@ -41,7 +41,8 @@
 //   0x38  entries        entry_count x 72 bytes, in the order they apply:
 //           +0x00 op u8 (1 put, 2 remove; snapshots put only)
 //           +0x01 kind u8 (1 pool, 2 internet gateway, 3 egress-only
-//                 gateway, 4 address, 5 nat_block, 6 forward)
+//                 gateway, 4 address, 5 nat_block, 6 forward, 7
+//                 forward_block)
 //           +0x02 family u8 (4, 6; gateways 0)
 //           +0x03 length u8 (pool: prefix length; address and block: 32 or
 //                 128; gateways 0)
@@ -77,6 +78,16 @@
 //                and port zero. Inbound traffic for it is wrapped to an
 //                edge role of that group (forward mode). An address entry
 //                for the same key wins.
+//   forward_block (public, port) like a nat_block: one block of a NAT
+//                gateway address this group serves whose owning host
+//                another edge group serves (fleet-scale-networking task
+//                20); id that group (non-zero, at most 2^32 - 1). vni,
+//                private and owner_vtep zero. A reply to a port in the
+//                block is wrapped to an edge role of that group, which
+//                holds the block's nat_block entry. A nat_block entry for
+//                the same key wins. Edge roles built before task 20 refuse
+//                a frame holding one (unknown kind), so the controller
+//                sends them only to upgraded edge roles.
 //
 // A put replaces the entry with the same key. A remove names the key and
 // zeroes every other field (op, kind and the key fields are all it
@@ -130,7 +141,8 @@ enum class EdgeEntryKind : std::uint8_t {
     egress_only_gateway = 3,
     address = 4,
     nat_block = 5,
-    forward = 6,  // fleet-scale-networking task 15
+    forward = 6,        // fleet-scale-networking task 15
+    forward_block = 7,  // fleet-scale-networking task 20
 };
 
 struct EdgeEntry {
@@ -143,7 +155,7 @@ struct EdgeEntry {
     Ipv6Address private_address{};  // IPv4 in the first four bytes
     std::uint64_t id{0};            // gateway, NIC or NAT gateway ID
     VtepAddress owner_vtep{};       // a NIC's address and a block: the owner
-    std::uint16_t port{0};          // nat_block: its first port
+    std::uint16_t port{0};          // nat_block, forward_block: its first port
 
     friend auto operator==(const EdgeEntry&, const EdgeEntry&) -> bool = default;
 };
@@ -233,6 +245,7 @@ namespace detail {
             k.public_address = e.public_address;
             break;
         case EdgeEntryKind::nat_block:
+        case EdgeEntryKind::forward_block:
             k.family = e.family;
             k.length = e.length;
             k.public_address = e.public_address;
@@ -268,6 +281,7 @@ namespace detail {
             }
             return {};
         case EdgeEntryKind::nat_block:
+        case EdgeEntryKind::forward_block:
             if (e.family != edge_family_ipv4 || e.length != 32 ||
                 !edge_unicast(e.family, e.public_address) || e.port < nat_first_port ||
                 (e.port - nat_first_port) % nat_block_ports != 0) {
@@ -340,6 +354,14 @@ namespace detail {
                 return std::unexpected(DecodeError::bad_id);
             }
             return {};
+        case EdgeEntryKind::forward_block:
+            if (e.vni != 0 || !all_zero(e.private_address) || !all_zero(e.owner_vtep)) {
+                return std::unexpected(DecodeError::bad_edge_mapping);
+            }
+            if (e.id == 0 || e.id > 0xFFFF'FFFFU) {
+                return std::unexpected(DecodeError::bad_id);
+            }
+            return {};
     }
     return std::unexpected(DecodeError::unknown_value);
 }
@@ -349,7 +371,7 @@ namespace detail {
     if (e.op != EdgeOp::put && e.op != EdgeOp::remove) {
         return std::unexpected(DecodeError::unknown_value);
     }
-    if (e.kind < EdgeEntryKind::pool || e.kind > EdgeEntryKind::forward) {
+    if (e.kind < EdgeEntryKind::pool || e.kind > EdgeEntryKind::forward_block) {
         return std::unexpected(DecodeError::unknown_value);
     }
     if (auto ok = check_edge_entry_key(e); !ok) {

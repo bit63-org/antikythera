@@ -126,6 +126,11 @@ public:
     // if the table forwards it.
     [[nodiscard]] auto forward(const EdgeAddress& public_address) const
         -> std::optional<std::uint32_t>;
+    // The edge group serving the owner of the NAT block of the IPv4
+    // `public_address` holding `port` (a forward_block entry, task 20), if
+    // the table forwards that block.
+    [[nodiscard]] auto forward_block(const proto::Ipv4Address& public_address,
+                                     std::uint16_t port) const -> std::optional<std::uint32_t>;
     // Whether `address` (4 or 16 bytes per family) is inside a public pool.
     [[nodiscard]] auto in_pool(const EdgeAddress& address) const -> bool;
 
@@ -140,6 +145,9 @@ public:
     [[nodiscard]] auto gateway_count() const noexcept -> std::size_t { return _gateways.size(); }
     [[nodiscard]] auto pool_count() const noexcept -> std::size_t { return _pools.size(); }
     [[nodiscard]] auto forward_count() const noexcept -> std::size_t { return _forwards.size(); }
+    [[nodiscard]] auto forward_block_count() const noexcept -> std::size_t {
+        return _forward_blocks.size();
+    }
     [[nodiscard]] auto counters() const noexcept -> const Counters& { return _counters; }
 
 private:
@@ -184,6 +192,7 @@ private:
     std::unordered_map<BlockKey, proto::EdgeEntry, Hash> _blocks;
     std::unordered_map<GatewayKey, std::uint64_t, Hash> _gateways;
     std::unordered_map<EdgeAddress, proto::EdgeEntry, Hash> _forwards;
+    std::unordered_map<BlockKey, proto::EdgeEntry, Hash> _forward_blocks;
     std::map<PoolKey, proto::EdgeEntry> _pools;  // few; rebuilt into the tries on change
     RouteTrie _pools4{RouteTrie::ipv4_bits};
     RouteTrie _pools6{RouteTrie::ipv6_bits};

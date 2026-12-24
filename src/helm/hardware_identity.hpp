@@ -38,6 +38,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "helm/oar_protocol.hpp"
 #include "helm/power_sequencer.hpp"
@@ -79,6 +80,9 @@ public:
     // A slot's role answered role_identity.
     auto set_slot(SlotNumber slot, oar::Role role, const oar::RoleIdentity& identity) -> void;
     auto set_host(const HostIdentity& host) -> void;
+    // The server's BlueField cards (bluefield2-control-card Requirement
+    // 1.3), read on this card boot; sorted here into serial order.
+    auto set_cards(std::vector<proto::IdentityCard> cards) -> void;
     // Forgets the baseline (decommission), so the next report sets it.
     auto clear_baseline() -> void;
 
@@ -108,6 +112,7 @@ private:
     SealedStore* _store;
     std::map<SlotNumber, Slot> _slots;
     std::optional<HostIdentity> _host;
+    std::vector<proto::IdentityCard> _cards;
     std::optional<proto::HardwareIdentity> _baseline;
     std::optional<proto::HardwareIdentity> _sent;
 

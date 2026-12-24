@@ -850,6 +850,17 @@ enum class FaultCode : std::uint16_t {
     // configured with; the host stays in reset (Requirement 2.4). detail
     // is the enrolled server ID.
     server_id_mismatch = 7,
+    // helm's, on a BlueField card (.kiro/specs/bluefield2-control-card/
+    // Requirements 1 and 2): checked on every card boot; the host stays
+    // parked while the first two stand. card_mode: the card is not in DPU
+    // mode (detail: the CardMode read, 0 if it could not be read).
+    // host_unrestricted: host restriction was not read back as restricted
+    // (detail: the HostRestriction read). card_no_crypto: the Arm cores
+    // lack the cryptography extensions, so oar-blk is refused and no
+    // network volume belongs on this server.
+    card_mode = 8,
+    host_unrestricted = 9,
+    card_no_crypto = 10,
 };
 
 struct InventoryFunction {
@@ -1476,7 +1487,7 @@ namespace detail {
     return r >= ExitReason::guest_shutdown && r <= ExitReason::vmm_failure;
 }
 [[nodiscard]] constexpr auto known(FaultCode c) noexcept -> bool {
-    return c >= FaultCode::iommu_fault && c <= FaultCode::server_id_mismatch;
+    return c >= FaultCode::iommu_fault && c <= FaultCode::card_no_crypto;
 }
 [[nodiscard]] constexpr auto known(ReplicaState s) noexcept -> bool {
     return s >= ReplicaState::in_sync && s <= ReplicaState::stale;

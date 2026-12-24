@@ -125,6 +125,7 @@ add_library(ak_helm
   helm/audit_log.cpp
   helm/boot_dhcp.cpp
   helm/boot_function.cpp
+  helm/card_checks.cpp
   helm/command_router.cpp
   helm/group_usage.cpp
   helm/nat_usage.cpp

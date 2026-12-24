@@ -166,10 +166,14 @@ tasks 14-15. Phases A, B and C can run in parallel.
 
 ### Phase F: scale and end to end
 
-- [ ] 16. Scale benchmarks: `stream_scale_bench` (1,048,576 NIC
+- [x] 16. Scale benchmarks: `stream_scale_bench` (1,048,576 NIC
   entries), `certified_peer_bench` (50,000 peers), an edge slice of 1 M
   entries over the bulk channel; results recorded in design
   "Benchmarks". _Requirements: 10.4_ (cloud)
+  - As built: the edge slice is `edge_bench --bulk on` (it reuses the
+    regional table); the edge role has no bulk channel yet, so the bench
+    drives the fetcher, decode, check and table directly (design
+    "Benchmarks").
 - [ ] 17. Harbor: every migration of Requirement 10.3 on nested boards
   with traffic flowing. _Requirements: 10.5_ (tikhov, Clark's go)
 - [ ] 18. Controller side: `ec2-controller-scale` produces credentials,

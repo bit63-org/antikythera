@@ -827,10 +827,110 @@ The first task to land re-checks them against `main`.
 - Scale: `tests/stream_scale_bench` (1,048,576 NIC entries, deltas per
   second and memory), `tests/certified_peer_bench` (50,000 peers,
   handshakes per second, memory), an edge slice of 1 M entries over the
-  bulk channel; results go in this section, as the router benchmark does
-  in vpc-subnets-routing.
+  bulk channel (`edge_bench --bulk on`); results go in this section, as
+  the router benchmark does in vpc-subnets-routing.
 - Harbor (tikhov, Clark's go): the migrations on nested boards.
 
 ## Benchmarks
 
-(Filled in by task 16.)
+Task 16, Requirement 10.4. Release build (GCC 14, `-O3`), one thread,
+in a cloud sandbox on an "Intel Xeon Processor @ 2.30GHz" (4 vCPUs).
+That CPU is slow at public-key work: OpenSSL takes about 145 us for one
+Ed25519 verify there, two to three times a current server core, so the
+signature-bound figures below are a floor. ctest runs each bench small
+to keep it building and passing; the figures come from the defaults.
+
+### A role holding 1,048,576 NIC entries (`stream_scale_bench`)
+
+A real `NetRole` takes signed `VpcStream` frames through `vpc_stream()`,
+the entry point both OarLink frames and the bulk channel use, so every
+figure includes decode, the Ed25519 check, the applier's checks, and
+publishing into the mapping snapshot and the VSwitch. 16 VPCs of 65,536
+NICs (a VPC's largest IPv4 block is a /16), each NIC with one IPv4
+address, over 2,047 VTEPs, at the role's default NIC budget. Each VPC
+arrives as one snapshot of 8,192-record parts.
+
+| Measure | 16 VPCs x 65,536 | 1,024 VPCs x 1,024 |
+| --- | --- | --- |
+| Snapshots, every VPC (2,097,152 records) | 16.8 s (8.0 us/record) | 9.7 s (4.6 us/record) |
+| Slowest single VPC snapshot | 1.29 s | 0.02 s |
+| Resident memory for the streams | 747 MiB (747 B/NIC) | 750 MiB (750 B/NIC) |
+| One-record delta (move a NIC to another VTEP) | 7,514/s; p50 120 us, p99 231 us | 7,202/s; p50 122 us, p99 241 us |
+| Same, less the signature check | 34,105/s; p50 27 us, p99 72 us | 32,669/s; p50 27 us, p99 82 us |
+| Two-record delta (remove a NIC and its address, or add them back) | 7,107/s; p50 127 us, p99 269 us | 8,364/s; p50 120 us, p99 201 us |
+| Same, less the signature check | 35,365/s; p50 30 us, p99 89 us | 45,196/s; p50 25 us, p99 61 us |
+| Newer snapshot of one VPC, replacing its state | 1.72 s, peak +63 MiB | 0.01 s, peak +1.2 MiB |
+
+- The signature check is about four fifths of a small delta's cost
+  (deltas are signed one by one, Requirement 4.1). Without it the
+  applier and publishing take about 30 us per delta, so a role keeps up
+  with tens of thousands of deltas a second on one core; with it, about
+  7,000 on this CPU.
+- The worst delta took 3.3 ms (100,000 deltas): a persistent-map
+  rebuild of a large node or an allocator pause, not a pattern.
+- Snapshot time per record grows with the role's total size (0.8 s for
+  the first 65,536-NIC VPC, 1.29 s for the slowest): the persistent
+  maps get deeper and colder. The figure that matters for recovery is
+  the single VPC's: a role that asks for a snapshot after a gap has its
+  VPC back in 1.7 s at the largest VPC size, with the old state still
+  serving until the new one is published.
+- Memory, about 750 bytes per NIC with one address, is the stream state
+  (bindings, the MAC and address indexes) plus the published mapping
+  snapshot's global NIC map, sharing nodes where they can.
+
+### 50,000 certified peers on one edge role (`certified_peer_bench`)
+
+The edge's `Tunnel` with a `CredentialStore` and hull's Ed25519
+verifier, no peer lists. Each peer is a fresh initiator with its own
+key, address and controller credential; it sends its credential, gets
+the edge's, runs WireGuard's handshake and sends one payload, which
+must arrive. New peers arrive 1 ms apart on the bench's clock. The
+edge's verify limits are raised so the figures show the CPU.
+
+| Measure | Result |
+| --- | --- |
+| Edge busy time per new certified peer (credential verify, answer, handshake response, first payload) | 680 us |
+| New certified handshakes per second, one edge core | 1,471 |
+| Whole exchange with both ends on one thread | 792/s |
+| Resident memory, 50,000 peers with sessions | 210 MiB (4,398 B/peer) |
+| One `tick()` with 50,000 live peers | 14.9 ms (298 ns/peer) |
+
+- On this CPU one core verifies fewer new credentials a second (1,471)
+  than the default `role_verify_rate` admits (2,000), so a burst of new
+  peers is CPU-bound here; on a current server core the policy limit
+  binds first, as designed.
+- The edge tracks at most `max_sources` (4,096) sources seen in the
+  last second for its per-source limit and refuses new sources past
+  that, so it admits at most 4,096 new peers a second however fast the
+  CPU. The bench paces arrivals at 1,000 a second, under both limits.
+- 50,000 peers is a cold start of 34 seconds of one core at this rate;
+  an edge restart that brings every host back at once is paced by the
+  role limit and the hosts' handshake retries, not refused.
+
+### A 1 M entry edge slice over the bulk channel (`edge_bench --bulk on`)
+
+`edge_bench`'s regional table (1,048,576 entries, the vpc-internet-
+gateways Requirement 11.1 floor) as a snapshot of 256 parts, each
+encoded and signed like the controller does, held by a harbor
+`FrameStore` on 127.0.0.1 behind TLS and announced by a `FrameNotice`.
+Each notice goes through a `BulkFetcher` over `TlsFrameSource` (one TLS
+connection per frame, the digest checked against the notice), then the
+edge role's decode and Ed25519 check, then `EdgeTable::submit`; the
+table is installed at the end.
+
+| Measure | Result |
+| --- | --- |
+| Frames and bytes | 256 frames, 72.0 MiB |
+| Fetch (TLS connect, GET, digest) | 0.79 s; 91 MiB/s, 3.1 ms per frame |
+| Decode, signature checks, submit and install | 1.89 s |
+| First notice to installed table | 2.68 s |
+| Table memory | 183 MiB resident |
+
+- Fetching is under a third of the load: the channel moves a full
+  regional slice in under a second, where OarLink chunks over SMBus
+  would take well over an hour (Requirement 6's reason for the channel).
+- The edge role itself still takes edge slices over OarLink:
+  `EdgeRole` has no bulk channel yet, and `NetRole` keeps fetched
+  `edge_mapping` frames for `take_fetched()`, which nothing reads. The
+  bench measures the pieces that path will use. Wiring the edge role to
+  the channel is a follow-up, not part of this spec's tasks.

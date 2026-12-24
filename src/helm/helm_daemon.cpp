@@ -561,6 +561,16 @@ auto HelmDaemon::apply_host_power(const proto::HostPower& order, std::span<const
     if (order.action != proto::HostPowerAction::on && _router.vm_count() > 0 && !order.force) {
         return answer(proto::CommandStatus::conflict);
     }
+    if (_config.card_gate != nullptr) {
+        if (order.action == proto::HostPowerAction::off && _config.card_power != nullptr) {
+            // Requirement 3.4: the outcome and the store go before the
+            // power, because helm stops with the card.
+            (void)answer(proto::CommandStatus::ok);
+            card_power_off(order.force);
+            return proto::CommandStatus::ok;
+        }
+        return answer(card_host_power(order));
+    }
     switch (order.action) {
         case proto::HostPowerAction::on:
             return answer(power_host_on());
@@ -606,6 +616,62 @@ auto HelmDaemon::apply_host_power(const proto::HostPower& order, std::span<const
             return answer(proto::CommandStatus::ok);
     }
     return answer(proto::CommandStatus::malformed);
+}
+
+auto HelmDaemon::card_host_power(const proto::HostPower& order) -> proto::CommandStatus {
+    auto* bmc = _config.card_power;
+    switch (order.action) {
+        case proto::HostPowerAction::on:
+            // helm is running, so the host is on: powering it on from off
+            // is kythira metal's redfish driver's (bluefield2-control-card
+            // Requirement 3.3).
+            return proto::CommandStatus::use_redfish_driver;
+        case proto::HostPowerAction::hold:
+            _host_override = HostPowerOverride::hold;
+            if (_sequencer.host_released()) {
+                _sequencer.hold_host();
+                _start_deadline.reset();
+                _router.host_reset();
+                // Out of whatever it runs and into its firmware, which
+                // finds no boot from helm and waits: parked.
+                if (bmc != nullptr && !bmc->restart()) {
+                    return proto::CommandStatus::internal_error;
+                }
+            }
+            return proto::CommandStatus::ok;
+        case proto::HostPowerAction::cycle:
+            if (bmc == nullptr) {
+                return proto::CommandStatus::unsupported;
+            }
+            _start_deadline.reset();
+            _router.host_reset();
+            _fallback_used = false;
+            if (!bmc->restart()) {
+                return proto::CommandStatus::internal_error;
+            }
+            if (_sequencer.host_released()) {
+                watch_host_start();
+            }
+            return proto::CommandStatus::ok;
+        case proto::HostPowerAction::off:
+            return proto::CommandStatus::unsupported;  // no BMC (with one, card_power_off)
+    }
+    return proto::CommandStatus::malformed;
+}
+
+auto HelmDaemon::card_power_off(bool force) -> void {
+    _start_deadline.reset();
+    _router.host_reset();
+    if (_config.before_host_off) {
+        _config.before_host_off();
+    }
+    // GracefulShutdown lets hull stop; ForceOff when the controller said
+    // so. helm stops with the card either way.
+    const auto done = force ? _config.card_power->power_off() : _config.card_power->shutdown();
+    if (!done) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.card_power_off_failed;
+    }
 }
 
 auto HelmDaemon::apply_decommission(const proto::Decommission& order,

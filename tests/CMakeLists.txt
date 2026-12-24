@@ -94,6 +94,7 @@ ak_add_test(helm_daemon_test SOURCES helm_daemon_test.cpp LIBS ak::helm ak::harb
 ak_add_test(helm_config_test SOURCES helm_config_test.cpp LIBS ak::helm)
 ak_add_test(card_checks_test SOURCES card_checks_test.cpp LIBS ak::helm)
 ak_add_test(host_firmware_test SOURCES host_firmware_test.cpp LIBS ak::helm)
+ak_add_test(bmc_power_on_test SOURCES bmc_power_on_test.cpp LIBS ak::helm)
 ak_add_test(mailbox_bodies_test SOURCES mailbox_bodies_test.cpp LIBS ak::helm)
 ak_add_test(mctp_test         SOURCES mctp_test.cpp         LIBS ak::helm)
 ak_add_test(signature_verifier_test SOURCES signature_verifier_test.cpp LIBS ak::hull)

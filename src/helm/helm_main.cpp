@@ -839,6 +839,10 @@ auto run(const helm::HelmConfig& cfg) -> int {
                  .rtc_below_floor = rtc_below_floor,
                  .assigned_image_unavailable =
                      hull_boot != nullptr && hull_boot->assigned_unavailable,
+                 // The BMC holds the stagger only on a BlueField card,
+                 // which this helm does not drive yet (task 4's
+                 // plan_bmc_power_on, once the bluefield2 profile runs).
+                 .bmc_delay = false,
                  .standing = std::move(standing)},
                 store ? &*store : nullptr));
         };

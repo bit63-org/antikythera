@@ -150,7 +150,9 @@
 //     waited_ms u32 (the power-on hold helm applied)
 //     boot_source u8 (BootSource) | flags u8 (bit 0: store rollback
 //     detected; bit 1: RTC read below the time floor; bit 2: an assigned
-//     image could not be fetched or checked, so another booted) | count u16
+//     image could not be fetched or checked, so another booted; bit 3: the
+//     stagger was the BMC's AC recovery delay, waited_ms only helm's
+//     remainder, on a BlueField card) | count u16
 //     store_faults u32 (sealed-store objects discarded) | rsvd u32
 //     entries  count x 16, strictly increasing vm_id, at most
 //              max_standing_instances:
@@ -474,8 +476,13 @@ inline constexpr std::size_t boot_cache_size = (2 * image_digest_size) + 32;
 inline constexpr std::uint8_t cold_start_rollback = 0x01;
 inline constexpr std::uint8_t cold_start_rtc_below_floor = 0x02;
 inline constexpr std::uint8_t cold_start_assigned_unavailable = 0x04;
+// The power-on stagger was the BMC's AC recovery delay; waited_ms is only
+// the remainder helm waited with the host parked (bluefield2-control-card
+// Requirement 3.5).
+inline constexpr std::uint8_t cold_start_bmc_delay = 0x08;
 inline constexpr std::uint8_t known_cold_start_flags =
-    cold_start_rollback | cold_start_rtc_below_floor | cold_start_assigned_unavailable;
+    cold_start_rollback | cold_start_rtc_below_floor | cold_start_assigned_unavailable |
+    cold_start_bmc_delay;
 inline constexpr std::size_t identity_text_size = 32;
 inline constexpr std::size_t hardware_identity_fixed_size = (3 * identity_text_size) + 24;
 inline constexpr std::size_t identity_slot_size = 8 + (2 * identity_text_size);

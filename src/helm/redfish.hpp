@@ -31,7 +31,9 @@
 //   parse_systems      the ComputerSystem collection's member paths.
 //   parse_system       a ComputerSystem: PowerState, the Reset action's
 //                      target, whether UefiHttp is an allowed boot
-//                      override target, and its Bios resource.
+//                      override target, its Bios resource, and
+//                      LastResetCause (the cold start reads AC loss
+//                      from it on a BlueField-2).
 //   parse_bios         a Bios resource (bluefield2-control-card
 //                      Requirement 3.2): its Attributes as text (strings
 //                      as they are, numbers as their lexeme, booleans
@@ -164,6 +166,9 @@ struct RedfishSystem {
     // nullopt: the BMC does not list the allowed override targets.
     std::optional<bool> uefi_http_allowed;
     std::optional<std::string> bios;  // Bios/@odata.id
+    // LastResetCause (ComputerSystem v1.23): why the host last started.
+    // nullopt: the BMC does not say.
+    std::optional<std::string> last_reset_cause;
 };
 
 inline constexpr std::size_t max_bios_attributes = 4096;

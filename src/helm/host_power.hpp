@@ -118,6 +118,15 @@ public:
     virtual auto shutdown() -> std::expected<void, PowerError> = 0;
 };
 
+// Why the host last powered on, as its BMC says (bluefield2-control-card
+// Requirement 3.5): after an AC loss the BMC's power restore policy
+// started it.
+enum class PowerOnReason : std::uint8_t {
+    ac_restore,  // LastResetCause PowerRestorePolicy
+    other,       // any other cause the BMC names
+    unknown,     // the BMC does not say, or could not be read
+};
+
 // The host's BIOS settings through its BMC (bluefield2-control-card
 // Requirement 3.2): read them, and stage changes for the host's next boot.
 // Staging never reboots the host: that is the caller's to decide.
@@ -133,6 +142,7 @@ public:
     [[nodiscard]] virtual auto read_bios() -> std::expected<RedfishBios, PowerError> = 0;
     virtual auto stage_bios(std::span<const BiosSetting> settings)
         -> std::expected<void, PowerError> = 0;
+    [[nodiscard]] virtual auto power_on_reason() -> PowerOnReason = 0;
 };
 
 // ---- the PowerSequencer's view ---------------------------------------------
@@ -306,6 +316,8 @@ public:
     // <bios>/Settings) with ApplyTime OnReset.
     auto stage_bios(std::span<const BiosSetting> settings)
         -> std::expected<void, PowerError> override;
+    // From the system's LastResetCause.
+    [[nodiscard]] auto power_on_reason() -> PowerOnReason override;
 
     // The system path in use (after discovery), or empty.
     [[nodiscard]] auto system_path() const noexcept -> const std::string& { return _system; }

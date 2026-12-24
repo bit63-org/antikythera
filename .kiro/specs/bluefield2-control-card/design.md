@@ -80,7 +80,8 @@ helm enrolled on this card boot. The setup password, Secure Boot's db
 contents and the iDRAC's dedicated port are not BIOS attributes, so they
 wait for task 13 (see `helm/host_firmware_policy.hpp`).
 `AcPwrRcvryUserDelay` is task 4's. helm_main hands the daemon a
-`HostBios` once task 4 wires the BMC on `bluefield2`.
+`HostBios` once the `bluefield2` profile runs (dpu-profiles tasks 3-5
+make `profile_supported()` accept it).
 
 Parking itself is `BmcBackplane` with `HostHold::park`. Holding the host
 changes nothing at the BMC. Releasing it powers on only a host that is
@@ -122,6 +123,26 @@ nearest value and waits the remainder with the host parked. The
 `cold-start` (the policy applies only after helm lost power) becomes:
 the policy applies on a card boot that followed an AC loss, which helm
 reads from the BMC's power-on reason.
+
+Task 4 built this in `helm/bmc_power_on`. The jitter comes from a hash
+of the record's signature, so it is the same on every card boot of one
+record and different across servers. The R640's user delay is taken as
+60-600 s, the 14th-generation range; task 13 confirms it. The recovery
+attributes are BIOS attributes, so they are staged for the next host
+boot and only stagger the cold start after that one. The power-on
+reason is Redfish `LastResetCause` (ComputerSystem v1.23):
+`PowerRestorePolicy` means AC loss, and a BMC that does not say counts
+as AC loss, because waiting too long is the safe mistake. The "boot
+source" became a `cold_start` flag, `cold_start_bmc_delay` (0x08),
+rather than a `BootSource` value, because `boot_source` names where
+hull's image came from. With the flag set, `waited_ms` is only the
+remainder helm waited. host_power on a card is `HelmDaemon`'s
+`card_power`: `on` gets `use_redfish_driver`, `hold` restarts a released
+host into its firmware, `cycle` restarts it through the BMC, and `off`
+answers, runs `before_host_off` (flush the link and the store), then
+shuts down (`ForceOff` with `force`). helm_main wires the BMC, the
+`HostBios` from task 3 and `plan_bmc_power_on` once the `bluefield2`
+profile runs (dpu-profiles tasks 3-5).
 
 ## Isolation from the host
 

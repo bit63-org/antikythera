@@ -303,6 +303,11 @@
 //     10% of its rated life used; 0 while unread) | emmc_pre_eol u8
 //     (PRE_EOL_INFO: 1 normal, 2 warning, 3 urgent; 0 while unread)
 //     uptime_s u64 (since the card booted)
+//     guest_nics u16 | volumes u16 | rsvd u32 (what the card carries:
+//     guest NICs and volumes it can serve, Requirement 6.6; 0 while not
+//     configured)
+//     packets_per_s u32 | iops u32 (the measured data-plane budgets the
+//     controller places against; 0 while not measured)
 //     roles    role_count x 24, strictly increasing role:
 //       role u8 (CardRole) | rsvd [3] | restarts u32 (since the card
 //       booted) | memory_bytes u64 (in use) | memory_limit u64 (0: none)
@@ -501,7 +506,7 @@ inline constexpr std::uint8_t card_debug_image = 0x04;
 inline constexpr std::uint8_t card_virtio_net = 0x08;
 inline constexpr std::uint8_t known_card_flags =
     card_crypto | card_secure_boot | card_debug_image | card_virtio_net;
-inline constexpr std::size_t card_status_fixed_size = 16;
+inline constexpr std::size_t card_status_fixed_size = 32;
 inline constexpr std::size_t card_status_role_size = 24;
 inline constexpr std::size_t card_status_sensor_size = 4;
 inline constexpr std::size_t card_status_load_size = 2;
@@ -1459,6 +1464,17 @@ struct CardTemperature {
     friend auto operator==(const CardTemperature&, const CardTemperature&) -> bool = default;
 };
 
+// What a card can carry (card_status; Requirement 6.6): the controller
+// places no more guest NICs and volumes on a server than its card
+// reports, and no more traffic than the measured budgets.
+struct CardCapacity {
+    std::uint16_t guest_nics{0};
+    std::uint16_t volumes{0};
+    std::uint32_t packets_per_s{0};  // 0: not measured
+    std::uint32_t iops{0};           // 0: not measured
+    friend auto operator==(const CardCapacity&, const CardCapacity&) -> bool = default;
+};
+
 struct CardStatus {
     CardSlot running_slot{CardSlot::a};
     std::optional<CardSlot> fallback_slot;  // the other slot, when bootable
@@ -1466,6 +1482,7 @@ struct CardStatus {
     std::uint8_t emmc_life_b{0};
     std::uint8_t emmc_pre_eol{0};  // 0: unread, else 1..max_emmc_pre_eol
     std::uint64_t uptime_s{0};
+    CardCapacity capacity;
     std::vector<CardRoleStatus> roles;          // strictly increasing role
     std::vector<CardTemperature> temperatures;  // strictly increasing sensor
     std::vector<std::uint16_t> core_loads;      // per mille, core 0 first; 1..max_card_cores
@@ -3716,6 +3733,11 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
     c.emmc_life_b = in.u8();
     c.emmc_pre_eol = in.u8();
     c.uptime_s = in.le64();
+    c.capacity.guest_nics = in.le16();
+    c.capacity.volumes = in.le16();
+    bool zero = in.zeros(4);
+    c.capacity.packets_per_s = in.le32();
+    c.capacity.iops = in.le32();
     if (!in.ok) {
         return std::unexpected(DecodeError::truncated);
     }
@@ -3730,7 +3752,6 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
     if (body.size() > size) {
         return std::unexpected(DecodeError::trailing_bytes);
     }
-    bool zero = true;
     c.roles.reserve(roles);
     for (std::size_t i = 0; i < roles; ++i) {
         auto& r = c.roles.emplace_back();
@@ -3870,6 +3891,11 @@ inline auto write_card_status(wire::Writer& w, const CardStatus& c) -> void {
     w.u8(c.emmc_life_b);
     w.u8(c.emmc_pre_eol);
     w.le64(c.uptime_s);
+    w.le16(c.capacity.guest_nics);
+    w.le16(c.capacity.volumes);
+    w.le32(0);
+    w.le32(c.capacity.packets_per_s);
+    w.le32(c.capacity.iops);
     for (const auto& r : c.roles) {
         w.u8(static_cast<std::uint8_t>(r.role));
         w.bytes(std::array<std::byte, 3>{});

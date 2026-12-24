@@ -220,6 +220,7 @@ add_dependencies(card_init_test ak-card-init ak-card-pack)
 ak_add_test(card_slots_test SOURCES card_slots_test.cpp LIBS ak::helm OpenSSL::Crypto)
 ak_add_test(card_installer_test SOURCES card_installer_test.cpp LIBS ak::card ak::helm)
 ak_add_test(card_status_test SOURCES card_status_test.cpp LIBS ak::helm)
+ak_add_test(sideband_ethernet_test SOURCES sideband_ethernet_test.cpp LIBS ak::helm)
 ak_add_test(card_placement_keeper_test SOURCES card_placement_keeper_test.cpp LIBS ak::helm)
 ak_add_test(proto_vtep_credential_test SOURCES proto_vtep_credential_test.cpp LIBS ak::proto)
 ak_add_test(proto_cell_key_test SOURCES proto_cell_key_test.cpp LIBS ak::proto)
@@ -362,6 +363,14 @@ add_test(NAME ethernet_mailbox_netns
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/ethernet_mailbox_netns.sh
                  $<TARGET_FILE:ethernet_mailbox_peer>)
 set_tests_properties(ethernet_mailbox_netns PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+# bluefield2-control-card task 9: the card sideband through AF_PACKET on a
+# veth pair. Root only; CI runs tests/sideband_ethernet_netns.sh under sudo.
+add_executable(sideband_ethernet_peer sideband_ethernet_peer.cpp)
+target_link_libraries(sideband_ethernet_peer PRIVATE ak::helm ak::warnings)
+add_test(NAME sideband_ethernet_netns
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/sideband_ethernet_netns.sh
+                 $<TARGET_FILE:sideband_ethernet_peer>)
+set_tests_properties(sideband_ethernet_netns PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 
 # The guest's cooperative-detach helper, against a fake sysfs and procfs
 # (block-volume-service task 13, Requirement 3.4).

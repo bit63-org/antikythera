@@ -156,3 +156,9 @@ jobs:
       # ends through AF_PACKET on a veth pair (dpu-profiles task 3).
       - name: Ethernet mailbox on a veth pair
         run: sudo tests/ethernet_mailbox_netns.sh build/tests/ethernet_mailbox_peer
+
+      # tests/sideband_ethernet_netns.sh: the split placement's card
+      # sideband through AF_PACKET on a veth pair (bluefield2-control-card
+      # task 9).
+      - name: Card sideband on a veth pair
+        run: sudo tests/sideband_ethernet_netns.sh build/tests/sideband_ethernet_peer

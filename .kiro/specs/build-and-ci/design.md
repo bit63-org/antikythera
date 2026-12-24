@@ -73,7 +73,8 @@ composite action:
   writes `launcher=sccache` only on success; otherwise the job configures
   with `AK_COMPILER_LAUNCHER=none` and builds from source.
 
-L2 uses real cloud resources and is enabled only with Clark's go.
+L2 uses real cloud resources and is enabled only with Clark's go, which
+he gave for task 9.
 
 ## CI
 

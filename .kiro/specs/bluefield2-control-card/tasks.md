@@ -41,7 +41,7 @@ because its answers decide details in them.
     detection from the BMC's power-on reason
   - _Requirements: 3.3-3.6_
 
-- [ ] 5. Card image build
+- [x] 5. Card image build
   - aarch64 kernel config, minimal init (cgroups, host restriction
     unit before helm, role start-up), erofs root with dm-verity, signed
     UKI; native-architecture variant for harbor's per-change job; debug

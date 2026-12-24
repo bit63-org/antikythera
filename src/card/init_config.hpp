@@ -1,0 +1,114 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// ak-card-init's configuration (.kiro/specs/bluefield2-control-card/
+// Requirements 2.3, 4.1 and 6.1, design "The card image"; task 5): the
+// cgroups the card's roles run in and the programs init starts. It lives
+// in the card image's dm-verity root (/etc/ak-card/init.conf), so it is
+// signed with the image; it is still parsed strictly, because a mistake
+// in it must stop the card before helm runs, not halfway through.
+//
+// One directive per line; `#` starts a comment; fields are separated by
+// spaces or tabs and are never quoted:
+//
+//   cgroup NAME [cpus=LIST] [mems=LIST] [memory-min=SIZE]
+//               [memory-max=SIZE] [pids=N]
+//       a child of the cgroup v2 root with these limits: cpuset.cpus,
+//       cpuset.mems, memory.min (the guarantee: helm and the system's
+//       2 GiB), memory.max and pids.max. LIST is a CPU list (0-1,4); SIZE
+//       is bytes with an optional K, M or G (powers of 1024). Declared
+//       before any program names it.
+//   oneshot NAME CGROUP PATH [ARG...]
+//       runs to completion, in file order, before any service starts:
+//       the host restriction unit is one (task 2's CardChecks then read
+//       it back from helm).
+//   service NAME CGROUP PATH [ARG...]
+//       started after the oneshots, in file order, and restarted with a
+//       back-off whenever it exits.
+//   console NAME CGROUP PATH [ARG...]
+//       a service on /dev/console as its controlling terminal; the debug
+//       image's shell. At most one.
+//
+// PATH is absolute. Names are 1-32 of [a-z0-9_-] and unique among
+// cgroups and among programs.
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ak::card {
+
+inline constexpr std::size_t max_init_config_size = 64 * 1024;
+inline constexpr std::size_t max_init_cgroups = 32;
+inline constexpr std::size_t max_init_programs = 32;
+inline constexpr std::size_t max_program_args = 64;
+inline constexpr std::size_t max_init_name = 32;
+inline constexpr std::uint64_t max_pids = 4'194'304;  // the kernel's PID_MAX_LIMIT
+
+struct CgroupBudget {
+    std::string name;
+    std::string cpus;  // canonical CPU list, empty for "inherit"
+    std::string mems;
+    std::optional<std::uint64_t> memory_min;
+    std::optional<std::uint64_t> memory_max;
+    std::optional<std::uint64_t> pids_max;
+    friend auto operator==(const CgroupBudget&, const CgroupBudget&) -> bool = default;
+};
+
+enum class RunKind : std::uint8_t {
+    oneshot,
+    service,
+    console
+};
+
+struct Program {
+    RunKind kind{RunKind::service};
+    std::string name;
+    std::string cgroup;
+    std::vector<std::string> argv;  // argv[0] is the absolute path
+    friend auto operator==(const Program&, const Program&) -> bool = default;
+};
+
+struct InitConfig {
+    std::vector<CgroupBudget> cgroups;
+    std::vector<Program> programs;  // in file order
+};
+
+enum class InitConfigError : std::uint8_t {
+    too_large,
+    unknown_directive,
+    missing_field,
+    bad_name,
+    duplicate_name,
+    unknown_cgroup,
+    bad_path,
+    bad_option,
+    bad_cpus,
+    bad_size,
+    bad_count,
+    too_many,
+    second_console,
+};
+
+struct InitConfigProblem {
+    std::size_t line{0};  // 1-based; 0 for the whole text
+    InitConfigError error{InitConfigError::too_large};
+    friend auto operator==(const InitConfigProblem&, const InitConfigProblem&) -> bool = default;
+};
+
+[[nodiscard]] auto to_string(InitConfigError e) -> std::string_view;
+
+// Bytes with an optional K, M or G suffix (powers of 1024); 1 or more, no
+// overflow.
+[[nodiscard]] auto parse_size(std::string_view text) -> std::optional<std::uint64_t>;
+
+[[nodiscard]] auto parse_init_config(std::string_view text)
+    -> std::expected<InitConfig, InitConfigProblem>;
+
+}  // namespace ak::card

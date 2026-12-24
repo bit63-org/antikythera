@@ -197,6 +197,47 @@ eMMC (64 GB class)
 - The bench may first run on NVIDIA's stock BlueField OS to answer task
   13's questions; that card is never enrolled outside the bench.
 
+Task 5 built this as follows.
+
+- Kernel: `harbor/kernel/card.config` plus `card-arm64.config` (the
+  card) or `card-x86_64.config` (harbor's native card VM), resolved and
+  checked by `harbor/kernel/build.sh --variant card`; `check-config.py`
+  has the card's own required and forbidden lists (no modules, no
+  initramfs, no `MLXBF_TMFIFO`, the card end of rshim). There is no
+  `BPF_JIT`: in 6.8 it depends on `MODULES`. oar-net's XDP program is
+  one redirect, so the interpreter costs little; task 13's figures say
+  whether that holds.
+- Image: `card/build-image.sh` stages the root (ak-card-init as PID 1,
+  ak-helm, the roles when built, their libraries, `card/init.conf`, the
+  vendored files), builds a reproducible lz4hc erofs and appends its
+  dm-verity tree without a superblock, then builds two signed UKIs and
+  packs them with `ak-card-pack` into the `AKCI` container
+  (`src/proto/card_image.hpp`). There are two UKIs because Secure Boot
+  covers the command line, which names the slot's partition
+  (`PARTLABEL=ak-root-a` or `-b`); dm-init (`dm-mod.create`,
+  `dm-mod.waitfor`) opens the root, so there is no initramfs. `panic=10`
+  turns an init failure into a reboot the boot counter sees.
+- Init: `ak-card-init` (`src/card/`) mounts, creates the cgroups with
+  `cpuset.cpus`, `cpuset.mems`, `memory.min`, `memory.max` and
+  `pids.max`, runs oneshots in order, then starts and restarts services
+  with a back-off (1 s doubling to 30 s, reset after a minute up). A bad
+  configuration or budget is fatal; a failed oneshot is not, since helm
+  reports what it finds. The host restriction is not a separate unit:
+  helm's card checks (task 2) apply it and read it back before helm
+  enrolls, opens the mailbox or serves a boot, so one program owns both
+  the write and the check that gates the rest. oar-net and oar-blk join
+  `init.conf` with their card configuration in task 8.
+- Debug: `--debug` adds a static busybox shell as init's `console`
+  program and sets flag bit 0 in the image header.
+- Vendored files: `card/vendor.manifest` (digest, source, destination,
+  mode, optional service line), empty until task 13 names the BFB
+  release; `build-image.sh --vendor-dir` checks every digest.
+- CI: the kernel-config job resolves the card kernel for both arches;
+  the arm64 job builds and verifies the root from its aarch64 binaries.
+  `card/boot-smoke.sh` boots an x86_64 image under QEMU (TCG) and checks
+  that the verity root mounts, init starts helm, and a flipped byte is
+  refused; it is run by hand until harbor's card VM (task 10) takes it.
+
 ### Updates
 
 The controller assigns a card image with `boot_image` (link 25) and

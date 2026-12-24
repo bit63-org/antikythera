@@ -1,0 +1,315 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// .kiro/specs/bluefield2-control-card/ task 5: the card image's init
+// (card/init_config.hpp, card/supervisor.hpp, ak-card-init) and its
+// packer (ak-card-pack). The configuration's rules, the cgroup writes
+// against a scratch directory, the restart back-off, and both programs
+// run for real: init with --no-mount --once over a scratch cgroup root,
+// the packer over scratch parts.
+//
+// Arguments after "--": --init PATH --pack PATH.
+
+#define BOOST_TEST_MODULE card_init_test
+#include <boost/test/unit_test.hpp>
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "card/init_config.hpp"
+#include "card/supervisor.hpp"
+#include "proto/card_image.hpp"
+#include "test_support.hpp"
+
+namespace fs = std::filesystem;
+namespace card = ak::card;
+using ak::test::unit_timeout_seconds;
+using card::InitConfigError;
+using std::chrono::milliseconds;
+
+namespace {
+
+auto arg(std::string_view name) -> std::string {
+    const auto& suite = boost::unit_test::framework::master_test_suite();
+    for (int i = 1; i + 1 < suite.argc; ++i) {
+        if (suite.argv[i] == name) {
+            return suite.argv[i + 1];
+        }
+    }
+    return {};
+}
+
+auto error_of(std::string_view text) -> card::InitConfigProblem {
+    auto c = card::parse_init_config(text);
+    BOOST_REQUIRE(!c);
+    return c.error();
+}
+
+struct Scratch {
+    fs::path dir;
+    Scratch() {
+        std::string tmpl = (fs::temp_directory_path() / "card_init_test.XXXXXX").string();
+        BOOST_REQUIRE(::mkdtemp(tmpl.data()) != nullptr);
+        dir = tmpl;
+    }
+    ~Scratch() {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+    Scratch(const Scratch&) = delete;
+    auto operator=(const Scratch&) -> Scratch& = delete;
+    [[nodiscard]] auto write(const std::string& name, std::string_view text,
+                             fs::perms mode = fs::perms::owner_read | fs::perms::owner_write) const
+        -> fs::path {
+        const auto p = dir / name;
+        std::ofstream{p} << text;
+        fs::permissions(p, mode);
+        return p;
+    }
+};
+
+auto slurp(const fs::path& p) -> std::string {
+    std::ifstream in{p};
+    std::ostringstream s;
+    s << in.rdbuf();
+    return s.str();
+}
+
+auto run(const std::vector<std::string>& argv) -> int {
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        std::vector<char*> args;
+        for (const auto& a : argv) {
+            args.push_back(const_cast<char*>(a.c_str()));
+        }
+        args.push_back(nullptr);
+        ::execv(args[0], args.data());
+        ::_exit(127);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+}
+
+constexpr std::string_view card_conf = R"(# the card's budget (design "Sharing the card")
+cgroup system cpus=0-1 memory-min=2G pids=4096
+cgroup oar-net cpus=2-5 memory-max=1G
+cgroup oar-blk	cpus=6-7 mems=0
+oneshot restrict system /usr/sbin/ak-card-restrict --apply
+service helm system /usr/bin/ak-helm --config /etc/ak/helm.conf
+service oar-net oar-net /usr/bin/ak-oar-net
+)";
+
+}  // namespace
+
+BOOST_AUTO_TEST_SUITE(config, *boost::unit_test::timeout(unit_timeout_seconds))
+
+BOOST_AUTO_TEST_CASE(the_card_layout_parses) {
+    const auto c = card::parse_init_config(card_conf).value();
+    BOOST_TEST_REQUIRE(c.cgroups.size() == 3U);
+    BOOST_TEST(c.cgroups[0].name == "system");
+    BOOST_TEST(c.cgroups[0].cpus == "0-1");
+    BOOST_TEST(*c.cgroups[0].memory_min == (std::uint64_t{2} << 30));
+    BOOST_TEST(!c.cgroups[0].memory_max);
+    BOOST_TEST(*c.cgroups[0].pids_max == 4096U);
+    BOOST_TEST(c.cgroups[1].cpus == "2-5");
+    BOOST_TEST(*c.cgroups[1].memory_max == (std::uint64_t{1} << 30));
+    BOOST_TEST(c.cgroups[2].mems == "0");
+    BOOST_TEST_REQUIRE(c.programs.size() == 3U);
+    BOOST_TEST((c.programs[0].kind == card::RunKind::oneshot));
+    BOOST_TEST(c.programs[0].argv.size() == 2U);
+    BOOST_TEST(c.programs[1].name == "helm");
+    BOOST_TEST(c.programs[1].argv[2] == "/etc/ak/helm.conf");
+    BOOST_TEST(c.programs[2].cgroup == "oar-net");
+}
+
+BOOST_AUTO_TEST_CASE(cpu_lists_are_made_canonical) {
+    const auto c = card::parse_init_config("cgroup a cpus=0,1,2,3,6\n").value();
+    BOOST_TEST(c.cgroups[0].cpus == "0-3,6");
+    BOOST_TEST((error_of("cgroup a cpus=3,0\n").error == InitConfigError::bad_cpus));
+}
+
+BOOST_AUTO_TEST_CASE(sizes) {
+    BOOST_TEST(*card::parse_size("4096") == 4096U);
+    BOOST_TEST(*card::parse_size("3K") == 3072U);
+    BOOST_TEST(*card::parse_size("512M") == (std::uint64_t{512} << 20));
+    for (const auto* bad : {"", "0", "G", "1T", "-1", "+1", "1.5G", "17179869184G", "1 G"}) {
+        BOOST_TEST(!card::parse_size(bad), bad);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(every_rule_names_its_line) {
+    struct Case {
+        std::string_view text;
+        std::size_t line;
+        InitConfigError error;
+    };
+    const Case cases[] = {
+        {"cgroup a\nmount /x\n", 2, InitConfigError::unknown_directive},
+        {"cgroup\n", 1, InitConfigError::missing_field},
+        {"cgroup a\nservice x a\n", 2, InitConfigError::missing_field},
+        {"cgroup A\n", 1, InitConfigError::bad_name},
+        {"cgroup a\ncgroup a\n", 2, InitConfigError::duplicate_name},
+        {"cgroup a\nservice x a /p\nservice x a /q\n", 3, InitConfigError::duplicate_name},
+        {"service x a /p\n", 1, InitConfigError::unknown_cgroup},
+        {"cgroup a\nservice x a bin/p\n", 2, InitConfigError::bad_path},
+        {"cgroup a\nservice x a /usr/../p\n", 2, InitConfigError::bad_path},
+        {"cgroup a\nservice x a /usr//p\n", 2, InitConfigError::bad_path},
+        {"cgroup a cpus\n", 1, InitConfigError::bad_option},
+        {"cgroup a weight=10\n", 1, InitConfigError::bad_option},
+        {"cgroup a cpus=0 cpus=1\n", 1, InitConfigError::bad_option},
+        {"cgroup a cpus=1-0\n", 1, InitConfigError::bad_cpus},
+        {"cgroup a cpus=\n", 1, InitConfigError::bad_cpus},
+        {"cgroup a memory-min=0\n", 1, InitConfigError::bad_size},
+        {"cgroup a memory-max=1X\n", 1, InitConfigError::bad_size},
+        {"cgroup a memory=1G\n", 1, InitConfigError::bad_option},
+        {"cgroup a pids=0\n", 1, InitConfigError::bad_count},
+        {"cgroup a pids=4194305\n", 1, InitConfigError::bad_count},
+        {"cgroup a\nconsole s a /bin/sh\nconsole t a /bin/sh\n", 3,
+         InitConfigError::second_console},
+    };
+    for (const auto& c : cases) {
+        const auto p = error_of(c.text);
+        BOOST_TEST(p.line == c.line, c.text);
+        BOOST_TEST((p.error == c.error), c.text);
+        BOOST_TEST(!card::to_string(p.error).empty());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(limits) {
+    std::string many;
+    for (std::size_t i = 0; i <= card::max_init_cgroups; ++i) {
+        many += "cgroup c" + std::to_string(i) + "\n";
+    }
+    BOOST_TEST((error_of(many).error == InitConfigError::too_many));
+    BOOST_TEST((error_of(std::string(card::max_init_config_size + 1, '#')).error ==
+                InitConfigError::too_large));
+    BOOST_TEST((error_of("cgroup " + std::string(card::max_init_name + 1, 'a')).error ==
+                InitConfigError::bad_name));
+}
+
+BOOST_AUTO_TEST_CASE(comments_blank_lines_and_crlf) {
+    const auto c = card::parse_init_config("\n  # x\r\ncgroup a # trailing\r\n\t\n").value();
+    BOOST_TEST(c.cgroups.size() == 1U);
+    BOOST_TEST(c.programs.empty());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(supervisor, *boost::unit_test::timeout(unit_timeout_seconds))
+
+BOOST_AUTO_TEST_CASE(budgets_are_written_to_the_cgroup_files) {
+    Scratch s;
+    const auto c = card::parse_init_config(card_conf).value();
+    BOOST_TEST_REQUIRE(card::apply_budgets(s.dir, c).has_value());
+    BOOST_TEST(slurp(s.dir / "cgroup.subtree_control") == card::card_controllers);
+    BOOST_TEST(slurp(s.dir / "system" / "cpuset.cpus") == "0-1");
+    BOOST_TEST(slurp(s.dir / "system" / "memory.min") == "2147483648");
+    BOOST_TEST(!fs::exists(s.dir / "system" / "memory.max"));
+    BOOST_TEST(slurp(s.dir / "oar-net" / "memory.max") == "1073741824");
+    BOOST_TEST(slurp(s.dir / "system" / "pids.max") == "4096");
+    BOOST_TEST(!fs::exists(s.dir / "system" / "cpuset.mems"));
+    BOOST_TEST(slurp(s.dir / "oar-blk" / "cpuset.mems") == "0");
+    BOOST_TEST(card::procs_file(s.dir, c.programs[1]) == s.dir / "system" / "cgroup.procs");
+}
+
+BOOST_AUTO_TEST_CASE(a_failed_write_is_reported) {
+    const auto c = card::parse_init_config(card_conf).value();
+    const auto r = card::apply_budgets("/nonexistent/card_init_test", c);
+    BOOST_TEST_REQUIRE(!r);
+    BOOST_TEST(r.error().find("cgroup.subtree_control") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(restart_back_off) {
+    const card::Backoff b;
+    BOOST_TEST(card::next_restart_delay(b, milliseconds{0}, milliseconds{5}).count() == 1000);
+    BOOST_TEST(card::next_restart_delay(b, milliseconds{1000}, milliseconds{5}).count() == 2000);
+    BOOST_TEST(card::next_restart_delay(b, milliseconds{16'000}, milliseconds{5}).count() ==
+               30'000);
+    BOOST_TEST(card::next_restart_delay(b, milliseconds{30'000}, milliseconds{5}).count() ==
+               30'000);
+    BOOST_TEST(card::next_restart_delay(b, milliseconds{30'000}, milliseconds{60'000}).count() ==
+               1000);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(programs, *boost::unit_test::timeout(unit_timeout_seconds))
+
+// init with --no-mount --once over a scratch cgroup root: the oneshot
+// runs before the services, every program joins its cgroup, and a
+// failing service makes the status 1.
+BOOST_AUTO_TEST_CASE(init_runs_oneshots_then_services_in_their_cgroups) {
+    const auto init = arg("--init");
+    BOOST_TEST_REQUIRE(!init.empty());
+    Scratch s;
+    const auto exec = fs::perms::owner_all;
+    const auto out = s.dir / "order";
+    const auto first =
+        s.write("first.sh", "#!/bin/sh\necho oneshot >>" + out.string() + "\n", exec);
+    const auto second = s.write(
+        "second.sh",
+        "#!/bin/sh\ngrep -q oneshot " + out.string() + " && echo service >>" + out.string() + "\n",
+        exec);
+    const auto failing = s.write("fail.sh", "#!/bin/sh\nexit 3\n", exec);
+    const auto cg = s.dir / "cg";
+    fs::create_directory(cg);
+    const auto good =
+        s.write("good.conf", "cgroup system cpus=0\ncgroup roles\noneshot restrict system " +
+                                 first.string() + "\nservice helm roles " + second.string() + "\n");
+    BOOST_TEST(run({init, "--no-mount", "--once", "--config", good.string(), "--cgroup-root",
+                    cg.string()}) == 0);
+    BOOST_TEST(slurp(out) == "oneshot\nservice\n");
+    BOOST_TEST(slurp(cg / "system" / "cpuset.cpus") == "0");
+    // Each child wrote "0" (itself) to its cgroup.procs before exec.
+    BOOST_TEST(slurp(cg / "system" / "cgroup.procs") == "0");
+    BOOST_TEST(slurp(cg / "roles" / "cgroup.procs") == "0");
+
+    const auto bad =
+        s.write("bad.conf", "cgroup roles\nservice x roles " + failing.string() + "\n");
+    BOOST_TEST(run({init, "--no-mount", "--once", "--config", bad.string(), "--cgroup-root",
+                    cg.string()}) == 1);
+    const auto broken = s.write("broken.conf", "cgroup roles\nservice x roles relative\n");
+    BOOST_TEST(run({init, "--no-mount", "--once", "--config", broken.string(), "--cgroup-root",
+                    cg.string()}) == 1);
+}
+
+BOOST_AUTO_TEST_CASE(pack_writes_an_image_that_splits_back) {
+    const auto pack = arg("--pack");
+    BOOST_TEST_REQUIRE(!pack.empty());
+    Scratch s;
+    const auto a = s.write("a.efi", "AAA");
+    const auto b = s.write("b.efi", "BBBBB");
+    const auto root = s.write("root.img", std::string(2 * 4096, 'r'));
+    const auto out = s.dir / "card.img";
+    const std::string hash(64, 'a');
+    BOOST_TEST(
+        run({pack, "--uki-a", a.string(), "--uki-b", b.string(), "--root", root.string(),
+             "--hash-offset", "4096", "--root-hash", hash, "--debug", "--out", out.string()}) == 0);
+    const auto text = slurp(out);
+    const std::span bytes{reinterpret_cast<const std::byte*>(text.data()), text.size()};
+    const auto img = ak::proto::decode_card_image(bytes).value();
+    BOOST_TEST(img.header.debug());
+    BOOST_TEST(img.uki_a.size() == 3U);
+    BOOST_TEST(img.uki_b.size() == 5U);
+    BOOST_TEST((img.header.root_hash[0] == std::byte{0xAA}));
+    // A hash tree offset off a block boundary is refused, and nothing is
+    // left at --out.
+    const auto out2 = s.dir / "bad.img";
+    BOOST_TEST(run({pack, "--uki-a", a.string(), "--uki-b", b.string(), "--root", root.string(),
+                    "--hash-offset", "100", "--root-hash", hash, "--out", out2.string()}) == 1);
+    BOOST_TEST(!fs::exists(out2));
+    BOOST_TEST(run({pack, "--uki-a", a.string(), "--uki-b", b.string(), "--root", root.string(),
+                    "--hash-offset", "4096", "--root-hash", "XY", "--out", out2.string()}) == 1);
+}
+
+BOOST_AUTO_TEST_SUITE_END()

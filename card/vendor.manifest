@@ -1,0 +1,17 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# Vendored files copied into the card image (.kiro/specs/bluefield2-
+# control-card/ design "The card image"; DEPENDENCIES.md "NVIDIA
+# virtio-net controller"). Never built here and never committed: the
+# files come from the BlueField BFB release task 13 picks, and
+# card/build-image.sh --vendor-dir checks each against its digest before
+# copying it.
+#
+# One file per line:
+#   SHA256  SOURCE  DEST  MODE  [SERVICE CGROUP ARG...]
+# SOURCE is relative to --vendor-dir; DEST is the absolute path in the
+# root; MODE is octal. A line with SERVICE also starts DEST as that
+# service in CGROUP with the remaining arguments.
+#
+# Empty until task 13 names the release and its licence terms.

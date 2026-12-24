@@ -32,6 +32,8 @@ on:
       - "vcpkg-configuration.json"
       - ".github/workflows/arm64.yml"
       - ".github/scripts/arm64-multiarch.sh"
+      - "card/**"
+      - "src/card/**"
   push:
     branches: [main]
   workflow_dispatch:
@@ -115,3 +117,15 @@ jobs:
           done < <(find build-arm64 -type f -executable ! -path '*/CMakeFiles/*' -print0)
           echo "checked ${count} executables"
           [ "$count" -gt 0 ] && [ "$bad" -eq 0 ]
+
+      # The BlueField card image's root from this build (bluefield2-control-
+      # card task 5): stage the aarch64 binaries with their arm64
+      # libraries, build the erofs root and its dm-verity tree, and verify
+      # the tree. The kernel and the signed UKIs are not built here: the
+      # kernel-config job resolves the card kernel, and signing needs the
+      # release key.
+      - name: Card image root
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends erofs-utils cryptsetup-bin
+          card/build-image.sh --arch arm64 --bin-dir build-arm64/src \
+            --out "$RUNNER_TEMP/card" --root-only

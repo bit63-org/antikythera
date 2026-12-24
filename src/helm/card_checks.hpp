@@ -69,6 +69,13 @@ enum class CardCheckError : std::uint8_t {
 struct CardFacts {
     proto::CardMode mode{proto::CardMode::nic};
     bool crypto{false};  // aes, pmull and sha2 on every core
+    // Secure Boot enforcing with our keys enrolled: SecureBoot 1 and
+    // SetupMode 0 (Requirement 5.3; the controller refuses a card
+    // without it).
+    bool secure_boot{false};
+    // The debug image (ak.debug on its signed command line; Requirement
+    // 4.2: enrollment refuses it outside a bench cell).
+    bool debug_image{false};
     proto::IdentityText model{};
     proto::IdentityText psid{};
     proto::IdentityText serial{};
@@ -132,8 +139,18 @@ public:
 struct Bluefield2CardConfig {
     std::string device;  // the mst device, e.g. /dev/mst/mt41686_pciconf0
     std::filesystem::path cpuinfo{"/proc/cpuinfo"};
+    std::filesystem::path cmdline{"/proc/cmdline"};
+    std::filesystem::path efivars{"/sys/firmware/efi/efivars"};
     std::chrono::milliseconds timeout{std::chrono::seconds{30}};
 };
+
+// The secure_boot fact from the boot variables: nullopt when neither
+// variable exists (no UEFI, or the firmware does not support Secure
+// Boot), else SecureBoot == 1 and SetupMode == 0.
+class EfiVariables;
+[[nodiscard]] auto read_secure_boot(EfiVariables& vars) -> std::optional<bool>;
+// True when the command line has the word ak.debug.
+[[nodiscard]] auto cmdline_debug(std::string_view cmdline) -> bool;
 
 class Bluefield2CardChecks final : public CardChecks {
 public:
@@ -160,7 +177,8 @@ private:
 
 // ---- harbor --------------------------------------------------------------------
 
-// `key value` lines: mode dpu|nic, crypto yes|no, and model, psid, serial,
+// `key value` lines: mode dpu|nic, crypto, secure_boot and debug_image
+// yes|no (absent: no), and model, psid, serial,
 // nic_firmware, atf, uefi (text, the rest of the line). Unknown keys and
 // `#` comments are ignored; a missing mode is bad_output.
 [[nodiscard]] auto parse_card_facts(std::string_view text)

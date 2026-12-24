@@ -3,6 +3,8 @@
 
 #include "helm/card_checks.hpp"
 
+#include "helm/efi_vars.hpp"
+
 #include <algorithm>
 #include <fstream>
 #include <iterator>
@@ -180,9 +182,11 @@ auto parse_card_facts(std::string_view text_in) -> std::expected<CardFacts, Card
             have_mode = value == "dpu" || value == "nic";
             bad = bad || !have_mode;
             f.mode = value == "dpu" ? proto::CardMode::dpu : proto::CardMode::nic;
-        } else if (key == "crypto") {
+        } else if (key == "crypto" || key == "secure_boot" || key == "debug_image") {
             bad = bad || (value != "yes" && value != "no");
-            f.crypto = value == "yes";
+            (key == "crypto"        ? f.crypto
+             : key == "secure_boot" ? f.secure_boot
+                                    : f.debug_image) = value == "yes";
         } else if (key == "model") {
             f.model = text(value);
         } else if (key == "psid") {
@@ -233,6 +237,9 @@ auto Bluefield2CardChecks::read() -> std::expected<CardFacts, CardCheckError> {
         return std::unexpected(CardCheckError::unreadable);
     }
     f.crypto = has_arm_crypto(*cpuinfo);
+    EfivarfsVariables vars{_config.efivars};
+    f.secure_boot = read_secure_boot(vars).value_or(false);
+    f.debug_image = cmdline_debug(read_file(_config.cmdline).value_or(""));
     // The identity: a field that cannot be read stays empty, which the
     // report allows for firmware versions, not for model, PSID or serial.
     auto flint = output({"flint", "-d", _config.device, "q"});
@@ -336,19 +343,53 @@ auto CardGate::identity(proto::CardUse use) const -> std::optional<proto::Identi
     if (!facts || facts->model[0] == '\0' || facts->psid[0] == '\0' || facts->serial[0] == '\0') {
         return std::nullopt;
     }
-    return proto::IdentityCard{.use = use,
-                               .slot = std::nullopt,
-                               .mode = facts->mode,
-                               .restriction = restriction,
-                               .flags = facts->crypto ? proto::card_crypto : std::uint8_t{0},
-                               .image_digest = {},
-                               .model = facts->model,
-                               .psid = facts->psid,
-                               .serial = facts->serial,
-                               .nic_firmware = facts->nic_firmware,
-                               .atf = facts->atf,
-                               .uefi = facts->uefi,
-                               .emulation = {}};
+    return proto::IdentityCard{
+        .use = use,
+        .slot = std::nullopt,
+        .mode = facts->mode,
+        .restriction = restriction,
+        .flags = static_cast<std::uint8_t>((facts->crypto ? proto::card_crypto : 0U) |
+                                           (facts->secure_boot ? proto::card_secure_boot : 0U) |
+                                           (facts->debug_image ? proto::card_debug_image : 0U)),
+        .image_digest = {},
+        .model = facts->model,
+        .psid = facts->psid,
+        .serial = facts->serial,
+        .nic_firmware = facts->nic_firmware,
+        .atf = facts->atf,
+        .uefi = facts->uefi,
+        .emulation = {}};
+}
+
+auto read_secure_boot(EfiVariables& vars) -> std::optional<bool> {
+    const auto sb = vars.read("SecureBoot");
+    const auto setup = vars.read("SetupMode");
+    if (!sb || !setup || (!*sb && !*setup)) {
+        return std::nullopt;
+    }
+    const auto one = [](const std::optional<std::vector<std::byte>>& v, std::byte want) {
+        return v && v->size() == 1 && v->front() == want;
+    };
+    return one(*sb, std::byte{1}) && one(*setup, std::byte{0});
+}
+
+auto cmdline_debug(std::string_view cmdline) -> bool {
+    std::size_t pos = 0;
+    while (pos < cmdline.size()) {
+        while (pos < cmdline.size() && (cmdline[pos] == ' ' || cmdline[pos] == '\n')) {
+            ++pos;
+        }
+        const auto end = cmdline.find_first_of(" \n", pos);
+        const auto word = cmdline.substr(pos, end == std::string_view::npos ? end : end - pos);
+        if (word == "ak.debug") {
+            return true;
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        pos = end;
+    }
+    return false;
 }
 
 auto run_card_gate(CardChecks& checks, HostRestrictionControl& restriction) -> CardGate {

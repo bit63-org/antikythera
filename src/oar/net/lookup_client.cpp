@@ -61,7 +61,7 @@ auto LookupWorker::submit(const proto::LookupPath& request) -> bool {
 
 auto LookupWorker::take() -> std::vector<LookupResult> {
     std::uint64_t drained = 0;
-    static_cast<void>(::read(_event_fd, &drained, sizeof drained));
+    [[maybe_unused]] const auto got = ::read(_event_fd, &drained, sizeof drained);  // EAGAIN: none
     const std::scoped_lock lock{_mutex};
     return std::exchange(_done, {});
 }
@@ -116,7 +116,7 @@ auto LookupWorker::run(const std::stop_token& stop) -> void {
             _done.push_back(std::move(result));
         }
         const std::uint64_t one = 1;
-        static_cast<void>(::write(_event_fd, &one, sizeof one));
+        [[maybe_unused]] const auto put = ::write(_event_fd, &one, sizeof one);
     }
 }
 

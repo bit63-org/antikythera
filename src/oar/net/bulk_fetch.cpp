@@ -371,7 +371,7 @@ auto BulkWorker::submit(const proto::FrameNotice& notice) -> bool {
 
 auto BulkWorker::take() -> std::vector<FetchResult> {
     std::uint64_t drained = 0;
-    static_cast<void>(::read(_event_fd, &drained, sizeof drained));
+    [[maybe_unused]] const auto got = ::read(_event_fd, &drained, sizeof drained);  // EAGAIN: none
     const std::scoped_lock lock{_mutex};
     return std::exchange(_done, {});
 }
@@ -399,7 +399,7 @@ auto BulkWorker::run(const std::stop_token& stop) -> void {
             _snapshot = _fetcher.counters();
         }
         const std::uint64_t one = 1;
-        static_cast<void>(::write(_event_fd, &one, sizeof one));
+        [[maybe_unused]] const auto put = ::write(_event_fd, &one, sizeof one);
     }
 }
 

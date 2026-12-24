@@ -28,6 +28,7 @@ if(AK_WERROR)
       $<$<NOT:$<CONFIG:Debug>>:-Wno-error=maybe-uninitialized>
       $<$<NOT:$<CONFIG:Debug>>:-Wno-error=array-bounds>
       $<$<NOT:$<CONFIG:Debug>>:-Wno-error=stringop-overflow>
+      $<$<NOT:$<CONFIG:Debug>>:-Wno-error=stringop-overread>
       $<$<NOT:$<CONFIG:Debug>>:-Wno-error=free-nonheap-object>)
   endif()
 endif()

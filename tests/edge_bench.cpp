@@ -7,6 +7,7 @@
 //
 //   edge_bench [--entries N] [--frames N]
 //   edge_bench --port DEV --peer DEV [--io packet|xdp] [--entries N] [--seconds S]
+//   edge_bench --bulk on [--entries N]
 //
 // The table holds `--entries` entries (default 1,048,576, the Requirement
 // 11.1 floor): one /12 IPv4 pool, an internet gateway for each of 256
@@ -27,6 +28,17 @@
 //   inbound-hot     from_outside, one Elastic IP
 //   nat-return      from_outside to the NAT gateway address, each frame
 //                   to the next of its 64,512 ports
+//
+// Bulk mode (fleet-scale-networking task 16, Requirement 10.4) loads the
+// same table as an edge slice over the bulk channel: every part of the
+// snapshot is encoded and signed like the controller does, put in a
+// harbor FrameStore on 127.0.0.1 behind TLS, and announced by a
+// FrameNotice. Timed from the first fetch to the installed table, each
+// notice goes through a BulkFetcher over TlsFrameSource (one TLS
+// connection per frame, as the role makes them; the digest is checked
+// against the notice), then the role's decode and Ed25519 check, then
+// EdgeTable::submit. It reports the fetch time, the bytes and rate, and
+// the decode, verify and install time.
 //
 // Port mode drives real ports: the edge's outside port on `--port`, a
 // PacketSocketPort with `--io packet` (the default) or an XdpPort with
@@ -80,7 +92,13 @@
 #include <thread>
 #include <vector>
 
+#include <openssl/evp.h>
+
+#include "ed25519_test_support.hpp"
 #include "edge_packets.hpp"
+#include "harbor/frame_store.hpp"
+#include "hull/signature_verifier.hpp"
+#include "oar/net/bulk_fetch.hpp"
 #include "oar/net/edge/edge_forwarder.hpp"
 #include "oar/net/edge/edge_table.hpp"
 #include "oar/net/edge/packet_socket_port.hpp"
@@ -89,6 +107,8 @@
 #include "oar/net/packet.hpp"
 #include "oar/net/wireguard.hpp"
 #include "proto/edge_mapping.hpp"
+#include "proto/frame_notice.hpp"
+#include "tls_test_support.hpp"
 
 namespace {
 
@@ -241,11 +261,13 @@ auto seconds_since(Clock::time_point start) -> double {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-// Submits the table as a snapshot in max_edge_entries parts, as the
-// controller sends it, and installs it.
-auto load(net::EdgeTable& table, std::size_t total) -> bool {
+// The table as a snapshot in max_edge_entries parts, as the controller
+// sends it.
+auto snapshot_parts(std::size_t total) -> std::vector<proto::EdgeMapping> {
     auto all = entries(total);
     const std::size_t parts = (all.size() + proto::max_edge_entries - 1) / proto::max_edge_entries;
+    std::vector<proto::EdgeMapping> out;
+    out.reserve(parts);
     for (std::size_t p = 0; p < parts; ++p) {
         proto::EdgeMapping m{};
         m.server_id = 1;
@@ -259,6 +281,14 @@ auto load(net::EdgeTable& table, std::size_t total) -> bool {
         const auto last = std::min(all.size(), first + proto::max_edge_entries);
         m.entries.assign(all.begin() + static_cast<std::ptrdiff_t>(first),
                          all.begin() + static_cast<std::ptrdiff_t>(last));
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+// Submits the snapshot's parts and installs them.
+auto load(net::EdgeTable& table, std::size_t total) -> bool {
+    for (const auto& m : snapshot_parts(total)) {
         if (!table.submit(m).has_value()) {
             return false;
         }
@@ -459,6 +489,111 @@ auto table_mode(std::size_t total, std::size_t frames) -> bool {
         all = false;
     }
     return all;
+}
+
+// ---- Bulk mode ---------------------------------------------------------------
+
+auto bulk_mode(std::size_t total) -> bool {
+    // The store and the role's client certificate, from one test CA.
+    ak::test::TestCa ca{"edge bench CA"};
+    const auto store_pem = ca.issue("frame-store", "IP:127.0.0.1");
+    const auto role_pem = ca.issue("oar-net", "IP:127.0.0.1");
+    const ak::tls::Config server{.role = ak::tls::Role::server,
+                                 .ca_pem = ca.cert_pem(),
+                                 .cert_pem = store_pem.cert,
+                                 .key_pem = store_pem.key,
+                                 .peer_name = {}};
+    const ak::tls::Config client{.role = ak::tls::Role::client,
+                                 .ca_pem = ca.cert_pem(),
+                                 .cert_pem = role_pem.cert,
+                                 .key_pem = role_pem.key,
+                                 .peer_name = {}};
+    auto store = ak::harbor::FrameStore::create(server, "127.0.0.1", 0);
+    auto source = net::TlsFrameSource::create(client);
+    const std::array keys{ak::test::controller_key(1, ak::test::rfc_test1_public)};
+    auto verifier = ak::hull::SignatureVerifier::create(keys);
+    if (!store || !source || !verifier) {
+        std::println(stderr, "edge_bench: bulk channel setup failed");
+        return false;
+    }
+
+    // The controller's part: encode, sign, store and announce every part.
+    const ak::test::TestSigner signer{ak::test::rfc_test1_secret};
+    std::vector<proto::FrameNotice> notices;
+    std::size_t bytes = 0;
+    for (const auto& m : snapshot_parts(total)) {
+        auto frame = proto::encode_edge_mapping(m);
+        if (!frame) {
+            std::println(stderr, "edge_bench: encode refused a part");
+            return false;
+        }
+        proto::set_edge_mapping_signature(*frame,
+                                          signer.sign(proto::edge_mapping_signed_bytes(*frame)));
+        proto::FrameNotice n{.kind = proto::FrameKind::edge_mapping,
+                             .vni_or_scope = 1,
+                             .sequence_or_version = 1,
+                             .size = static_cast<std::uint32_t>(frame->size()),
+                             .sha256 = {}};
+        unsigned len = 0;
+        static_cast<void>(EVP_Digest(frame->data(), frame->size(),
+                                     reinterpret_cast<unsigned char*>(n.sha256.data()), &len,
+                                     EVP_sha256(), nullptr));
+        bytes += frame->size();
+        static_cast<void>((*store)->put(*std::move(frame)));
+        notices.push_back(n);
+    }
+
+    net::BulkFetchConfig config;
+    config.endpoints = {{.host = "127.0.0.1", .port = (*store)->port()}};
+    net::BulkFetcher fetcher{**source, std::move(config)};
+    net::EdgeTable table{total};
+    const auto rss_start = resident_bytes();
+    Clock::duration fetching{0};
+    Clock::duration applying{0};
+    const auto start = Clock::now();
+    for (const auto& n : notices) {
+        const auto fetch_start = Clock::now();
+        auto r = fetcher.fetch(n);
+        const auto fetched = Clock::now();
+        fetching += fetched - fetch_start;
+        if (r.outcome != net::FetchOutcome::fetched) {
+            std::println(stderr, "edge_bench: a fetch fell back");
+            return false;
+        }
+        // The edge role's part: decode, check the signature, submit.
+        auto m = proto::decode_edge_mapping(r.frame);
+        if (!m ||
+            !verifier->verify(proto::edge_mapping_signed_bytes(r.frame), m->signature, m->key_id) ||
+            !table.submit(*m).has_value()) {
+            std::println(stderr, "edge_bench: a part was refused");
+            return false;
+        }
+        applying += Clock::now() - fetched;
+    }
+    const auto install_start = Clock::now();
+    table.poll();
+    const auto end = Clock::now();
+    applying += end - install_start;
+    if (table.entries() != total) {
+        std::println(stderr, "edge_bench: {} of {} entries installed", table.entries(), total);
+        return false;
+    }
+    malloc_trim(0);
+    const auto rss_table = resident_bytes();
+    const auto secs = [](Clock::duration d) { return std::chrono::duration<double>(d).count(); };
+    const auto& c = fetcher.counters();
+    std::println("bulk: {} entries in {} frames, {:.1f} MiB, over TLS from a FrameStore", total,
+                 notices.size(), mib(bytes));
+    std::println("fetch: {:.2f} s ({:.1f} MiB/s, {:.1f} ms per frame, {} attempts, {} fell back)",
+                 secs(fetching), mib(bytes) / secs(fetching),
+                 secs(fetching) * 1e3 / static_cast<double>(notices.size()), c.attempts,
+                 c.fallbacks);
+    std::println("apply: {:.2f} s to decode, check signatures, submit and install", secs(applying));
+    std::println(
+        "total: {:.2f} s from the first notice to the installed table; table memory "
+        "{:.1f} MiB resident",
+        secs(end - start), mib(rss_table > rss_start ? rss_table - rss_start : 0));
+    return (*store)->served() == notices.size();
 }
 
 // ---- Port mode ---------------------------------------------------------------
@@ -753,6 +888,7 @@ auto main(int argc, char** argv) -> int {
     std::string port;
     std::string peer;
     std::string io{"packet"};
+    bool bulk = false;
     bool usage = argc % 2 == 0;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string_view flag{argv[i]};
@@ -769,22 +905,27 @@ auto main(int argc, char** argv) -> int {
             peer = value;
         } else if (flag == "--io") {
             io = value;
+        } else if (flag == "--bulk") {
+            bulk = std::string_view{value} == "on";
+            usage = usage || !bulk;
         } else {
             usage = true;
         }
     }
     const std::size_t max_total = fixed_entries + pool_size - 2;  // the NAT address is in the pool
     if (usage || frames == 0 || seconds <= 0 || port.empty() != peer.empty() ||
-        (io != "packet" && io != "xdp") || total <= fixed_entries + host_samples ||
-        total > max_total) {
+        (io != "packet" && io != "xdp") || (bulk && !port.empty()) ||
+        total <= fixed_entries + host_samples || total > max_total) {
         std::println(stderr,
                      "usage: edge_bench [--entries {}..{}] [--frames N]\n"
                      "       edge_bench --port DEV --peer DEV [--io packet|xdp] [--entries N] "
-                     "[--seconds S]",
+                     "[--seconds S]\n"
+                     "       edge_bench --bulk on [--entries N]",
                      fixed_entries + host_samples + 1, max_total);
         return 2;
     }
-    const bool ok = port.empty() ? table_mode(total, frames)
-                                 : port_mode(total, port, peer, seconds, io == "xdp");
+    const bool ok = bulk           ? bulk_mode(total)
+                    : port.empty() ? table_mode(total, frames)
+                                   : port_mode(total, port, peer, seconds, io == "xdp");
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

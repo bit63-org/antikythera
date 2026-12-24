@@ -400,6 +400,25 @@ set_tests_properties(security_bench PROPERTIES TIMEOUT 120)
 # vpc-internet-gateways task 11: the edge forwarder with a full regional
 # table (1,048,576 entries), and over real ports with --port/--peer.
 add_executable(edge_bench edge_bench.cpp)
-target_link_libraries(edge_bench PRIVATE ak::oar_net_role ak::warnings)
+target_link_libraries(edge_bench PRIVATE ak::oar_net_role ak::harbor_controller ak::hull
+                      OpenSSL::Crypto ak::warnings)
 add_test(NAME edge_bench COMMAND edge_bench --entries 65536 --frames 20000)
 set_tests_properties(edge_bench PROPERTIES TIMEOUT 120)
+# fleet-scale-networking task 16: the edge slice over the bulk channel.
+add_test(NAME edge_bench_bulk COMMAND edge_bench --bulk on --entries 65536)
+set_tests_properties(edge_bench_bulk PROPERTIES TIMEOUT 120)
+
+# fleet-scale-networking task 16: a role holding 1,048,576 stream NIC
+# entries (memory, apply time per delta). ctest runs it small; the design's
+# figures come from a Release build with the defaults.
+add_executable(stream_scale_bench stream_scale_bench.cpp)
+target_link_libraries(stream_scale_bench PRIVATE ak::oar_net_role ak::hull OpenSSL::Crypto ak::warnings)
+add_test(NAME stream_scale_bench COMMAND stream_scale_bench --nics 65536 --vnis 4 --deltas 2000)
+set_tests_properties(stream_scale_bench PROPERTIES TIMEOUT 120)
+
+# fleet-scale-networking task 16: 50,000 certified peers on one edge
+# role's Tunnel (memory, handshakes per second).
+add_executable(certified_peer_bench certified_peer_bench.cpp)
+target_link_libraries(certified_peer_bench PRIVATE ak::oar_net ak::hull OpenSSL::Crypto ak::warnings)
+add_test(NAME certified_peer_bench COMMAND certified_peer_bench --peers 2000)
+set_tests_properties(certified_peer_bench PROPERTIES TIMEOUT 120)

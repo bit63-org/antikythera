@@ -58,7 +58,7 @@ because its answers decide details in them.
     watchdog
   - _Requirements: 4.4-4.7_
 
-- [ ] 7. Factory installer and recovery
+- [x] 7. Factory installer and recovery
   - installer image served by kythira metal's boot layer over the
     card's out-of-band HTTP Boot; writes layout and slots, sets DPU mode
     and restriction; operator runbook for Secure Boot key enrollment

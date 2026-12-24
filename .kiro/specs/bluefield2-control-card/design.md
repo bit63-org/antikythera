@@ -303,6 +303,39 @@ Task 6 built this in `helm/card_slots` and `helm/efi_vars`.
 With both slots bad, the card falls through to step 2; the boot layer
 answers only if the controller marked the server for reinstall.
 
+Task 7 built the installer and the runbook (`docs/card-install.md`).
+
+- `ak-card-install` (`src/card/install_main.cpp`) is the installer's
+  `/init`: it plans the layout (`card/gpt`: 512 MiB ESP, two 4 GiB
+  roots, 4 GiB store, the rest cache, 1 MiB aligned), writes both GPT
+  copies itself (no `sgdisk` on the card), wipes store and cache
+  (discard plus zeroing their first 16 MiB), formats the ESP with
+  `mkfs.fat`, writes both slots through helm's `EmmcSlotStorage` (the
+  same code that applies updates), sets DPU mode and the host
+  restriction when built with the MFT tools (`--mst-device`), writes the
+  `ak-card-a`/`ak-card-b` boot entries first in `BootOrder` last, and
+  powers off. The entries are last so a half-written card never boots
+  our image.
+- `--keep-store` (the controller's reinstall mark asks for it) reads the
+  old table and keeps the store partition's extent and GUID, refusing
+  if it has none or would move; without it the store is wiped.
+- The installer is a UKI with an initramfs (`card/build-installer.sh`)
+  on its own kernel variant, `card-installer` (the card config plus
+  `BLK_DEV_INITRD`), because the card kernel has no initramfs support
+  by design. The payload is the image's two UKIs and root, so the
+  installer installs exactly one image.
+- Secure Boot is reported, not enforced, on the card: helm sets
+  `card_secure_boot` when `SecureBoot` is 1 and `SetupMode` is 0, and
+  `card_debug_image` when the command line carries `ak.debug` (added by
+  `build-image.sh --debug`). Refusing enrollment without the first or
+  with the second, and serving the installer only to a server marked
+  for reinstall, are kythira-side (the controller and metal's boot
+  layer); the harbor case that boots the card VM from the installer is
+  task 10.
+- `card/install-smoke.sh` runs the installer under QEMU (TCG, no UEFI)
+  against a blank disk and boots the result; run by hand, like
+  `boot-smoke.sh`, until task 10.
+
 ## Sharing eight cores and 16 GB
 
 Starting budget for the combined placement, to be replaced by bench

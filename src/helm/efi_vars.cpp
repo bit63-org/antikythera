@@ -66,6 +66,45 @@ auto parse_load_option(std::span<const std::byte> data) -> std::expected<LoadOpt
     return o;
 }
 
+auto encode_load_option(std::uint32_t attributes, std::string_view description,
+                        const HardDriveNode& disk, std::string_view path)
+    -> std::vector<std::byte> {
+    std::vector<std::byte> paths;
+    wire::Writer p{paths};
+    // Media device path, hard drive (UEFI 2.10 section 10.3.5.1).
+    p.u8(0x04);
+    p.u8(0x01);
+    p.le16(42);
+    p.le32(disk.partition);
+    p.le64(disk.first_lba);
+    p.le64(disk.sectors);
+    p.bytes(disk.unique);
+    p.u8(0x02);  // partition format: GPT
+    p.u8(0x02);  // signature type: GUID
+    // Media device path, file path: UCS-2 with its NUL.
+    p.u8(0x04);
+    p.u8(0x04);
+    p.le16(static_cast<std::uint16_t>(4 + (2 * (path.size() + 1))));
+    for (const char c : path) {
+        p.le16(static_cast<std::uint16_t>(static_cast<unsigned char>(c)));
+    }
+    p.le16(0);
+    // End of the whole device path.
+    p.u8(0x7F);
+    p.u8(0xFF);
+    p.le16(4);
+    std::vector<std::byte> out;
+    wire::Writer w{out};
+    w.le32(attributes);
+    w.le16(static_cast<std::uint16_t>(paths.size()));
+    for (const char c : description) {
+        w.le16(static_cast<std::uint16_t>(static_cast<unsigned char>(c)));
+    }
+    w.le16(0);
+    w.bytes(paths);
+    return out;
+}
+
 auto parse_boot_order(std::span<const std::byte> data)
     -> std::expected<std::vector<std::uint16_t>, EfiError> {
     if (data.size() % 2 != 0) {

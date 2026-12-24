@@ -118,7 +118,11 @@ build also works against system packages. See
     and `sbsigntool` (`sbsign`) for the signed UKIs;
   - `busybox-static` for the debug image's shell (`--debug`), built for
     the image's architecture;
-  - `gdisk` and `qemu-system-x86` for `card/boot-smoke.sh`.
+  - `gdisk` and `qemu-system-x86` for `card/boot-smoke.sh` and
+    `card/install-smoke.sh`;
+  - `dosfstools` (`mkfs.fat`, built for the card's architecture and
+    copied into the installer) and `cpio` for the factory installer
+    (`card/build-installer.sh`, task 7).
 - The kernel is the card variant of `harbor/kernel/build.sh` (see "hull
   kernel source"); an arm64 build needs `gcc-aarch64-linux-gnu`.
 

@@ -209,14 +209,16 @@ target_link_libraries(ak-bmc-power PRIVATE ak::helm ak::warnings ak::hardening)
 # ak-card-init, its PID 1, with the configuration parser and cgroup
 # set-up in ak_card so they are tested off the card; ak-card-pack, which
 # writes the image container (proto/card_image.hpp).
-add_library(ak_card card/init_config.cpp card/supervisor.cpp)
+add_library(ak_card card/gpt.cpp card/init_config.cpp card/installer.cpp card/supervisor.cpp)
 add_library(ak::card ALIAS ak_card)
 target_link_libraries(ak_card PUBLIC ak::hull PRIVATE ak::warnings ak::hardening)
 add_executable(ak-card-init card/init_main.cpp)
 target_link_libraries(ak-card-init PRIVATE ak::card ak::warnings ak::hardening)
+add_executable(ak-card-install card/install_main.cpp)
+target_link_libraries(ak-card-install PRIVATE ak::card ak::warnings ak::hardening)
 add_executable(ak-card-pack card/pack_main.cpp)
 target_link_libraries(ak-card-pack PRIVATE ak::proto ak::warnings ak::hardening)
-install(TARGETS ak-card-init ak-card-pack RUNTIME DESTINATION sbin)
+install(TARGETS ak-card-init ak-card-install ak-card-pack RUNTIME DESTINATION sbin)
 
 # hull: host-agent command authentication (Ed25519 signatures and sequence
 # numbers), the mailbox client and its VFIO mapping, the core / huge-page

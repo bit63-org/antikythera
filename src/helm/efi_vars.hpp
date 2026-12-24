@@ -11,6 +11,7 @@
 // The parsers take bytes the firmware wrote, so they are strict and
 // return std::expected; fuzz/fuzz_efi_vars.cpp exercises them.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -61,6 +62,20 @@ struct LoadOption {
 
 [[nodiscard]] auto parse_load_option(std::span<const std::byte> data)
     -> std::expected<LoadOption, EfiError>;
+
+// An EFI_LOAD_OPTION for a file on a GPT partition (the factory
+// installer's slot entries, task 7): HD(partition, GPT, unique GUID,
+// start, size)/File(path)/End, description in UCS-2. `path` uses
+// backslashes, e.g. \EFI\ak\card-a.efi.
+struct HardDriveNode {
+    std::uint32_t partition{0};  // 1-based
+    std::uint64_t first_lba{0};
+    std::uint64_t sectors{0};
+    std::array<std::byte, 16> unique{};  // on-disk GUID bytes
+};
+[[nodiscard]] auto encode_load_option(std::uint32_t attributes, std::string_view description,
+                                      const HardDriveNode& disk, std::string_view path)
+    -> std::vector<std::byte>;
 
 // BootOrder: little-endian u16 option numbers. Empty is allowed.
 [[nodiscard]] auto parse_boot_order(std::span<const std::byte> data)

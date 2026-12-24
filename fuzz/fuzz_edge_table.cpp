@@ -49,7 +49,7 @@ auto change(Input& in) -> EdgeEntry {
     const auto value = in.next();
     const bool remove = (in.next() & 3U) == 0;
     EdgeEntry e{};
-    switch (kind % 5) {
+    switch (kind % 6) {
         case 0:
             e.kind = EdgeEntryKind::pool;
             e.family = proto::edge_family_ipv4;
@@ -83,6 +83,16 @@ auto change(Input& in) -> EdgeEntry {
             e.family = proto::edge_family_ipv4;
             e.length = 32;
             e.public_address = a4(0, static_cast<std::uint8_t>(key % 8));
+            e.id = remove ? 0 : 1U + (value % 3U);
+            break;
+        case 4:
+            // A forward_block over the same blocks as the default case
+            // (task 20).
+            e.kind = EdgeEntryKind::forward_block;
+            e.family = proto::edge_family_ipv4;
+            e.length = 32;
+            e.public_address = a4(1, static_cast<std::uint8_t>(key % 3));
+            e.port = static_cast<std::uint16_t>(1024 * (1 + ((key >> 2U) % 4)));
             e.id = remove ? 0 : 1U + (value % 3U);
             break;
         default:

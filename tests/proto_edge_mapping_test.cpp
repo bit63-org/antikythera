@@ -150,6 +150,20 @@ auto forward4() -> EdgeEntry {
             .port = 0};
 }
 
+// One NAT block forwarded to the group serving its owner (task 20).
+auto forward_block() -> EdgeEntry {
+    return {.op = EdgeOp::put,
+            .kind = EdgeEntryKind::forward_block,
+            .family = proto::edge_family_ipv4,
+            .length = 32,
+            .vni = 0,
+            .public_address = a4(203, 0, 113, 10),
+            .private_address = {},
+            .id = 2,
+            .owner_vtep = {},
+            .port = proto::nat_block_first_port(61)};
+}
+
 auto removal(EdgeEntry e) -> EdgeEntry {
     return proto::detail::edge_remove_key(e);
 }
@@ -168,7 +182,7 @@ auto snapshot() -> EdgeMapping {
     auto eigw = igw();
     eigw.kind = EdgeEntryKind::egress_only_gateway;
     eigw.id = 0x7002;
-    m.entries = {pool4(), igw(), eigw, nic4(), nat4(), nic6(), block()};
+    m.entries = {pool4(), igw(), eigw, nic4(), nat4(), nic6(), block(), forward_block()};
     return m;
 }
 
@@ -182,8 +196,11 @@ auto delta() -> EdgeMapping {
     m.part_count = 1;
     m.from_sequence = 42;
     m.to_sequence = 45;
-    m.entries = {removal(nic4()),  nic4(),          removal(block()), removal(igw()),
-                 removal(pool4()), removal(nic6()), forward4(),       removal(forward4())};
+    m.entries = {removal(nic4()),  nic4(),
+                 removal(block()), removal(igw()),
+                 removal(pool4()), removal(nic6()),
+                 forward4(),       removal(forward4()),
+                 forward_block(),  removal(forward_block())};
     return m;
 }
 
@@ -255,7 +272,7 @@ BOOST_AUTO_TEST_CASE(layout_is_little_endian) {
     BOOST_TEST(le_at(b, off_snapshot, 8) == 0x5E01U);
     BOOST_TEST(le_at(b, off_from, 8) == 0U);
     BOOST_TEST(le_at(b, off_to, 8) == 41U);
-    BOOST_TEST(le_at(b, off_count, 4) == 7U);
+    BOOST_TEST(le_at(b, off_count, 4) == 8U);
     // Entry 3 is the NIC's address: op, kind, family, length, vni, public,
     // private, id, owner, port.
     const std::size_t e = off_entries + (3 * proto::edge_entry_size);
@@ -275,6 +292,11 @@ BOOST_AUTO_TEST_CASE(layout_is_little_endian) {
     const std::size_t blk = off_entries + (6 * proto::edge_entry_size);
     BOOST_TEST(std::to_integer<int>(b[blk + 1]) == 5);
     BOOST_TEST(le_at(b, blk + 0x40, 2) == 64'512U);
+    // Entry 7 forwards the block before it to group 2 (task 20).
+    const std::size_t fwd = off_entries + (7 * proto::edge_entry_size);
+    BOOST_TEST(std::to_integer<int>(b[fwd + 1]) == 7);
+    BOOST_TEST(le_at(b, fwd + 0x28, 8) == 2U);
+    BOOST_TEST(le_at(b, fwd + 0x40, 2) == 63'488U);
     BOOST_TEST(proto::edge_mapping_signed_bytes(b).size() == b.size() - 64);
 }
 
@@ -357,7 +379,7 @@ BOOST_AUTO_TEST_CASE(entry_rules) {
         {"unknown kind",
          [] {
              auto e = nic4();
-             e.kind = static_cast<EdgeEntryKind>(7);
+             e.kind = static_cast<EdgeEntryKind>(8);
              return e;
          },
          DecodeError::unknown_value},
@@ -580,6 +602,71 @@ BOOST_AUTO_TEST_CASE(entry_rules) {
              return e;
          },
          DecodeError::bad_edge_mapping},
+        {"forward_block of IPv6",
+         [] {
+             auto e = forward_block();
+             e.family = proto::edge_family_ipv6;
+             e.length = 128;
+             e.public_address = a6(1, 5);
+             return e;
+         },
+         DecodeError::bad_edge_mapping},
+        {"forward_block off a block boundary",
+         [] {
+             auto e = forward_block();
+             e.port = 1025;
+             return e;
+         },
+         DecodeError::bad_edge_mapping},
+        {"forward_block below the first block",
+         [] {
+             auto e = forward_block();
+             e.port = 0;
+             return e;
+         },
+         DecodeError::bad_edge_mapping},
+        {"forward_block with a VNI",
+         [] {
+             auto e = forward_block();
+             e.vni = vni;
+             return e;
+         },
+         DecodeError::bad_edge_mapping},
+        {"forward_block with an owner",
+         [] {
+             auto e = forward_block();
+             e.owner_vtep = vtep(3);
+             return e;
+         },
+         DecodeError::bad_edge_mapping},
+        {"forward_block with a private address",
+         [] {
+             auto e = forward_block();
+             e.private_address = a4(10, 0, 1, 10);
+             return e;
+         },
+         DecodeError::bad_edge_mapping},
+        {"forward_block group 0",
+         [] {
+             auto e = forward_block();
+             e.id = 0;
+             return e;
+         },
+         DecodeError::bad_id},
+        {"forward_block group past 32 bits",
+         [] {
+             auto e = forward_block();
+             e.id = 0x1'0000'0000U;
+             return e;
+         },
+         DecodeError::bad_id},
+        {"remove of a forward_block carrying its group",
+         [] {
+             auto e = removal(forward_block());
+             e.id = 2;
+             return e;
+         },
+         DecodeError::bad_edge_mapping},
     };
     for (const auto& k : cases) {
         auto m = delta();
@@ -651,9 +738,9 @@ BOOST_AUTO_TEST_CASE(strict_framing) {
     b[off_count + 1] = std::byte{0x10};  // 4097
     BOOST_TEST((decode_error(b) == DecodeError::too_many_entries));
     b = good;
-    b[off_count] = std::byte{8};
+    b[off_count] = std::byte{9};
     BOOST_TEST((decode_error(b) == DecodeError::truncated));
-    b[off_count] = std::byte{6};
+    b[off_count] = std::byte{7};
     BOOST_TEST((decode_error(b) == DecodeError::trailing_bytes));
 }
 

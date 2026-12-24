@@ -70,10 +70,13 @@ EdgeState::EdgeState(std::size_t capacity, const SipKey& key)
       _addresses(0, Hash{key}),
       _privates(0, Hash{key}),
       _blocks(0, Hash{key}),
-      _gateways(0, Hash{key}) {}
+      _gateways(0, Hash{key}),
+      _forwards(0, Hash{key}),
+      _forward_blocks(0, Hash{key}) {}
 
 auto EdgeState::size() const noexcept -> std::size_t {
-    return _addresses.size() + _blocks.size() + _gateways.size() + _pools.size() + _forwards.size();
+    return _addresses.size() + _blocks.size() + _gateways.size() + _pools.size() +
+           _forwards.size() + _forward_blocks.size();
 }
 
 auto EdgeState::apply(const EdgeEntry& e) -> bool {
@@ -137,13 +140,15 @@ auto EdgeState::apply(const EdgeEntry& e) -> bool {
             }
             break;
         }
-        case EdgeEntryKind::nat_block: {
+        case EdgeEntryKind::nat_block:
+        case EdgeEntryKind::forward_block: {
+            auto& blocks = e.kind == EdgeEntryKind::nat_block ? _blocks : _forward_blocks;
             const BlockKey key{.address = ipv4_of(e.public_address), .port = e.port};
-            present = _blocks.contains(key);
+            present = blocks.contains(key);
             if (!put) {
-                _blocks.erase(key);
+                blocks.erase(key);
             } else if (present || !full_for_new_key()) {
-                _blocks.insert_or_assign(key, e);
+                blocks.insert_or_assign(key, e);
             } else {
                 accepted = false;
             }
@@ -293,12 +298,34 @@ auto EdgeState::entries() const -> std::vector<EdgeEntry> {
         return std::pair{a.family, a.public_address} < std::pair{b.family, b.public_address};
     });
     out.insert(out.end(), forwards.begin(), forwards.end());
+    std::vector<EdgeEntry> forward_blocks;
+    forward_blocks.reserve(_forward_blocks.size());
+    for (const auto& [key, e] : _forward_blocks) {
+        forward_blocks.push_back(e);
+    }
+    std::ranges::sort(forward_blocks, [](const EdgeEntry& a, const EdgeEntry& b) {
+        return std::pair{a.public_address, a.port} < std::pair{b.public_address, b.port};
+    });
+    out.insert(out.end(), forward_blocks.begin(), forward_blocks.end());
     return out;
 }
 
 auto EdgeState::forward(const EdgeAddress& public_address) const -> std::optional<std::uint32_t> {
     const auto it = _forwards.find(public_address);
     if (it == _forwards.end()) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(it->second.id);
+}
+
+auto EdgeState::forward_block(const proto::Ipv4Address& public_address, std::uint16_t port) const
+    -> std::optional<std::uint32_t> {
+    if (port < proto::nat_first_port) {
+        return std::nullopt;
+    }
+    const auto first = static_cast<std::uint16_t>(port - (port % proto::nat_block_ports));
+    const auto it = _forward_blocks.find(BlockKey{.address = public_address, .port = first});
+    if (it == _forward_blocks.end()) {
         return std::nullopt;
     }
     return static_cast<std::uint32_t>(it->second.id);

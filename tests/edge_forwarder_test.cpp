@@ -428,6 +428,18 @@ auto forward_entry(const ep::Ip4& pub, std::uint32_t group) -> EdgeEntry {
     return e;
 }
 
+// Block `port` of the NAT gateway's address forwarded to `group` (task 20).
+auto forward_block_entry(std::uint16_t port, std::uint32_t group) -> EdgeEntry {
+    EdgeEntry e{};
+    e.kind = EdgeEntryKind::forward_block;
+    e.family = proto::edge_family_ipv4;
+    e.length = 32;
+    e.public_address = pad(nat_pub);
+    e.id = group;
+    e.port = port;
+    return e;
+}
+
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(inbound_for_another_group_goes_to_one_of_its_roles) {
@@ -473,6 +485,82 @@ BOOST_AUTO_TEST_CASE(inbound_for_another_group_goes_to_one_of_its_roles) {
     r.in(tcp4(remote, nic_pub, 443, 40000));
     BOOST_TEST((r.hosts.sent.back().vtep == vtep(2)));
     BOOST_TEST(!r.hosts.sent.back().transit.has_value());
+}
+
+// A NAT gateway address whose hosts span groups (task 20): a reply to a
+// block another group's host owns goes to that group whole, untranslated;
+// the blocks this group's hosts own are delivered here as before.
+BOOST_AUTO_TEST_CASE(a_nat_reply_goes_to_the_group_serving_its_block) {
+    Rig r;
+    r.delta({forward_block_entry(6144, 9), forward_block_entry(5120, 9)});
+    r.fwd.set_transit_groups(5, {{9, {vtep(0x91)}}});
+    auto pkt = tcp4(remote, nat_pub, 443, 6200);
+    r.in(pkt);
+    BOOST_REQUIRE(r.hosts.sent.size() == 1U);
+    const auto s = r.hosts.sent[0];
+    BOOST_TEST((s.vtep == vtep(0x91)));
+    BOOST_TEST(s.vni == 0U);
+    BOOST_REQUIRE(s.transit.has_value());
+    BOOST_TEST((s.transit->address == pad(nat_pub)));
+    BOOST_TEST((s.frame == pkt));
+    BOOST_TEST(r.c().edge_forwarded == 1U);
+    // The group's own block (a nat_block for the same key) wins.
+    r.in(tcp4(remote, nat_pub, 443, 5200));
+    BOOST_REQUIRE(r.hosts.sent.size() == 2U);
+    BOOST_TEST((r.hosts.sent[1].vtep == vtep(2)));
+    BOOST_TEST(!r.hosts.sent[1].transit.has_value());
+    BOOST_TEST((parsed(r.hosts.sent[1].frame).dst4 == nat_priv));
+    // Neither a block of ours nor a forwarded one, and a later fragment
+    // (no port to choose a block by): dropped as before.
+    r.in(tcp4(remote, nat_pub, 443, 9000));
+    r.in(ep::ethernet(ep::ipv4_packet(remote, nat_pub, pk::ipproto_udp, ep::udp(1, 2, 16), 63,
+                                      0x0010, {}, false)));
+    BOOST_TEST(r.c().edge_drop_no_block == 2U);
+    BOOST_TEST(r.hosts.sent.size() == 2U);
+    // A forwarded block of this role's own group is a loop.
+    r.delta({forward_block_entry(6144, 5)});
+    r.in(pkt);
+    BOOST_TEST(r.c().edge_drop_loop == 1U);
+    // Arriving by transit at a role that forwards the block too: never
+    // sent on a second time.
+    r.delta({forward_block_entry(6144, 9)});
+    r.fwd.from_transit(pkt, geneve::Transit{.family = 4, .address = pad(nat_pub)}, r.now);
+    BOOST_TEST(r.c().edge_drop_loop == 2U);
+    // Once the block's owner is back in this group, its reply is ours.
+    auto own = forward_block_entry(6144, 0);
+    own.kind = EdgeEntryKind::nat_block;
+    own.vni = vpc;
+    own.id = natgw;
+    own.owner_vtep = vtep(3);
+    r.delta({proto::detail::edge_remove_key(forward_block_entry(6144, 9)), own});
+    r.in(pkt);
+    BOOST_REQUIRE(r.hosts.sent.size() == 3U);
+    BOOST_TEST((r.hosts.sent[2].vtep == vtep(3)));
+}
+
+// A forwarded NAT reply is never fragmented: the receiving role could not
+// place the later fragments, which carry no port.
+BOOST_AUTO_TEST_CASE(a_forwarded_nat_reply_goes_whole_or_not_at_all) {
+    edge::EdgeForwarderConfig c = config();
+    c.inner_mtu = 1400;
+    Rig r{c};
+    r.delta({forward_block_entry(6144, 9)});
+    r.fwd.set_transit_groups(5, {{9, {vtep(0x91)}}});
+    const std::size_t limit = 1400 - 4;
+    // DF set: answered with the transit MTU, as any forward.
+    r.in(ep::ethernet(ep::ipv4_packet(remote, nat_pub, pk::ipproto_udp,
+                                      ep::udp(1, 6200, limit - 20 - 8 + 2), 63, 0x4000)));
+    BOOST_TEST(r.c().edge_ptb_sent == 1U);
+    // DF clear: dropped, not fragmented.
+    r.in(ep::ethernet(ep::ipv4_packet(remote, nat_pub, pk::ipproto_udp,
+                                      ep::udp(1, 6200, limit - 20 - 8 + 2), 63)));
+    BOOST_TEST(r.hosts.sent.empty());
+    BOOST_TEST(r.c().edge_frag == 0U);
+    BOOST_TEST(r.c().edge_drop_too_big == 2U);
+    // Exactly the limit goes whole.
+    r.in(ep::ethernet(
+        ep::ipv4_packet(remote, nat_pub, pk::ipproto_udp, ep::udp(1, 6200, limit - 20 - 8), 63)));
+    BOOST_TEST(r.hosts.sent.size() == 1U);
 }
 
 // The transit option is four bytes longer than the NIC pair: a packet

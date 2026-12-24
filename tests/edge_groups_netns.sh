@@ -22,7 +22,9 @@
 #      host 1 moves to it; edge 1 stays group 1 with host 2. The pool stays
 #      group 1's, so the internet routes it to edge 1 only, and edge 1's
 #      slice forwards the Elastic IP to group 2 over the underlay (the
-#      transit option). Each host leaves only through its own group.
+#      transit option), and host 1's NAT port block likewise (task 20),
+#      so gc's NAT replies reach it. Each host leaves only through its own
+#      group.
 #   3. Re-home: the internet takes a host route for the Elastic IP to edge
 #      2, where its address entry lives; edge 1 forwards nothing more.
 #   4. Back to one group: edge 1 takes the address entry again, both
@@ -489,12 +491,15 @@ after=$(forwarded e1)
 (($(transit e2) > 0)) || fail "edge 2 delivered no transit frame"
 [[ $(fetch "$inet" "http://$eip:$http_port/hello") == hello ]] ||
     fail "the internet cannot fetch from ga's Elastic IP through forward mode"
-# gb (host 2) still leaves by edge 1 from the NAT address. gc (host 1)
-# is not checked here: its NAT replies come back to the pool's group,
-# edge 1, whose frames host 1 no longer takes (rx_drop_not_edge), and a
-# forward entry covers a whole address, not one host's port block. A NAT
-# gateway whose hosts span groups is the gap recorded in tasks.md task
-# 15; gc is checked again once the groups merge in step 4.
+# The NAT gateway's hosts now span the groups (task 20): gb (host 2)
+# still leaves by edge 1, and gc (host 1) by edge 2, both from the NAT
+# address. gc's replies come back to the pool's group, edge 1, which
+# forwards host 1's port block to group 2 (forward_block), since host 1
+# no longer takes edge 1's frames (rx_drop_not_edge).
+before=$(forwarded e1)
+expect_nat "$gc" "$nat" 5120
+after=$(forwarded e1)
+((after > before)) || fail "edge 1 forwarded none of gc's NAT replies to group 2"
 expect_nat "$gb" "$nat" 6144
 reach "$ga" "$internet"
 echo "ok: two edge groups, the Elastic IP forwarded from group 1 to group 2 ($after packets)"

@@ -47,6 +47,12 @@ auto check_entry(const proto::EdgeEntry& e, proto::EdgeMappingKind frame) -> boo
                    e.port >= proto::nat_first_port &&
                    (e.port - proto::nat_first_port) % proto::nat_block_ports == 0 &&
                    !proto::detail::all_zero(e.owner_vtep);
+        case proto::EdgeEntryKind::forward_block:
+            return e.family == proto::edge_family_ipv4 && e.vni == 0 && e.id != 0 &&
+                   e.id <= 0xFFFF'FFFFU && e.port >= proto::nat_first_port &&
+                   (e.port - proto::nat_first_port) % proto::nat_block_ports == 0 &&
+                   proto::detail::all_zero(e.private_address) &&
+                   proto::detail::all_zero(e.owner_vtep);
     }
     return false;
 }

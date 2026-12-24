@@ -74,12 +74,14 @@ public:
                 }
                 break;
             }
-            case Kind::nat_block: {
+            case Kind::nat_block:
+            case Kind::forward_block: {
+                auto& into = e.kind == Kind::nat_block ? blocks : forward_blocks;
                 const auto key = std::pair{e.public_address, e.port};
                 if (put) {
-                    blocks[key] = e;
+                    into[key] = e;
                 } else {
-                    blocks.erase(key);
+                    into.erase(key);
                 }
                 break;
             }
@@ -87,7 +89,8 @@ public:
     }
 
     [[nodiscard]] auto size() const -> std::size_t {
-        return pools.size() + gateways.size() + addresses.size() + blocks.size() + forwards.size();
+        return pools.size() + gateways.size() + addresses.size() + blocks.size() + forwards.size() +
+               forward_blocks.size();
     }
 
     // Every entry as a put, in EdgeState::entries() order.
@@ -113,6 +116,9 @@ public:
         for (const auto& [k, e] : forwards) {
             out.push_back(e);
         }
+        for (const auto& [k, e] : forward_blocks) {
+            out.push_back(e);
+        }
         return out;
     }
 
@@ -123,7 +129,7 @@ public:
         if (state.size() != size() || state.address_count() != addresses.size() ||
             state.block_count() != blocks.size() || state.gateway_count() != gateways.size() ||
             state.pool_count() != pools.size() || state.forward_count() != forwards.size() ||
-            state.entries() != entries()) {
+            state.forward_block_count() != forward_blocks.size() || state.entries() != entries()) {
             return false;
         }
         auto all = entries();
@@ -141,6 +147,7 @@ public:
     std::map<std::pair<std::uint8_t, proto::Ipv6Address>, Entry> addresses;
     std::map<std::pair<proto::Ipv6Address, std::uint16_t>, Entry> blocks;
     std::map<std::pair<std::uint8_t, proto::Ipv6Address>, Entry> forwards;
+    std::map<std::pair<proto::Ipv6Address, std::uint16_t>, Entry> forward_blocks;
 
 private:
     static auto v4(const proto::Ipv6Address& a) -> proto::Ipv4Address {
@@ -188,6 +195,19 @@ private:
                 }
                 const auto* bg = state.block(v4(p.public_address), port);
                 if ((bw == nullptr) != (bg == nullptr) || (bg != nullptr && *bg != *bw)) {
+                    return false;
+                }
+                // forward_block() likewise.
+                const Entry* fw = nullptr;
+                for (const auto& [k, e] : forward_blocks) {
+                    if (v4(e.public_address) == v4(p.public_address) && port >= e.port &&
+                        port - e.port < proto::nat_block_ports) {
+                        fw = &e;
+                    }
+                }
+                const auto fg = state.forward_block(v4(p.public_address), port);
+                if ((fw == nullptr) != !fg.has_value() ||
+                    (fg && *fg != static_cast<std::uint32_t>(fw->id))) {
                     return false;
                 }
             }

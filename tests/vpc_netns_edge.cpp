@@ -47,9 +47,11 @@
 //                 version V with edge roles ADDR..., flagged peer (another
 //                 group, a forward target) or this role's own; "done ID"
 //   forward ID G  a delta that replaces the Elastic IP's address entry
-//                 with a forward entry to group G (forward mode); "done ID"
-//   address ID    a delta that puts the address entry back and removes the
-//                 forward one; "done ID"
+//                 with a forward entry to group G (forward mode), and role
+//                 1's NAT block with a forward_block entry to G (task 20);
+//                 "done ID"
+//   address ID    a delta that puts the address entry and the block back
+//                 and removes the forward ones; "done ID"
 //   status ID     "status ID forwarded=F transit=T in=I": the forwarder's
 //                 packets sent on to another group, taken from one, and
 //                 delivered to hosts
@@ -246,6 +248,25 @@ auto delta_frame(std::uint64_t server, std::uint64_t sequence, std::vector<proto
     return signed_mapping(std::move(m));
 }
 
+// NAT block `i` of the address (0: role 1's, 1: role 2's).
+auto nat_block(bool on_link, std::uint8_t i, const net::Ipv6Address& owner) -> proto::EdgeEntry {
+    proto::EdgeEntry block{};
+    block.kind = proto::EdgeEntryKind::nat_block;
+    block.family = proto::edge_family_ipv4;
+    block.length = 32;
+    block.vni = vni;
+    block.public_address = public4(on_link, nat_host);
+    block.id = nat_gateway;
+    block.owner_vtep = owner;
+    block.port =
+        static_cast<std::uint16_t>(first_block_port + ((first_owned_block + i) * block_ports));
+    return block;
+}
+
+auto host1_block(bool on_link, const net::Ipv6Address& host1) -> proto::EdgeEntry {
+    return nat_block(on_link, 0, host1);
+}
+
 auto mapping_frame(std::uint64_t server, bool on_link, const net::Ipv6Address& host1,
                    const net::Ipv6Address& host2) -> std::optional<std::vector<std::byte>> {
     using proto::EdgeEntry;
@@ -282,17 +303,7 @@ auto mapping_frame(std::uint64_t server, bool on_link, const net::Ipv6Address& h
     nat.owner_vtep = {};
     entries.push_back(nat);
     for (std::uint8_t i = 0; i < 2; ++i) {
-        EdgeEntry block{};
-        block.kind = EdgeEntryKind::nat_block;
-        block.family = proto::edge_family_ipv4;
-        block.length = 32;
-        block.vni = vni;
-        block.public_address = pub(nat_host);
-        block.id = nat_gateway;
-        block.owner_vtep = i == 0 ? host1 : host2;
-        block.port =
-            static_cast<std::uint16_t>(first_block_port + ((first_owned_block + i) * block_ports));
-        entries.push_back(block);
+        entries.push_back(nat_block(on_link, i, i == 0 ? host1 : host2));
     }
     EdgeEntry a6{};
     a6.kind = EdgeEntryKind::address;
@@ -554,11 +565,21 @@ auto main(int argc, char** argv) -> int {
             fwd.length = 32;
             fwd.public_address = eip.public_address;
             fwd.id = verb == "forward" ? std::stoul(words[2]) : 0;
+            // Role 1's NAT block goes with it (task 20): forwarded by port
+            // block to the same group, and back.
+            const auto block = host1_block(on_link, *opts->host1);
+            proto::EdgeEntry fwd_block = block;
+            fwd_block.kind = proto::EdgeEntryKind::forward_block;
+            fwd_block.vni = 0;
+            fwd_block.id = fwd.id;
+            fwd_block.owner_vtep = {};
             std::vector<proto::EdgeEntry> es;
             if (verb == "forward") {
-                es = {fwd, proto::detail::edge_remove_key(eip)};
+                es = {fwd, proto::detail::edge_remove_key(eip), fwd_block,
+                      proto::detail::edge_remove_key(block)};
             } else {
-                es = {eip, proto::detail::edge_remove_key(fwd)};
+                es = {eip, proto::detail::edge_remove_key(fwd), block,
+                      proto::detail::edge_remove_key(fwd_block)};
             }
             const auto frame = delta_frame(server, ++sequence, std::move(es));
             ok = frame && (*role)->edge_mapping(*frame) == Status::ok;

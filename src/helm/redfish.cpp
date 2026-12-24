@@ -841,7 +841,111 @@ auto parse_system(std::string_view body) -> std::expected<RedfishSystem, Redfish
             });
         }
     }
+    if (const auto* bios = doc->find("Bios"); bios != nullptr) {
+        if (const auto id = bios->string_at("@odata.id"); id) {
+            if (!valid_redfish_path(*id)) {
+                return std::unexpected(RedfishError::bad_value);
+            }
+            sys.bios = std::string{*id};
+        }
+    }
     return sys;
+}
+
+namespace {
+
+auto valid_bios_name(std::string_view name) noexcept -> bool {
+    return !name.empty() && name.size() <= max_bios_name && std::ranges::all_of(name, [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '.';
+    });
+}
+
+}  // namespace
+
+auto parse_bios(std::string_view body) -> std::expected<RedfishBios, RedfishError> {
+    auto doc = parse_json(body);
+    if (!doc) {
+        return std::unexpected(doc.error());
+    }
+    const auto* attrs = doc->find("Attributes");
+    if (attrs == nullptr || attrs->kind != JsonValue::Kind::object) {
+        return std::unexpected(RedfishError::missing_field);
+    }
+    if (attrs->keys.size() > max_bios_attributes) {
+        return std::unexpected(RedfishError::too_large);
+    }
+    RedfishBios out;
+    for (std::size_t i = 0; i < attrs->keys.size(); ++i) {
+        const auto& name = attrs->keys[i];
+        const auto& v = attrs->items[i];
+        if (!valid_bios_name(name)) {
+            return std::unexpected(RedfishError::bad_value);
+        }
+        std::string text;
+        switch (v.kind) {
+            case JsonValue::Kind::null:
+                break;
+            case JsonValue::Kind::boolean:
+                text = v.boolean ? "true" : "false";
+                break;
+            case JsonValue::Kind::number:
+            case JsonValue::Kind::string:
+                text = v.text;
+                break;
+            case JsonValue::Kind::array:
+            case JsonValue::Kind::object:
+                return std::unexpected(RedfishError::bad_value);
+        }
+        out.attributes.emplace(name, std::move(text));
+    }
+    if (const auto* settings = doc->find("@Redfish.Settings"); settings != nullptr) {
+        if (const auto* object = settings->find("SettingsObject"); object != nullptr) {
+            if (const auto id = object->string_at("@odata.id"); id) {
+                if (!valid_redfish_path(*id)) {
+                    return std::unexpected(RedfishError::bad_value);
+                }
+                out.settings = std::string{*id};
+            }
+        }
+    }
+    return out;
+}
+
+auto bios_settings_body(std::span<const BiosSetting> settings) -> std::string {
+    std::string body = R"({"@Redfish.SettingsApplyTime":{"ApplyTime":"OnReset"},"Attributes":{)";
+    bool first = true;
+    for (const auto& s : settings) {
+        if (!valid_bios_name(s.name)) {
+            return {};
+        }
+        if (!first) {
+            body += ',';
+        }
+        first = false;
+        body.append("\"").append(s.name).append("\":");
+        if (s.number) {
+            if (s.value.empty() ||
+                !std::ranges::all_of(s.value, [](char c) { return c >= '0' && c <= '9'; })) {
+                return {};
+            }
+            body += s.value;
+            continue;
+        }
+        body += '"';
+        for (const char c : s.value) {
+            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) {
+                return {};
+            }
+            if (c == '"' || c == '\\') {
+                body += '\\';
+            }
+            body += c;
+        }
+        body += '"';
+    }
+    body += "}}";
+    return body;
 }
 
 }  // namespace ak::helm

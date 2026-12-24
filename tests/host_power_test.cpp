@@ -389,6 +389,27 @@ BOOST_AUTO_TEST_CASE(an_unenrolled_helm_keeps_the_host_off) {
     BOOST_TEST(!seq.host_released());
 }
 
+// bluefield2-control-card Requirement 3.1: on a BlueField-2 a held host is
+// a parked host, left powered in its firmware; release powers on only a
+// host that is off.
+BOOST_AUTO_TEST_CASE(a_parked_host_stays_powered) {
+    FakePower power;
+    helm::BmcBackplane bp{power, helm::HostHold::park};
+    NoSlots obs;
+    helm::PowerSequencer seq{no_wait_config(), bp, obs};
+    const auto held = seq.boot(false);
+    BOOST_TEST(!held.host_released);
+    BOOST_TEST(power.s == HostPowerState::on);
+    BOOST_TEST(power.actions.empty());
+
+    const auto released = seq.boot(true);
+    BOOST_TEST(released.host_released);
+    BOOST_TEST(power.actions == (std::vector<std::string>{"on"}));  // a no-op on a host that is on
+    seq.hold_host();
+    BOOST_TEST(power.s == HostPowerState::on);
+    BOOST_TEST(!seq.host_released());
+}
+
 BOOST_AUTO_TEST_CASE(a_failed_power_on_is_not_a_released_host) {
     FakePower power;
     power.fail = true;

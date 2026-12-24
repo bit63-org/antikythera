@@ -414,6 +414,14 @@ struct DaemonConfig {
     // attached. Each failed check is reported once as a host fault. Null:
     // no card (harbor's QEMU rig, the backplane). Not owned.
     const CardGate* card_gate{nullptr};
+    // The host's BIOS through its BMC and the policy it must match
+    // (Requirement 3.2, task 3). Both set: a signed host_firmware_apply
+    // stages the differing attributes for the next boot, but only while
+    // firmware_apply_open (helm enrolled on this card boot: "at
+    // enrollment only"). The check itself is the card gate's. Not owned.
+    HostBios* host_bios{nullptr};
+    const HostFirmwarePolicy* firmware_policy{nullptr};
+    bool firmware_apply_open{false};
     // Empty: steady_clock::now.
     std::function<Clock::time_point()> clock;
 };
@@ -502,8 +510,10 @@ struct DaemonStats {
     std::uint64_t hardware_changes{0};   // reports that differed from the baseline
     std::uint64_t identity_failures{0};  // a role's identity could not be read (not unsupported)
     // BlueField card checks (bluefield2-control-card task 2).
-    std::uint64_t card_host_slots_dropped{0};  // host slots while the card does not serve
-    std::uint64_t card_blk_refused{0};         // oar-blk attaches refused for crypto
+    std::uint64_t card_host_slots_dropped{0};   // host slots while the card does not serve
+    std::uint64_t card_blk_refused{0};          // oar-blk attaches refused for crypto
+    std::uint64_t firmware_applies{0};          // host_firmware_apply staged (or already matching)
+    std::uint64_t firmware_applies_refused{0};  // unsigned, stale, closed, other model, BMC failed
     // Decommission (server-provisioning Requirement 5).
     std::uint64_t decommissions{0};            // accepted (or resumed)
     std::uint64_t decommissions_refused{0};    // unsigned, stale, or something still on the server
@@ -668,6 +678,8 @@ public:
         -> void override;
     auto on_boot_image(const proto::BootImage& assignment, std::span<const std::byte> frame)
         -> void override;
+    auto on_host_firmware_apply(const proto::HostFirmwareApply& order,
+                                std::span<const std::byte> frame) -> void override;
     auto on_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
         -> void override;
     auto on_decommission(const proto::Decommission& order, std::span<const std::byte> frame)
@@ -815,6 +827,10 @@ private:
         proto::Decommission order;
         std::vector<std::byte> frame;
     };
+    struct FirmwareApplyFrame {
+        proto::HostFirmwareApply order;
+        std::vector<std::byte> frame;
+    };
     // How one slot's media sanitize stands.
     enum class SanitizeStep : std::uint8_t {
         pending,
@@ -835,7 +851,7 @@ private:
                      proto::SelfTest, PowerPolicyFrame, StandingSetFrame, BootImageFrame,
                      HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
                      RevocationsFrame, SecurityFrame, CellKeyFrame, EdgeFrame, proto::FrameNotice,
-                     StreamFrame, EdgeGroupFrame>;
+                     StreamFrame, EdgeGroupFrame, FirmwareApplyFrame>;
     // Where a NIC with a kept record is plugged: its network role's slot
     // and function.
     struct MetadataHome {
@@ -979,6 +995,9 @@ private:
     // Sends a hardware_identity report when the identity changed.
     auto report_identity() -> void;
     // A host_power record: verified, sequenced, applied, reported.
+    // A host_firmware_apply record: verified, sequenced, staged, reported.
+    auto apply_host_firmware(const proto::HostFirmwareApply& order,
+                             std::span<const std::byte> frame) -> proto::CommandStatus;
     auto apply_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
         -> proto::CommandStatus;
     // host_power on: boots, or releases a held host onto a filled boot

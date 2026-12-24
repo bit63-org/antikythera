@@ -312,6 +312,17 @@
 //   Kinds 32-39 are left for the specs that claimed 29-31's neighbours;
 //   41 is helm-kvm-guests'.
 //
+// The host firmware policy (bluefield2-control-card Requirement 3.2), from
+// helm on a BlueField card at every card boot and after a staged apply:
+//   host_firmware_policy  -- kind 42
+//     model u8 (HostFirmwareModel, host_lifecycle.hpp) | state u8
+//     (HostFirmwareState) | count u8 (<= max_firmware_attributes; 0 for
+//     matches and unreadable, at least 1 for differs and staged) | rsvd [5]
+//     names  count x 32: the BIOS attribute names that differ (or that
+//       were staged), printable ASCII, non-empty, strictly increasing
+//   Names only: the values are the BMC's to show, and a setup password
+//   attribute must never carry one.
+//
 // The controller seals every VolumeKey for this server to the newest
 // transport key it holds. A cert_request's CSR is the role's own key pair
 // (the private key never leaves the role); its outer framing is checked
@@ -379,6 +390,7 @@
 #include "proto/codec.hpp"
 #include "proto/der.hpp"
 #include "proto/group_members.hpp"
+#include "proto/host_lifecycle.hpp"
 #include "proto/map_update.hpp"
 #include "proto/replica_config.hpp"
 #include "proto/standing_set.hpp"
@@ -496,6 +508,10 @@ inline constexpr std::uint16_t max_core_load = 1000;
 inline constexpr std::uint8_t max_emmc_life = 11;
 inline constexpr std::uint8_t max_emmc_pre_eol = 3;
 inline constexpr std::size_t decommission_progress_size = 8 + identity_text_size;
+inline constexpr std::size_t host_firmware_fixed_size = 8;
+inline constexpr std::size_t max_firmware_attributes = 32;
+inline constexpr std::size_t max_host_firmware_size =
+    host_firmware_fixed_size + (max_firmware_attributes * identity_text_size);
 inline constexpr std::uint8_t identity_secure_boot = 0x01;
 inline constexpr std::uint8_t identity_iommu = 0x02;
 inline constexpr std::uint8_t identity_host_reported = 0x04;
@@ -537,7 +553,8 @@ inline constexpr std::size_t max_report_size =
     report_header_size +
     std::max({max_inventory_size, max_group_usage_size, max_security_usage_size,
               max_replica_status_size, max_group_status_size, max_hardware_identity_size,
-              max_edge_usage_size, max_stream_status_size, max_card_status_size});
+              max_edge_usage_size, max_stream_status_size, max_card_status_size,
+              max_host_firmware_size});
 
 // Values are part of the wire protocol: never renumber.
 enum class ReportKind : std::uint16_t {
@@ -572,6 +589,7 @@ enum class ReportKind : std::uint16_t {
     stream_status = 30,
     credential_request = 31,
     card_status = 40,
+    host_firmware_policy = 42,
 };
 
 // What a data-plane slot holds (hardware_identity).
@@ -861,6 +879,20 @@ enum class FaultCode : std::uint16_t {
     card_mode = 8,
     host_unrestricted = 9,
     card_no_crypto = 10,
+    // helm's, on a BlueField card (Requirement 3.2): the host's BIOS
+    // settings differ from the host firmware policy, or could not be read
+    // through Redfish; the host stays parked. detail: how many attributes
+    // differ (0: unreadable). The names go in a host_firmware_policy
+    // report.
+    host_firmware_policy = 11,
+};
+
+// Values are part of the wire protocol: never renumber.
+enum class HostFirmwareState : std::uint8_t {
+    matches = 1,     // every attribute is as the policy says
+    differs = 2,     // the names that differ follow
+    unreadable = 3,  // the BMC's Bios resource could not be read
+    staged = 4,      // a signed apply staged the names that follow for the next boot
 };
 
 struct InventoryFunction {
@@ -1433,13 +1465,21 @@ struct CardStatus {
     friend auto operator==(const CardStatus&, const CardStatus&) -> bool = default;
 };
 
+struct HostFirmwareReport {
+    HostFirmwareModel model{HostFirmwareModel::r640};
+    HostFirmwareState state{HostFirmwareState::matches};
+    std::vector<IdentityText> names;  // strictly increasing
+    friend auto operator==(const HostFirmwareReport&, const HostFirmwareReport&) -> bool = default;
+};
+
 using ReportBody =
     std::variant<Inventory, CommandOutcome, PoolStateChange, VmExitedReport, MapApplied,
                  HostFaultReport, GroupUsage, ReplicaStatus, VolumeFault, AttachmentStatus,
                  DemotionConfirmed, OpOutcome, SnapshotProgress, Enrollment, CertRequest,
                  GroupMembership, GroupStatus, Capacity, GroupFault, ConversionProgress, ColdStart,
                  BootCache, HardwareIdentity, DecommissionProgress, CredentialRequest,
-                 SecurityUsage, EdgeApplied, EdgeUsage, NatUsage, StreamStatus, CardStatus>;
+                 SecurityUsage, EdgeApplied, EdgeUsage, NatUsage, StreamStatus, CardStatus,
+                 HostFirmwareReport>;
 
 struct Report {
     std::uint64_t server_id{0};
@@ -1457,7 +1497,7 @@ inline constexpr std::array report_kinds_after_contiguous{
     ReportKind::credential_request, ReportKind::security_usage,
     ReportKind::edge_applied,       ReportKind::edge_usage,
     ReportKind::nat_usage,          ReportKind::stream_status,
-    ReportKind::card_status};
+    ReportKind::card_status,        ReportKind::host_firmware_policy};
 [[nodiscard]] inline auto report_kind(const ReportBody& body) noexcept -> ReportKind {
     constexpr auto contiguous = static_cast<std::size_t>(ReportKind::conversion_progress);
     if (body.index() < contiguous) {
@@ -1487,7 +1527,7 @@ namespace detail {
     return r >= ExitReason::guest_shutdown && r <= ExitReason::vmm_failure;
 }
 [[nodiscard]] constexpr auto known(FaultCode c) noexcept -> bool {
-    return c >= FaultCode::iommu_fault && c <= FaultCode::card_no_crypto;
+    return c >= FaultCode::iommu_fault && c <= FaultCode::host_firmware_policy;
 }
 [[nodiscard]] constexpr auto known(ReplicaState s) noexcept -> bool {
     return s >= ReplicaState::in_sync && s <= ReplicaState::stale;
@@ -2096,6 +2136,34 @@ namespace detail {
             return std::unexpected(DecodeError::unknown_value);
         }
         if (i > 0 && c.temperatures[i - 1].sensor >= c.temperatures[i].sensor) {
+            return std::unexpected(DecodeError::not_ascending);
+        }
+    }
+    return {};
+}
+
+[[nodiscard]] constexpr auto known(HostFirmwareState s) noexcept -> bool {
+    return s >= HostFirmwareState::matches && s <= HostFirmwareState::staged;
+}
+
+[[nodiscard]] inline auto check_body(const HostFirmwareReport& f) noexcept
+    -> std::expected<void, DecodeError> {
+    if (!known(f.model) || !known(f.state)) {
+        return std::unexpected(DecodeError::unknown_value);
+    }
+    if (f.names.size() > max_firmware_attributes) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    const bool listed =
+        f.state == HostFirmwareState::differs || f.state == HostFirmwareState::staged;
+    if (listed == f.names.empty()) {
+        return std::unexpected(DecodeError::bad_id);
+    }
+    for (std::size_t i = 0; i < f.names.size(); ++i) {
+        if (!valid_text(f.names[i]) || f.names[i][0] == '\0') {
+            return std::unexpected(DecodeError::bad_text);
+        }
+        if (i > 0 && !(f.names[i - 1] < f.names[i])) {
             return std::unexpected(DecodeError::not_ascending);
         }
     }
@@ -3685,6 +3753,40 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
     return c;
 }
 
+[[nodiscard]] inline auto decode_host_firmware(std::span<const std::byte> body)
+    -> std::expected<HostFirmwareReport, DecodeError> {
+    BodyReader in{.r = wire::Reader{body}};
+    HostFirmwareReport f{};
+    f.model = static_cast<HostFirmwareModel>(in.u8());
+    f.state = static_cast<HostFirmwareState>(in.u8());
+    const std::size_t count = in.u8();
+    bool zero = in.zeros(5);
+    if (!in.ok) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (count > max_firmware_attributes) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    const auto size = host_firmware_fixed_size + (count * identity_text_size);
+    if (body.size() < size) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (body.size() > size) {
+        return std::unexpected(DecodeError::trailing_bytes);
+    }
+    f.names.resize(count);
+    for (auto& n : f.names) {
+        read_text(in, n);
+    }
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = check_body(f); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return f;
+}
+
 [[nodiscard]] inline auto decode_decommission_progress(std::span<const std::byte> body)
     -> std::expected<DecommissionProgress, DecodeError> {
     if (body.size() < decommission_progress_size) {
@@ -3775,6 +3877,16 @@ inline auto write_card_status(wire::Writer& w, const CardStatus& c) -> void {
     }
     for (const auto l : c.core_loads) {
         w.le16(l);
+    }
+}
+
+inline auto write_host_firmware(wire::Writer& w, const HostFirmwareReport& f) -> void {
+    w.u8(static_cast<std::uint8_t>(f.model));
+    w.u8(static_cast<std::uint8_t>(f.state));
+    w.u8(static_cast<std::uint8_t>(f.names.size()));
+    w.bytes(std::array<std::byte, 5>{});
+    for (const auto& n : f.names) {
+        write_text(w, n);
     }
 }
 
@@ -3899,6 +4011,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
                 write_provisioning_body(w, b);
             } else if constexpr (std::is_same_v<T, CardStatus>) {
                 write_card_status(w, b);
+            } else if constexpr (std::is_same_v<T, HostFirmwareReport>) {
+                write_host_firmware(w, b);
             } else if constexpr (volume_event_size<T> != 0) {
                 write_volume_event(w, b);
             } else if constexpr (std::is_same_v<T, Enrollment>) {
@@ -4042,6 +4156,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
             return wrap(detail::decode_stream_status(body));
         case ReportKind::card_status:
             return wrap(detail::decode_card_status(body));
+        case ReportKind::host_firmware_policy:
+            return wrap(detail::decode_host_firmware(body));
     }
     return std::unexpected(DecodeError::unknown_value);
 }

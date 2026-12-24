@@ -25,7 +25,7 @@ because its answers decide details in them.
     refused without crypto extensions; re-check on every card boot
   - _Requirements: 1.1, 1.2, 1.4, 2.1, 2.2_
 
-- [ ] 3. Parked host and host firmware policy
+- [x] 3. Parked host and host firmware policy (link 28, report 42, fault 11; helm_main wiring of the BMC comes with task 4)
   - Redfish `Bios` reads and pending-job writes in `RedfishPower`'s
     client; `HostFirmwarePolicy` (expected attributes per BMC model,
     R640 first) checked at enrollment and every card boot; differences

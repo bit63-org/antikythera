@@ -324,6 +324,11 @@ auto CardGate::faults() const -> std::vector<proto::HostFaultReport> {
     if (facts && !facts->crypto) {
         out.push_back({.code = proto::FaultCode::card_no_crypto, .slot = helm_board, .detail = 0});
     }
+    if (firmware) {
+        if (auto f = firmware->fault()) {
+            out.push_back(*f);
+        }
+    }
     return out;
 }
 

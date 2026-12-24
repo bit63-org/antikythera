@@ -4180,7 +4180,7 @@ auto card_gate(proto::CardMode mode, bool crypto, proto::HostRestriction restric
     f.mode = mode;
     f.crypto = crypto;
     f.serial = proto::identity_text("MT2133X00001");
-    return {.facts = f, .facts_error = std::nullopt, .restriction = restriction};
+    return {.facts = f, .facts_error = std::nullopt, .restriction = restriction, .firmware = {}};
 }
 
 BOOST_AUTO_TEST_CASE(a_card_that_fails_its_checks_parks_the_host) {
@@ -4272,6 +4272,96 @@ BOOST_AUTO_TEST_CASE(a_card_that_passes_changes_nothing) {
     BOOST_TEST(r.daemon.attached(net_slot));
     BOOST_TEST(r.daemon.attached(blk_slot));
     BOOST_TEST(r.count<proto::HostFaultReport>() == 0U);
+}
+
+// bluefield2-control-card task 3 (Requirement 3.2): a host firmware
+// difference parks the host and is reported by name; a signed apply
+// stages the differences, at enrollment only.
+BOOST_AUTO_TEST_CASE(host_firmware_differences_park_and_a_signed_apply_stages_them) {
+    struct AcceptOnes final : helm::RecordVerifier {
+        [[nodiscard]] auto verify(std::span<const std::byte> /*message*/,
+                                  std::span<const std::byte, proto::ed25519_signature_size> sig,
+                                  std::uint16_t /*key_id*/) const -> bool override {
+            return sig[0] == std::byte{1};
+        }
+    } verifier;
+    struct Bios final : helm::HostBios {
+        std::vector<std::vector<helm::BiosSetting>> staged;
+        auto read_bios() -> std::expected<helm::RedfishBios, helm::PowerError> override {
+            return std::unexpected(helm::PowerError::unreachable);
+        }
+        auto stage_bios(std::span<const helm::BiosSetting> s)
+            -> std::expected<void, helm::PowerError> override {
+            staged.emplace_back(s.begin(), s.end());
+            return {};
+        }
+    } bios;
+    const auto policy = *helm::host_firmware_policy({.model = proto::HostFirmwareModel::r640,
+                                                     .http_interface = "NIC.Slot.3-1-1",
+                                                     .boot_entry = "NIC.HttpDevice.1-1"});
+    auto gate = card_gate(proto::CardMode::dpu, true, proto::HostRestriction::restricted);
+    gate.firmware = helm::FirmwareCheck{.model = proto::HostFirmwareModel::r640,
+                                        .error = std::nullopt,
+                                        .differences = {"BootMode", "SecureBoot"}};
+    for (const bool open : {true, false}) {
+        bios.staged.clear();
+        Rig r{link_timeout,
+              nullptr,
+              false,
+              false,
+              nullptr,
+              nullptr,
+              {},
+              nullptr,
+              nullptr,
+              nullptr,
+              [&](helm::DaemonConfig& c) {
+                  c.card_gate = &gate;
+                  c.controller_keys = &verifier;
+                  c.host_bios = &bios;
+                  c.firmware_policy = &policy;
+                  c.firmware_apply_open = open;
+              }};
+        BOOST_TEST(!r.daemon.boot().host_released);
+        BOOST_TEST(
+            (r.last<proto::HostFaultReport>().code == proto::FaultCode::host_firmware_policy));
+        const auto first = r.last<proto::HostFirmwareReport>();
+        BOOST_TEST((first.state == proto::HostFirmwareState::differs));
+        BOOST_TEST(first.names.size() == 2U);
+
+        const auto apply = [&](std::uint64_t seq, std::uint8_t sig) {
+            proto::HostFirmwareApply a{.key_id = 1,
+                                       .server_id = server,
+                                       .seq = seq,
+                                       .model = proto::HostFirmwareModel::r640,
+                                       .signature = {}};
+            a.signature.fill(std::byte{sig});
+            const auto f = proto::encode_host_firmware_apply(a);
+            BOOST_REQUIRE(f.has_value());
+            r.daemon.on_host_firmware_apply(a, *f);
+            r.daemon.run_once(0ms);
+            const auto outcome = r.last<proto::CommandOutcome>();
+            BOOST_TEST(outcome.in_reply_to == seq);
+            BOOST_TEST(outcome.command == 0x801CU);
+            return outcome.status;
+        };
+        BOOST_TEST((apply(1, 2) == proto::CommandStatus::bad_signature));
+        if (open) {
+            BOOST_TEST((apply(2, 1) == proto::CommandStatus::ok));
+            BOOST_REQUIRE(bios.staged.size() == 1U);
+            BOOST_TEST(bios.staged[0].size() == 2U);
+            const auto staged = r.last<proto::HostFirmwareReport>();
+            BOOST_TEST((staged.state == proto::HostFirmwareState::staged));
+            BOOST_TEST(r.daemon.stats().firmware_applies == 1U);
+            // A replay is refused by its sequence number.
+            BOOST_TEST((apply(2, 1) == proto::CommandStatus::stale_sequence));
+        } else {
+            // Not at enrollment: never staged.
+            BOOST_TEST((apply(2, 1) == proto::CommandStatus::conflict));
+            BOOST_TEST(bios.staged.empty());
+        }
+        BOOST_TEST(!r.backplane.host);  // parked until the next card boot checks again
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

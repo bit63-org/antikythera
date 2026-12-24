@@ -166,6 +166,10 @@ auto BmcBackplane::link_ready(SlotNumber /*slot*/) -> bool {
 }
 
 auto BmcBackplane::set_host_power(bool on) -> bool {
+    if (!on && _hold == HostHold::park) {
+        _last_error.reset();
+        return true;
+    }
     auto r = on ? _power->power_on() : _power->power_off();
     if (!r) {
         _last_error = r.error();
@@ -719,6 +723,42 @@ auto RedfishPower::reset(std::string_view type) -> std::expected<void, PowerErro
     std::string body = R"({"ResetType":")";
     body.append(type).append(R"("})");
     auto reply = call(HttpVerb::post, _reset_target, body);
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    return {};
+}
+
+auto RedfishPower::read_bios() -> std::expected<RedfishBios, PowerError> {
+    auto f = fetch();
+    if (!f) {
+        return std::unexpected(f.error());
+    }
+    _bios = f->system.bios.value_or(_system + "/Bios");
+    auto reply = call(HttpVerb::get, _bios, {});
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    auto bios = parse_bios(reply->body);
+    if (!bios) {
+        return std::unexpected(PowerError::bad_response);
+    }
+    _bios_settings = bios->settings.value_or(_bios + "/Settings");
+    return std::move(*bios);
+}
+
+auto RedfishPower::stage_bios(std::span<const BiosSetting> settings)
+    -> std::expected<void, PowerError> {
+    if (_bios_settings.empty()) {
+        if (auto b = read_bios(); !b) {
+            return std::unexpected(b.error());
+        }
+    }
+    const auto body = bios_settings_body(settings);
+    if (body.empty() || settings.empty()) {
+        return std::unexpected(PowerError::bad_config);
+    }
+    auto reply = call(HttpVerb::patch, _bios_settings, body);
     if (!reply) {
         return std::unexpected(reply.error());
     }

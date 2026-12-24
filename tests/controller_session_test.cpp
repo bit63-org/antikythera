@@ -149,6 +149,11 @@ struct RecordingSink final : helm::ControllerSink {
         -> void override {
         placements.emplace_back(p, std::vector<std::byte>{frame.begin(), frame.end()});
     }
+    std::vector<std::pair<proto::HostFirmwareApply, std::vector<std::byte>>> firmware_applies;
+    auto on_host_firmware_apply(const proto::HostFirmwareApply& a, std::span<const std::byte> frame)
+        -> void override {
+        firmware_applies.emplace_back(a, std::vector<std::byte>{frame.begin(), frame.end()});
+    }
     std::vector<proto::RotateVtepKey> rotations;
     auto on_rotate_vtep_key(const proto::RotateVtepKey& k) -> void override {
         rotations.push_back(k);
@@ -515,6 +520,17 @@ auto card_placement_record(std::uint64_t to) -> std::vector<std::byte> {
     auto f = proto::encode_card_placement(p);
     BOOST_REQUIRE(f.has_value());
     return framed(RecordType::card_placement, *f);
+}
+
+auto firmware_apply_record(std::uint64_t to) -> std::vector<std::byte> {
+    const proto::HostFirmwareApply a{.key_id = key,
+                                     .server_id = to,
+                                     .seq = 3,
+                                     .model = proto::HostFirmwareModel::r640,
+                                     .signature = {}};
+    auto f = proto::encode_host_firmware_apply(a);
+    BOOST_REQUIRE(f.has_value());
+    return framed(RecordType::host_firmware_apply, *f);
 }
 
 auto rotate_record(std::uint64_t to) -> std::vector<std::byte> {
@@ -975,6 +991,29 @@ BOOST_FIXTURE_TEST_CASE(card_placements_reach_the_sink_unmodified, Fixture) {
     session.on_connected();
     auto bad = card_placement_record(server);
     bad[proto::record_header_size + 0x18] = std::byte{9};  // unknown placement
+    res = session.on_bytes(bad);
+    BOOST_REQUIRE(!res.has_value());
+    BOOST_TEST((res.error() == SessionError::bad_record));
+}
+
+// bluefield2-control-card task 3: helm verifies and stages it.
+BOOST_FIXTURE_TEST_CASE(host_firmware_applies_reach_the_sink_unmodified, Fixture) {
+    session.on_connected();
+    const auto apply = firmware_apply_record(server);
+    BOOST_REQUIRE(session.on_bytes(apply).has_value());
+    BOOST_REQUIRE(sink.firmware_applies.size() == 1U);
+    BOOST_TEST(sink.firmware_applies[0].first.seq == 3U);
+    BOOST_TEST(std::ranges::equal(sink.firmware_applies[0].second,
+                                  std::span{apply}.subspan(proto::record_header_size)));
+    session.on_disconnected();
+    session.on_connected();
+    auto res = session.on_bytes(firmware_apply_record(other_server));
+    BOOST_REQUIRE(!res.has_value());
+    BOOST_TEST((res.error() == SessionError::wrong_server));
+    session.on_disconnected();
+    session.on_connected();
+    auto bad = firmware_apply_record(server);
+    bad[proto::record_header_size + 0x18] = std::byte{9};  // unknown model
     res = session.on_bytes(bad);
     BOOST_REQUIRE(!res.has_value());
     BOOST_TEST((res.error() == SessionError::bad_record));

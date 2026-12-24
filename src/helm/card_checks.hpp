@@ -51,6 +51,7 @@
 #include <string_view>
 #include <vector>
 
+#include "helm/host_firmware_policy.hpp"
 #include "helm/host_power.hpp"
 #include "proto/report.hpp"
 
@@ -191,11 +192,20 @@ struct CardGate {
     std::optional<CardFacts> facts;  // nullopt: the card could not be read
     std::optional<CardCheckError> facts_error;
     proto::HostRestriction restriction{proto::HostRestriction::unknown};
+    // The host firmware policy, read through the BMC (Requirement 3.2,
+    // task 3). nullopt: not checked here (no BMC configured).
+    std::optional<FirmwareCheck> firmware;
 
-    // Boot the host, open the mailbox and enroll (Requirements 1.1, 2.2).
-    [[nodiscard]] auto serve() const noexcept -> bool {
+    // The card itself may run helm and enroll (Requirements 1.1, 2.2).
+    [[nodiscard]] auto card_ok() const noexcept -> bool {
         return facts && facts->mode == proto::CardMode::dpu &&
                restriction == proto::HostRestriction::restricted;
+    }
+    // Boot the host and open the mailbox: the card is fine and the host's
+    // firmware matches the policy. A firmware difference still enrolls,
+    // so the controller can send a signed apply (Requirement 3.2).
+    [[nodiscard]] auto serve() const noexcept -> bool {
+        return card_ok() && (!firmware || firmware->ok());
     }
     // Start or attach oar-blk (Requirement 1.2).
     [[nodiscard]] auto blk_allowed() const noexcept -> bool { return serve() && facts->crypto; }

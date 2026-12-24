@@ -319,6 +319,11 @@ auto HelmDaemon::boot() -> BootResult {
         for (const auto& fault : _config.card_gate->faults()) {
             report(fault);
         }
+        if (_config.card_gate->firmware) {
+            // The names (Requirement 3.2), matching or not, so the
+            // controller sees the policy checked on this card boot.
+            report(_config.card_gate->firmware->report());
+        }
         _card_reported = true;
     }
     // A card that does not serve keeps the host parked (Requirements 1.1
@@ -496,6 +501,42 @@ auto HelmDaemon::boot_if_due() -> void {
             _config.on_boot(result);
         }
     }
+}
+
+auto HelmDaemon::apply_host_firmware(const proto::HostFirmwareApply& order,
+                                     std::span<const std::byte> frame) -> proto::CommandStatus {
+    constexpr auto command = proto::link_record_command(proto::RecordType::host_firmware_apply);
+    const auto answer = [&](proto::CommandStatus status) {
+        _router.record_outcome(order.seq, command, status);
+        return status;
+    };
+    if (_config.controller_keys == nullptr || frame.size() != proto::host_firmware_apply_size ||
+        !_config.controller_keys->verify(proto::host_lifecycle_signed_bytes(frame), order.signature,
+                                         order.key_id)) {
+        return answer(proto::CommandStatus::bad_signature);
+    }
+    if (const auto claimed = _router.claim_sequence(order.seq, command);
+        claimed != proto::CommandStatus::ok) {
+        return answer(claimed);
+    }
+    const auto* gate = _config.card_gate;
+    if (_config.host_bios == nullptr || _config.firmware_policy == nullptr || gate == nullptr ||
+        !gate->firmware) {
+        return answer(proto::CommandStatus::unsupported);
+    }
+    // At enrollment only (design "Parked host"): a running server's BIOS
+    // is never changed from the controller, so a stolen controller key
+    // cannot quietly re-open a server's boot order.
+    if (!_config.firmware_apply_open || order.model != _config.firmware_policy->model) {
+        return answer(proto::CommandStatus::conflict);
+    }
+    auto staged =
+        stage_host_firmware(*_config.host_bios, *_config.firmware_policy, *gate->firmware);
+    if (!staged) {
+        return answer(proto::CommandStatus::internal_error);
+    }
+    report(*staged);
+    return answer(proto::CommandStatus::ok);
 }
 
 auto HelmDaemon::apply_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
@@ -1116,6 +1157,11 @@ auto HelmDaemon::on_boot_image(const proto::BootImage& assignment, std::span<con
     enqueue(BootImageFrame{.assignment = assignment, .frame = {frame.begin(), frame.end()}});
 }
 
+auto HelmDaemon::on_host_firmware_apply(const proto::HostFirmwareApply& order,
+                                        std::span<const std::byte> frame) -> void {
+    enqueue(FirmwareApplyFrame{.order = order, .frame = {frame.begin(), frame.end()}});
+}
+
 auto HelmDaemon::on_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
     -> void {
     enqueue(HostPowerFrame{.order = order, .frame = {frame.begin(), frame.end()}});
@@ -1233,6 +1279,11 @@ auto HelmDaemon::handle(Item& item) -> void {
             _router.record_outcome(order->order.seq,
                                    proto::link_record_command(proto::RecordType::host_power),
                                    proto::CommandStatus::conflict);
+        } else if (const auto* apply = std::get_if<FirmwareApplyFrame>(&item)) {
+            _router.record_outcome(
+                apply->order.seq,
+                proto::link_record_command(proto::RecordType::host_firmware_apply),
+                proto::CommandStatus::conflict);
         }
         const std::scoped_lock lock{_inbox_mutex};
         ++_stats.decommission_dropped;
@@ -1367,6 +1418,11 @@ auto HelmDaemon::handle(Item& item) -> void {
             _sequencer.release_host()) {
             watch_host_start();
         }
+    } else if (const auto* apply = std::get_if<FirmwareApplyFrame>(&item)) {
+        const auto status = apply_host_firmware(apply->order, apply->frame);
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(status == proto::CommandStatus::ok ? _stats.firmware_applies
+                                              : _stats.firmware_applies_refused);
     } else if (const auto* order = std::get_if<HostPowerFrame>(&item)) {
         const auto status = apply_host_power(order->order, order->frame);
         const std::scoped_lock lock{_inbox_mutex};

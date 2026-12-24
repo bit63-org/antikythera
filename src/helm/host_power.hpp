@@ -118,17 +118,53 @@ public:
     virtual auto shutdown() -> std::expected<void, PowerError> = 0;
 };
 
+// The host's BIOS settings through its BMC (bluefield2-control-card
+// Requirement 3.2): read them, and stage changes for the host's next boot.
+// Staging never reboots the host: that is the caller's to decide.
+class HostBios {
+public:
+    HostBios() = default;
+    HostBios(const HostBios&) = delete;
+    auto operator=(const HostBios&) -> HostBios& = delete;
+    HostBios(HostBios&&) = delete;
+    auto operator=(HostBios&&) -> HostBios& = delete;
+    virtual ~HostBios() = default;
+
+    [[nodiscard]] virtual auto read_bios() -> std::expected<RedfishBios, PowerError> = 0;
+    virtual auto stage_bios(std::span<const BiosSetting> settings)
+        -> std::expected<void, PowerError> = 0;
+};
+
 // ---- the PowerSequencer's view ---------------------------------------------
+
+// What holding the host means on a BMC-powered profile.
+enum class HostHold : std::uint8_t {
+    // Power the host off (dpu-profiles Requirement 3.2): helm is powered
+    // apart from the host.
+    power_off,
+    // Leave it powered, in its own firmware (bluefield2-control-card
+    // Requirement 3.1): helm runs on a card the host powers, so helm only
+    // runs while the host is on, and a card boot is a host boot. Holding
+    // changes nothing at the BMC; the host is parked because helm, its only
+    // boot source, answers nothing on the host port. Releasing powers on a
+    // host that is off and otherwise leaves it to the firmware's boot retry
+    // (the R640 policy's BootSeqRetry), so a helm restart never resets a
+    // running host. host_power `hold` restarts the host into its firmware
+    // itself (task 4).
+    park,
+};
 
 class BmcBackplane final : public Backplane {
 public:
     // `power` must outlive the backplane.
-    explicit BmcBackplane(HostPower& power) noexcept : _power{&power} {}
+    explicit BmcBackplane(HostPower& power, HostHold hold = HostHold::power_off) noexcept
+        : _power{&power}, _hold{hold} {}
 
     // No slots on a DPU profile: refused, and never link-ready.
     auto set_slot_power(SlotNumber slot, bool on) -> bool override;
     auto link_ready(SlotNumber slot) -> bool override;
-    // true: power_on(); false: power_off().
+    // true: power_on() (a no-op on a host that is on); false: power_off(),
+    // or nothing when parking.
     auto set_host_power(bool on) -> bool override;
 
     // Why the last set_host_power failed, if it did.
@@ -138,6 +174,7 @@ public:
 
 private:
     HostPower* _power;
+    HostHold _hold;
     std::optional<PowerError> _last_error;
 };
 
@@ -252,7 +289,7 @@ struct RedfishConfig {
     bool http_boot{true};
 };
 
-class RedfishPower final : public HostPower {
+class RedfishPower final : public HostPower, public HostBios {
 public:
     RedfishPower(RedfishConfig config, BmcCredentials credentials,
                  std::unique_ptr<HttpsTransport> transport) noexcept;
@@ -262,6 +299,13 @@ public:
     auto power_off() -> std::expected<void, PowerError> override;
     auto restart() -> std::expected<void, PowerError> override;
     auto shutdown() -> std::expected<void, PowerError> override;
+
+    // GET the system's Bios resource (its Bios link, else <system>/Bios).
+    [[nodiscard]] auto read_bios() -> std::expected<RedfishBios, PowerError> override;
+    // PATCH its settings object (as the last read named it, else
+    // <bios>/Settings) with ApplyTime OnReset.
+    auto stage_bios(std::span<const BiosSetting> settings)
+        -> std::expected<void, PowerError> override;
 
     // The system path in use (after discovery), or empty.
     [[nodiscard]] auto system_path() const noexcept -> const std::string& { return _system; }
@@ -284,6 +328,8 @@ private:
     std::unique_ptr<HttpsTransport> _transport;
     std::string _system;
     std::string _reset_target;
+    std::string _bios;
+    std::string _bios_settings;
 };
 
 // ---- IPMI ----------------------------------------------------------------------

@@ -691,9 +691,10 @@ BOOST_AUTO_TEST_CASE(link_frames_the_new_records) {
         BOOST_REQUIRE(r->has_value());
         BOOST_TEST(((*r)->type == t));
     }
-    // 27-29 belong to no record yet, and stay unknown here (19 is the
-    // security policy, 20 the edge mapping, 26 the card placement).
-    for (int t : {27, 28, 29}) {
+    // 27 and 29 belong to no record yet, and stay unknown here (19 is the
+    // security policy, 20 the edge mapping, 26 the card placement, 28 the
+    // host firmware apply).
+    for (int t : {27, 29}) {
         BOOST_TEST(!proto::encode_record(static_cast<proto::RecordType>(t), {}).has_value());
     }
 }

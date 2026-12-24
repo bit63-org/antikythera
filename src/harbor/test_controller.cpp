@@ -1507,6 +1507,7 @@ constexpr std::array kind_names{
     std::pair{"nat_usage", proto::ReportKind::nat_usage},
     std::pair{"stream_status", proto::ReportKind::stream_status},
     std::pair{"card_status", proto::ReportKind::card_status},
+    std::pair{"host_firmware_policy", proto::ReportKind::host_firmware_policy},
 };
 
 template<typename T, std::size_t N>
@@ -2139,6 +2140,12 @@ auto to_string(const proto::Report& report) -> std::string {
                        << ",restriction=" << static_cast<int>(c.restriction)
                        << ",flags=" << int{c.flags};
                 }
+            } else if constexpr (std::is_same_v<T, proto::HostFirmwareReport>) {
+                os << " model=" << static_cast<int>(b.model)
+                   << " state=" << static_cast<int>(b.state);
+                for (const auto& n : b.names) {
+                    os << " attribute=" << proto::identity_text_view(n);
+                }
             } else if constexpr (std::is_same_v<T, proto::CardStatus>) {
                 os << " running=" << static_cast<int>(b.running_slot)
                    << " fallback=" << (b.fallback_slot ? static_cast<int>(*b.fallback_slot) : 0)
@@ -2308,6 +2315,7 @@ auto TestController::handle(const proto::Record& rec)
         case proto::RecordType::power_policy:
         case proto::RecordType::boot_image:
         case proto::RecordType::card_placement:
+        case proto::RecordType::host_firmware_apply:
         case proto::RecordType::vtep_credential:
         case proto::RecordType::credential_revocations:
         case proto::RecordType::rotate_vtep_key:

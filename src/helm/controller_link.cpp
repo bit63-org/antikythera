@@ -388,6 +388,17 @@ auto ControllerSession::handle(const proto::Record& rec) -> std::expected<void, 
             _sink->on_card_placement(*placement, rec.payload);
             return {};
         }
+        case proto::RecordType::host_firmware_apply: {
+            auto order = proto::decode_host_firmware_apply(rec.payload);
+            if (!order) {
+                return std::unexpected(SessionError::bad_record);
+            }
+            if (order->server_id != _server_id) {
+                return std::unexpected(SessionError::wrong_server);
+            }
+            _sink->on_host_firmware_apply(*order, rec.payload);
+            return {};
+        }
         case proto::RecordType::vtep_credential: {
             auto credential = proto::decode_vtep_credential(rec.payload);
             if (!credential) {

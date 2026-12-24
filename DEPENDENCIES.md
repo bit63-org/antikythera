@@ -106,6 +106,35 @@ build also works against system packages. See
   The password is passed in `IPMI_PASSWORD` (`ipmitool -E`), never on the
   command line. Any 1.8.x release works; nothing links against it.
 
+### Card image tools — BlueField card image
+- **Status**: Optional, needed only to build the card image
+  (`card/build-image.sh`, bluefield2-control-card task 5); not a build
+  dependency of the C++ tree. Ubuntu 24.04 packages:
+  - `erofs-utils` (`mkfs.erofs`, 1.7 or later) and `cryptsetup-bin`
+    (`veritysetup`) for the root and its dm-verity tree; the arm64 CI
+    job installs both and builds the root (`--root-only`);
+  - `systemd-ukify` with `systemd-boot-efi` (the x86_64 EFI stub) or
+    `systemd-boot-efi:arm64` (the aarch64 one, `linuxaa64.efi.stub`),
+    and `sbsigntool` (`sbsign`) for the signed UKIs;
+  - `busybox-static` for the debug image's shell (`--debug`), built for
+    the image's architecture;
+  - `gdisk` and `qemu-system-x86` for `card/boot-smoke.sh`.
+- The kernel is the card variant of `harbor/kernel/build.sh` (see "hull
+  kernel source"); an arm64 build needs `gcc-aarch64-linux-gnu`.
+
+### NVIDIA virtio-net controller — vendored into the card image
+- **Status**: not yet vendored. `card/vendor.manifest` lists vendored
+  files by SHA-256, source name and destination; it is empty until
+  bluefield2-control-card task 13 picks the newest BFB release with
+  BlueField-2 virtio-net emulation and checks that its licence allows
+  shipping the controller in our image (design, open question 4). If it
+  does not, dpu-profiles' VF fallback becomes the default and nothing
+  is vendored.
+- **Purpose**: emulates the guests' virtio-net functions on the card.
+  Never built here and never committed: the files come from the BFB,
+  are given to `card/build-image.sh --vendor-dir`, and are refused on a
+  digest mismatch.
+
 ### Python 3 and the openssl CLI — harbor's Redfish case
 - **Status**: Optional, test only. `redfish_harbor` (ctest) runs
   `harbor/redfish_mock.py` (standard library only) as the BMC and makes

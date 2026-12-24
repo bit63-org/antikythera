@@ -30,8 +30,16 @@
 //                      grammar and kept as text (helm reads none).
 //   parse_systems      the ComputerSystem collection's member paths.
 //   parse_system       a ComputerSystem: PowerState, the Reset action's
-//                      target, and whether UefiHttp is an allowed boot
-//                      override target.
+//                      target, whether UefiHttp is an allowed boot
+//                      override target, and its Bios resource.
+//   parse_bios         a Bios resource (bluefield2-control-card
+//                      Requirement 3.2): its Attributes as text (strings
+//                      as they are, numbers as their lexeme, booleans
+//                      true/false, null empty; an array or object value
+//                      is refused) and the settings object pending
+//                      changes go to (@Redfish.Settings).
+//   bios_settings_body the PATCH body that stages attributes for the next
+//                      boot (@Redfish.SettingsApplyTime OnReset).
 //
 // Every path taken from a BMC reply goes back into a request line, so it
 // must start with "/redfish/v1/", be at most max_redfish_path bytes, and
@@ -43,6 +51,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -154,7 +163,31 @@ struct RedfishSystem {
     std::optional<std::string> reset_target;  // Actions/#ComputerSystem.Reset/target
     // nullopt: the BMC does not list the allowed override targets.
     std::optional<bool> uefi_http_allowed;
+    std::optional<std::string> bios;  // Bios/@odata.id
 };
+
+inline constexpr std::size_t max_bios_attributes = 4096;
+inline constexpr std::size_t max_bios_name = 64;
+
+struct RedfishBios {
+    std::map<std::string, std::string, std::less<>> attributes;
+    std::optional<std::string> settings;  // @Redfish.Settings/SettingsObject/@odata.id
+};
+
+[[nodiscard]] auto parse_bios(std::string_view body) -> std::expected<RedfishBios, RedfishError>;
+
+// One attribute to stage. A number goes out as a JSON number, so its
+// value must be decimal digits.
+struct BiosSetting {
+    std::string name;
+    std::string value;
+    bool number{false};
+    friend auto operator==(const BiosSetting&, const BiosSetting&) -> bool = default;
+};
+
+// Empty if a name is empty, too long or not [A-Za-z0-9_.], a value holds
+// a control byte, or a number is not digits.
+[[nodiscard]] auto bios_settings_body(std::span<const BiosSetting> settings) -> std::string;
 
 // A ComputerSystem collection (/redfish/v1/Systems): its member paths.
 [[nodiscard]] auto parse_systems(std::string_view body)

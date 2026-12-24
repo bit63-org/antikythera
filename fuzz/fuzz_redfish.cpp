@@ -6,11 +6,13 @@
 // fields. Every path an accepted reply yields must be one helm may put in
 // a request line, and an accepted body must fit its limit.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "helm/redfish.hpp"
 
@@ -36,6 +38,40 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     if (const auto sys = helm::parse_system(text); sys) {
         if (sys->reset_target && !helm::valid_redfish_path(*sys->reset_target)) {
             std::abort();
+        }
+    }
+    if (const auto sys = helm::parse_system(text);
+        sys && sys->bios && !helm::valid_redfish_path(*sys->bios)) {
+        std::abort();
+    }
+    // A Bios resource (bluefield2-control-card task 3): its settings path
+    // is usable, and staging the attributes it read back (as strings)
+    // gives a body that parses to the same values.
+    if (const auto bios = helm::parse_bios(text); bios) {
+        if (bios->settings && !helm::valid_redfish_path(*bios->settings)) {
+            std::abort();
+        }
+        std::vector<helm::BiosSetting> settings;
+        for (const auto& [name, value] : bios->attributes) {
+            settings.push_back({.name = name, .value = value, .number = false});
+        }
+        const auto body = helm::bios_settings_body(settings);
+        const bool clean = std::ranges::none_of(settings, [](const helm::BiosSetting& s) {
+            return std::ranges::any_of(
+                s.value, [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7F; });
+        });
+        if (clean) {
+            auto doc = helm::parse_json(body);
+            const auto* attrs = doc ? doc->find("Attributes") : nullptr;
+            if (attrs == nullptr || attrs->keys.size() != settings.size()) {
+                std::abort();
+            }
+            for (std::size_t i = 0; i < settings.size(); ++i) {
+                if (attrs->keys[i] != settings[i].name ||
+                    attrs->items[i].text != settings[i].value) {
+                    std::abort();
+                }
+            }
         }
     }
     // A path the reader accepts never yields a request that breaks framing.

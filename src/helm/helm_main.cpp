@@ -438,7 +438,11 @@ auto run(const helm::HelmConfig& cfg) -> int {
                          static_cast<int>(f.code), f.detail);
         }
     }
-    const bool card_refuses = card_gate && !card_gate->serve();
+    // The host firmware policy (task 3) joins the gate once helm drives
+    // the BMC on bluefield2 (task 4): the daemon already parks the host,
+    // reports the differences and takes a signed apply.
+    const bool card_refuses = card_gate && !card_gate->card_ok();
+    const bool card_parks = card_gate && !card_gate->serve();
 
     helm::Enrollment enrollment{store ? &*store : nullptr};
     if (auto ok = enrollment.load(); !ok) {
@@ -603,7 +607,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
     std::unique_ptr<helm::HttpBootRunner> http_boot;
     // Nor does it answer DHCP or HTTP on the host port (Requirement 3.1:
     // the host is parked).
-    if (cfg.http_boot && images && !card_refuses) {
+    if (cfg.http_boot && images && !card_parks) {
         helm::HttpBootConfig http{};
         http.client_mac = *cfg.http_boot_mac;
         http_boot = std::make_unique<helm::HttpBootRunner>(http);
@@ -875,7 +879,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
 #endif
     // A card that failed its checks opens no mailbox (Requirement 1.1):
     // the host port stays detached.
-    if (cfg.mailbox_link && !card_refuses) {
+    if (cfg.mailbox_link && !card_parks) {
         auto opened = helm::PacketLink::open(*cfg.mailbox_link);
         if (!opened) {
             std::println(stderr, "{}: mailbox-link {}: {}", log_name, *cfg.mailbox_link,

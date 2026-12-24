@@ -30,7 +30,21 @@
 //   0x18  reserved   [8]  zero
 //   0x20  signature  [64] Ed25519 over bytes [0x00, 0x20)
 //
-// Both carry a sequence number from the same per-server space as
+// host_firmware_apply (link type 28; .kiro/specs/bluefield2-control-card/
+// Requirement 3.2, design "Parked host"; little-endian, fixed 0x60 bytes):
+//   0x00  magic      u32  'AKHF'
+//   0x04  version    u16  frame format version (1)
+//   0x06  key_id     u16  controller key that signed it; non-zero
+//   0x08  server_id  u64  target server; non-zero
+//   0x10  seq        u64  non-zero; the server's envelope sequence space
+//   0x18  model      u8   HostFirmwareModel: the policy helm stages
+//   0x19  reserved   [7]  zero
+//   0x20  signature  [64] Ed25519 over bytes [0x00, 0x20)
+// It names the policy rather than carrying attributes: helm stages the
+// policy it already checks against, so the controller cannot use it to
+// write any other BIOS setting.
+//
+// All three carry a sequence number from the same per-server space as
 // envelopes, so a replayed power or decommission order is refused like a
 // replayed command. `force` is meaningless for `on` and must be 0 there.
 //
@@ -55,10 +69,12 @@ namespace ak::proto {
 
 inline constexpr std::uint32_t host_power_magic = 0x5048'4B41;    // "AKHP" as little-endian bytes
 inline constexpr std::uint32_t decommission_magic = 0x4344'4B41;  // "AKDC" as little-endian bytes
+inline constexpr std::uint32_t host_firmware_apply_magic = 0x4648'4B41;  // "AKHF"
 inline constexpr std::uint16_t host_lifecycle_version = 1;
 inline constexpr std::size_t host_lifecycle_signed_size = 0x20;
 inline constexpr std::size_t host_power_size = host_lifecycle_signed_size + ed25519_signature_size;
 inline constexpr std::size_t decommission_size = host_power_size;
+inline constexpr std::size_t host_firmware_apply_size = host_power_size;
 
 // Values are part of the wire protocol: never renumber.
 enum class HostPowerAction : std::uint8_t {
@@ -90,6 +106,26 @@ struct HostPower {
     bool force{false};
     Ed25519Signature signature{};
     friend auto operator==(const HostPower&, const HostPower&) -> bool = default;
+};
+
+// The host firmware policies helm knows (bluefield2-control-card
+// Requirement 3.2): one per BMC and board model. Values are part of the
+// wire protocol: never renumber.
+enum class HostFirmwareModel : std::uint8_t {
+    r640 = 1,  // Dell PowerEdge R640 (iDRAC 9)
+};
+
+[[nodiscard]] constexpr auto known(HostFirmwareModel m) noexcept -> bool {
+    return m == HostFirmwareModel::r640;
+}
+
+struct HostFirmwareApply {
+    KeyId key_id{no_key_id};
+    std::uint64_t server_id{0};
+    std::uint64_t seq{0};
+    HostFirmwareModel model{HostFirmwareModel::r640};
+    Ed25519Signature signature{};
+    friend auto operator==(const HostFirmwareApply&, const HostFirmwareApply&) -> bool = default;
 };
 
 struct Decommission {
@@ -289,6 +325,55 @@ inline auto write_lifecycle_header(wire::Writer& w, std::uint32_t magic, KeyId k
     detail::write_lifecycle_header(w, decommission_magic, d.key_id, d.server_id, d.seq);
     w.bytes(std::array<std::byte, 8>{});
     w.bytes(d.signature);
+    return out;
+}
+
+// Strict decode. Does not verify the signature.
+[[nodiscard]] inline auto decode_host_firmware_apply(std::span<const std::byte> bytes)
+    -> std::expected<HostFirmwareApply, DecodeError> {
+    if (auto ok = detail::check_frame_size(bytes.size(), host_firmware_apply_size); !ok) {
+        return std::unexpected(ok.error());
+    }
+    wire::Reader r{bytes};
+    const auto h = detail::read_lifecycle_header(r);
+    HostFirmwareApply a;
+    a.key_id = h.key_id;
+    a.server_id = h.server_id;
+    a.seq = h.seq;
+    a.model = static_cast<HostFirmwareModel>(r.u8().value_or(0));
+    const bool zero = detail::all_zero(r.bytes(7).value_or(std::span<const std::byte>{}));
+    std::ranges::copy(r.bytes(ed25519_signature_size).value_or(std::span<const std::byte>{}),
+                      a.signature.begin());
+    if (auto ok = detail::check_magic_version(h, host_firmware_apply_magic); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = detail::check_lifecycle_header(a.key_id, a.server_id, a.seq); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (!known(a.model)) {
+        return std::unexpected(DecodeError::unknown_value);
+    }
+    return a;
+}
+
+[[nodiscard]] inline auto encode_host_firmware_apply(const HostFirmwareApply& a)
+    -> std::expected<std::vector<std::byte>, DecodeError> {
+    if (auto ok = detail::check_lifecycle_header(a.key_id, a.server_id, a.seq); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (!known(a.model)) {
+        return std::unexpected(DecodeError::unknown_value);
+    }
+    std::vector<std::byte> out;
+    out.reserve(host_firmware_apply_size);
+    wire::Writer w{out};
+    detail::write_lifecycle_header(w, host_firmware_apply_magic, a.key_id, a.server_id, a.seq);
+    w.u8(static_cast<std::uint8_t>(a.model));
+    w.bytes(std::array<std::byte, 7>{});
+    w.bytes(a.signature);
     return out;
 }
 

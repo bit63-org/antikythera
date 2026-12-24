@@ -203,7 +203,7 @@ auto facts(proto::CardMode mode, bool crypto) -> helm::CardFacts {
 }
 
 auto gate(std::optional<helm::CardFacts> f, proto::HostRestriction r) -> helm::CardGate {
-    return {.facts = std::move(f), .facts_error = std::nullopt, .restriction = r};
+    return {.facts = std::move(f), .facts_error = std::nullopt, .restriction = r, .firmware = {}};
 }
 
 }  // namespace

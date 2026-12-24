@@ -64,6 +64,31 @@ change needs a host reboot and may be an attack. At enrollment the
 controller can send a signed apply, and helm stages the attributes as a
 pending BIOS job for the next boot.
 
+Task 3 built this as follows. The fault is `host_firmware_policy` (11),
+whose detail is the number of differing attributes (0 when the `Bios`
+resource could not be read). The names travel in report kind 42
+`host_firmware_policy`: the model, a state (`matches`, `differs`,
+`unreadable`, `staged`) and up to 32 names. Values are never reported,
+so a password attribute cannot leak. A difference still lets helm
+enroll, since the apply arrives over the controller link, but the host
+stays parked. The apply is link record 28 `host_firmware_apply`, a
+lifecycle frame like `host_power` (magic `AKHF`, sequence number,
+signature). It names a policy model and carries no attributes, so the
+controller key can stage only the policy helm already checks against.
+helm accepts it only while the daemon's `firmware_apply_open` is set:
+helm enrolled on this card boot. The setup password, Secure Boot's db
+contents and the iDRAC's dedicated port are not BIOS attributes, so they
+wait for task 13 (see `helm/host_firmware_policy.hpp`).
+`AcPwrRcvryUserDelay` is task 4's. helm_main hands the daemon a
+`HostBios` once task 4 wires the BMC on `bluefield2`.
+
+Parking itself is `BmcBackplane` with `HostHold::park`. Holding the host
+changes nothing at the BMC. Releasing it powers on only a host that is
+off, and otherwise leaves the boot to the firmware's boot retry, which
+the R640 policy requires (`BootSeqRetry = Enabled`). So a helm restart
+never resets a host that is running hull. host_power `hold` restarts the
+host into its firmware itself (task 4).
+
 While parked, helm answers nothing on the host port. The host's UEFI
 retries HTTP boot and then sits in its boot menu, behind the setup
 password, until helm serves boot.
@@ -292,8 +317,9 @@ Reserved on 2026-12-01 and re-checked against `main` in task 1
 
 | Space | Numbers |
 |---|---|
-| Link records | 26 `card_placement` (40 was reserved, but fleet-cells took 40-49 for its cell key records before task 1 ran) |
-| Report kinds | 40 `card_status` |
+| Link records | 26 `card_placement` (40 was reserved, but fleet-cells took 40-49 for its cell key records before task 1 ran); 28 `host_firmware_apply` (task 3; 27 is helm-kvm-guests') |
+| Report kinds | 40 `card_status`; 42 `host_firmware_policy` (task 3; 41 is helm-kvm-guests') |
+| Host fault codes | 8 `card_mode`, 9 `host_unrestricted`, 10 `card_no_crypto` (task 2); 11 `host_firmware_policy` (task 3) |
 | Host image kinds | 5 `card` |
 | Command statuses | 15 `use_redfish_driver` (helm's refusal of `host_power` `on`, beside 14 `busy`; hull never sends either) |
 | Ethertypes | 0x88B5 with magic `AKSB` between cards: the IEEE local experimental type the mailbox also uses (magic `AKMB`), on a different link; 0x88B6 is taken by oar-net's OAM. helm's sealed store superblock also starts with `AKSB`, on the eMMC; the two never meet |

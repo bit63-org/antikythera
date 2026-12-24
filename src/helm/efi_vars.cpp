@@ -4,6 +4,9 @@
 #include "helm/efi_vars.hpp"
 
 #include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/statfs.h>
 #include <unistd.h>
 
 #include <array>
@@ -149,7 +152,15 @@ auto boot_option_name(std::uint16_t number) -> std::string {
     return buf.data();
 }
 
+namespace {
+constexpr unsigned long efivarfs_magic = 0xde5e81e4;  // EFIVARFS_MAGIC, linux/magic.h
+}  // namespace
+
 auto EfivarfsVariables::path(std::string_view name) const -> std::filesystem::path {
+    // A name that carries its own vendor GUID (NAME-GUID) is used as is.
+    if (name.size() > 37 && name[name.size() - 37] == '-') {
+        return _dir / std::string{name};
+    }
     return _dir / (std::string{name} + "-" + std::string{efi_global_guid});
 }
 
@@ -198,9 +209,24 @@ auto EfivarfsVariables::write(std::string_view name, std::span<const std::byte> 
     wire::Writer w{out};
     w.le32(efi_boot_variable_attributes);
     w.bytes(data);
-    const int fd = ::open(path(name).c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    // efivarfs replaces a variable whole on each write; anywhere else (a
+    // test's directory) the file is truncated first.
+    struct statfs fs{};
+    const bool efivarfs =
+        ::statfs(_dir.c_str(), &fs) == 0 && static_cast<unsigned long>(fs.f_type) == efivarfs_magic;
+    const int fd =
+        ::open(path(name).c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | (efivarfs ? 0 : O_TRUNC), 0644);
     if (fd < 0) {
         return std::unexpected(EfiError::io);
+    }
+    // efivarfs marks every variable it does not know as removable (the
+    // Boot entries, BootOrder, BootNext) immutable, so a vendor variable
+    // such as AkPlacement can be rewritten only once the flag is off.
+    // Not every file system has the flags; that is no error.
+    int flags = 0;
+    if (::ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0 && (flags & FS_IMMUTABLE_FL) != 0) {
+        flags &= ~FS_IMMUTABLE_FL;
+        (void)::ioctl(fd, FS_IOC_SETFLAGS, &flags);
     }
     const auto n = ::write(fd, out.data(), out.size());
     const bool ok = n == static_cast<ssize_t>(out.size());

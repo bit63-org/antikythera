@@ -114,6 +114,10 @@ auto to_string(InitConfigError e) -> std::string_view {
             return "too many entries";
         case InitConfigError::second_console:
             return "more than one console";
+        case InitConfigError::unknown_part:
+            return "unknown or repeated placement part";
+        case InitConfigError::unknown_program:
+            return "not a service declared above";
     }
     return "unknown error";
 }
@@ -233,6 +237,31 @@ auto parse_init_config(std::string_view text) -> std::expected<InitConfig, InitC
             config.cgroups.push_back(std::move(c));
             continue;
         }
+        if (f[0] == "roles") {
+            if (f.size() < 2) {
+                return fail(InitConfigError::missing_field);
+            }
+            if (std::ranges::find(card_parts, f[1]) == card_parts.end() ||
+                std::ranges::any_of(config.roles,
+                                    [&](const RoleSet& r) { return r.part == f[1]; })) {
+                return fail(InitConfigError::unknown_part);
+            }
+            RoleSet r{.part = std::string{f[1]}, .names = {}};
+            for (auto n : std::span{f}.subspan(2)) {
+                const bool service = std::ranges::any_of(config.programs, [&](const Program& p) {
+                    return p.name == n && p.kind == RunKind::service;
+                });
+                if (!service) {
+                    return fail(InitConfigError::unknown_program);
+                }
+                if (std::ranges::find(r.names, n) != r.names.end()) {
+                    return fail(InitConfigError::duplicate_name);
+                }
+                r.names.emplace_back(n);
+            }
+            config.roles.push_back(std::move(r));
+            continue;
+        }
         RunKind kind{};
         if (f[0] == "oneshot") {
             kind = RunKind::oneshot;
@@ -279,6 +308,15 @@ auto parse_init_config(std::string_view text) -> std::expected<InitConfig, InitC
         config.programs.push_back(std::move(p));
     }
     return config;
+}
+
+auto starts_in(const InitConfig& config, std::string_view part, const Program& p) -> bool {
+    if (p.kind != RunKind::service) {
+        return true;
+    }
+    const auto it =
+        std::ranges::find_if(config.roles, [&](const RoleSet& r) { return r.part == part; });
+    return it == config.roles.end() || std::ranges::find(it->names, p.name) != it->names.end();
 }
 
 }  // namespace ak::card

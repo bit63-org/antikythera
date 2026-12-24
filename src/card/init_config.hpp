@@ -34,9 +34,17 @@
 //       a service on /dev/console as its controlling terminal; the debug
 //       image's shell. At most one.
 //
+//   roles PART [NAME...]
+//       in the card's PART (combined, control or data; helm's
+//       card_placement sets it for the next boot, helm/card_placement.hpp),
+//       start only the services NAME..., or none (task 9). Each NAME is a
+//       service declared above; one line per PART. A PART with no line
+//       starts every service; oneshots and the console always run.
+//
 // PATH is absolute. Names are 1-32 of [a-z0-9_-] and unique among
 // cgroups and among programs.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -80,10 +88,23 @@ struct Program {
     friend auto operator==(const Program&, const Program&) -> bool = default;
 };
 
+inline constexpr std::array<std::string_view, 3> card_parts = {"combined", "control", "data"};
+
+struct RoleSet {
+    std::string part;                // one of card_parts
+    std::vector<std::string> names;  // services
+    friend auto operator==(const RoleSet&, const RoleSet&) -> bool = default;
+};
+
 struct InitConfig {
     std::vector<CgroupBudget> cgroups;
     std::vector<Program> programs;  // in file order
+    std::vector<RoleSet> roles;     // at most one per part
 };
+
+// Whether init starts `p` when the card runs as `part`.
+[[nodiscard]] auto starts_in(const InitConfig& config, std::string_view part, const Program& p)
+    -> bool;
 
 enum class InitConfigError : std::uint8_t {
     too_large,
@@ -99,6 +120,8 @@ enum class InitConfigError : std::uint8_t {
     bad_count,
     too_many,
     second_console,
+    unknown_part,     // roles: not combined, control or data, or a second line
+    unknown_program,  // roles: not a service declared above
 };
 
 struct InitConfigProblem {

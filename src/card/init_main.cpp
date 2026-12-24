@@ -19,7 +19,10 @@
 //      back-off (card/supervisor.hpp), alone: its cgroup is killed whole
 //      when it runs out of memory (memory.oom.group), and nothing else
 //      is touched (Requirement 6.3);
-//   6. keep /run/ak-card/roles, each service's restart count, for helm's
+//   6. start only the services of the card's part in the placement
+//      (roles lines of init.conf; the part from the AkPlacement variable,
+//      helm/card_placement.hpp, else combined; task 9);
+//   7. keep /run/ak-card/roles, each service's restart count, for helm's
 //      card_status (helm/card_status.hpp), rewritten whenever a service
 //      starts.
 //
@@ -31,7 +34,8 @@
 // fault to the controller, where a panic loop would report nothing.
 //
 // For harbor and tests, --no-mount skips step 1, --config and
-// --cgroup-root and --status move the paths, and --once runs each service once and
+// --cgroup-root, --status and --efivars move the paths, --placement
+// sets the card's part, and --once runs each service once and
 // exits when all have, with status 1 if any program failed.
 
 #include <fcntl.h>
@@ -61,7 +65,9 @@
 
 #include "card/init_config.hpp"
 #include "card/supervisor.hpp"
+#include "helm/card_placement.hpp"
 #include "helm/card_status.hpp"
+#include "helm/efi_vars.hpp"
 
 namespace fs = std::filesystem;
 using namespace ak::card;
@@ -75,6 +81,8 @@ struct Options {
     fs::path config{"/etc/ak-card/init.conf"};
     fs::path cgroup_root{"/sys/fs/cgroup"};
     fs::path status{"/run/ak-card/roles"};
+    std::string placement;  // empty: from AkPlacement, else combined
+    fs::path efivars{"/sys/firmware/efi/efivars"};
 };
 
 auto log(const std::string& what) -> void {
@@ -115,6 +123,14 @@ auto parse_args(int argc, char** argv) -> Options {
             o.cgroup_root = value();
         } else if (a == "--status") {
             o.status = value();
+        } else if (a == "--efivars") {
+            o.efivars = value();
+        } else if (a == "--placement") {
+            o.placement = value();
+            if (!ak::helm::parse_run_as(o.placement)) {
+                usage();
+                die("unknown placement " + o.placement);
+            }
         } else {
             // The kernel passes init its unrecognised command-line words;
             // as PID 1 those are ignored, anywhere else they are a mistake.
@@ -216,8 +232,8 @@ struct Pending {
 
 class Supervisor {
 public:
-    Supervisor(const Options& o, const InitConfig& c, const sigset_t& old)
-        : _options{o}, _config{c}, _old{old} {}
+    Supervisor(const Options& o, const InitConfig& c, const sigset_t& old, std::string part)
+        : _options{o}, _config{c}, _old{old}, _part{std::move(part)} {}
 
     auto start(const Program& p) -> std::optional<pid_t> {
         const auto procs = procs_file(_options.cgroup_root, p).string();
@@ -284,6 +300,10 @@ public:
             if (p.kind == RunKind::oneshot) {
                 continue;
             }
+            if (!starts_in(_config, _part, p)) {
+                log("not starting " + p.name + ": not a " + _part + " card's");
+                continue;
+            }
             if (!start(p)) {
                 schedule(p, std::chrono::milliseconds::zero());
             }
@@ -336,7 +356,7 @@ private:
     auto write_status() -> void {
         std::vector<ak::helm::InitRoleStatus> roles;
         for (const auto& p : _config.programs) {
-            if (p.kind == RunKind::oneshot) {
+            if (p.kind == RunKind::oneshot || !starts_in(_config, _part, p)) {
                 continue;
             }
             const auto it = _starts.find(&p);
@@ -405,7 +425,23 @@ private:
     std::map<const Program*, Pending> _pending;
     std::map<const Program*, std::chrono::milliseconds> _delays;
     std::map<const Program*, std::uint64_t> _starts;
+    std::string _part;
 };
+
+// The card's part (task 9): --placement, else the AkPlacement variable
+// helm set for this boot, else combined (a new card runs alone).
+auto card_part(const Options& o) -> std::string {
+    if (!o.placement.empty()) {
+        return o.placement;
+    }
+    if (::access(o.efivars.c_str(), F_OK) == 0) {
+        ak::helm::EfivarfsVariables vars{o.efivars};
+        if (const auto r = ak::helm::read_run_as(vars)) {
+            return std::string{ak::helm::to_string(*r)};
+        }
+    }
+    return std::string{ak::helm::to_string(ak::helm::CardRunAs::combined)};
+}
 
 }  // namespace
 
@@ -434,7 +470,9 @@ auto main(int argc, char** argv) -> int {
     if (auto ok = apply_budgets(options.cgroup_root, *config); !ok) {
         die(ok.error());
     }
-    Supervisor supervisor{options, *config, old};
+    const auto part = card_part(options);
+    log("running as a " + part + " card");
+    Supervisor supervisor{options, *config, old, part};
     bool ok = supervisor.run_oneshots();
     supervisor.start_services();
     ok = supervisor.run() && ok;

@@ -77,12 +77,14 @@ because its answers decide details in them.
     task 11: it needs task 10's card VM)
   - _Requirements: 6.1-6.7_
 
-- [ ] 9. Split placement
+- [x] 9. Split placement
   - `EthernetSidebandBinding` (frame codec with vectors and fuzz
     target, AES-GCM tag keyed from role enrollment, sequence numbers,
     gap closes the sideband); data-card init that starts only data
     roles; `card_placement` applied at the next card boot; unit tests
     over a veth pair
+  - follow-up: the data card's host restriction without helm (a oneshot
+    from helm's card checks), with the data roles' card modes
   - _Requirements: 7.1-7.6_
 
 - [ ] 10. harbor `bluefield2` mode

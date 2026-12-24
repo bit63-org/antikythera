@@ -422,6 +422,40 @@ Task 8 built this in `card/init.conf`, `ak-card-init` and
   control card does not care what the data card is, only that its roles
   enroll.
 
+Task 9 built this in `helm/sideband_frame`, `helm/sideband_ethernet`,
+`helm/card_placement` and `ak-card-init`.
+
+- Frame: as above, with `seq` 0 marking a hello whose body is the
+  sender's role, static X25519 key and a fresh 16-byte nonce (its tag
+  zero). A data frame's packet length comes from its SMBus byte count,
+  so frames padded to Ethernet's minimum decode; any other trailing byte
+  is refused.
+- Keys: the design said "derive from the data role's enrollment", but the
+  role enrolls over this sideband, so the key cannot come from the
+  enrollment itself. Each end has a static X25519 key; a session's two
+  direction keys are HKDF-SHA256 over X25519(static, peer static), salted
+  with both nonces, with slot, direction and both keys in the info. The
+  tag is AES-256-GCM with no plaintext. Enrollment authenticates the
+  peer instead: `accept_peer` pins the data card's key, and helm's answer
+  is the key it kept when the role first enrolled, so a moved or tapped
+  cable opens no session. Storing the pin and wiring the binding into a
+  slot wait for helm_main's `bluefield2` profile, like tasks 3-8.
+- Ordering: numbers from 1 per session; older is a replay and dropped;
+  newer is a gap: the receiver draws a new nonce and both ends re-key.
+  A hello with a new nonce re-keys too (a restarted peer), and an open end
+  answers a peer that keeps saying hello (its answer was lost).
+- Placement: init reads the card's part from the UEFI variable
+  `AkPlacement` (our vendor GUID; `combined`, `control` or `data`) and
+  `init.conf`'s `roles` lines say what each part starts; no variable runs
+  combined. `CardPlacementKeeper` verifies a `card_placement`, keeps the
+  newest in the sealed store as `helm.card-placement` and writes this
+  card's part for its next boot. It applies to whichever card the record
+  names, so a second card that runs helm until then (combined) turns
+  itself into the data card. A record that names neither card is refused.
+- Not built: the data card has no helm, so its host restriction must run
+  without one (a oneshot from helm's card checks) before the data roles
+  serve the host; that is a follow-up for the data roles' card modes.
+
 ### Migration between placements
 
 Guest functions are PCIe functions of a particular card, so a guest

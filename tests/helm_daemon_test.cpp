@@ -36,10 +36,12 @@
 #include "harbor/test_controller.hpp"
 #include "helm/audit_log.hpp"
 #include "common/wire.hpp"
+#include "helm/card_placement.hpp"
 #include "helm/card_slots.hpp"
 #include "helm/card_status.hpp"
 #include "helm/efi_vars.hpp"
 #include "proto/card_image.hpp"
+#include "proto/card_placement.hpp"
 #include "helm/controller_link.hpp"
 #include "helm/hardware_identity.hpp"
 #include "helm/helm_daemon.hpp"
@@ -3487,6 +3489,54 @@ BOOST_AUTO_TEST_CASE(a_card_reports_its_status_and_pets_its_watchdog) {
     BOOST_TEST(s.core_loads == (std::vector<std::uint16_t>{250}));
     BOOST_TEST_REQUIRE(r.daemon.card_status() != nullptr);
     BOOST_TEST(r.daemon.card_status()->stats().reports == 1U);
+}
+
+// bluefield2-control-card task 9: a card_placement is kept and sets this
+// card's part for its next boot; one for other cards is refused.
+BOOST_AUTO_TEST_CASE(a_card_placement_sets_the_next_boot) {
+    struct AcceptAll final : helm::RecordVerifier {
+        [[nodiscard]] auto verify(std::span<const std::byte> /*message*/,
+                                  std::span<const std::byte, proto::ed25519_signature_size> sig,
+                                  std::uint16_t /*key_id*/) const -> bool override {
+            return sig[0] == std::byte{1};
+        }
+    } verifier;
+    struct Efi final : helm::EfiVariables {
+        auto read(std::string_view name)
+            -> std::expected<std::optional<std::vector<std::byte>>, helm::EfiError> override {
+            const auto it = vars.find(std::string{name});
+            return it == vars.end() ? std::optional<std::vector<std::byte>>{}
+                                    : std::optional{it->second};
+        }
+        auto write(std::string_view name, std::span<const std::byte> data)
+            -> std::expected<void, helm::EfiError> override {
+            vars[std::string{name}].assign(data.begin(), data.end());
+            return {};
+        }
+        std::map<std::string, std::vector<std::byte>> vars;
+    } efi;
+    helm::CardPlacementKeeper keeper{server, proto::identity_text("MT0001"), nullptr, &verifier,
+                                     &efi};
+    const auto adjust = [&](helm::DaemonConfig& c) { c.card_placement = &keeper; };
+    Rig r{link_timeout, nullptr, false,   false,   nullptr, nullptr,
+          {},           nullptr, nullptr, nullptr, adjust};
+    proto::CardPlacement p;
+    p.key_id = 1;
+    p.server_id = server;
+    p.placement_version = 1;
+    p.placement = proto::CardPlacementKind::split;
+    p.control_serial = proto::identity_text("MT0001");
+    p.data_serial = proto::identity_text("MT0002");
+    p.signature.fill(std::byte{1});
+    r.daemon.on_card_placement(p, proto::encode_card_placement(p).value());
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.daemon.stats().card_placements == 1U);
+    BOOST_TEST((helm::read_run_as(efi) == helm::CardRunAs::control));
+    p.placement_version = 2;
+    p.control_serial = proto::identity_text("MT0009");
+    r.daemon.on_card_placement(p, proto::encode_card_placement(p).value());
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.daemon.stats().card_placements_refused == 1U);
 }
 
 // server-provisioning Requirement 4 and cold-start Requirement 2: helm

@@ -62,6 +62,10 @@ enum class HostImageKind : std::uint8_t {
     kythira_host = 2,  // the Kythira host image (khold or S3 storage hosts)
     discovery = 3,     // the discovery image: reports hardware and powers off
     wipe = 4,          // the wipe image
+    // The card image a BlueField-2 runs on its Arm side
+    // (.kiro/specs/bluefield2-control-card/ Requirement 4): helm writes it
+    // to the card's inactive eMMC slot, never boots it on the host.
+    card = 5,
 };
 
 struct HostImage {
@@ -112,7 +116,7 @@ inline auto set_host_image_signature(
 namespace detail {
 
 [[nodiscard]] constexpr auto known(HostImageKind k) noexcept -> bool {
-    return k >= HostImageKind::hull && k <= HostImageKind::wipe;
+    return k >= HostImageKind::hull && k <= HostImageKind::card;
 }
 
 [[nodiscard]] inline auto check_host_image(const HostImage& h) noexcept

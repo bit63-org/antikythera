@@ -422,6 +422,53 @@ inline constexpr std::string_view sp23_signature =
 // side by side do not collide. Each is from an independent Python encoder
 // (struct.pack and the cryptography package's Ed25519), not these codecs.
 //
+// Vector 24: a CardPlacement (.kiro/specs/bluefield2-control-card/, link
+// type 26) for server 7, placement_version 2, split: control card
+// "MT2133X00001", data card "MT2133X00002", signed with key 1 (key_id 1).
+inline constexpr std::uint64_t placement24_server_id = 7;
+inline constexpr std::uint16_t placement24_key_id = 1;
+inline constexpr std::uint64_t placement24_version = 2;
+inline constexpr std::string_view placement24 =
+    "414b4350010001000700000000000000020000000000000002000000000000004d5432313333583030303031"
+    "00000000000000000000000000000000000000004d5432313333583030303032000000000000000000000000"
+    "00000000000000002492610e61891d8735993d59a9897debf7cbb2a0ce60dafe512e0a028e6f157116206941"
+    "75e3c74ec9fa8c1e62f7d3acd5a87066622d3d48faaf8d8e1d0ac40c";
+inline constexpr std::string_view placement24_signature =
+    "2492610e61891d8735993d59a9897debf7cbb2a0ce60dafe512e0a028e6f15711620694175e3c74ec9fa8c1e"
+    "62f7d3acd5a87066622d3d48faaf8d8e1d0ac40c";
+
+// Vector 25: an unsigned card_status report (format v2, kind 40) from
+// server 7, report_seq 5: running slot B, fallback A, eMMC life 2 / 1,
+// pre-EOL normal, up one day; helm 300 MiB (no limit, no restarts),
+// oar-net 3 GiB of 4 GiB (one restart), oar-blk 5 GiB of 6 GiB; SoC
+// 71.5 C, NIC 80.2 C; eight cores at 120, 80, 990, 1000, 950, 970, 400
+// and 410 per mille.
+inline constexpr std::string_view report_card_status25 =
+    "414b525002002800070000000000000005000000000000007000000000000000020108020302010180510100"
+    "0000000001000000000000000000c0120000000000000000000000000200000001000000000000c000000000"
+    "00000000010000000300000000000000000000400100000000000080010000000100cb020200220378005000"
+    "de03e803b603ca0390019a01";
+
+// Vector 26: an unsigned hardware_identity report (format v2) from server
+// 7, report_seq 6: EK hash 0xE7 x 32, board "R640-7XK2", firmware "helm
+// 1.5.0", 256 GiB, 40 CPUs, no host report yet, profile bluefield2, no
+// slots or drives, one combined card: slot A running image 0xCA x 32, DPU
+// mode, restricted, crypto extensions, Secure Boot and virtio-net
+// emulation; model "MBF2H332A-AEEOT", PSID "MT_0000000765", serial
+// "MT2133X00001", NIC firmware "24.35.2000", ATF and UEFI "4.2.0",
+// emulation "virtio-net-controller 1.6".
+inline constexpr std::string_view report_hardware_identity26 =
+    "414b525002001900070000000000000006000000000000008001000000000000e7e7e7e7e7e7e7e7e7e7e7e7"
+    "e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7523634302d37584b32000000000000000000000000000000"
+    "000000000000000068656c6d20312e352e300000000000000000000000000000000000000000000000000000"
+    "4000000028000000000000000301000000000000010101010b000000cacacacacacacacacacacacacacacaca"
+    "cacacacacacacacacacacacacacacaca4d42463248333332412d4145454f5400000000000000000000000000"
+    "000000004d545f30303030303030373635000000000000000000000000000000000000004d54323133335830"
+    "30303031000000000000000000000000000000000000000032342e33352e3230303000000000000000000000"
+    "000000000000000000000000342e322e30000000000000000000000000000000000000000000000000000000"
+    "342e322e3000000000000000000000000000000000000000000000000000000076697274696f2d6e65742d63"
+    "6f6e74726f6c6c657220312e3600000000000000";
+
 // Vector 30: a TunnelPeers (format v2) for server 7, VTEP fd00::1,
 // peers_version 3, signed with key 1 (key_id 1): fd00::2 (WireGuard, key
 // 0x22 x 32) and the edge VTEP fd00::e1 (WireGuard, key 0x33 x 32, edge).

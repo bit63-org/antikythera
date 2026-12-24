@@ -24,6 +24,7 @@
 #include "helm/mailbox.hpp"
 #include "hull/signature_verifier.hpp"
 #include "proto/boot_image.hpp"
+#include "proto/card_placement.hpp"
 #include "proto/cell_key.hpp"
 #include "proto/edge_group.hpp"
 #include "proto/edge_mapping.hpp"
@@ -479,6 +480,24 @@ BOOST_AUTO_TEST_CASE(decommission18_reproduces_and_verifies) {
         [](std::span<const std::byte> b) { return proto::host_lifecycle_signed_bytes(b); },
         [](std::span<std::byte> b, const auto& sig) {
             proto::set_host_lifecycle_signature(b, sig);
+        });
+}
+
+BOOST_AUTO_TEST_CASE(placement24_reproduces_and_verifies) {
+    const proto::CardPlacement fields{.key_id = vec::placement24_key_id,
+                                      .server_id = vec::placement24_server_id,
+                                      .placement_version = vec::placement24_version,
+                                      .placement = proto::CardPlacementKind::split,
+                                      .control_serial = proto::identity_text("MT2133X00001"),
+                                      .data_serial = proto::identity_text("MT2133X00002"),
+                                      .signature = {}};
+    check_signed_vector(
+        vec::placement24, vec::placement24_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::CardPlacement& p) { return proto::encode_card_placement(p); },
+        [](std::span<const std::byte> b) { return proto::decode_card_placement(b); },
+        [](std::span<const std::byte> b) { return proto::card_placement_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) {
+            proto::set_card_placement_signature(b, sig);
         });
 }
 

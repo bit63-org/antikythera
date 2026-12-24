@@ -28,7 +28,7 @@
 // Requirement 8.1, task 9; proto/host_release.hpp):
 //
 //   ak-image-pack --host --out DIR --image-version N --signing-key-id N
-//                 [--kind hull|kythira-host|discovery|wipe] [--channel N]
+//                 [--kind hull|kythira-host|discovery|wipe|card] [--channel N]
 //                 [--min-firmware N] IMAGE
 //
 // Writes DIR/<digest>/data (the image, exactly as given), DIR/<digest>/
@@ -107,7 +107,7 @@ auto usage() -> int {
     std::println(stderr, "usage: {} {} DIR [{} 512|4096] [{} 16..22] [{} PATH {} HEX32] IMAGE",
                  log_name, arg_out, arg_block_size, arg_chunk_shift, arg_key_file, arg_key_id);
     std::println(stderr,
-                 "       {} {} {} DIR {} N {} N [{} hull|kythira-host|discovery|wipe] [{} N] "
+                 "       {} {} {} DIR {} N {} N [{} hull|kythira-host|discovery|wipe|card] [{} N] "
                  "[{} N] IMAGE",
                  log_name, arg_host, arg_out, arg_image_version, arg_signing_key_id, arg_kind,
                  arg_channel, arg_min_firmware);
@@ -154,6 +154,9 @@ auto parse_kind(std::string_view s) -> std::optional<ak::proto::HostImageKind> {
     }
     if (s == "wipe") {
         return K::wipe;
+    }
+    if (s == "card") {
+        return K::card;
     }
     return std::nullopt;
 }

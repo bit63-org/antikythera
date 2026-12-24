@@ -213,7 +213,8 @@
 //     flags u8 (bit 0: Secure Boot on; bit 1: IOMMU on; bit 2: hull
 //     reported bits 0-1, which are zero without it) | slot_count u8
 //     drive_count u16 | profile u8 (Profile; dpu-profiles Requirement 1.3)
-//     rsvd [7]
+//     card_count u8 (bluefield2-control-card Requirement 1.3; 0 on a
+//     server with no BlueField card) | rsvd [6]
 //     slots   slot_count x 72, strictly increasing slot, at most
 //             max_identity_slots:
 //       slot u8 | kind u8 (SlotKind) | rsvd [6] | serial [32] (text,
@@ -222,6 +223,22 @@
 //             max_identity_drives, each in a listed storage slot:
 //       slot u8 | rsvd [7] | size_bytes u64 (non-zero) | serial [32] (text,
 //       non-empty)
+//     cards   card_count x 264, strictly increasing serial, at most
+//             max_identity_cards, only with profile bluefield2 or
+//             bluefield3:
+//       use u8 (CardUse) | slot u8 (CardSlot the card booted; 0 when it
+//       runs no card image of ours, as on the bench's stock BlueField OS)
+//       mode u8 (CardMode) | restriction u8 (HostRestriction) | flags u8
+//       (bit 0: Arm crypto extensions; bit 1: the card's UEFI Secure Boot
+//       on; bit 2: debug image; bit 3: virtio-net emulation present)
+//       rsvd [3] | image_digest [32] (the running card image; zero exactly
+//       when slot is 0) | model [32] | psid [32] | serial [32] (text, each
+//       non-empty) | nic_firmware [32] | atf [32] | uefi [32] (text, empty
+//       while unread) | emulation [32] (the virtio-net emulation version,
+//       text; non-empty exactly when flags bit 3 is set)
+//     With cards, exactly one is the control card (use combined or
+//     control); a combined card is the only card; the others are data
+//     cards (bluefield2-control-card Requirement 7.6).
 //   decommission_progress  -- kind 26, after each step of a decommission
 //     step u8 (DecommissionStep) | result u8 (SanitizeResult; non-zero
 //     exactly when step is media) | slot u8 (media only, else 0) | rsvd [5]
@@ -271,6 +288,29 @@
 //   A role with more than max_stream_status_entries VNIs sends `pages`
 //   reports, each with the same head; the controller takes the reading
 //   once it holds every page of it.
+//
+// The card (.kiro/specs/bluefield2-control-card/ Requirement 6.5), from
+// helm on a BlueField card, at most once a minute and whenever the slots,
+// a role's restarts or the eMMC's wear change:
+//   card_status  -- kind 40
+//     running_slot u8 (CardSlot) | fallback_slot u8 (CardSlot, the other
+//     slot when it holds a bootable image, else 0) | core_count u8
+//     (1..max_card_cores) | sensor_count u8 (<= max_card_sensors)
+//     role_count u8 (<= max_card_roles) | emmc_life_a u8 | emmc_life_b u8
+//     (the eMMC's DEVICE_LIFE_TIME_EST_TYP_A and _B: 1..11 in steps of
+//     10% of its rated life used; 0 while unread) | emmc_pre_eol u8
+//     (PRE_EOL_INFO: 1 normal, 2 warning, 3 urgent; 0 while unread)
+//     uptime_s u64 (since the card booted)
+//     roles    role_count x 24, strictly increasing role:
+//       role u8 (CardRole) | rsvd [3] | restarts u32 (since the card
+//       booted) | memory_bytes u64 (in use) | memory_limit u64 (0: none)
+//     sensors  sensor_count x 4, strictly increasing sensor:
+//       sensor u8 (CardSensor) | rsvd u8 | temperature i16 (tenths of a
+//       degree Celsius)
+//     loads    core_count x 2: load u16 (per mille of the last interval,
+//       0..1000), core 0 first
+//   Kinds 32-39 are left for the specs that claimed 29-31's neighbours;
+//   41 is helm-kvm-guests'.
 //
 // The controller seals every VolumeKey for this server to the newest
 // transport key it holds. A cert_request's CSR is the role's own key pair
@@ -430,9 +470,31 @@ inline constexpr std::size_t identity_slot_size = 8 + (2 * identity_text_size);
 inline constexpr std::size_t identity_drive_size = 16 + identity_text_size;
 inline constexpr std::size_t max_identity_slots = 16;
 inline constexpr std::size_t max_identity_drives = 64;
+inline constexpr std::size_t identity_card_size = 8 + image_digest_size + (7 * identity_text_size);
+// A control card and up to three data cards.
+inline constexpr std::size_t max_identity_cards = 4;
 inline constexpr std::size_t max_hardware_identity_size =
     hardware_identity_fixed_size + (max_identity_slots * identity_slot_size) +
-    (max_identity_drives * identity_drive_size);
+    (max_identity_drives * identity_drive_size) + (max_identity_cards * identity_card_size);
+inline constexpr std::uint8_t card_crypto = 0x01;
+inline constexpr std::uint8_t card_secure_boot = 0x02;
+inline constexpr std::uint8_t card_debug_image = 0x04;
+inline constexpr std::uint8_t card_virtio_net = 0x08;
+inline constexpr std::uint8_t known_card_flags =
+    card_crypto | card_secure_boot | card_debug_image | card_virtio_net;
+inline constexpr std::size_t card_status_fixed_size = 16;
+inline constexpr std::size_t card_status_role_size = 24;
+inline constexpr std::size_t card_status_sensor_size = 4;
+inline constexpr std::size_t card_status_load_size = 2;
+inline constexpr std::size_t max_card_cores = 16;
+inline constexpr std::size_t max_card_sensors = 8;
+inline constexpr std::size_t max_card_roles = 8;
+inline constexpr std::size_t max_card_status_size =
+    card_status_fixed_size + (max_card_roles * card_status_role_size) +
+    (max_card_sensors * card_status_sensor_size) + (max_card_cores * card_status_load_size);
+inline constexpr std::uint16_t max_core_load = 1000;
+inline constexpr std::uint8_t max_emmc_life = 11;
+inline constexpr std::uint8_t max_emmc_pre_eol = 3;
 inline constexpr std::size_t decommission_progress_size = 8 + identity_text_size;
 inline constexpr std::uint8_t identity_secure_boot = 0x01;
 inline constexpr std::uint8_t identity_iommu = 0x02;
@@ -475,7 +537,7 @@ inline constexpr std::size_t max_report_size =
     report_header_size +
     std::max({max_inventory_size, max_group_usage_size, max_security_usage_size,
               max_replica_status_size, max_group_status_size, max_hardware_identity_size,
-              max_edge_usage_size, max_stream_status_size});
+              max_edge_usage_size, max_stream_status_size, max_card_status_size});
 
 // Values are part of the wire protocol: never renumber.
 enum class ReportKind : std::uint16_t {
@@ -509,6 +571,7 @@ enum class ReportKind : std::uint16_t {
     boot_cache = 28,
     stream_status = 30,
     credential_request = 31,
+    card_status = 40,
 };
 
 // What a data-plane slot holds (hardware_identity).
@@ -530,6 +593,55 @@ enum class Profile : std::uint8_t {
     backplane = 2,   // the custom backplane: BAR0 mailbox, PERST# and power lines
     bluefield2 = 3,  // a BlueField-2 DPU: Ethernet mailbox, BMC power, HTTP boot
     bluefield3 = 4,  // a BlueField-3 DPU
+};
+
+// The BlueField card enums (.kiro/specs/bluefield2-control-card/; report
+// kinds hardware_identity and card_status).
+//
+// What one card does on its server (Requirement 7).
+enum class CardUse : std::uint8_t {
+    combined = 1,  // the only card: helm and the data roles
+    control = 2,   // the split placement's control card: helm and the host port
+    data = 3,      // a data card: oar-net and oar-blk only
+};
+
+// The eMMC slot a card image is in (Requirement 4.4).
+enum class CardSlot : std::uint8_t {
+    a = 1,
+    b = 2,
+};
+
+// The card's CPU mode (Requirement 1.1). Only dpu lets the Arm side own
+// the NIC and its eswitch.
+enum class CardMode : std::uint8_t {
+    dpu = 1,  // embedded CPU mode (INTERNAL_CPU_MODEL=EMBEDDED_CPU)
+    nic = 2,  // anything else: the host owns the NIC
+};
+
+// Host restriction as helm read it back (Requirement 2.2).
+enum class HostRestriction : std::uint8_t {
+    restricted = 1,    // confirmed: no rshim, tracer, counters or port ownership
+    unrestricted = 2,  // read back and found open
+    unknown = 3,       // could not be read
+};
+
+// A process group with its own cgroup on the card (Requirement 6.1).
+enum class CardRole : std::uint8_t {
+    helm = 1,
+    oar_net = 2,
+    oar_blk = 3,
+    virtio_net_controller = 4,  // NVIDIA's emulation controller
+    system = 5,                 // init and the rest of the card image
+};
+
+// A temperature sensor on the card.
+enum class CardSensor : std::uint8_t {
+    soc = 1,           // the Arm SoC
+    nic = 2,           // the ConnectX ASIC
+    ddr = 3,           // the card's memory
+    port0_module = 4,  // the transceiver or DAC in port 0
+    port1_module = 5,  // the transceiver or DAC in port 1
+    board = 6,
 };
 
 // One step of a decommission (decommission_progress), in the order helm
@@ -710,6 +822,11 @@ enum class CommandStatus : std::uint16_t {
     unsupported = 12,
     wrong_server = 13,
     busy = 14,  // a cooperative detach the guest has not released (helm, not hull)
+    // helm on a BlueField card refuses host_power `on`: helm runs only
+    // while the host does, so the controller powers the host on through
+    // kythira metal's `redfish` driver (bluefield2-control-card
+    // Requirement 3.3). helm, not hull.
+    use_redfish_driver = 15,
 };
 
 // helm::mailbox::ExitReason.
@@ -1119,6 +1236,23 @@ struct IdentityDrive {
     friend auto operator==(const IdentityDrive&, const IdentityDrive&) -> bool = default;
 };
 
+struct IdentityCard {
+    CardUse use{CardUse::combined};
+    std::optional<CardSlot> slot;  // nullopt: no card image of ours
+    CardMode mode{CardMode::dpu};
+    HostRestriction restriction{HostRestriction::unknown};
+    std::uint8_t flags{0};       // card_* bits
+    ImageDigest image_digest{};  // zero exactly when slot is nullopt
+    IdentityText model{};
+    IdentityText psid{};
+    IdentityText serial{};
+    IdentityText nic_firmware{};
+    IdentityText atf{};
+    IdentityText uefi{};
+    IdentityText emulation{};  // non-empty exactly with card_virtio_net
+    friend auto operator==(const IdentityCard&, const IdentityCard&) -> bool = default;
+};
+
 struct HardwareIdentity {
     ImageDigest ek_hash{};
     IdentityText board_serial{};
@@ -1129,6 +1263,7 @@ struct HardwareIdentity {
     Profile profile{Profile::harbor};
     std::vector<IdentitySlot> slots;    // strictly increasing slot
     std::vector<IdentityDrive> drives;  // strictly increasing (slot, serial)
+    std::vector<IdentityCard> cards;    // strictly increasing serial
     friend auto operator==(const HardwareIdentity&, const HardwareIdentity&) -> bool = default;
 };
 
@@ -1260,13 +1395,40 @@ struct CertRequest {
     friend auto operator==(const CertRequest&, const CertRequest&) -> bool = default;
 };
 
+struct CardRoleStatus {
+    CardRole role{CardRole::helm};
+    std::uint32_t restarts{0};
+    std::uint64_t memory_bytes{0};
+    std::uint64_t memory_limit{0};  // 0: none
+    friend auto operator==(const CardRoleStatus&, const CardRoleStatus&) -> bool = default;
+};
+
+struct CardTemperature {
+    CardSensor sensor{CardSensor::soc};
+    std::int16_t decidegrees{0};  // tenths of a degree Celsius
+    friend auto operator==(const CardTemperature&, const CardTemperature&) -> bool = default;
+};
+
+struct CardStatus {
+    CardSlot running_slot{CardSlot::a};
+    std::optional<CardSlot> fallback_slot;  // the other slot, when bootable
+    std::uint8_t emmc_life_a{0};            // 0: unread, else 1..max_emmc_life
+    std::uint8_t emmc_life_b{0};
+    std::uint8_t emmc_pre_eol{0};  // 0: unread, else 1..max_emmc_pre_eol
+    std::uint64_t uptime_s{0};
+    std::vector<CardRoleStatus> roles;          // strictly increasing role
+    std::vector<CardTemperature> temperatures;  // strictly increasing sensor
+    std::vector<std::uint16_t> core_loads;      // per mille, core 0 first; 1..max_card_cores
+    friend auto operator==(const CardStatus&, const CardStatus&) -> bool = default;
+};
+
 using ReportBody =
     std::variant<Inventory, CommandOutcome, PoolStateChange, VmExitedReport, MapApplied,
                  HostFaultReport, GroupUsage, ReplicaStatus, VolumeFault, AttachmentStatus,
                  DemotionConfirmed, OpOutcome, SnapshotProgress, Enrollment, CertRequest,
                  GroupMembership, GroupStatus, Capacity, GroupFault, ConversionProgress, ColdStart,
                  BootCache, HardwareIdentity, DecommissionProgress, CredentialRequest,
-                 SecurityUsage, EdgeApplied, EdgeUsage, NatUsage, StreamStatus>;
+                 SecurityUsage, EdgeApplied, EdgeUsage, NatUsage, StreamStatus, CardStatus>;
 
 struct Report {
     std::uint64_t server_id{0};
@@ -1283,7 +1445,8 @@ inline constexpr std::array report_kinds_after_contiguous{
     ReportKind::hardware_identity,  ReportKind::decommission_progress,
     ReportKind::credential_request, ReportKind::security_usage,
     ReportKind::edge_applied,       ReportKind::edge_usage,
-    ReportKind::nat_usage,          ReportKind::stream_status};
+    ReportKind::nat_usage,          ReportKind::stream_status,
+    ReportKind::card_status};
 [[nodiscard]] inline auto report_kind(const ReportBody& body) noexcept -> ReportKind {
     constexpr auto contiguous = static_cast<std::size_t>(ReportKind::conversion_progress);
     if (body.index() < contiguous) {
@@ -1307,7 +1470,7 @@ namespace detail {
     return s <= FunctionState::faulted;
 }
 [[nodiscard]] constexpr auto known(CommandStatus s) noexcept -> bool {
-    return s <= CommandStatus::busy;
+    return s <= CommandStatus::use_redfish_driver;
 }
 [[nodiscard]] constexpr auto known(ExitReason r) noexcept -> bool {
     return r >= ExitReason::guest_shutdown && r <= ExitReason::vmm_failure;
@@ -1752,6 +1915,24 @@ namespace detail {
 [[nodiscard]] constexpr auto known(Profile p) noexcept -> bool {
     return p >= Profile::harbor && p <= Profile::bluefield3;
 }
+[[nodiscard]] constexpr auto known(CardUse u) noexcept -> bool {
+    return u >= CardUse::combined && u <= CardUse::data;
+}
+[[nodiscard]] constexpr auto known(CardSlot s) noexcept -> bool {
+    return s == CardSlot::a || s == CardSlot::b;
+}
+[[nodiscard]] constexpr auto known(CardMode m) noexcept -> bool {
+    return m == CardMode::dpu || m == CardMode::nic;
+}
+[[nodiscard]] constexpr auto known(HostRestriction r) noexcept -> bool {
+    return r >= HostRestriction::restricted && r <= HostRestriction::unknown;
+}
+[[nodiscard]] constexpr auto known(CardRole r) noexcept -> bool {
+    return r >= CardRole::helm && r <= CardRole::system;
+}
+[[nodiscard]] constexpr auto known(CardSensor s) noexcept -> bool {
+    return s >= CardSensor::soc && s <= CardSensor::board;
+}
 [[nodiscard]] constexpr auto known(DecommissionStep s) noexcept -> bool {
     return s >= DecommissionStep::keys_destroyed && s <= DecommissionStep::identity_cleared;
 }
@@ -1773,6 +1954,59 @@ namespace detail {
 }
 [[nodiscard]] inline auto empty_text(const IdentityText& t) noexcept -> bool {
     return t[0] == '\0';
+}
+
+[[nodiscard]] inline auto check_card(const IdentityCard& c) noexcept
+    -> std::expected<void, DecodeError> {
+    if (!known(c.use) || (c.slot && !known(*c.slot)) || !known(c.mode) || !known(c.restriction) ||
+        (c.flags & ~known_card_flags) != 0) {
+        return std::unexpected(DecodeError::unknown_value);
+    }
+    if (c.slot.has_value() == all_zero(c.image_digest)) {
+        return std::unexpected(DecodeError::bad_id);
+    }
+    for (const auto* t :
+         {&c.model, &c.psid, &c.serial, &c.nic_firmware, &c.atf, &c.uefi, &c.emulation}) {
+        if (!valid_text(*t)) {
+            return std::unexpected(DecodeError::bad_text);
+        }
+    }
+    if (empty_text(c.model) || empty_text(c.psid) || empty_text(c.serial) ||
+        empty_text(c.emulation) == ((c.flags & card_virtio_net) != 0)) {
+        return std::unexpected(DecodeError::bad_text);
+    }
+    return {};
+}
+
+[[nodiscard]] inline auto check_cards(const HardwareIdentity& h) noexcept
+    -> std::expected<void, DecodeError> {
+    if (h.cards.empty()) {
+        return {};
+    }
+    if (h.cards.size() > max_identity_cards) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    if (h.profile != Profile::bluefield2 && h.profile != Profile::bluefield3) {
+        return std::unexpected(DecodeError::unknown_value);
+    }
+    std::size_t control = 0;
+    for (std::size_t i = 0; i < h.cards.size(); ++i) {
+        const auto& c = h.cards[i];
+        if (auto ok = check_card(c); !ok) {
+            return ok;
+        }
+        if (i > 0 && h.cards[i - 1].serial >= c.serial) {
+            return std::unexpected(DecodeError::not_ascending);
+        }
+        control += c.use == CardUse::data ? 0 : 1;
+    }
+    // One card runs helm; a combined card is alone.
+    const bool combined = std::ranges::any_of(
+        h.cards, [](const IdentityCard& c) { return c.use == CardUse::combined; });
+    if (control != 1 || (combined && h.cards.size() != 1)) {
+        return std::unexpected(DecodeError::bad_card);
+    }
+    return {};
 }
 
 [[nodiscard]] inline auto check_body(const HardwareIdentity& h) noexcept
@@ -1819,6 +2053,39 @@ namespace detail {
         const auto slot = std::ranges::find(h.slots, d.slot, &IdentitySlot::slot);
         if (slot == h.slots.end() || slot->kind != SlotKind::storage) {
             return std::unexpected(DecodeError::bad_id);
+        }
+    }
+    return check_cards(h);
+}
+
+[[nodiscard]] inline auto check_body(const CardStatus& c) noexcept
+    -> std::expected<void, DecodeError> {
+    if (!known(c.running_slot) || (c.fallback_slot && !known(*c.fallback_slot))) {
+        return std::unexpected(DecodeError::unknown_value);
+    }
+    if (c.core_loads.empty() || c.core_loads.size() > max_card_cores ||
+        c.temperatures.size() > max_card_sensors || c.roles.size() > max_card_roles) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    if ((c.fallback_slot && *c.fallback_slot == c.running_slot) || c.emmc_life_a > max_emmc_life ||
+        c.emmc_life_b > max_emmc_life || c.emmc_pre_eol > max_emmc_pre_eol ||
+        std::ranges::any_of(c.core_loads, [](std::uint16_t l) { return l > max_core_load; })) {
+        return std::unexpected(DecodeError::bad_card);
+    }
+    for (std::size_t i = 0; i < c.roles.size(); ++i) {
+        if (!known(c.roles[i].role)) {
+            return std::unexpected(DecodeError::unknown_value);
+        }
+        if (i > 0 && c.roles[i - 1].role >= c.roles[i].role) {
+            return std::unexpected(DecodeError::not_ascending);
+        }
+    }
+    for (std::size_t i = 0; i < c.temperatures.size(); ++i) {
+        if (!known(c.temperatures[i].sensor)) {
+            return std::unexpected(DecodeError::unknown_value);
+        }
+        if (i > 0 && c.temperatures[i - 1].sensor >= c.temperatures[i].sensor) {
+            return std::unexpected(DecodeError::not_ascending);
         }
     }
     return {};
@@ -3289,15 +3556,16 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
     const std::size_t slots = in.u8();
     const std::size_t drives = in.le16();
     h.profile = static_cast<Profile>(in.u8());
-    bool zero = in.zeros(7);
+    const std::size_t cards = in.u8();
+    bool zero = in.zeros(6);
     if (!in.ok) {
         return std::unexpected(DecodeError::truncated);
     }
-    if (slots > max_identity_slots || drives > max_identity_drives) {
+    if (slots > max_identity_slots || drives > max_identity_drives || cards > max_identity_cards) {
         return std::unexpected(DecodeError::too_many_entries);
     }
     const auto size = hardware_identity_fixed_size + (slots * identity_slot_size) +
-                      (drives * identity_drive_size);
+                      (drives * identity_drive_size) + (cards * identity_card_size);
     if (body.size() < size) {
         return std::unexpected(DecodeError::truncated);
     }
@@ -3321,6 +3589,23 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
         d.size_bytes = in.le64();
         read_text(in, d.serial);
     }
+    h.cards.reserve(cards);
+    for (std::size_t i = 0; i < cards; ++i) {
+        IdentityCard& c = h.cards.emplace_back();
+        c.use = static_cast<CardUse>(in.u8());
+        if (const auto slot = in.u8(); slot != 0) {
+            c.slot = static_cast<CardSlot>(slot);
+        }
+        c.mode = static_cast<CardMode>(in.u8());
+        c.restriction = static_cast<HostRestriction>(in.u8());
+        c.flags = in.u8();
+        zero = in.zeros(3) && zero;
+        in.bytes(c.image_digest);
+        for (auto* t :
+             {&c.model, &c.psid, &c.serial, &c.nic_firmware, &c.atf, &c.uefi, &c.emulation}) {
+            read_text(in, *t);
+        }
+    }
     if (!zero) {
         return std::unexpected(DecodeError::reserved_not_zero);
     }
@@ -3328,6 +3613,65 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
         return std::unexpected(ok.error());
     }
     return h;
+}
+
+[[nodiscard]] inline auto decode_card_status(std::span<const std::byte> body)
+    -> std::expected<CardStatus, DecodeError> {
+    BodyReader in{.r = wire::Reader{body}};
+    CardStatus c{};
+    c.running_slot = static_cast<CardSlot>(in.u8());
+    if (const auto fallback = in.u8(); fallback != 0) {
+        c.fallback_slot = static_cast<CardSlot>(fallback);
+    }
+    const std::size_t cores = in.u8();
+    const std::size_t sensors = in.u8();
+    const std::size_t roles = in.u8();
+    c.emmc_life_a = in.u8();
+    c.emmc_life_b = in.u8();
+    c.emmc_pre_eol = in.u8();
+    c.uptime_s = in.le64();
+    if (!in.ok) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (cores > max_card_cores || sensors > max_card_sensors || roles > max_card_roles) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    const auto size = card_status_fixed_size + (roles * card_status_role_size) +
+                      (sensors * card_status_sensor_size) + (cores * card_status_load_size);
+    if (body.size() < size) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (body.size() > size) {
+        return std::unexpected(DecodeError::trailing_bytes);
+    }
+    bool zero = true;
+    c.roles.reserve(roles);
+    for (std::size_t i = 0; i < roles; ++i) {
+        auto& r = c.roles.emplace_back();
+        r.role = static_cast<CardRole>(in.u8());
+        zero = in.zeros(3) && zero;
+        r.restarts = in.le32();
+        r.memory_bytes = in.le64();
+        r.memory_limit = in.le64();
+    }
+    c.temperatures.reserve(sensors);
+    for (std::size_t i = 0; i < sensors; ++i) {
+        auto& t = c.temperatures.emplace_back();
+        t.sensor = static_cast<CardSensor>(in.u8());
+        zero = in.zeros(1) && zero;
+        t.decidegrees = static_cast<std::int16_t>(in.le16());
+    }
+    c.core_loads.reserve(cores);
+    for (std::size_t i = 0; i < cores; ++i) {
+        c.core_loads.push_back(in.le16());
+    }
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = check_body(c); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return c;
 }
 
 [[nodiscard]] inline auto decode_decommission_progress(std::span<const std::byte> body)
@@ -3366,7 +3710,8 @@ inline auto write_provisioning_body(wire::Writer& w, const HardwareIdentity& h) 
     w.u8(static_cast<std::uint8_t>(h.slots.size()));
     w.le16(static_cast<std::uint16_t>(h.drives.size()));
     w.u8(static_cast<std::uint8_t>(h.profile));
-    w.bytes(std::array<std::byte, 7>{});
+    w.u8(static_cast<std::uint8_t>(h.cards.size()));
+    w.bytes(std::array<std::byte, 6>{});
     for (const auto& s : h.slots) {
         w.u8(s.slot);
         w.u8(static_cast<std::uint8_t>(s.kind));
@@ -3379,6 +3724,46 @@ inline auto write_provisioning_body(wire::Writer& w, const HardwareIdentity& h) 
         w.bytes(std::array<std::byte, 7>{});
         w.le64(d.size_bytes);
         write_text(w, d.serial);
+    }
+    for (const auto& c : h.cards) {
+        w.u8(static_cast<std::uint8_t>(c.use));
+        w.u8(c.slot ? static_cast<std::uint8_t>(*c.slot) : std::uint8_t{0});
+        w.u8(static_cast<std::uint8_t>(c.mode));
+        w.u8(static_cast<std::uint8_t>(c.restriction));
+        w.u8(c.flags);
+        w.bytes(std::array<std::byte, 3>{});
+        w.bytes(c.image_digest);
+        for (const auto* t :
+             {&c.model, &c.psid, &c.serial, &c.nic_firmware, &c.atf, &c.uefi, &c.emulation}) {
+            write_text(w, *t);
+        }
+    }
+}
+
+inline auto write_card_status(wire::Writer& w, const CardStatus& c) -> void {
+    w.u8(static_cast<std::uint8_t>(c.running_slot));
+    w.u8(c.fallback_slot ? static_cast<std::uint8_t>(*c.fallback_slot) : std::uint8_t{0});
+    w.u8(static_cast<std::uint8_t>(c.core_loads.size()));
+    w.u8(static_cast<std::uint8_t>(c.temperatures.size()));
+    w.u8(static_cast<std::uint8_t>(c.roles.size()));
+    w.u8(c.emmc_life_a);
+    w.u8(c.emmc_life_b);
+    w.u8(c.emmc_pre_eol);
+    w.le64(c.uptime_s);
+    for (const auto& r : c.roles) {
+        w.u8(static_cast<std::uint8_t>(r.role));
+        w.bytes(std::array<std::byte, 3>{});
+        w.le32(r.restarts);
+        w.le64(r.memory_bytes);
+        w.le64(r.memory_limit);
+    }
+    for (const auto& t : c.temperatures) {
+        w.u8(static_cast<std::uint8_t>(t.sensor));
+        w.u8(0);
+        w.le16(static_cast<std::uint16_t>(t.decidegrees));
+    }
+    for (const auto l : c.core_loads) {
+        w.le16(l);
     }
 }
 
@@ -3501,6 +3886,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
             } else if constexpr (std::is_same_v<T, HardwareIdentity> ||
                                  std::is_same_v<T, DecommissionProgress>) {
                 write_provisioning_body(w, b);
+            } else if constexpr (std::is_same_v<T, CardStatus>) {
+                write_card_status(w, b);
             } else if constexpr (volume_event_size<T> != 0) {
                 write_volume_event(w, b);
             } else if constexpr (std::is_same_v<T, Enrollment>) {
@@ -3642,6 +4029,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
             return wrap(detail::decode_nat_usage(body));
         case ReportKind::stream_status:
             return wrap(detail::decode_stream_status(body));
+        case ReportKind::card_status:
+            return wrap(detail::decode_card_status(body));
     }
     return std::unexpected(DecodeError::unknown_value);
 }

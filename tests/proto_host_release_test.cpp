@@ -96,7 +96,7 @@ BOOST_AUTO_TEST_CASE(encode_refuses_what_decode_refuses) {
     h.size = proto::max_host_image_size + 1;
     BOOST_TEST((proto::encode_host_release(h).error() == DecodeError::bad_payload_size));
     h = sample();
-    h.kind = static_cast<proto::HostImageKind>(5);
+    h.kind = static_cast<proto::HostImageKind>(200);
     BOOST_TEST((proto::encode_host_release(h).error() == DecodeError::unknown_value));
     h = sample();
     h.digest = {};

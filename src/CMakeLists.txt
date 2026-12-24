@@ -178,6 +178,8 @@ add_library(ak_helm
   helm/cold_start_reports.cpp
   helm/secure_element.cpp
   helm/sideband_binding.cpp
+  helm/sideband_ethernet.cpp
+  helm/sideband_frame.cpp
   helm/store_anchor.cpp
   helm/tunnel_keyring.cpp
   helm/volume_key_seal.cpp)

@@ -4295,6 +4295,9 @@ BOOST_AUTO_TEST_CASE(host_firmware_differences_park_and_a_signed_apply_stages_th
             staged.emplace_back(s.begin(), s.end());
             return {};
         }
+        auto power_on_reason() -> helm::PowerOnReason override {
+            return helm::PowerOnReason::unknown;
+        }
     } bios;
     const auto policy = *helm::host_firmware_policy({.model = proto::HostFirmwareModel::r640,
                                                      .http_interface = "NIC.Slot.3-1-1",
@@ -4362,6 +4365,104 @@ BOOST_AUTO_TEST_CASE(host_firmware_differences_park_and_a_signed_apply_stages_th
         }
         BOOST_TEST(!r.backplane.host);  // parked until the next card boot checks again
     }
+}
+
+// bluefield2-control-card task 4 (Requirements 3.3, 3.4): host_power on a
+// card. `on` names the redfish driver, `hold` parks (restarting a released
+// host into its firmware), `cycle` restarts through the BMC, and `off`
+// answers and flushes before the BMC shuts the host down.
+BOOST_AUTO_TEST_CASE(host_power_on_a_card_goes_through_the_bmc) {
+    struct AcceptOnes final : helm::RecordVerifier {
+        [[nodiscard]] auto verify(std::span<const std::byte> /*message*/,
+                                  std::span<const std::byte, proto::ed25519_signature_size> sig,
+                                  std::uint16_t /*key_id*/) const -> bool override {
+            return sig[0] == std::byte{1};
+        }
+    } verifier;
+    std::vector<std::string> log;
+    struct Bmc final : helm::HostPower {
+        std::vector<std::string>* log;
+        explicit Bmc(std::vector<std::string>& l) : log{&l} {}
+        auto state() -> std::expected<helm::HostPowerState, helm::PowerError> override {
+            return helm::HostPowerState::on;
+        }
+        auto power_on() -> std::expected<void, helm::PowerError> override {
+            log->emplace_back("on");
+            return {};
+        }
+        auto power_off() -> std::expected<void, helm::PowerError> override {
+            log->emplace_back("force-off");
+            return {};
+        }
+        auto restart() -> std::expected<void, helm::PowerError> override {
+            log->emplace_back("restart");
+            return {};
+        }
+        auto shutdown() -> std::expected<void, helm::PowerError> override {
+            log->emplace_back("shutdown");
+            return {};
+        }
+    } bmc{log};
+    const auto gate = card_gate(proto::CardMode::dpu, true, proto::HostRestriction::restricted);
+    Rig* rig = nullptr;
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [&](helm::DaemonConfig& c) {
+              c.card_gate = &gate;
+              c.controller_keys = &verifier;
+              c.card_power = &bmc;
+              c.before_host_off = [&] {
+                  // The answer is already out when the store is flushed.
+                  log.emplace_back(rig != nullptr && rig->count<proto::CommandOutcome>() > 0
+                                       ? "flush-after-answer"
+                                       : "flush-before-answer");
+              };
+          }};
+    rig = &r;
+    const auto order = [&](std::uint64_t seq, proto::HostPowerAction action, bool force = false) {
+        proto::HostPower p{.key_id = 1,
+                           .server_id = server,
+                           .seq = seq,
+                           .action = action,
+                           .force = force,
+                           .signature = {}};
+        p.signature.fill(std::byte{1});
+        auto f = proto::encode_host_power(p);
+        BOOST_REQUIRE(f.has_value());
+        r.daemon.on_host_power(p, *f);
+        r.daemon.run_once(0ms);
+        const auto outcome = r.last<proto::CommandOutcome>();
+        BOOST_TEST(outcome.in_reply_to == seq);
+        BOOST_TEST(outcome.command == 0x8015U);
+        return outcome.status;
+    };
+    using enum proto::HostPowerAction;
+    using proto::CommandStatus;
+    BOOST_REQUIRE(r.daemon.boot().host_released);
+
+    BOOST_TEST((order(1, on) == CommandStatus::use_redfish_driver));
+    BOOST_TEST(log.empty());
+    BOOST_TEST((order(2, cycle) == CommandStatus::ok));
+    BOOST_TEST(log == (std::vector<std::string>{"restart"}), boost::test_tools::per_element());
+    BOOST_TEST((order(3, hold) == CommandStatus::ok));
+    BOOST_TEST(log.back() == "restart");  // released: into its firmware
+    BOOST_TEST(!r.backplane.host);
+    BOOST_TEST((order(4, hold) == CommandStatus::ok));
+    BOOST_TEST(log.size() == 2U);  // already parked: nothing more
+    BOOST_TEST((order(5, off) == CommandStatus::ok));
+    BOOST_TEST(
+        log == (std::vector<std::string>{"restart", "restart", "flush-after-answer", "shutdown"}),
+        boost::test_tools::per_element());
+    BOOST_TEST((order(6, off, true) == CommandStatus::ok));
+    BOOST_TEST(log.back() == "force-off");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

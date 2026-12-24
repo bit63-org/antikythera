@@ -25,6 +25,9 @@ auto make_cold_start(const ColdStartFacts& facts, const SealedStore* store) -> p
     if (facts.assigned_image_unavailable) {
         c.flags |= proto::cold_start_assigned_unavailable;
     }
+    if (facts.bmc_delay) {
+        c.flags |= proto::cold_start_bmc_delay;
+    }
     if (store != nullptr) {
         c.store_faults = store->faults();
         if (store->rolled_back()) {

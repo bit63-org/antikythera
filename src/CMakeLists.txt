@@ -127,6 +127,7 @@ add_library(ak_helm
   helm/boot_function.cpp
   helm/card_checks.cpp
   helm/host_firmware_policy.cpp
+  helm/bmc_power_on.cpp
   helm/command_router.cpp
   helm/group_usage.cpp
   helm/nat_usage.cpp

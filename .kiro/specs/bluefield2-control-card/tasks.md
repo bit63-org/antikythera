@@ -25,7 +25,7 @@ because its answers decide details in them.
     refused without crypto extensions; re-check on every card boot
   - _Requirements: 1.1, 1.2, 1.4, 2.1, 2.2_
 
-- [x] 3. Parked host and host firmware policy (link 28, report 42, fault 11; helm_main wiring of the BMC comes with task 4)
+- [x] 3. Parked host and host firmware policy (link 28, report 42, fault 11; helm_main wiring of the BMC waits for dpu-profiles 3-5)
   - Redfish `Bios` reads and pending-job writes in `RedfishPower`'s
     client; `HostFirmwarePolicy` (expected attributes per BMC model,
     R640 first) checked at enrollment and every card boot; differences
@@ -33,7 +33,7 @@ because its answers decide details in them.
     host replaces hold-in-reset on `bluefield2`
   - _Requirements: 3.1, 3.2_
 
-- [ ] 4. `host_power` and cold start on `bluefield2`
+- [x] 4. `host_power` and cold start on `bluefield2` (`bmc_delay` is a cold_start flag; helm_main wiring waits for dpu-profiles 3-5)
   - `on` refused with `use_redfish_driver`; `hold` parks; `cycle` and
     `off` (report, flush store, then BMC); `power_policy` written into
     the BMC's AC recovery policy and delay, remainder waited with the

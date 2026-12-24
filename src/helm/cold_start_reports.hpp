@@ -41,6 +41,7 @@ struct ColdStartFacts {
     proto::BootSource boot_source{proto::BootSource::netboot};
     bool rtc_below_floor{false};             // the RTC read below the floor at start
     bool assigned_image_unavailable{false};  // HostBoot::assigned_unavailable
+    bool bmc_delay{false};  // the BMC's AC recovery delay held the host (BlueField-2)
     std::vector<proto::StandingStartResult> standing{};
 };
 

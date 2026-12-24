@@ -765,6 +765,18 @@ auto RedfishPower::stage_bios(std::span<const BiosSetting> settings)
     return {};
 }
 
+auto RedfishPower::power_on_reason() -> PowerOnReason {
+    auto f = fetch();
+    if (!f || !f->system.last_reset_cause) {
+        return PowerOnReason::unknown;
+    }
+    const auto& cause = *f->system.last_reset_cause;
+    if (cause == "PowerRestorePolicy") {
+        return PowerOnReason::ac_restore;
+    }
+    return cause == "Unknown" ? PowerOnReason::unknown : PowerOnReason::other;
+}
+
 auto RedfishPower::state() -> std::expected<HostPowerState, PowerError> {
     auto f = fetch();
     if (!f) {

@@ -841,6 +841,9 @@ auto parse_system(std::string_view body) -> std::expected<RedfishSystem, Redfish
             });
         }
     }
+    if (const auto cause = doc->string_at("LastResetCause"); cause) {
+        sys.last_reset_cause = std::string{*cause};
+    }
     if (const auto* bios = doc->find("Bios"); bios != nullptr) {
         if (const auto id = bios->string_at("@odata.id"); id) {
             if (!valid_redfish_path(*id)) {

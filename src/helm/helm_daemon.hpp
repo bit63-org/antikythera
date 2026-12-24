@@ -420,6 +420,16 @@ struct DaemonConfig {
     // firmware_apply_open (helm enrolled on this card boot: "at
     // enrollment only"). The check itself is the card gate's. Not owned.
     HostBios* host_bios{nullptr};
+    // The host's power through its BMC on a BlueField card (Requirement
+    // 3.3, task 4). With a card_gate, host_power is a card's: `on` is
+    // refused with use_redfish_driver (helm runs only while the host
+    // does), `hold` parks the host (restarting it into its firmware when
+    // it was released), `cycle` restarts it through the BMC, and `off`
+    // reports, calls before_host_off (flush the link and the sealed
+    // store), and only then shuts the host down (ForceOff with force).
+    // Null: hold parks without a restart; cycle and off are refused.
+    HostPower* card_power{nullptr};
+    std::function<void()> before_host_off;
     const HostFirmwarePolicy* firmware_policy{nullptr};
     bool firmware_apply_open{false};
     // Empty: steady_clock::now.
@@ -512,6 +522,7 @@ struct DaemonStats {
     // BlueField card checks (bluefield2-control-card task 2).
     std::uint64_t card_host_slots_dropped{0};   // host slots while the card does not serve
     std::uint64_t card_blk_refused{0};          // oar-blk attaches refused for crypto
+    std::uint64_t card_power_off_failed{0};     // the BMC refused the shutdown after the answer
     std::uint64_t firmware_applies{0};          // host_firmware_apply staged (or already matching)
     std::uint64_t firmware_applies_refused{0};  // unsigned, stale, closed, other model, BMC failed
     // Decommission (server-provisioning Requirement 5).
@@ -995,6 +1006,12 @@ private:
     // Sends a hardware_identity report when the identity changed.
     auto report_identity() -> void;
     // A host_power record: verified, sequenced, applied, reported.
+    // host_power on a BlueField card (Requirement 3.3), after the
+    // signature, sequence and VM checks: the status to answer.
+    auto card_host_power(const proto::HostPower& order) -> proto::CommandStatus;
+    // host_power off on a card, already answered: before_host_off, then
+    // the BMC.
+    auto card_power_off(bool force) -> void;
     // A host_firmware_apply record: verified, sequenced, staged, reported.
     auto apply_host_firmware(const proto::HostFirmwareApply& order,
                              std::span<const std::byte> frame) -> proto::CommandStatus;

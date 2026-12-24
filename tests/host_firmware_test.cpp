@@ -105,6 +105,7 @@ struct FakeBios final : helm::HostBios {
         staged.emplace_back(s.begin(), s.end());
         return {};
     }
+    auto power_on_reason() -> helm::PowerOnReason override { return helm::PowerOnReason::unknown; }
 };
 
 // Answers each request with the next scripted reply and records it.

@@ -113,6 +113,11 @@ BOOST_AUTO_TEST_CASE(flags_a_slow_clock_and_a_rolled_back_store) {
     BOOST_TEST(u.flags == (proto::cold_start_rollback | proto::cold_start_assigned_unavailable));
     BOOST_TEST(c.store_faults == store.faults());
     (void)round_trip(c);
+    // bluefield2-control-card task 4: the BMC held the stagger.
+    const auto b = helm::make_cold_start(
+        {.rtc_below_floor = false, .assigned_image_unavailable = false, .bmc_delay = true}, &store);
+    BOOST_TEST(b.flags == (proto::cold_start_rollback | proto::cold_start_bmc_delay));
+    (void)round_trip(b);
 }
 
 BOOST_AUTO_TEST_CASE(keeps_the_report_within_the_schema) {

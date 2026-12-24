@@ -188,9 +188,9 @@ BOOST_AUTO_TEST_CASE(card_image_kind_round_trips) {
     BOOST_TEST((got->kind == proto::HostImageKind::card));
 }
 
-// Until the card's slot writer exists (task 6), a boot_image record must
-// not hand helm a card image to boot on the host.
-BOOST_AUTO_TEST_CASE(boot_image_still_refuses_card_images) {
+// Since task 6 a boot_image record carries card images too; helm's
+// keepers take only their own kind (card_slots_test).
+BOOST_AUTO_TEST_CASE(boot_image_carries_card_images) {
     proto::BootImage b{.key_id = 1,
                        .server_id = server,
                        .assignment_version = 1,
@@ -201,6 +201,10 @@ BOOST_AUTO_TEST_CASE(boot_image_still_refuses_card_images) {
                                  .digest = digest(0xCA),
                                  .signature = {}},
                        .signature = {}};
+    const auto f = proto::encode_boot_image(b);
+    BOOST_TEST_REQUIRE(f.has_value());
+    BOOST_TEST((proto::decode_boot_image(*f).value().image.kind == proto::HostImageKind::card));
+    b.image.kind = proto::HostImageKind::wipe;
     BOOST_TEST((proto::encode_boot_image(b).error() == DecodeError::unknown_value));
 }
 

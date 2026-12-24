@@ -6,9 +6,9 @@
 // card image"; task 5). A C++ program, because the release image has no
 // shell.
 //
-//   1. mount /proc, /sys, /dev, /run, /tmp and the cgroup v2 hierarchy
-//      (the root is the read-only erofs dm-verity set up from the kernel
-//      command line);
+//   1. mount /proc, /sys, /dev, /run, /tmp, the cgroup v2 hierarchy and,
+//      under UEFI, efivarfs (the root is the read-only erofs dm-verity set
+//      up from the kernel command line);
 //   2. read /etc/ak-card/init.conf (card/init_config.hpp) and create its
 //      cgroups with their limits;
 //   3. run each oneshot to completion, in order: the host restriction
@@ -130,6 +130,11 @@ auto mount_all() -> void {
     mount_or_die("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
     mount_or_die("tmpfs", "/tmp", "tmpfs", nodev, "mode=1777");
     mount_or_die("cgroup2", "/sys/fs/cgroup", "cgroup2", nodev, "nsdelegate");
+    // helm switches eMMC slots through the boot variables (task 6). Only
+    // under UEFI: harbor's direct kernel boot has none.
+    if (::access("/sys/firmware/efi", F_OK) == 0) {
+        mount_or_die("efivarfs", "/sys/firmware/efi/efivars", "efivarfs", nodev, nullptr);
+    }
 }
 
 auto slurp(const fs::path& p) -> std::string {

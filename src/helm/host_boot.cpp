@@ -37,12 +37,12 @@ auto BootImageKeeper::load() -> PolicyVerdict {
     if (_store->rolled_back() || _store->degraded()) {
         // As for the power policy (cold-start Requirement 1.5): an older
         // copy may hold an assignment the controller has replaced.
-        if (_store->contains(boot_image_object)) {
-            (void)_store->remove(boot_image_object);
+        if (_store->contains(_object)) {
+            (void)_store->remove(_object);
         }
         return PolicyVerdict::none;
     }
-    auto data = _store->get(boot_image_object);
+    auto data = _store->get(_object);
     if (!data) {
         return PolicyVerdict::store_failed;
     }
@@ -55,6 +55,9 @@ auto BootImageKeeper::load() -> PolicyVerdict {
     }
     if (b->server_id != _server_id) {
         return PolicyVerdict::wrong_server;
+    }
+    if (b->image.kind != _kind) {
+        return PolicyVerdict::wrong_kind;
     }
     // Checked again: a key retired since it was stored no longer counts.
     if (!verified(*b, **data)) {
@@ -70,13 +73,16 @@ auto BootImageKeeper::offer(const proto::BootImage& assignment, std::span<const 
     if (assignment.server_id != _server_id) {
         return PolicyVerdict::wrong_server;
     }
+    if (assignment.image.kind != _kind) {
+        return PolicyVerdict::wrong_kind;
+    }
     if (_current && assignment.assignment_version <= _current->assignment_version) {
         return PolicyVerdict::stale;
     }
     if (!verified(assignment, frame)) {
         return PolicyVerdict::bad_signature;
     }
-    if (_store != nullptr && !_store->put(boot_image_object, frame)) {
+    if (_store != nullptr && !_store->put(_object, frame)) {
         return PolicyVerdict::store_failed;
     }
     _current = assignment;

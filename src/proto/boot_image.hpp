@@ -106,12 +106,12 @@ namespace detail {
     if (auto ok = check_host_image(b.image); !ok) {
         return ok;
     }
-    // Only hull for now. A card image (HostImageKind::card) is assigned
-    // with this record too (.kiro/specs/bluefield2-control-card/
-    // Requirement 4.5), but helm keeps one assignment and boots it on the
-    // host, so card images are refused here until the card's slot writer
-    // (that spec's task 6) gives them their own assignment.
-    if (b.image.kind != HostImageKind::hull) {
+    // hull, or a card image (.kiro/specs/bluefield2-control-card/
+    // Requirement 4.5), which helm keeps apart from the host's assignment
+    // and writes to the card's inactive eMMC slot (that spec's task 6).
+    // The other kinds are assigned by kythira metal's boot layer, never
+    // through helm.
+    if (b.image.kind != HostImageKind::hull && b.image.kind != HostImageKind::card) {
         return std::unexpected(DecodeError::unknown_value);
     }
     return {};

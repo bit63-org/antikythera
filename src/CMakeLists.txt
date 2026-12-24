@@ -126,6 +126,8 @@ add_library(ak_helm
   helm/boot_dhcp.cpp
   helm/boot_function.cpp
   helm/card_checks.cpp
+  helm/card_slots.cpp
+  helm/efi_vars.cpp
   helm/host_firmware_policy.cpp
   helm/bmc_power_on.cpp
   helm/command_router.cpp

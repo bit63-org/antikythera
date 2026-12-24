@@ -314,6 +314,10 @@ auto HelmDaemon::boot() -> BootResult {
                                       .detail = _config.enrollment->server_id()});
         _mismatch_reported = true;
     }
+    if (_config.card_updater != nullptr && !_card_reported && !_config.card_updater->boot(now())) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.card_slots_unread;
+    }
     if (_config.card_gate != nullptr && !_card_reported) {
         // Requirement 1.4: on every card boot, which is every helm start.
         for (const auto& fault : _config.card_gate->faults()) {
@@ -1455,7 +1459,14 @@ auto HelmDaemon::handle(Item& item) -> void {
         // image and passed its checks. Re-sending the LKG's digest is a
         // no-op, so every later policy may carry it.
         std::optional<bool> promoted;
-        if (kept && _config.images != nullptr &&
+        // The card's running slot first (Requirement 4.7): its digest is
+        // never a hull image's.
+        std::optional<bool> card_kept;
+        if (kept && _config.card_updater != nullptr &&
+            !proto::detail::all_zero(power->policy.keep_image)) {
+            card_kept = _config.card_updater->keep(power->policy.keep_image, now());
+        }
+        if (kept && !card_kept && _config.images != nullptr &&
             !proto::detail::all_zero(power->policy.keep_image)) {
             auto p = _config.images->promote(power->policy.keep_image);
             promoted = p.has_value();
@@ -1468,6 +1479,25 @@ auto HelmDaemon::handle(Item& item) -> void {
         if (promoted) {
             ++(*promoted ? _stats.images_promoted : _stats.image_promotions_failed);
         }
+        if (card_kept) {
+            ++(*card_kept ? _stats.card_promotions : _stats.card_promotions_refused);
+        }
+    } else if (const auto* card = std::get_if<BootImageFrame>(&item);
+               card != nullptr && card->assignment.image.kind == proto::HostImageKind::card) {
+        // The card's own image: written to the inactive slot, booted at
+        // the next host power cycle; nothing restarts now (Requirement
+        // 4.6). The host's assignment is untouched.
+        bool ok = _config.card_images != nullptr && _config.card_updater != nullptr &&
+                  _config.card_images->offer(card->assignment, card->frame) == PolicyVerdict::kept;
+        if (ok) {
+            const auto r = _config.card_updater->apply(
+                proto::boot_image_descriptor(card->frame),
+                objstore::ObjectStore::Clock::now() + _config.card_fetch_timeout);
+            ok = r == CardUpdateResult::written || r == CardUpdateResult::rearmed ||
+                 r == CardUpdateResult::current;
+        }
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(ok ? _stats.card_images : _stats.card_images_refused);
     } else if (const auto* assigned = std::get_if<BootImageFrame>(&item)) {
         // Kept for the next host boot; a running host is not rebooted for
         // it (the controller sends host_power cycle when it wants that).

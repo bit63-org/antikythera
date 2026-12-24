@@ -72,16 +72,29 @@
 namespace ak::helm {
 
 inline constexpr std::string_view boot_image_object = "helm.boot-image";
+// The card image assignment (bluefield2-control-card task 6), kept apart:
+// the host's image and the card's change independently.
+inline constexpr std::string_view card_image_object = "helm.card-image";
 inline constexpr std::chrono::milliseconds default_image_fetch_limit{std::chrono::seconds{30}};
 
 class BootImageKeeper {
 public:
     // `store` may be null (the assignment then lives in memory only). A
-    // null verifier refuses every record. None is owned.
+    // null verifier refuses every record. None is owned. A keeper holds
+    // assignments of one kind: hull (the host's, boot_image_object) or
+    // card (the BlueField card's own image, card_image_object); records
+    // of the other kind are refused with wrong_kind.
     BootImageKeeper(std::uint64_t server_id, SealedStore* store,
-                    const RecordVerifier* controller_keys,
-                    const RecordVerifier* image_keys) noexcept
-        : _server_id{server_id}, _store{store}, _controller{controller_keys}, _images{image_keys} {}
+                    const RecordVerifier* controller_keys, const RecordVerifier* image_keys,
+                    proto::HostImageKind kind = proto::HostImageKind::hull) noexcept
+        : _server_id{server_id},
+          _store{store},
+          _controller{controller_keys},
+          _images{image_keys},
+          _kind{kind},
+          _object{kind == proto::HostImageKind::card ? card_image_object : boot_image_object} {}
+
+    [[nodiscard]] auto kind() const noexcept -> proto::HostImageKind { return _kind; }
 
     // Loads the stored assignment, if any. Call once at start.
     auto load() -> PolicyVerdict;
@@ -106,6 +119,8 @@ private:
     SealedStore* _store;
     const RecordVerifier* _controller;
     const RecordVerifier* _images;
+    proto::HostImageKind _kind;
+    std::string_view _object;
     std::optional<proto::BootImage> _current;
     std::vector<std::byte> _frame;
 };

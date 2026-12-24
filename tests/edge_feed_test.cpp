@@ -254,6 +254,40 @@ BOOST_FIXTURE_TEST_CASE(overflow_drops_the_deltas_until_a_snapshot, Fixture) {
     BOOST_TEST(!reports.applied[1].gap);
 }
 
+// fleet-scale-networking task 19: a noticed frame reaches the roles over
+// their bulk channels and never passes through helm, so the feed lets go
+// of what it kept (it could no longer catch a restarted role up), keeps
+// no delta until an inline snapshot at or past the notice arrives, and
+// stops asking for a snapshot it could keep.
+BOOST_FIXTURE_TEST_CASE(a_notice_ends_the_kept_replay, Fixture) {
+    send(feed, part(5, 0, 1, 10), frame(1));
+    send(feed, delta(11, 11), frame(2));
+    for (std::uint64_t s = 12; s < 20; ++s) {
+        send(feed, delta(s, s), frame(3));  // past the buffer: need_snapshot
+    }
+    BOOST_TEST(feed.need_snapshot());
+    feed.on_notice(30);  // snapshot 6 at 30, fetched by the roles
+    BOOST_TEST(!feed.need_snapshot());
+    BOOST_TEST(feed.delta_bytes() == 0U);
+    BOOST_TEST(feed.stats().notices == 1U);
+    send(feed, delta(31, 31), frame(4));  // follows the noticed frame
+    BOOST_TEST(feed.stats().deltas_not_kept == 1U);
+    BOOST_TEST(feed.delta_bytes() == 0U);
+    feed.add_slot(1, e1);
+    BOOST_TEST(e1.frames.empty());  // nothing to replay
+    // An inline snapshot older than the notice is forwarded, not kept.
+    send(feed, part(4, 0, 1, 29), frame(5));
+    BOOST_TEST(e1.frames.size() == 1U);
+    feed.add_slot(2, e2);
+    BOOST_TEST(e2.frames.empty());
+    // One at or past it is kept again, with the deltas after it.
+    send(feed, part(7, 0, 1, 32), frame(6));
+    send(feed, delta(33, 33), frame(7));
+    FakeEdge e3;
+    feed.add_slot(3, e3);
+    BOOST_TEST((e3.frames == std::vector<Frame>{frame(6), frame(7)}));
+}
+
 BOOST_FIXTURE_TEST_CASE(status_is_reported_when_it_changes, Fixture) {
     feed.add_slot(2, e1);
     feed.poll();

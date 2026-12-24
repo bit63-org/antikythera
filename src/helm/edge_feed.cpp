@@ -53,7 +53,8 @@ auto EdgeFeed::on_edge_mapping(const proto::EdgeMapping& mapping, std::span<cons
     if (mapping.kind == proto::EdgeMappingKind::snapshot) {
         // A snapshot older than the kept one is still forwarded (the roles
         // order it themselves) but not kept.
-        const bool older = _kept && mapping.to_sequence < _kept->to_sequence;
+        const bool older =
+            (_kept && mapping.to_sequence < _kept->to_sequence) || mapping.to_sequence < _noticed;
         if (!older) {
             if (!_assembly || _assembly->id != mapping.snapshot_id ||
                 _assembly->parts.size() != mapping.part_count ||
@@ -86,6 +87,9 @@ auto EdgeFeed::on_edge_mapping(const proto::EdgeMapping& mapping, std::span<cons
     } else if (_kept && mapping.to_sequence <= _kept->to_sequence) {
         ++_stats.deltas_stale;
         return;  // the kept snapshot covers it: the roles have it already
+    } else if (!_kept && _noticed != 0) {
+        // It follows a noticed frame helm never held: nothing to chain to.
+        ++_stats.deltas_not_kept;
     } else if (_need_snapshot || _delta_bytes + frame.size() > _config.max_delta_bytes) {
         // Past the buffer a restarted role could not be caught up from
         // deltas alone, so keep none until a snapshot arrives. The frame
@@ -106,6 +110,16 @@ auto EdgeFeed::on_edge_mapping(const proto::EdgeMapping& mapping, std::span<cons
     for (auto& [slot, role] : _slots) {
         forward(*role.port, frame);
     }
+}
+
+auto EdgeFeed::on_notice(std::uint64_t version) -> void {
+    _kept.reset();
+    _assembly.reset();
+    _deltas.clear();
+    _delta_bytes = 0;
+    _need_snapshot = false;
+    _noticed = std::max(_noticed, version);
+    ++_stats.notices;
 }
 
 auto EdgeFeed::poll() -> void {

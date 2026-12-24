@@ -19,6 +19,16 @@
 // the controller sends a fresh snapshot, which clears it. A delta that
 // ends at or below the kept snapshot's sequence is stale and dropped.
 //
+// Notices (fleet-scale-networking task 19). A frame the controller
+// announces with a FrameNotice reaches the edge roles over their bulk
+// channel and never passes through helm, so what helm kept can no longer
+// catch a restarted role up to the region. on_notice() drops the kept
+// snapshot and deltas and keeps no delta until a snapshot at or past the
+// noticed sequence arrives inline; a role restarted meanwhile gets no
+// replay, reports its new epoch with no snapshot, and the controller
+// sends it one (by notice, at its size). need_snapshot is cleared then
+// too: it asks for a snapshot helm could keep, which a noticed one is not.
+//
 // Status. Every `status_interval` (1 s) helm reads each role's
 // edge_status and reports it as an `edge_applied` report (kind 22) when
 // it differs from the last one reported for that slot (any field,
@@ -68,6 +78,8 @@ struct EdgeFeedStats {
     std::uint64_t deltas_kept{0};
     std::uint64_t deltas_stale{0};
     std::uint64_t deltas_overflowed{0};  // dropped past max_delta_bytes
+    std::uint64_t notices{0};            // edge_mapping notices passed to the roles
+    std::uint64_t deltas_not_kept{0};    // after a notice, before a snapshot to follow
     std::uint64_t frames_forwarded{0};   // frame x role deliveries that succeeded
     std::uint64_t forward_failures{0};
     std::uint64_t replays{0};  // roles caught up on add_slot
@@ -96,6 +108,9 @@ public:
     // ControllerSession) and its exact frame.
     auto on_edge_mapping(const proto::EdgeMapping& mapping, std::span<const std::byte> frame)
         -> void;
+
+    // An edge_mapping notice for `version` went to the roles (task 19).
+    auto on_notice(std::uint64_t version) -> void;
 
     // Read and report the meters on the next poll() (on demand).
     auto usage_now() -> void { _usage_now = true; }
@@ -141,6 +156,7 @@ private:
     std::vector<Delta> _deltas;         // after _kept, in arrival order
     std::size_t _delta_bytes{0};
     bool _need_snapshot{false};
+    std::uint64_t _noticed{0};  // the newest noticed sequence; 0: none
     bool _usage_now{false};
     Clock::time_point _next_status{};
     Clock::time_point _next_usage{};

@@ -2093,6 +2093,44 @@ BOOST_AUTO_TEST_CASE(network_roles_enroll_as_net) {
     BOOST_TEST(r.daemon.stats().cert_requests == 1U);
 }
 
+// fleet-scale-networking task 19: an edge role is oar-net in edge mode
+// and enrolls for its bulk channel's certificate the same way, reported
+// with role kind net.
+BOOST_AUTO_TEST_CASE(edge_roles_enroll_as_net) {
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [](helm::DaemonConfig& c) {
+              c.slots.push_back({.slot = edge_slot,
+                                 .link = {.address = helm_side(edge_slot),
+                                          .mtu = ak::helm::mctp::baseline_mtu,
+                                          .timeout = sideband_timeout}});
+          }};
+    const auto csr = ak::test::bytes_of(0x30, 0x02, 0x55, 0x55);
+    r.edge.role.set_csr(csr);
+    r.edge.role.enrolls = true;
+    (void)r.daemon.boot();
+    BOOST_REQUIRE(r.daemon.attached(edge_slot));
+    BOOST_REQUIRE(r.count<proto::CertRequest>() == 1U);
+    const auto c = r.last<proto::CertRequest>();
+    BOOST_TEST(c.slot == edge_slot);
+    BOOST_TEST((c.role == proto::StorageRole::net));
+    BOOST_TEST((c.csr == csr));
+    const auto chain = ak::test::bytes_of(0x30, 0x01, 0x08);
+    r.daemon.on_role_certificate({.server_id = server, .slot = edge_slot, .chain = chain});
+    r.daemon.run_once(0ms);
+    BOOST_REQUIRE(r.edge.role.chains().size() == 1U);
+    BOOST_TEST((r.edge.role.chains()[0] == chain));
+    r.drain();
+}
+
 BOOST_AUTO_TEST_CASE(volume_keys_are_opened_and_kept_per_attachment) {
     Rig r;
     (void)r.daemon.boot();
@@ -2298,6 +2336,52 @@ BOOST_AUTO_TEST_CASE(frame_notices_reach_network_roles_only) {
     r.daemon.run_once(0ms);
     BOOST_TEST(r.daemon.stats().frame_notices == 2U);
     BOOST_TEST(r.daemon.stats().frame_notices_refused == 1U);
+    r.drain();
+}
+
+// fleet-scale-networking task 19: an edge_mapping notice goes to the edge
+// roles, whose bulk channels fetch it, and every other kind to the
+// network roles; neither sees the other's.
+BOOST_AUTO_TEST_CASE(frame_notices_go_to_the_roles_of_their_kind) {
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [](helm::DaemonConfig& c) {
+              c.slots.push_back({.slot = edge_slot,
+                                 .link = {.address = helm_side(edge_slot),
+                                          .mtu = ak::helm::mctp::baseline_mtu,
+                                          .timeout = sideband_timeout}});
+          }};
+    (void)r.daemon.boot();
+    BOOST_REQUIRE(r.daemon.attached(edge_slot));
+    r.daemon.run_once(0ms);
+    const proto::FrameNotice edge_notice{.kind = proto::FrameKind::edge_mapping,
+                                         .vni_or_scope = 1,
+                                         .sequence_or_version = 40,
+                                         .size = 200'000,
+                                         .sha256 = {std::byte{0x22}}};
+    const proto::FrameNotice stream_notice{.kind = proto::FrameKind::vpc_stream,
+                                           .vni_or_scope = 0xAB0001,
+                                           .sequence_or_version = 4,
+                                           .size = 200'000,
+                                           .sha256 = {std::byte{0x11}}};
+    r.daemon.on_frame_notice(edge_notice);
+    r.daemon.on_frame_notice(stream_notice);
+    r.daemon.run_once(0ms);
+    BOOST_REQUIRE(r.edge.role.notices().size() == 1U);
+    BOOST_TEST((r.edge.role.notices()[0] == proto::encode_frame_notice(edge_notice).value()));
+    BOOST_REQUIRE(r.net.role.notices().size() == 1U);
+    BOOST_TEST((r.net.role.notices()[0] == proto::encode_frame_notice(stream_notice).value()));
+    BOOST_TEST(r.blk.role.notices().empty());
+    BOOST_TEST(r.daemon.stats().frame_notices == 2U);
+    BOOST_TEST(r.daemon.stats().frame_notices_refused == 0U);
     r.drain();
 }
 

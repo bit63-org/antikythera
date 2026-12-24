@@ -75,11 +75,16 @@
 //              [--tunnel-overhead N] --controller-key ID:HEX [...]
 //              --sideband PATH --addr A --helm-addr A --eid E --helm-eid E
 //              [--port P] [--source-ports N] [--scope IFINDEX]
+//              [--control-addr ADDR --role-ca FILE --role-cert FILE --role-key FILE
+//               [--frame-store HOST:PORT ...]]
 //
 // runs the role as an edge server's: no functions, the EdgeTable fed by
 // helm's edge_mapping frames, and the outside interface CONFIG names
 // (edge_config.hpp) opened with AF_PACKET (needs CAP_NET_RAW). The guest
-// MTU of the plan is the largest inner packet it sends to hosts.
+// MTU of the plan is the largest inner packet it sends to hosts. The
+// identity and --frame-store options mean what they do for a host role
+// (fleet-scale-networking task 19): the edge role enrolls as role kind
+// edge and fetches the edge_mapping frames helm announces.
 //
 // Standalone mode, for a single NIC without helm (harbor/oar_net_smoke.py):
 //
@@ -724,6 +729,56 @@ auto remove_stale_socket(const std::string& path) -> void {
     }
 }
 
+// The bulk channel's identity and frame stores (fleet-scale-networking
+// tasks 10, 12 and 19), for a host role (NetRole) or an edge role
+// (EdgeRole): opens the role identity, hands the role a certificate that
+// already passes, and installs the enrollment that renews it. `identity`
+// and `enrollment` must outlive the role. False (and a message) if the
+// identity cannot be opened.
+template<typename BulkRole>
+auto start_bulk_channel(const RoleOptions& opts, BulkRole& role, helm::oar::Role kind,
+                        std::optional<ak::tls::RoleIdentity>& identity,
+                        std::optional<helm::RoleEnrollment>& enrollment) -> bool {
+    if (!opts.control_addr) {
+        return true;
+    }
+    const auto ca = read_text(opts.role_ca);
+    if (!ca) {
+        std::println(stderr, "{}: cannot read {}", role_log, opts.role_ca);
+        return false;
+    }
+    auto opened = ak::tls::RoleIdentity::open({.key_path = opts.role_key,
+                                               .cert_path = opts.role_cert,
+                                               .ca_pem = *ca,
+                                               .server_id = *opts.server_id,
+                                               .common_name = "oar-net",
+                                               .addresses = {opts.control_text}});
+    if (!opened) {
+        std::println(stderr, "{}: role identity: {}", role_log, ak::tls::to_string(opened.error()));
+        return false;
+    }
+    identity = std::move(*opened);
+    if (auto cfg = identity->config(ak::tls::Role::client)) {
+        role.set_bulk_tls(*cfg);
+    } else {
+        std::println(stderr, "{}: no role certificate yet: waiting for enrollment", role_log);
+    }
+    enrollment.emplace(*identity, kind, ak::tls::Role::client, [&role](const ak::tls::Config& cfg) {
+        role.set_bulk_tls(cfg);
+        std::println(stderr, "{}: role certificate installed", role_log);
+        return true;
+    });
+    role.set_enrollment(*enrollment);
+    if (!opts.frame_stores.empty()) {
+        net::BulkFetchConfig bulk;
+        bulk.endpoints = opts.frame_stores;
+        role.set_bulk_channel(std::move(bulk));
+        std::println(stderr, "{}: bulk channel: {} frame store(s)", role_log,
+                     opts.frame_stores.size());
+    }
+    return true;
+}
+
 auto run_role(const RoleOptions& opts) -> int {
     auto plan = net::plan_mtu(static_cast<std::uint32_t>(*opts.underlay_mtu),
                               static_cast<std::uint32_t>(opts.tunnel_overhead));
@@ -809,43 +864,8 @@ auto run_role(const RoleOptions& opts) -> int {
     // The bulk channel's client identity (task 10).
     std::optional<ak::tls::RoleIdentity> identity;
     std::optional<helm::RoleEnrollment> enrollment;
-    if (opts.control_addr) {
-        const auto ca = read_text(opts.role_ca);
-        if (!ca) {
-            std::println(stderr, "{}: cannot read {}", role_log, opts.role_ca);
-            return EXIT_FAILURE;
-        }
-        auto opened = ak::tls::RoleIdentity::open({.key_path = opts.role_key,
-                                                   .cert_path = opts.role_cert,
-                                                   .ca_pem = *ca,
-                                                   .server_id = *opts.server_id,
-                                                   .common_name = "oar-net",
-                                                   .addresses = {opts.control_text}});
-        if (!opened) {
-            std::println(stderr, "{}: role identity: {}", role_log,
-                         ak::tls::to_string(opened.error()));
-            return EXIT_FAILURE;
-        }
-        identity = std::move(*opened);
-        if (auto cfg = identity->config(ak::tls::Role::client)) {
-            (*role)->set_bulk_tls(*cfg);
-        } else {
-            std::println(stderr, "{}: no role certificate yet: waiting for enrollment", role_log);
-        }
-        enrollment.emplace(*identity, helm::oar::Role::net, ak::tls::Role::client,
-                           [&role](const ak::tls::Config& cfg) {
-                               (*role)->set_bulk_tls(cfg);
-                               std::println(stderr, "{}: role certificate installed", role_log);
-                               return true;
-                           });
-        (*role)->set_enrollment(*enrollment);
-        if (!opts.frame_stores.empty()) {
-            net::BulkFetchConfig bulk;
-            bulk.endpoints = opts.frame_stores;
-            (*role)->set_bulk_channel(std::move(bulk));
-            std::println(stderr, "{}: bulk channel: {} frame store(s)", role_log,
-                         opts.frame_stores.size());
-        }
+    if (!start_bulk_channel(opts, **role, helm::oar::Role::net, identity, enrollment)) {
+        return EXIT_FAILURE;
     }
 
     remove_stale_socket(opts.sideband);
@@ -1016,6 +1036,11 @@ auto run_edge(const RoleOptions& opts) -> int {
     if (opts.has_identity) {
         (*role)->set_identity(opts.identity);
     }
+    std::optional<ak::tls::RoleIdentity> identity;
+    std::optional<helm::RoleEnrollment> enrollment;
+    if (!start_bulk_channel(opts, **role, helm::oar::Role::edge, identity, enrollment)) {
+        return EXIT_FAILURE;
+    }
     remove_stale_socket(opts.sideband);
     auto listener = helm::SocketListener::bind(opts.sideband);
     if (!listener) {
@@ -1039,11 +1064,12 @@ auto run_edge(const RoleOptions& opts) -> int {
     auto next_tick = net::VtepClock::now();
     bool more = false;
     for (;;) {
-        std::array<pollfd, 3> fds{pollfd{.fd = sideband ? sideband->fd() : (*listener)->fd(),
-                                         .events = POLLIN,
-                                         .revents = 0},
-                                  pollfd{.fd = udp->poll_fd(), .events = POLLIN, .revents = 0},
-                                  pollfd{.fd = port->poll_fd(), .events = POLLIN, .revents = 0}};
+        std::vector<pollfd> fds{pollfd{.fd = sideband ? sideband->fd() : (*listener)->fd(),
+                                       .events = POLLIN,
+                                       .revents = 0},
+                                pollfd{.fd = udp->poll_fd(), .events = POLLIN, .revents = 0},
+                                pollfd{.fd = port->poll_fd(), .events = POLLIN, .revents = 0}};
+        (*role)->bulk_poll_fds(fds);  // after the rest: served by poll() below
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(next_tick - net::VtepClock::now());
         const int timeout =

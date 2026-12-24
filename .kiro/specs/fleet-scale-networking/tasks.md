@@ -169,9 +169,9 @@ tasks 14-15. Phases A, B and C can run in parallel.
   entries over the bulk channel; results recorded in design
   "Benchmarks". _Requirements: 10.4_ (cloud)
   - As built: the edge slice is `edge_bench --bulk on` (it reuses the
-    regional table); the edge role has no bulk channel yet, so the bench
-    drives the fetcher, decode, check and table directly (design
-    "Benchmarks").
+    regional table); the bench drives the fetcher, decode, check and
+    table directly (design "Benchmarks"). The edge role had no bulk
+    channel then; task 19 added it.
 - [ ] 17. Harbor: every migration of Requirement 10.3 on nested boards
   with traffic flowing. _Requirements: 10.5_ (tikhov, Clark's go)
 - [ ] 18. Controller side: `ec2-controller-scale` produces credentials,
@@ -181,6 +181,17 @@ tasks 14-15. Phases A, B and C can run in parallel.
 
 ### Follow-ups found while building
 
+- [x] 19. The edge role's bulk channel: the channel's state moved from
+  `NetRole` into a shared `BulkChannel`; `EdgeRole` takes
+  `edge_mapping` notices (other kinds unsupported), enrolls as role
+  kind edge (reported as `StorageRole::net`), answers `stream_status`
+  with the role block, and applies fetched frames as inline ones; helm
+  sends `edge_mapping` notices to edge roles only, polls their
+  `stream_status`, and drops its edge replay once a frame goes by
+  notice; ak-oar-net `--edge` takes the identity and `--frame-store`
+  options. Tests in edge_role_test (fetch, checks, fall back and come
+  back), edge_feed_test, helm_daemon_test and oar_protocol_test
+  (design "Bulk channel", task 19). _Requirements: 6.1-6.6, 8.3_ (cloud)
 - [x] 20. NAT gateways across edge groups: `forward_block` edge entries
   (kind 7: one NAT port block of an address, `id` the group serving its
   owner), `EdgeState::forward_block`, and the forwarder sending a reply

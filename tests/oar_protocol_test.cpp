@@ -809,6 +809,11 @@ BOOST_AUTO_TEST_CASE(cert_answer_round_trip_and_rules) {
     // A network role enrolls for its bulk channel (fleet-scale-networking
     // task 10); a role with no certificate to ask for does not.
     BOOST_TEST(oar::enrolls(oar::Role::net));
+    // So does an edge role (task 19): oar-net in edge mode.
+    BOOST_TEST(oar::enrolls(oar::Role::edge));
+    auto edge = oar::encode_cert_answer({.role = oar::Role::edge, .csr = csr});
+    BOOST_REQUIRE(edge.has_value());
+    BOOST_TEST((oar::decode_cert_answer(*edge).value().role == oar::Role::edge));
     auto net = oar::encode_cert_answer({.role = oar::Role::net, .csr = csr});
     BOOST_REQUIRE(net.has_value());
     BOOST_TEST((oar::decode_cert_answer(*net).value().role == oar::Role::net));

@@ -29,6 +29,16 @@
 //   edge_usage          pages of the forwarder's per-address meters
 //                       (helm::oar::EdgeUsagePager), cumulative since the
 //                       epoch
+//   frame_notice        an edge_mapping frame to fetch over the bulk
+//                       channel (fleet-scale-networking task 19): fetched,
+//                       then taken exactly as edge_mapping takes one sent
+//                       inline; kept for OarLink delivery while the
+//                       channel is down; other kinds answer unsupported
+//   cert_request,       the bulk channel's role certificate, as a host
+//   role_certificate    role enrolls for one (role kind edge)
+//   stream_status       the bulk channel's state (the role block only: an
+//                       edge role holds no VPC streams), so the controller
+//                       knows when to announce frames rather than send them
 //   health              degraded with net_fault_peer_down,
 //                       net_fault_no_tunnel_key, or edge_fault_no_next_hop
 //                       while the upstream next hop has no MAC
@@ -61,6 +71,8 @@
 #include <vector>
 
 #include "helm/oar_link.hpp"
+#include "helm/role_enrollment.hpp"
+#include "oar/net/bulk_channel.hpp"
 #include "oar/net/credentials.hpp"
 #include "oar/net/edge/edge_config.hpp"
 #include "oar/net/edge/edge_forwarder.hpp"
@@ -97,7 +109,8 @@ struct EdgeRoleConfig {
     std::uint64_t epoch{0};
 };
 
-struct EdgeRoleCounters {
+// The bulk channel's counters (task 19) are the base's.
+struct EdgeRoleCounters : BulkChannelCounters {
     std::uint64_t mapping_submitted{0};  // frames the table took (any EdgeSubmit)
     std::uint64_t mapping_undecodable{0};
     std::uint64_t mapping_wrong_server{0};
@@ -176,6 +189,43 @@ public:
     auto edge_usage(std::uint32_t cursor)
         -> std::expected<helm::oar::EdgeUsagePage, helm::oar::Status> override;
 
+    // The bulk channel (task 19), as NetRole's: it starts once both its
+    // configuration and a role certificate (set_bulk_tls) are present.
+    // A configuration without `verify` gets one that decodes the frame
+    // and checks it names this server (the signature is checked on the
+    // role's thread, as for a frame sent inline).
+    auto frame_notice(std::span<const std::byte> notice) -> helm::oar::Status override;
+    auto stream_status(std::uint32_t cursor)
+        -> std::expected<helm::oar::StreamStatusPage, helm::oar::Status> override;
+    auto cert_request() -> std::expected<helm::oar::CertAnswer, helm::oar::Status> override;
+    auto role_certificate(std::span<const std::byte> chain) -> helm::oar::Status override;
+    // `enrollment` must outlive the role; its Apply should call
+    // set_bulk_tls. Without one the role answers both unsupported.
+    auto set_enrollment(helm::RoleEnrollment& enrollment) noexcept -> void {
+        _enrollment = &enrollment;
+    }
+    auto set_bulk_tls(const tls::Config& config) -> void { _bulk.set_tls(config); }
+    auto set_bulk_channel(BulkFetchConfig config) -> void;
+    // That default check, run on the worker's thread: it only decodes.
+    [[nodiscard]] auto bulk_verify() const
+        -> std::function<bool(proto::FrameKind, std::span<const std::byte>)>;
+    // Uses `worker` as the channel instead (tests, with a fake source).
+    auto set_bulk_worker(std::unique_ptr<BulkWorker> worker,
+                         std::chrono::milliseconds probe_interval = std::chrono::seconds{60})
+        -> void {
+        _bulk.set_worker(std::move(worker), probe_interval);
+    }
+    [[nodiscard]] auto bulk_worker() noexcept -> BulkWorker* { return _bulk.worker(); }
+    [[nodiscard]] auto bulk_up() const noexcept -> bool { return _bulk.up(); }
+    // Notices whose frames must come over OarLink instead, oldest first;
+    // one is let go once the table has accepted its sequence by any path.
+    [[nodiscard]] auto pending_notices() const noexcept -> const std::deque<proto::FrameNotice>& {
+        return _bulk.pending();
+    }
+    // Appends the bulk worker's eventfd, so the caller's poll wakes for
+    // finished fetches; poll() then takes them.
+    auto bulk_poll_fds(std::vector<pollfd>& out) const -> void { _bulk.poll_fds(out); }
+
     // One datagram from the underlay: through the tunnel if there is one,
     // the Vtep, then the forwarder. True if a data frame reached it.
     auto receive(std::span<const std::byte> datagram, const Ipv6Address& outer_src,
@@ -186,7 +236,8 @@ public:
               VtepClock::time_point now) -> std::size_t;
     // One frame from the outside port (rewritten in place when forwarded).
     auto outside(std::span<std::byte> frame, VtepClock::time_point now) -> void;
-    // Applies queued edge table changes; returns the entries applied.
+    // Takes finished bulk fetches, then applies queued edge table changes;
+    // returns the entries applied.
     auto poll() -> std::size_t;
     // Runs the Vtep, tunnel and neighbor timers; returns when it next
     // needs to run.
@@ -232,9 +283,12 @@ private:
     std::unique_ptr<OutsideLink> _link;
     std::unique_ptr<EdgeForwarder> _forwarder;
     helm::oar::EdgeUsagePager _usage;
+    helm::oar::StreamStatusPager _stream_status;
     std::vector<std::byte> _frame;  // the inner frame being forwarded
     EdgeRoleConfig::Clock::time_point _started;
     EdgeRoleCounters _counters;
+    helm::RoleEnrollment* _enrollment{nullptr};
+    BulkChannel _bulk;  // after _counters, which it counts in
 };
 
 }  // namespace ak::oar::net::edge

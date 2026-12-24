@@ -550,6 +550,41 @@ FrameNotice {                 // controller link record 33 / vendor type 0x33
   `frame-notice KIND SCOPE SEQUENCE FILE` puts the file there and
   announces it; faults cut a body, flip a byte, answer another status
   or drop a connection for the next N requests.
+  As built (task 19): the edge role has the same channel. The channel's
+  state (configuration, certificate, worker, pending notices, up or
+  down, probes, unconsumed frames) moved out of `NetRole` into
+  `BulkChannel` (`src/oar/net/bulk_channel.*`), which both roles hold;
+  its counters are a base of each role's counters, so they keep their
+  names. The owner gives it three hooks: deliver a fetched frame (the
+  host role applies `vpc_stream` frames and keeps the rest for
+  `take_fetched()`; the edge role takes every `edge_mapping` frame
+  through `edge_mapping()`, exactly as one sent inline, signature and
+  group checks included), say whether a pending notice arrived another
+  way (the edge role: its table has accepted the notice's sequence,
+  which for `edge_mapping` is the frame's `to_sequence`), and run when a
+  worker it made starts (the host role's lookup worker). The edge role's
+  default `verify`, on the worker's thread, only decodes the frame and
+  checks it names this server. ak-oar-net `--edge` takes the identity
+  and `--frame-store` options as a host role does, and the edge role
+  enrolls as role kind edge, which helm reports to the controller as
+  `StorageRole::net` (the same `oar-net` certificate profile, so the
+  controller needs no new role). It answers `stream_status` with the
+  role block only (no VNIs: it holds no VPC streams): bulk flag, pending
+  notices, fallbacks, bytes, fetch time and failures, certified peers
+  and credentials, and the edge_mapping frames it refused. helm polls
+  and reports it for edge slots as for network ones, sends
+  `edge_mapping` notices to its edge roles only and every other kind to
+  its network roles only, and refuses a notice of another kind at the
+  edge role (`unsupported`). A noticed edge frame never passes through
+  helm, so `EdgeFeed::on_notice` drops the snapshot and deltas helm kept
+  for restarted roles and keeps no delta until an inline snapshot at or
+  past the notice's sequence arrives; a role restarted meanwhile gets no
+  replay, reports its new epoch with no snapshot in `edge_applied`, and
+  the controller sends it a snapshot. `need_snapshot` is cleared too,
+  since it asks for a snapshot helm could keep. The controller rules
+  for edge frames are the host role's: a frame over
+  `proto::max_inline_frame_size` goes by notice while the role's
+  `stream_status` shows the channel up, and inline otherwise.
 - **Notice format.** `src/proto/frame_notice.hpp`. Kinds 1 `vpc_stream`
   (the scope is a VNI, 1 to 2^24-1), 2 `edge_mapping`, 3
   `security_policy` (the scope is the kind's own). The sequence or
@@ -961,8 +996,7 @@ table is installed at the end.
 - Fetching is under a third of the load: the channel moves a full
   regional slice in under a second, where OarLink chunks over SMBus
   would take well over an hour (Requirement 6's reason for the channel).
-- The edge role itself still takes edge slices over OarLink:
-  `EdgeRole` has no bulk channel yet, and `NetRole` keeps fetched
-  `edge_mapping` frames for `take_fetched()`, which nothing reads. The
-  bench measures the pieces that path will use. Wiring the edge role to
-  the channel is a follow-up, not part of this spec's tasks.
+- The bench drives the fetcher, decode, check and table directly. Since
+  task 19 the edge role runs the same path through its own bulk
+  channel (`EdgeRole::frame_notice`), adding only its poll loop's
+  hand-off, so the figures stand for it.

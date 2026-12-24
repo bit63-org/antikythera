@@ -200,6 +200,7 @@
 
 #include "helm/oar_link.hpp"
 #include "helm/role_enrollment.hpp"
+#include "oar/net/bulk_channel.hpp"
 #include "oar/net/bulk_fetch.hpp"
 #include "oar/net/mapping_table.hpp"
 #include "oar/net/metadata_server.hpp"
@@ -313,7 +314,7 @@ struct NetRoleConfig {
     std::function<std::uint64_t()> wall_ms{};
 };
 
-struct RoleCounters {
+struct RoleCounters : BulkChannelCounters {
     // VpcConfig frames (task 20), counted like map_updates.
     std::uint64_t vpc_applied{0};
     std::uint64_t vpc_redelivered{0};
@@ -338,29 +339,8 @@ struct RoleCounters {
     // VTEP credentials and revocation lists the CredentialStore refused
     // (fleet-scale-networking task 2; its counters say why).
     std::uint64_t credentials_refused{0};
-    // Frame notices (fleet-scale-networking task 11): kept for the bulk
-    // channel, refused when they do not decode, and dropped (oldest
-    // first) past max_pending_notices.
-    std::uint64_t frame_notices{0};
-    std::uint64_t frame_notices_refused{0};
-    std::uint64_t frame_notices_dropped{0};
-    // The bulk channel (task 12): frames fetched and verified, notices
-    // handed back for OarLink delivery (the fetcher gave up, or its queue
-    // was full), frames whose digest matched but verify refused, fetched
-    // frames dropped unconsumed (oldest first) past max_pending_notices,
-    // and channels that could not start (a bad role certificate).
-    std::uint64_t bulk_fetched{0};
-    std::uint64_t bulk_fallbacks{0};
-    std::uint64_t bulk_rejected{0};
-    std::uint64_t bulk_fetched_dropped{0};
-    std::uint64_t bulk_setup_failed{0};
-    // Task 12a: the channel counted down after a fallback and up again
-    // after a fetch succeeded, probes of a down channel, and pending
-    // notices let go because their stream got there another way.
-    std::uint64_t bulk_down{0};
-    std::uint64_t bulk_up_again{0};
-    std::uint64_t bulk_probes{0};
-    std::uint64_t notices_superseded{0};
+    // Frame notices and the bulk channel (tasks 11, 12, 12a) count in
+    // BulkChannelCounters, the base.
     // GroupPolicy frames (task 13), counted like map_updates.
     std::uint64_t group_applied{0};
     std::uint64_t group_redelivered{0};
@@ -484,7 +464,7 @@ public:
         return _edge_group;
     }
     [[nodiscard]] auto streams() const noexcept -> const StreamApplier& { return _streams; }
-    static constexpr std::size_t max_pending_notices = 1024;
+    static constexpr std::size_t max_pending_notices = BulkChannel::max_pending_notices;
     // Notices whose frames must come over OarLink instead, oldest first:
     // those that arrived with no bulk channel, and those the fetcher gave
     // up on (at most max_pending_notices; the oldest goes first). The
@@ -493,7 +473,7 @@ public:
     // a vpc_stream notice is let go once its VNI's stream reaches its
     // sequence by any path.
     [[nodiscard]] auto pending_notices() const noexcept -> const std::deque<proto::FrameNotice>& {
-        return _notices;
+        return _bulk.pending();
     }
 
     // The bulk channel (fleet-scale-networking task 12). The channel
@@ -507,7 +487,7 @@ public:
     auto set_bulk_worker(std::unique_ptr<BulkWorker> worker,
                          std::chrono::milliseconds probe_interval = std::chrono::seconds{60})
         -> void;
-    [[nodiscard]] auto bulk_worker() noexcept -> BulkWorker* { return _bulk_worker.get(); }
+    [[nodiscard]] auto bulk_worker() noexcept -> BulkWorker* { return _bulk.worker(); }
     // Appends the bulk and lookup workers' eventfds, so the caller's poll
     // wakes for finished fetches and lookups; poll() then takes them.
     auto bulk_poll_fds(std::vector<pollfd>& out) const -> void;
@@ -524,7 +504,7 @@ public:
     // then. A fallback counts it down until a fetch succeeds again, which
     // a probe of the last fallen-back notice tries every probe_interval;
     // the notices still needed then go to the channel again.
-    [[nodiscard]] auto bulk_up() const noexcept -> bool { return _bulk_worker && _bulk_healthy; }
+    [[nodiscard]] auto bulk_up() const noexcept -> bool { return _bulk.up(); }
     // Frames fetched and verified, oldest first, for the stream applier
     // (task 6); at most max_pending_notices are kept.
     [[nodiscard]] auto take_fetched() -> std::vector<FetchResult>;
@@ -541,7 +521,7 @@ public:
     auto set_bulk_tls(const tls::Config& config) -> void;
     // The bulk channel's client configuration, once a certificate passed.
     [[nodiscard]] auto bulk_tls() const noexcept -> const std::optional<tls::Config>& {
-        return _bulk_tls;
+        return _bulk.tls();
     }
 
     // One datagram from the underlay, from `outer_src` at `now`: through
@@ -615,17 +595,10 @@ private:
     // Disconnects the slot's NIC and puts its placeholder back.
     auto release(helm::oar::FunctionNumber fn, Slot& s) -> bool;
     auto start_metadata() -> std::expected<void, std::string>;
-    // Starts the bulk channel (or hands the source a renewed certificate)
-    // once both its configuration and a certificate are present.
-    auto start_bulk() -> void;
+    // Whether a pending vpc_stream notice's VNI has reached its sequence.
+    [[nodiscard]] auto notice_superseded(const proto::FrameNotice& n) const -> bool;
     // The lookup worker, on the bulk channel's stores, once that started.
     auto start_lookups() -> void;
-    // Submits a notice to the channel, or keeps it for OarLink delivery.
-    auto route_notice(const proto::FrameNotice& n) -> void;
-    auto keep_for_oarlink(const proto::FrameNotice& n) -> void;
-    // Drops pending vpc_stream notices their VNI's stream has reached.
-    auto prune_notices() -> void;
-    auto probe_bulk(VtepClock::time_point now) -> void;
     // Notes which up peers still lack mtu_ok, and since when.
     auto track_mtu(VtepClock::time_point now) -> void;
     // Hands the VSwitch the edge peers and the healthy ones (those the
@@ -671,17 +644,6 @@ private:
     std::unique_ptr<TunnelPeerSet> _peer_set;
     std::unique_ptr<CredentialStore> _credentials;
     helm::RoleEnrollment* _enrollment{nullptr};
-    std::deque<proto::FrameNotice> _notices;
-    std::optional<tls::Config> _bulk_tls;
-    std::optional<BulkFetchConfig> _bulk_config;
-    std::unique_ptr<BulkWorker> _bulk_worker;
-    TlsFrameSource* _bulk_source{nullptr};  // owned by _bulk_worker, when it made it
-    bool _bulk_healthy{true};
-    std::optional<proto::FrameNotice> _probe;  // the last notice that fell back
-    bool _probe_in_flight{false};
-    std::optional<VtepClock::time_point> _next_probe;
-    std::chrono::milliseconds _probe_interval{std::chrono::seconds{60}};
-    std::deque<FetchResult> _fetched;
     std::unique_ptr<LookupWorker> _lookup_worker;
     std::optional<proto::EdgeGroup> _edge_group;  // the server's, once one arrived
     TlsFrameSource* _lookup_source{nullptr};  // owned by _lookup_worker, when start_bulk made it
@@ -722,6 +684,7 @@ private:
     StreamApplier _streams;
     LookupCache _lookups;  // after _config, which sizes it
     RoleCounters _counters;
+    BulkChannel _bulk;  // after _counters, which it counts in
 };
 
 }  // namespace ak::oar::net

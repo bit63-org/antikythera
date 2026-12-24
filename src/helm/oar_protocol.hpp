@@ -644,7 +644,8 @@ enum class CopyVolumeFailure : std::uint8_t {
 // khold) and the network role, whose bulk channel (fleet-scale-networking
 // Requirement 6.1) authenticates with its role certificate.
 [[nodiscard]] constexpr auto enrolls(Role r) noexcept -> bool {
-    return r == Role::blk || r == Role::hold || r == Role::khold || r == Role::net;
+    return r == Role::blk || r == Role::hold || r == Role::khold || r == Role::net ||
+           r == Role::edge;
 }
 [[nodiscard]] auto to_string(HealthState h) noexcept -> const char*;
 

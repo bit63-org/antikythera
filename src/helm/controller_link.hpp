@@ -193,6 +193,11 @@ public:
     // signatures before keeping it).
     virtual auto on_boot_image(const proto::BootImage& /*assignment*/,
                                std::span<const std::byte> /*frame*/) -> void {}
+    // A card_placement record for this server (bluefield2-control-card
+    // Requirement 7.6), decoded but not verified; `frame` is its exact
+    // encoding, which helm verifies and keeps for the next card boot.
+    virtual auto on_card_placement(const proto::CardPlacement& /*placement*/,
+                                   std::span<const std::byte> /*frame*/) -> void {}
     // Move one network role's tunnel key to a new epoch
     // (fleet-scale-networking Requirement 1).
     // A network role's VTEP credential, and a cell's revocation list

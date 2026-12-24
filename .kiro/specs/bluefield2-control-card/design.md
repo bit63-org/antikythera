@@ -246,7 +246,7 @@ opens.
 2. It powers the host off through the `redfish` driver.
 3. The operator adds or removes the data card and cable, or, with both
    already installed, the controller sends a signed `card_placement`
-   record (link type 40: `combined` or `split`, with the data card's
+   record (link type 26: `combined` or `split`, with the data card's
    serial), which helm keeps in its sealed store and applies at the
    next card boot (task 9).
 4. Power on, roles enroll, the controller records the new placement and
@@ -287,17 +287,28 @@ L0
 
 ## Number reservations
 
-Checked against `main` and open drafts on 2026-12-01:
+Reserved on 2026-12-01 and re-checked against `main` in task 1
+(2026-12-24):
 
 | Space | Numbers |
 |---|---|
-| Link records | 40 `card_placement` |
+| Link records | 26 `card_placement` (40 was reserved, but fleet-cells took 40-49 for its cell key records before task 1 ran) |
 | Report kinds | 40 `card_status` |
 | Host image kinds | 5 `card` |
-| Ethertypes | 0x88B5 with magic `AKSB` between cards: the IEEE local experimental type the mailbox also uses (magic `AKMB`), on a different link; 0x88B6 is taken by oar-net's OAM |
-| `host_power` refusal reasons | `use_redfish_driver` |
+| Command statuses | 15 `use_redfish_driver` (helm's refusal of `host_power` `on`, beside 14 `busy`; hull never sends either) |
+| Ethertypes | 0x88B5 with magic `AKSB` between cards: the IEEE local experimental type the mailbox also uses (magic `AKMB`), on a different link; 0x88B6 is taken by oar-net's OAM. helm's sealed store superblock also starts with `AKSB`, on the eMMC; the two never meet |
+| Frame magics | `AKCP` `card_placement` |
 
-The first task re-checks them against `main`.
+`card_placement` is 0xA0 bytes: header, `placement_version`, the
+placement, the control card's serial and, for `split`, the data card's,
+then the controller's signature. helm applies it only when the serials
+match the cards it holds, so a record written before a card swap does
+nothing. The card fields of `hardware_identity` take the fixed part's
+first reserved byte as `card_count`, followed by one 264-byte entry per
+card after the drives; `card_status` and the entries are laid out in
+`src/proto/report.hpp`. `boot_image` keeps refusing card images until
+task 6 gives them their own assignment, because helm holds one
+assignment and boots it on the host.
 
 ## Open questions
 

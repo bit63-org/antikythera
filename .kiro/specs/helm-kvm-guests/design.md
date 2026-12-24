@@ -362,7 +362,7 @@ Checked against `main` and open drafts on 2026-12-01:
 |---|---|
 | Profiles | 5 `kvm` |
 | Host image kinds | 6 `helm_guest` (5 is `card`) |
-| Link records | 41 `helm_group` (40 is `card_placement`) |
+| Link records | 41 `helm_group` (40 is `card_placement`). Found taken on 2026-12-24 by `bluefield2-control-card` task 1: fleet-cells holds 40-49 (41 is `cell_key_revocations`) and `card_placement` became 26; task 1 here takes the next free number, 27 |
 | Report kinds | 41 `helm_group_status` (40 is `card_status`) |
 | Mailbox commands | 0x0060 `host_power`, 0x0061 `helm_group` |
 | Mailbox frame kinds | 6 `heartbeat` |

@@ -1472,6 +1472,7 @@ constexpr std::array status_names{
     std::pair{"unsupported", proto::CommandStatus::unsupported},
     std::pair{"wrong_server", proto::CommandStatus::wrong_server},
     std::pair{"busy", proto::CommandStatus::busy},
+    std::pair{"use_redfish_driver", proto::CommandStatus::use_redfish_driver},
 };
 
 constexpr std::array kind_names{
@@ -1505,6 +1506,7 @@ constexpr std::array kind_names{
     std::pair{"edge_usage", proto::ReportKind::edge_usage},
     std::pair{"nat_usage", proto::ReportKind::nat_usage},
     std::pair{"stream_status", proto::ReportKind::stream_status},
+    std::pair{"card_status", proto::ReportKind::card_status},
 };
 
 template<typename T, std::size_t N>
@@ -2129,6 +2131,29 @@ auto to_string(const proto::Report& report) -> std::string {
                    << " profile=" << static_cast<int>(b.profile) << " flags=" << int{b.flags}
                    << " cpus=" << b.cpu_count << " memory=" << b.memory_bytes
                    << " slots=" << b.slots.size() << " drives=" << b.drives.size();
+                for (const auto& c : b.cards) {
+                    os << " card=" << proto::identity_text_view(c.serial)
+                       << ":use=" << static_cast<int>(c.use)
+                       << ",slot=" << (c.slot ? static_cast<int>(*c.slot) : 0)
+                       << ",mode=" << static_cast<int>(c.mode)
+                       << ",restriction=" << static_cast<int>(c.restriction)
+                       << ",flags=" << int{c.flags};
+                }
+            } else if constexpr (std::is_same_v<T, proto::CardStatus>) {
+                os << " running=" << static_cast<int>(b.running_slot)
+                   << " fallback=" << (b.fallback_slot ? static_cast<int>(*b.fallback_slot) : 0)
+                   << " uptime=" << b.uptime_s << " emmc=" << int{b.emmc_life_a} << "/"
+                   << int{b.emmc_life_b} << "/" << int{b.emmc_pre_eol};
+                for (const auto& r : b.roles) {
+                    os << " role=" << static_cast<int>(r.role) << ":restarts=" << r.restarts
+                       << ",memory=" << r.memory_bytes << "/" << r.memory_limit;
+                }
+                for (const auto& t : b.temperatures) {
+                    os << " sensor=" << static_cast<int>(t.sensor) << ":" << t.decidegrees;
+                }
+                for (const auto l : b.core_loads) {
+                    os << " load=" << l;
+                }
             } else if constexpr (std::is_same_v<T, proto::DecommissionProgress>) {
                 os << " step=" << static_cast<int>(b.step);
                 if (b.result) {
@@ -2282,6 +2307,7 @@ auto TestController::handle(const proto::Record& rec)
         case proto::RecordType::standing_set:
         case proto::RecordType::power_policy:
         case proto::RecordType::boot_image:
+        case proto::RecordType::card_placement:
         case proto::RecordType::vtep_credential:
         case proto::RecordType::credential_revocations:
         case proto::RecordType::rotate_vtep_key:

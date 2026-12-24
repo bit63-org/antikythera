@@ -95,6 +95,10 @@
 //                                      clear the identity
 //   boot_image    controller -> helm   a BootImage (boot_image.hpp): the hull
 //                                      image this server should boot
+//   card_placement controller -> helm  a CardPlacement (card_placement.hpp):
+//                                      combined or split, for a server with
+//                                      two BlueField cards, applied at the
+//                                      next card boot
 //
 //   security_policy controller -> helm a SecurityPolicy
 //                                      (security_policy.hpp), for the
@@ -107,17 +111,18 @@
 // Record numbers 30-35 are claimed by
 // fleet-scale-networking; the AZ cold start (.kiro/specs/cold-start/) owns
 // 23-24 and server provisioning (.kiro/specs/server-provisioning/) 21-22
-// and 25.
+// and 25; the BlueField-2 control card (.kiro/specs/bluefield2-control-card/)
+// owns 26.
 // The known types are not one contiguous range.
 //
 // host_power and decommission are signed with the controller key and
 // carry a sequence number from the envelope space; helm verifies them
 // itself, since helm is the one that acts on them.
 //
-// standing_set, power_policy and boot_image are signed and kept by helm in
-// its sealed store across power loss; helm verifies them itself (it acts
-// on them with no controller), and hull verifies a standing set again
-// before it starts anything from it.
+// standing_set, power_policy, boot_image and card_placement are signed and
+// kept by helm in its sealed store across power loss; helm verifies them
+// itself (it acts on them with no controller), and hull verifies a
+// standing set again before it starts anything from it.
 //
 // The block volume records (.kiro/specs/block-volume-service/ task 12):
 // helm forwards replica_config, volume_op and lease_grant to its storage
@@ -182,6 +187,7 @@
 
 #include "common/wire.hpp"
 #include "proto/boot_image.hpp"
+#include "proto/card_placement.hpp"
 #include "proto/cell_key.hpp"
 #include "proto/codec.hpp"
 #include "proto/der.hpp"
@@ -244,6 +250,7 @@ inline constexpr std::size_t max_record_payload =
               host_power_size,
               decommission_size,
               boot_image_size,
+              card_placement_size,
               max_security_policy_size,
               max_edge_mapping_size,
               rotate_vtep_key_size,
@@ -282,6 +289,7 @@ enum class RecordType : std::uint16_t {
     standing_set = 23,
     power_policy = 24,
     boot_image = 25,
+    card_placement = 26,
     vtep_credential = 30,
     credential_revocations = 31,
     vpc_stream = 32,
@@ -354,7 +362,7 @@ struct RoleCertificate {
 namespace detail {
 
 [[nodiscard]] constexpr auto known(RecordType t) noexcept -> bool {
-    return (t >= RecordType::envelope && t <= RecordType::boot_image) ||
+    return (t >= RecordType::envelope && t <= RecordType::card_placement) ||
            t == RecordType::vtep_credential || t == RecordType::credential_revocations ||
            t == RecordType::rotate_vtep_key || t == RecordType::cell_key_certificate ||
            t == RecordType::cell_key_revocations || t == RecordType::frame_notice ||

@@ -209,6 +209,7 @@ ak_add_test(proto_host_lifecycle_test SOURCES proto_host_lifecycle_test.cpp LIBS
 ak_add_test(proto_host_image_test SOURCES proto_host_image_test.cpp LIBS ak::proto ak::hull)
 ak_add_test(proto_host_release_test SOURCES proto_host_release_test.cpp LIBS ak::proto ak::hull)
 ak_add_test(proto_boot_image_test SOURCES proto_boot_image_test.cpp LIBS ak::proto ak::hull)
+ak_add_test(proto_card_test SOURCES proto_card_test.cpp LIBS ak::proto ak::helm ak::hull)
 ak_add_test(proto_vtep_credential_test SOURCES proto_vtep_credential_test.cpp LIBS ak::proto)
 ak_add_test(proto_cell_key_test SOURCES proto_cell_key_test.cpp LIBS ak::proto)
 ak_add_test(proto_vectors_test    SOURCES proto_vectors_test.cpp    LIBS ak::proto ak::hull)

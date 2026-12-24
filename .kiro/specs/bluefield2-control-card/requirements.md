@@ -261,7 +261,7 @@ core, and the data card can later become a BlueField-3.
 6. The controller SHALL record each server's placement and cards from
    `hardware_identity`, and SHALL choose the placement of a server that
    holds two cards with a signed `card_placement` record (new link type
-   40) that helm applies at the next card boot.
+   26) that helm applies at the next card boot.
 
 ### Requirement 8: Migration between placements
 

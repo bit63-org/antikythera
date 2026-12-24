@@ -502,6 +502,10 @@ enum class Status : std::uint16_t {
     // release the function in time: it stays attached and serving. hull
     // never sends it, so a response carrying it is malformed.
     busy = 14,
+    // helm's refusal of host_power `on` on a BlueField card, whose helm
+    // runs only while the host does (proto::CommandStatus). hull never
+    // sends it either.
+    use_redfish_driver = 15,
 };
 
 inline constexpr std::size_t response_fixed_size = 12;

@@ -94,7 +94,8 @@ auto identity() -> proto::HardwareIdentity {
                        .serial = identity_text("OAR-S-22"),
                        .firmware = identity_text("hold 3.1")}},
             .drives = {{.slot = 2, .size_bytes = 3840ULL << 30, .serial = identity_text("NVA")},
-                       {.slot = 2, .size_bytes = 3840ULL << 30, .serial = identity_text("NVB")}}};
+                       {.slot = 2, .size_bytes = 3840ULL << 30, .serial = identity_text("NVB")}},
+            .cards = {}};
 }
 
 auto progress(proto::DecommissionStep step, std::optional<proto::SanitizeResult> result = {},

@@ -144,6 +144,11 @@ struct RecordingSink final : helm::ControllerSink {
         -> void override {
         boot_images.emplace_back(b, std::vector<std::byte>{frame.begin(), frame.end()});
     }
+    std::vector<std::pair<proto::CardPlacement, std::vector<std::byte>>> placements;
+    auto on_card_placement(const proto::CardPlacement& p, std::span<const std::byte> frame)
+        -> void override {
+        placements.emplace_back(p, std::vector<std::byte>{frame.begin(), frame.end()});
+    }
     std::vector<proto::RotateVtepKey> rotations;
     auto on_rotate_vtep_key(const proto::RotateVtepKey& k) -> void override {
         rotations.push_back(k);
@@ -497,6 +502,19 @@ auto boot_image_record(std::uint64_t to) -> std::vector<std::byte> {
     auto f = proto::encode_boot_image(b);
     BOOST_REQUIRE(f.has_value());
     return framed(RecordType::boot_image, *f);
+}
+
+auto card_placement_record(std::uint64_t to) -> std::vector<std::byte> {
+    const proto::CardPlacement p{.key_id = key,
+                                 .server_id = to,
+                                 .placement_version = 4,
+                                 .placement = proto::CardPlacementKind::combined,
+                                 .control_serial = proto::identity_text("MT2133X00001"),
+                                 .data_serial = {},
+                                 .signature = {}};
+    auto f = proto::encode_card_placement(p);
+    BOOST_REQUIRE(f.has_value());
+    return framed(RecordType::card_placement, *f);
 }
 
 auto rotate_record(std::uint64_t to) -> std::vector<std::byte> {
@@ -936,6 +954,30 @@ BOOST_FIXTURE_TEST_CASE(boot_image_assignments_reach_the_sink_unmodified, Fixtur
     auto res = session.on_bytes(boot_image_record(other_server));
     BOOST_REQUIRE(!res.has_value());
     BOOST_TEST((res.error() == SessionError::wrong_server));
+}
+
+// bluefield2-control-card task 1: carried to the sink, kept by helm for
+// the next card boot in task 9.
+BOOST_FIXTURE_TEST_CASE(card_placements_reach_the_sink_unmodified, Fixture) {
+    session.on_connected();
+    const auto placement = card_placement_record(server);
+    BOOST_REQUIRE(session.on_bytes(placement).has_value());
+    BOOST_REQUIRE(sink.placements.size() == 1U);
+    BOOST_TEST(sink.placements[0].first.placement_version == 4U);
+    BOOST_TEST(std::ranges::equal(sink.placements[0].second,
+                                  std::span{placement}.subspan(proto::record_header_size)));
+    session.on_disconnected();
+    session.on_connected();
+    auto res = session.on_bytes(card_placement_record(other_server));
+    BOOST_REQUIRE(!res.has_value());
+    BOOST_TEST((res.error() == SessionError::wrong_server));
+    session.on_disconnected();
+    session.on_connected();
+    auto bad = card_placement_record(server);
+    bad[proto::record_header_size + 0x18] = std::byte{9};  // unknown placement
+    res = session.on_bytes(bad);
+    BOOST_REQUIRE(!res.has_value());
+    BOOST_TEST((res.error() == SessionError::bad_record));
 }
 
 BOOST_AUTO_TEST_CASE(block_volume_records_default_to_dropped) {

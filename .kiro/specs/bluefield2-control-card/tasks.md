@@ -7,10 +7,10 @@ also needs a second card. This spec builds on `dpu-profiles` tasks 1-5
 HTTP boot), and task 13 should run before tasks 3-6 are finished,
 because its answers decide details in them.
 
-- [ ] 1. Numbers and formats
+- [x] 1. Numbers and formats
   - re-check the reservations in the design against `main`;
     `HostImageKind::card = 5`; `card_status` report (kind 40) and
-    `card_placement` record (link 40) codecs with vectors and fuzz
+    `card_placement` record (link 26; 40 was taken) codecs with vectors and fuzz
     targets; card fields in `hardware_identity` (model, PSID, serial,
     firmware versions, image digest and slot, emulation version, DPU
     mode, restriction state); `use_redfish_driver` refusal reason

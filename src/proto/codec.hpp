@@ -106,6 +106,7 @@ enum class DecodeError : std::uint8_t {
     bad_stream_header,    // VPC stream kind, part, snapshot or sequence fields that disagree
     bad_stream_record,    // a VPC stream record body that breaks its type's rules
     bad_edge_group,       // an edge group's IDs, roles or prefixes outside their rules
+    bad_card,             // BlueField card uses, slots or readings that break their rules
 };
 
 [[nodiscard]] inline constexpr auto to_string(DecodeError e) noexcept -> const char* {
@@ -260,6 +261,8 @@ enum class DecodeError : std::uint8_t {
             return "VPC stream record breaks its type's rules";
         case DecodeError::bad_edge_group:
             return "edge group IDs, roles or prefixes outside their rules";
+        case DecodeError::bad_card:
+            return "BlueField card uses, slots or readings outside their rules";
     }
     return "unknown";
 }

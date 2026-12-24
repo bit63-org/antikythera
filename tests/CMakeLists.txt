@@ -219,6 +219,7 @@ ak_add_test(card_init_test SOURCES card_init_test.cpp LIBS ak::card ak::proto
 add_dependencies(card_init_test ak-card-init ak-card-pack)
 ak_add_test(card_slots_test SOURCES card_slots_test.cpp LIBS ak::helm OpenSSL::Crypto)
 ak_add_test(card_installer_test SOURCES card_installer_test.cpp LIBS ak::card ak::helm)
+ak_add_test(card_status_test SOURCES card_status_test.cpp LIBS ak::helm)
 ak_add_test(proto_vtep_credential_test SOURCES proto_vtep_credential_test.cpp LIBS ak::proto)
 ak_add_test(proto_cell_key_test SOURCES proto_cell_key_test.cpp LIBS ak::proto)
 ak_add_test(proto_vectors_test    SOURCES proto_vectors_test.cpp    LIBS ak::proto ak::hull)

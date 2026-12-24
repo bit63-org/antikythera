@@ -14,11 +14,14 @@
 // spaces or tabs and are never quoted:
 //
 //   cgroup NAME [cpus=LIST] [mems=LIST] [memory-min=SIZE]
-//               [memory-max=SIZE] [pids=N]
+//               [memory-max=SIZE] [weight=N] [pids=N]
 //       a child of the cgroup v2 root with these limits: cpuset.cpus,
 //       cpuset.mems, memory.min (the guarantee: helm and the system's
-//       2 GiB), memory.max and pids.max. LIST is a CPU list (0-1,4); SIZE
-//       is bytes with an optional K, M or G (powers of 1024). Declared
+//       2 GiB), memory.max, cpu.weight (1-10000, the kernel's default
+//       100; task 8) and pids.max. LIST is a CPU list (0-1,4); SIZE is
+//       bytes with an optional K, M or G (powers of 1024). A cgroup with
+//       memory-max also gets memory.oom.group, so a role over its limit
+//       is killed whole and restarted alone (Requirement 6.3). Declared
 //       before any program names it.
 //   oneshot NAME CGROUP PATH [ARG...]
 //       runs to completion, in file order, before any service starts:
@@ -49,7 +52,8 @@ inline constexpr std::size_t max_init_cgroups = 32;
 inline constexpr std::size_t max_init_programs = 32;
 inline constexpr std::size_t max_program_args = 64;
 inline constexpr std::size_t max_init_name = 32;
-inline constexpr std::uint64_t max_pids = 4'194'304;  // the kernel's PID_MAX_LIMIT
+inline constexpr std::uint64_t max_pids = 4'194'304;     // the kernel's PID_MAX_LIMIT
+inline constexpr std::uint64_t max_cpu_weight = 10'000;  // cgroup v2 cpu.weight
 
 struct CgroupBudget {
     std::string name;
@@ -57,6 +61,7 @@ struct CgroupBudget {
     std::string mems;
     std::optional<std::uint64_t> memory_min;
     std::optional<std::uint64_t> memory_max;
+    std::optional<std::uint64_t> cpu_weight;
     std::optional<std::uint64_t> pids_max;
     friend auto operator==(const CgroupBudget&, const CgroupBudget&) -> bool = default;
 };

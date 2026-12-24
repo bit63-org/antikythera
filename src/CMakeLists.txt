@@ -127,6 +127,7 @@ add_library(ak_helm
   helm/boot_function.cpp
   helm/card_checks.cpp
   helm/card_slots.cpp
+  helm/card_status.cpp
   helm/efi_vars.cpp
   helm/host_firmware_policy.cpp
   helm/bmc_power_on.cpp

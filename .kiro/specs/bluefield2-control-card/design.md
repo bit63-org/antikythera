@@ -360,6 +360,40 @@ packets. The card's capacity report carries the measured budgets, the
 controller places against them, and eswitch offload of established flows
 (`dpu-profiles` design) raises them later without a format change.
 
+Task 8 built this in `card/init.conf`, `ak-card-init` and
+`helm/card_status`.
+
+- Budgets: `init.conf` gives helm its own cgroup (cores 0-1, 1.5 GiB
+  guaranteed, `cpu.weight` 1000) beside `system` (0.5 GiB, so the two
+  hold the 2 GiB), the virtio-net controller core 1 at weight 10 and
+  512 MiB, oar-net 4 GiB and oar-blk 6 GiB. `weight=` is new in the
+  init syntax; a cgroup with `memory-max` also gets `memory.oom.group`,
+  so a role over its limit is killed whole and init restarts only it.
+  The data-role services join `init.conf` with their card modes
+  (dpu-profiles guest NIC and volume tasks) and the vendored controller
+  (task 13); their cgroups and limits are already there.
+- Restarts: init rewrites `/run/ak-card/roles` (`role NAME CGROUP
+  RESTARTS`, renamed into place) whenever it starts a service; helm
+  maps the service names helm, oar-net, oar-blk, virtio-net and system
+  to `CardRole`.
+- `card_status`: read every 5 s; reported when the slots, a role's
+  restarts or the eMMC's wear change, otherwise once a minute, with
+  per-core load over the time since the last report. Temperatures come
+  from the thermal zones helm's configuration names (which zone is the
+  SoC and which the NIC is a bench fact, task 13).
+- Capacity: `card_status` carries what the card can carry (guest NICs,
+  volumes, packets per second, IOPS; 0 while not measured). Its fixed
+  part grew from 16 to 32 bytes for it; vector 25 changed with it. The
+  `capacity` report (kind 18) is a storage role's drives, so the card's
+  numbers ride with the card's own report instead.
+- Watchdog: `CardWatchdog` sets a 30 s timeout and is petted from every
+  daemon poll, at most every 5 s. The card kernel sets
+  `WATCHDOG_NOWAYOUT`, and helm never writes the magic close, so a helm
+  that hangs or stays down past the timeout resets the card.
+- helm_main builds neither yet: as for tasks 3, 4 and 6, that waits for
+  the `bluefield2` profile (dpu-profiles tasks 3-5). The harbor load
+  test (Requirement 6.7) needs task 10's card VM and goes with task 11.
+
 ## Combined and split placement
 
 ```

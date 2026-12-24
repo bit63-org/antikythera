@@ -17,12 +17,14 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "card/init_config.hpp"
@@ -102,7 +104,7 @@ auto run(const std::vector<std::string>& argv) -> int {
 
 constexpr std::string_view card_conf = R"(# the card's budget (design "Sharing the card")
 cgroup system cpus=0-1 memory-min=2G pids=4096
-cgroup oar-net cpus=2-5 memory-max=1G
+cgroup oar-net cpus=2-5 memory-max=1G weight=50
 cgroup oar-blk	cpus=6-7 mems=0
 oneshot restrict system /usr/sbin/ak-card-restrict --apply
 service helm system /usr/bin/ak-helm --config /etc/ak/helm.conf
@@ -123,6 +125,8 @@ BOOST_AUTO_TEST_CASE(the_card_layout_parses) {
     BOOST_TEST(*c.cgroups[0].pids_max == 4096U);
     BOOST_TEST(c.cgroups[1].cpus == "2-5");
     BOOST_TEST(*c.cgroups[1].memory_max == (std::uint64_t{1} << 30));
+    BOOST_TEST(*c.cgroups[1].cpu_weight == 50U);
+    BOOST_TEST(!c.cgroups[0].cpu_weight);
     BOOST_TEST(c.cgroups[2].mems == "0");
     BOOST_TEST_REQUIRE(c.programs.size() == 3U);
     BOOST_TEST((c.programs[0].kind == card::RunKind::oneshot));
@@ -165,7 +169,10 @@ BOOST_AUTO_TEST_CASE(every_rule_names_its_line) {
         {"cgroup a\nservice x a /usr/../p\n", 2, InitConfigError::bad_path},
         {"cgroup a\nservice x a /usr//p\n", 2, InitConfigError::bad_path},
         {"cgroup a cpus\n", 1, InitConfigError::bad_option},
-        {"cgroup a weight=10\n", 1, InitConfigError::bad_option},
+        {"cgroup a nice=10\n", 1, InitConfigError::bad_option},
+        {"cgroup a weight=0\n", 1, InitConfigError::bad_count},
+        {"cgroup a weight=10001\n", 1, InitConfigError::bad_count},
+        {"cgroup a weight=1 weight=2\n", 1, InitConfigError::bad_option},
         {"cgroup a cpus=0 cpus=1\n", 1, InitConfigError::bad_option},
         {"cgroup a cpus=1-0\n", 1, InitConfigError::bad_cpus},
         {"cgroup a cpus=\n", 1, InitConfigError::bad_cpus},
@@ -216,6 +223,11 @@ BOOST_AUTO_TEST_CASE(budgets_are_written_to_the_cgroup_files) {
     BOOST_TEST(slurp(s.dir / "system" / "memory.min") == "2147483648");
     BOOST_TEST(!fs::exists(s.dir / "system" / "memory.max"));
     BOOST_TEST(slurp(s.dir / "oar-net" / "memory.max") == "1073741824");
+    // Over its limit a role dies whole, and only it (Requirement 6.3).
+    BOOST_TEST(slurp(s.dir / "oar-net" / "memory.oom.group") == "1");
+    BOOST_TEST(!fs::exists(s.dir / "system" / "memory.oom.group"));
+    BOOST_TEST(slurp(s.dir / "oar-net" / "cpu.weight") == "50");
+    BOOST_TEST(!fs::exists(s.dir / "system" / "cpu.weight"));
     BOOST_TEST(slurp(s.dir / "system" / "pids.max") == "4096");
     BOOST_TEST(!fs::exists(s.dir / "system" / "cpuset.mems"));
     BOOST_TEST(slurp(s.dir / "oar-blk" / "cpuset.mems") == "0");
@@ -266,8 +278,11 @@ BOOST_AUTO_TEST_CASE(init_runs_oneshots_then_services_in_their_cgroups) {
     const auto good =
         s.write("good.conf", "cgroup system cpus=0\ncgroup roles\noneshot restrict system " +
                                  first.string() + "\nservice helm roles " + second.string() + "\n");
+    const auto status = s.dir / "run" / "roles";
     BOOST_TEST(run({init, "--no-mount", "--once", "--config", good.string(), "--cgroup-root",
-                    cg.string()}) == 0);
+                    cg.string(), "--status", status.string()}) == 0);
+    // The role status helm reads: services only, none restarted.
+    BOOST_TEST(slurp(status) == "role helm roles 0\n");
     BOOST_TEST(slurp(out) == "oneshot\nservice\n");
     BOOST_TEST(slurp(cg / "system" / "cpuset.cpus") == "0");
     // Each child wrote "0" (itself) to its cgroup.procs before exec.
@@ -277,10 +292,48 @@ BOOST_AUTO_TEST_CASE(init_runs_oneshots_then_services_in_their_cgroups) {
     const auto bad =
         s.write("bad.conf", "cgroup roles\nservice x roles " + failing.string() + "\n");
     BOOST_TEST(run({init, "--no-mount", "--once", "--config", bad.string(), "--cgroup-root",
-                    cg.string()}) == 1);
+                    cg.string(), "--status", status.string()}) == 1);
     const auto broken = s.write("broken.conf", "cgroup roles\nservice x roles relative\n");
     BOOST_TEST(run({init, "--no-mount", "--once", "--config", broken.string(), "--cgroup-root",
-                    cg.string()}) == 1);
+                    cg.string(), "--status", status.string()}) == 1);
+}
+
+// Without --once a service that exits is restarted after the back-off,
+// alone, and the role status counts it (Requirements 6.3, 6.5).
+BOOST_AUTO_TEST_CASE(init_restarts_a_dead_service_and_counts_it) {
+    const auto init = arg("--init");
+    BOOST_TEST_REQUIRE(!init.empty());
+    Scratch s;
+    const auto exec = fs::perms::owner_all;
+    const auto runs = s.dir / "runs";
+    const auto dies = s.write("dies.sh", "#!/bin/sh\necho x >>" + runs.string() + "\n", exec);
+    const auto stays = s.write("stays.sh", "#!/bin/sh\nexec sleep 5\n", exec);
+    const auto cg = s.dir / "cg";
+    fs::create_directory(cg);
+    const auto conf = s.write("c.conf", "cgroup a\ncgroup b\nservice oar-net a " + dies.string() +
+                                            "\nservice helm b " + stays.string() + "\n");
+    const auto status = s.dir / "roles";
+    const std::vector<std::string> argv{init,          "--no-mount",    "--config",
+                                        conf.string(), "--cgroup-root", cg.string(),
+                                        "--status",    status.string()};
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        std::vector<char*> args;
+        for (const auto& a : argv) {
+            args.push_back(const_cast<char*>(a.c_str()));
+        }
+        args.push_back(nullptr);
+        ::setpgid(0, 0);  // so the kill below takes init's children too
+        ::execv(args[0], args.data());
+        ::_exit(127);
+    }
+    // First start, then restarts after 1 s and 2 s more.
+    std::this_thread::sleep_for(std::chrono::milliseconds{3500});
+    ::kill(-pid, SIGKILL);
+    int st = 0;
+    ::waitpid(pid, &st, 0);
+    BOOST_TEST(slurp(runs) == "x\nx\nx\n");
+    BOOST_TEST(slurp(status) == "role oar-net a 2\nrole helm b 0\n");
 }
 
 BOOST_AUTO_TEST_CASE(pack_writes_an_image_that_splits_back) {

@@ -37,6 +37,7 @@
 #include "helm/audit_log.hpp"
 #include "common/wire.hpp"
 #include "helm/card_slots.hpp"
+#include "helm/card_status.hpp"
 #include "helm/efi_vars.hpp"
 #include "proto/card_image.hpp"
 #include "helm/controller_link.hpp"
@@ -3435,6 +3436,57 @@ BOOST_AUTO_TEST_CASE(card_images_go_to_the_inactive_slot_and_keep_image_promotes
     BOOST_TEST(r.daemon.stats().card_promotions == 1U);
     BOOST_TEST(
         (efi.vars.at("BootOrder") == helm::encode_boot_order(std::vector<std::uint16_t>{1, 0})));
+}
+
+// bluefield2-control-card task 8: on a card, every poll pets the
+// watchdog and card_status goes out from the files the card has, with
+// the slots from card_updater unless given.
+BOOST_AUTO_TEST_CASE(a_card_reports_its_status_and_pets_its_watchdog) {
+    TempDir d;
+    const auto put = [&](const std::string& rel, std::string_view text) {
+        const auto p = d.path / rel;
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream{p} << text;
+    };
+    put("roles", "role helm helm 0\n");
+    put("cg/helm/memory.current", "1000\n");
+    put("cg/helm/memory.max", "max\n");
+    put("proc/stat", "cpu0 1 0 0 3 0 0 0 0 0 0\n");
+    put("watchdog", "");
+    auto dog = helm::CardWatchdog::open(d.path / "watchdog").value();
+    const auto adjust = [&](helm::DaemonConfig& c) {
+        helm::CardStatusConfig cs;
+        cs.proc = d.path / "proc";
+        cs.cgroup_root = d.path / "cg";
+        cs.init_status = d.path / "roles";
+        cs.emmc_device = d.path / "emmc";
+        cs.capacity.guest_nics = 4;
+        cs.capacity.volumes = 8;
+        cs.slots = [] {
+            helm::CardSlotStatus st;
+            st.running = proto::CardSlot::a;
+            return std::optional{st};
+        };
+        c.card_status = std::move(cs);
+        c.card_watchdog = &dog;
+    };
+    Rig r{link_timeout, nullptr, false,   false,   nullptr, nullptr,
+          {},           nullptr, nullptr, nullptr, adjust};
+    r.daemon.run_once(0ms);
+    BOOST_TEST(dog.pets() == 1U);
+    BOOST_TEST(r.daemon.stats().card_watchdog_failures == 0U);
+    const auto it = std::ranges::find_if(r.reports, [](const proto::ReportBody& b) {
+        return std::holds_alternative<proto::CardStatus>(b);
+    });
+    BOOST_TEST_REQUIRE((it != r.reports.end()));
+    const auto& s = std::get<proto::CardStatus>(*it);
+    BOOST_TEST((s.running_slot == proto::CardSlot::a));
+    BOOST_TEST(s.capacity.volumes == 8U);
+    BOOST_TEST_REQUIRE(s.roles.size() == 1U);
+    BOOST_TEST(s.roles[0].memory_bytes == 1000U);
+    BOOST_TEST(s.core_loads == (std::vector<std::uint16_t>{250}));
+    BOOST_TEST_REQUIRE(r.daemon.card_status() != nullptr);
+    BOOST_TEST(r.daemon.card_status()->stats().reports == 1U);
 }
 
 // server-provisioning Requirement 4 and cold-start Requirement 2: helm

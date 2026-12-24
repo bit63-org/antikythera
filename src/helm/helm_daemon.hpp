@@ -218,6 +218,7 @@
 #include "helm/audit_log.hpp"
 #include "helm/card_checks.hpp"
 #include "helm/card_slots.hpp"
+#include "helm/card_status.hpp"
 #include "helm/command_router.hpp"
 #include "helm/controller_link.hpp"
 #include "helm/decommission.hpp"
@@ -439,6 +440,12 @@ struct DaemonConfig {
     BootImageKeeper* card_images{nullptr};
     CardUpdater* card_updater{nullptr};
     std::chrono::seconds card_fetch_timeout{300};
+    // The card's health (bluefield2-control-card task 8): with
+    // card_status, helm reports card_status (kind 40) on change and once
+    // a minute; its slots default to card_updater's. card_watchdog is
+    // petted from every poll(). Not owned.
+    std::optional<CardStatusConfig> card_status;
+    CardWatchdog* card_watchdog{nullptr};
     const HostFirmwarePolicy* firmware_policy{nullptr};
     bool firmware_apply_open{false};
     // Empty: steady_clock::now.
@@ -536,6 +543,7 @@ struct DaemonStats {
     std::uint64_t card_images_refused{0};      // refused by the keeper or the updater
     std::uint64_t card_promotions{0};          // keep_image made the running slot the primary
     std::uint64_t card_promotions_refused{0};  // its trial had ended, or BootOrder failed
+    std::uint64_t card_watchdog_failures{0};   // pets the watchdog refused
     std::uint64_t card_slots_unread{0};  // boot(): the boot variables did not read     // the BMC
                                          // refused the shutdown after the answer
     std::uint64_t firmware_applies{0};   // host_firmware_apply staged (or already matching)
@@ -666,6 +674,10 @@ public:
         return _stream_status.stats();
     }
     [[nodiscard]] auto edge_feed() const noexcept -> const EdgeFeed& { return _edges; }
+    // Null without DaemonConfig::card_status.
+    [[nodiscard]] auto card_status() const noexcept -> const CardStatusReporter* {
+        return _card_status ? &*_card_status : nullptr;
+    }
 
     // ---- any thread ---------------------------------------------------------
 
@@ -1151,6 +1163,7 @@ private:
     NatUsageReporter _nat_usage;
     StreamStatusReporter _stream_status;
     EdgeFeed _edges;
+    std::optional<CardStatusReporter> _card_status;
 
     mutable std::mutex _inbox_mutex;
     std::condition_variable _inbox_ready;

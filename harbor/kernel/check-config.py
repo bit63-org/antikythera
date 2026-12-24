@@ -18,7 +18,7 @@ The card variant (.kiro/specs/bluefield2-control-card/ task 5) has its own
 required and forbidden lists, for arm64 (the BlueField-2) and x86_64
 (harbor's native card VM).
 
-Usage: check-config.py --config .config --variant hull|l1-debug|card
+Usage: check-config.py --config .config --variant hull|l1-debug|card|card-installer
                        [--arch x86_64|arm64] FRAGMENT...
 Exits 0 when every check passes, 1 otherwise, listing every problem.
 """
@@ -143,7 +143,11 @@ FORBIDDEN_CARD = [
     "CONFIG_MLXBF_TMFIFO",
 ]
 
-VARIANTS = ("hull", "l1-debug", "card")
+# The factory installer (task 7): the card kernel with an initramfs, which
+# carries the installer and the image it writes.
+INSTALLER_CARD = ["CONFIG_BLK_DEV_INITRD", "CONFIG_RD_GZIP"]
+
+VARIANTS = ("hull", "l1-debug", "card", "card-installer")
 
 
 def parse(lines):
@@ -169,7 +173,8 @@ def check(config, fragments, variant, arch):
     """Return a list of problems; empty means the .config passes."""
     if variant not in VARIANTS:
         raise ValueError(f"unknown variant: {variant}")
-    card = variant == "card"
+    card = variant in ("card", "card-installer")
+    installer = variant == "card-installer"
     arches = REQUIRED_CARD_ARCH if card else REQUIRED_ARCH
     if arch not in arches:
         raise ValueError(f"unknown arch for {variant}: {arch}")
@@ -185,12 +190,16 @@ def check(config, fragments, variant, arch):
             problems.append(f"{name}: fragment sets {want}, resolved to {got}")
 
     required = REQUIRED_CARD + REQUIRED_CARD_ARCH[arch] if card else REQUIRED + REQUIRED_ARCH[arch]
+    if installer:
+        required = required + INSTALLER_CARD
     for name in required:
         if config.get(name) != "y":
             problems.append(f"{name}: required built in ({variant}), "
                             f"resolved to {config.get(name, 'n')}")
     if card:
         for name in FORBIDDEN_CARD:
+            if installer and name in INSTALLER_CARD:
+                continue
             if is_enabled(config, name):
                 problems.append(f"{name}: forbidden on the card, resolved to {config[name]}")
 

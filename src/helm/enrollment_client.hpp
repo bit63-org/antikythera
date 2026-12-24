@@ -36,14 +36,14 @@
 
 namespace ak::helm {
 
-struct HttpReply {
+struct EnrollReply {
     unsigned status{0};
     std::string body;
 };
 
 // POSTs a JSON body to a path: the reply, or why there was none.
-using EnrollPost = std::function<std::expected<HttpReply, std::string>(std::string_view path,
-                                                                       std::string_view body)>;
+using EnrollPost = std::function<std::expected<EnrollReply, std::string>(std::string_view path,
+                                                                         std::string_view body)>;
 
 enum class EnrollFailure : std::uint8_t {
     transport,       // no reply
@@ -95,6 +95,6 @@ private:
 [[nodiscard]] auto https_post(const tls::Context& ctx, const std::string& host, std::uint16_t port,
                               std::string_view path, std::string_view body,
                               std::chrono::milliseconds timeout)
-    -> std::expected<HttpReply, std::string>;
+    -> std::expected<EnrollReply, std::string>;
 
 }  // namespace ak::helm

@@ -228,7 +228,7 @@ auto EnrollmentClient::finish(std::uint64_t server_id, std::string_view path,
 
 auto https_post(const tls::Context& ctx, const std::string& host, std::uint16_t port,
                 std::string_view path, std::string_view body, std::chrono::milliseconds timeout)
-    -> std::expected<HttpReply, std::string> {
+    -> std::expected<EnrollReply, std::string> {
     const auto deadline = tls::Clock::now() + timeout;
     auto stream = tls::Stream::connect(ctx, host, port, deadline);
     if (!stream) {
@@ -278,7 +278,7 @@ auto https_post(const tls::Context& ctx, const std::string& host, std::uint16_t 
     }
     stream->close();
     const auto body_bytes = std::span{in}.subspan(head->head_bytes, *head->content_length);
-    return HttpReply{.status = head->status, .body = std::string{as_text(body_bytes)}};
+    return EnrollReply{.status = head->status, .body = std::string{as_text(body_bytes)}};
 }
 
 }  // namespace ak::helm

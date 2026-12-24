@@ -311,6 +311,10 @@ jobs:
       - name: card (x86_64)
         run: harbor/kernel/build.sh --src "$RUNNER_TEMP/linux" --variant card --arch x86_64
 
+      # The factory installer's kernel: the card's plus an initramfs.
+      - name: card-installer (arm64)
+        run: harbor/kernel/build.sh --src "$RUNNER_TEMP/linux" --variant card-installer --arch arm64
+
   harbor-host:
     name: harbor-host
     # Always GitHub-hosted: it runs no build, and the self-hosted runner's

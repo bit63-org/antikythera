@@ -7,7 +7,8 @@
 # then checks the resolved .config with check-config.py.
 #
 # Usage: harbor/kernel/build.sh --src LINUX_TREE [--out DIR]
-#            [--variant hull|l1-debug|card] [--arch x86_64|arm64] [--build]
+#            [--variant hull|l1-debug|card|card-installer]
+#            [--arch x86_64|arm64] [--build]
 #            [-j N]
 #   --src      a Linux source tree (kernel.org tarball or Ubuntu's
 #              linux-source package); it is not modified, output goes to
@@ -18,6 +19,8 @@
 #              BlueField card image's kernel, card.config plus
 #              card-<arch>.config: arm64 for the card, x86_64 for
 #              harbor's native card VM; bluefield2-control-card task 5)
+#              or card-installer (the card kernel with an initramfs, for
+#              the factory installer; task 7)
 #   --build    also build the kernel image (bzImage on x86_64, Image on
 #              arm64)
 #
@@ -58,9 +61,10 @@ case "${variant}" in
         fragments=("${kernel_dir}/hull.config" "${kernel_dir}/${arch}.config")
         [[ "${variant}" == l1-debug ]] && fragments+=("${kernel_dir}/l1-debug.config")
         ;;
-    card)
+    card | card-installer)
         [[ -f "${kernel_dir}/card-${arch}.config" ]] || die "no card fragment for arch ${arch}"
         fragments=("${kernel_dir}/card.config" "${kernel_dir}/card-${arch}.config")
+        [[ "${variant}" == card-installer ]] && fragments+=("${kernel_dir}/card-installer.config")
         ;;
     *) die "unknown variant: ${variant}" ;;
 esac

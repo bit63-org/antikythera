@@ -90,6 +90,22 @@ class CheckTest(unittest.TestCase):
         # hull's own requirements do not apply to the card.
         self.assertNotIn("CONFIG_VFIO_PCI", cc.REQUIRED_CARD)
 
+    def test_installer_needs_an_initramfs_and_keeps_the_rest(self):
+        # The installer kernel is the card kernel plus an initramfs
+        # (task 7): what the card forbids it forbids, except the
+        # initramfs, which it requires.
+        cfg = card_config(CONFIG_BLK_DEV_INITRD="y", CONFIG_RD_GZIP="y")
+        self.assertEqual(cc.check(cfg, [], "card-installer", "arm64"), [])
+        problems = cc.check(card_config(), [], "card-installer", "arm64")
+        self.assertEqual(len(problems), 2)
+        self.assertIn("CONFIG_BLK_DEV_INITRD: required built in (card-installer)",
+                      problems[0])
+        problems = cc.check(card_config("x86_64", CONFIG_BLK_DEV_INITRD="y", CONFIG_RD_GZIP="y",
+                                        CONFIG_MODULES="y"),
+                            [], "card-installer", "x86_64")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("CONFIG_MODULES: forbidden", problems[0])
+
     def test_dropped_fragment_option_is_reported(self):
         problems = cc.check(full_config(), [{"CONFIG_NEW": "y"}], "hull",
                             "x86_64")
@@ -171,6 +187,11 @@ class FragmentTest(unittest.TestCase):
 
 
 class CardFragmentTest(unittest.TestCase):
+    def test_installer_fragment_adds_the_initramfs(self):
+        merged = load("card-installer.config")
+        for name in cc.INSTALLER_CARD:
+            self.assertEqual(merged.get(name), "y", name)
+
     def fragments(self, arch):
         merged = {}
         merged.update(load("card.config"))

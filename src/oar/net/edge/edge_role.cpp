@@ -42,7 +42,20 @@ EdgeRole::EdgeRole(EdgeRoleConfig config, MapVerifier verifier)
       _verifier{std::move(verifier)},
       _mappings{_config.vtep},
       _table{_config.edge.capacity},
-      _frame(frame_buffer_size) {}
+      _frame(frame_buffer_size),
+      _bulk{_counters, BulkChannel::Hooks{.deliver =
+                                              [this](const FetchResult& r) {
+                                                  // Taken as if helm had sent it in chunks.
+                                                  static_cast<void>(edge_mapping(r.frame));
+                                                  return true;
+                                              },
+                                          .superseded =
+                                              [this](const proto::FrameNotice& n) {
+                                                  return _table.accepted_sequence() >=
+                                                         n.sequence_or_version;
+                                              },
+                                          .started = {},
+                                          .clock = _config.clock}} {}
 
 EdgeRole::~EdgeRole() = default;
 
@@ -320,7 +333,91 @@ auto EdgeRole::edge_mapping(std::span<const std::byte> frame) -> oar::Status {
         return oar::Status::failed;
     }
     ++_counters.mapping_submitted;
+    if (!_bulk.pending().empty()) {
+        _bulk.prune();  // a frame sent inline may stand in for a notice
+    }
     return oar::Status::ok;
+}
+
+auto EdgeRole::frame_notice(std::span<const std::byte> notice) -> oar::Status {
+    const auto n = proto::decode_frame_notice(notice);
+    if (!n) {
+        ++_counters.frame_notices_refused;
+        return oar::Status::bad_request;
+    }
+    if (n->kind != proto::FrameKind::edge_mapping) {
+        ++_counters.frame_notices_refused;
+        return oar::Status::unsupported;  // an edge role holds no other kind
+    }
+    ++_counters.frame_notices;
+    _bulk.route(*n);
+    return oar::Status::ok;
+}
+
+auto EdgeRole::set_bulk_channel(BulkFetchConfig config) -> void {
+    if (!config.verify) {
+        config.verify = bulk_verify();
+    }
+    _bulk.set_config(std::move(config));
+}
+
+auto EdgeRole::bulk_verify() const
+    -> std::function<bool(proto::FrameKind, std::span<const std::byte>)> {
+    return [server = _config.server_id](proto::FrameKind kind, std::span<const std::byte> frame) {
+        if (kind != proto::FrameKind::edge_mapping) {
+            return false;
+        }
+        const auto m = proto::decode_edge_mapping(frame);
+        return m && m->server_id == server;
+    };
+}
+
+auto EdgeRole::stream_status(std::uint32_t cursor)
+    -> std::expected<oar::StreamStatusPage, oar::Status> {
+    return _stream_status.page(cursor, [this] {
+        const auto clamp = [](std::size_t v) {
+            return static_cast<std::uint32_t>(
+                std::min<std::size_t>(v, std::numeric_limits<std::uint32_t>::max()));
+        };
+        oar::StreamStatusPager::Snapshot out;
+        auto& r = out.role;
+        _bulk.prune();
+        r.bulk_up = _bulk.up();
+        if (_tunnel) {
+            const auto& cache = _tunnel->credential_cache();
+            std::size_t certified = 0;
+            for (const auto& p : _tunnel->peers()) {
+                certified += p.certified ? 1 : 0;
+            }
+            r.certified_peers = {.use = clamp(certified), .budget = clamp(cache.capacity())};
+            r.credentials = {.use = clamp(cache.size()), .budget = clamp(cache.capacity())};
+        }
+        r.pending_notices = clamp(_bulk.pending().size());
+        r.refused = _counters.mapping_undecodable + _counters.mapping_wrong_server +
+                    _counters.mapping_bad_signature + _counters.mapping_wrong_group +
+                    _counters.mapping_refused;
+        r.bulk_fallbacks = _counters.bulk_fallbacks;
+        if (const auto* worker = _bulk.worker(); worker != nullptr) {
+            const auto bc = worker->counters();
+            r.bulk_bytes = bc.bytes;
+            r.bulk_fetch_ms = bc.fetch_ms;
+            for (const auto f : bc.failures) {
+                r.bulk_failures += f;
+            }
+        }
+        return out;  // no VNIs: an edge role holds no VPC streams
+    });
+}
+
+auto EdgeRole::cert_request() -> std::expected<oar::CertAnswer, oar::Status> {
+    if (_enrollment == nullptr) {
+        return std::unexpected(oar::Status::unsupported);
+    }
+    return _enrollment->answer();
+}
+
+auto EdgeRole::role_certificate(std::span<const std::byte> chain) -> oar::Status {
+    return _enrollment == nullptr ? oar::Status::unsupported : _enrollment->install(chain);
 }
 
 auto EdgeRole::edge_status() -> std::expected<oar::EdgeStatus, oar::Status> {
@@ -434,6 +531,7 @@ auto EdgeRole::outside(std::span<std::byte> frame, VtepClock::time_point now) ->
 }
 
 auto EdgeRole::poll() -> std::size_t {
+    _bulk.poll();
     return _table.poll();
 }
 
@@ -500,6 +598,7 @@ auto EdgeRole::tick(VtepClock::time_point now) -> VtepClock::time_point {
     }
     _link->set_lan_edges(std::move(live), now);
     refresh_transit();
+    _bulk.probe(now);
     // The neighbor timers want a look at least every second.
     return std::min(next, now + std::chrono::seconds{1});
 }

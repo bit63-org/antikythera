@@ -22,7 +22,10 @@
 //   0x01  reserved             [3]  zero
 //   0x04  vni_or_scope         u32  the VNI for vpc_stream (1..2^24-1);
 //                                   the kind's own scope otherwise
-//   0x08  sequence_or_version  u64  non-zero
+//   0x08  sequence_or_version  u64  non-zero; for edge_mapping the frame's
+//                                   to_sequence (fleet-scale-networking
+//                                   task 19: a pending notice is let go
+//                                   once the edge table has accepted it)
 //   0x10  size                 u32  the frame's length, 1..max_notice_frame_size
 //   0x14  reserved             u32  zero
 //   0x18  sha256               [32] of the frame's bytes
@@ -31,7 +34,8 @@
 // for, then the notice:
 //   0x00  server_id  u64  non-zero; checked against the session
 //   0x08  notice     [56]
-// helm strips the server ID and passes the notice to its network roles.
+// helm strips the server ID and passes the notice to its network roles,
+// or, for edge_mapping, to its edge roles (task 19).
 // The design's struct had no server ID; every other per-server record
 // names its server, so a record routed to the wrong session is refused
 // the same way.

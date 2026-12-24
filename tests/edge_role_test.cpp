@@ -8,13 +8,20 @@
 #define BOOST_TEST_MODULE edge_role_test
 #include <boost/test/unit_test.hpp>
 
+#include <openssl/evp.h>
+#include <poll.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/wire.hpp"
@@ -23,12 +30,14 @@
 #include "edge_packets.hpp"
 #include "helm/oar_link.hpp"
 #include "helm/sideband_binding.hpp"
+#include "oar/net/bulk_fetch.hpp"
 #include "oar/net/edge/edge_role.hpp"
 #include "oar/net/geneve.hpp"
 #include "oar/net/neighbor.hpp"
 #include "oar/net/packet.hpp"
 #include "proto/edge_group.hpp"
 #include "proto/edge_mapping.hpp"
+#include "proto/frame_notice.hpp"
 #include "test_support.hpp"
 
 namespace net = ak::oar::net;
@@ -473,6 +482,212 @@ BOOST_AUTO_TEST_CASE(over_the_sideband) {
     auto inv = link.function_inventory();
     BOOST_REQUIRE(inv.has_value());
     BOOST_TEST((inv->role == oar::Role::edge));
+}
+
+namespace {
+
+// Frames by digest, which a test may add while the worker runs; any
+// other digest fails to connect (fleet-scale-networking task 19).
+class HeldFrames final : public net::FrameSource {
+public:
+    auto put(std::span<const std::byte> frame, const proto::FrameNotice& n) -> void {
+        const std::scoped_lock lock{_mutex};
+        _frames.insert_or_assign(net::digest_hex(n.sha256),
+                                 std::vector<std::byte>{frame.begin(), frame.end()});
+    }
+    auto get(const net::FrameEndpoint& /*endpoint*/, std::string_view digest,
+             std::uint32_t /*size*/, ak::tls::Clock::time_point /*deadline*/)
+        -> std::expected<std::vector<std::byte>, net::FetchFailure> override {
+        const std::scoped_lock lock{_mutex};
+        const auto it = _frames.find(digest);
+        if (it == _frames.end()) {
+            return std::unexpected(net::FetchFailure::connect);
+        }
+        return it->second;
+    }
+
+private:
+    std::mutex _mutex;
+    std::map<std::string, std::vector<std::byte>, std::less<>> _frames;
+};
+
+auto notice_of(std::span<const std::byte> frame, std::uint64_t sequence,
+               proto::FrameKind kind = proto::FrameKind::edge_mapping) -> proto::FrameNotice {
+    proto::FrameNotice n{.kind = kind,
+                         .vni_or_scope = 1,
+                         .sequence_or_version = sequence,
+                         .size = static_cast<std::uint32_t>(frame.size()),
+                         .sha256 = {}};
+    unsigned len = 0;
+    BOOST_REQUIRE(EVP_Digest(frame.data(), frame.size(),
+                             reinterpret_cast<unsigned char*>(n.sha256.data()), &len, EVP_sha256(),
+                             nullptr) == 1);
+    return n;
+}
+
+auto encoded(const proto::FrameNotice& n) -> std::vector<std::byte> {
+    auto b = proto::encode_frame_notice(n);
+    BOOST_REQUIRE(b.has_value());
+    return *b;
+}
+
+auto delta(std::uint64_t from, std::uint64_t to) -> proto::EdgeMapping {
+    proto::EdgeMapping m{};
+    m.server_id = server;
+    m.key_id = 1;
+    m.kind = proto::EdgeMappingKind::delta;
+    m.from_sequence = from;
+    m.to_sequence = to;
+    m.entries = {entries().back()};  // a re-put: the table's contents stay
+    m.signature.fill(good_signature);
+    return m;
+}
+
+// A bulk worker over `source` with the role's own check, giving up after
+// two attempts at once.
+auto worker_over(std::unique_ptr<net::FrameSource> source, const edge::EdgeRole& role)
+    -> std::unique_ptr<net::BulkWorker> {
+    net::BulkFetchConfig c;
+    c.endpoints = {{.host = "store", .port = 443}};
+    c.fallback_after = 2;
+    c.sleep = [](std::chrono::milliseconds /*d*/) {};
+    c.verify = role.bulk_verify();
+    auto w = net::BulkWorker::create(std::move(source), c);
+    BOOST_REQUIRE(w.has_value());
+    return std::move(*w);
+}
+
+// Polls the role until `done` holds (or 20 s pass).
+template<typename Done> auto settle(edge::EdgeRole& role, Done done) -> bool {
+    std::vector<pollfd> fds;
+    role.bulk_poll_fds(fds);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+    while (!done() && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(::poll(fds.data(), fds.size(), 50));
+        static_cast<void>(role.poll());
+    }
+    return done();
+}
+
+}  // namespace
+
+// fleet-scale-networking task 19: an edge role takes its edge_mapping
+// frames over the bulk channel, exactly as if helm had sent them, and
+// refuses notices of kinds it does not hold.
+BOOST_AUTO_TEST_CASE(edge_mappings_come_over_the_bulk_channel) {
+    Rig r;
+    auto& role = *r.role;
+    const auto snap = mapping_frame(snapshot(9, 100));
+    const auto n = notice_of(snap, 100);
+    // No channel yet: kept for OarLink delivery.
+    BOOST_TEST((role.frame_notice(encoded(n)) == oar::Status::ok));
+    BOOST_TEST(role.pending_notices().size() == 1U);
+    BOOST_TEST(!role.bulk_up());
+    BOOST_TEST((role.frame_notice(encoded(notice_of(snap, 5, proto::FrameKind::vpc_stream))) ==
+                oar::Status::unsupported));
+    BOOST_TEST((role.frame_notice(std::vector<std::byte>(3)) == oar::Status::bad_request));
+    BOOST_TEST(role.counters().frame_notices == 1U);
+    BOOST_TEST(role.counters().frame_notices_refused == 2U);
+
+    auto source = std::make_unique<HeldFrames>();
+    source->put(snap, n);
+    role.set_bulk_worker(worker_over(std::move(source), role));
+    BOOST_TEST(role.bulk_up());
+    BOOST_REQUIRE(settle(role, [&] { return role.table().applied_sequence() == 100U; }));
+    BOOST_TEST(role.table().snapshot_id() == 9U);
+    BOOST_TEST(role.pending_notices().empty());
+    BOOST_TEST(role.counters().bulk_fetched == 1U);
+    BOOST_TEST(role.counters().mapping_submitted == 1U);
+
+    // stream_status carries the channel's state and no VNIs.
+    auto st = role.stream_status(0);
+    BOOST_REQUIRE(st.has_value());
+    BOOST_TEST(st->role.bulk_up);
+    BOOST_TEST(st->role.bulk_bytes == snap.size());
+    BOOST_TEST(st->role.pending_notices == 0U);
+    BOOST_TEST(st->total == 0U);
+    BOOST_TEST(st->entries.empty());
+}
+
+// A fetched frame still passes every check an inline one does, and a
+// frame for another server is refused by the channel's verify.
+BOOST_AUTO_TEST_CASE(fetched_edge_mappings_are_checked) {
+    Rig r;
+    auto& role = *r.role;
+    auto other = snapshot(9, 100);
+    other.server_id = server + 1;
+    const auto wrong_server = mapping_frame(other);
+    auto unsigned_snapshot = snapshot(10, 200);
+    unsigned_snapshot.signature.fill(std::byte{0});
+    const auto bad_signature = mapping_frame(unsigned_snapshot);
+    auto source = std::make_unique<HeldFrames>();
+    source->put(wrong_server, notice_of(wrong_server, 100));
+    source->put(bad_signature, notice_of(bad_signature, 200));
+    role.set_bulk_worker(worker_over(std::move(source), role));
+    BOOST_TEST((role.frame_notice(encoded(notice_of(wrong_server, 100))) == oar::Status::ok));
+    BOOST_TEST((role.frame_notice(encoded(notice_of(bad_signature, 200))) == oar::Status::ok));
+    BOOST_REQUIRE(settle(role, [&] {
+        return role.counters().bulk_rejected == 1U && role.counters().mapping_bad_signature == 1U;
+    }));
+    BOOST_TEST(role.table().applied_sequence() == 0U);
+    BOOST_TEST(role.counters().mapping_submitted == 0U);
+}
+
+// A fallback counts the channel down (the controller then sends frames
+// inline); an inline frame lets its notice go; a probe finds the store
+// back and the notices still needed go to it.
+BOOST_AUTO_TEST_CASE(an_edge_bulk_channel_falls_back_and_comes_back) {
+    Rig r;
+    auto& role = *r.role;
+    r.load();  // snapshot 9 at sequence 100
+    auto source = std::make_unique<HeldFrames>();
+    auto* frames = source.get();
+    role.set_bulk_worker(worker_over(std::move(source), role), std::chrono::seconds{5});
+
+    const auto d101 = mapping_frame(delta(101, 101));
+    BOOST_TEST((role.frame_notice(encoded(notice_of(d101, 101))) == oar::Status::ok));
+    BOOST_REQUIRE(settle(role, [&] { return !role.bulk_up(); }));
+    BOOST_TEST(role.counters().bulk_down == 1U);
+    const auto d102 = mapping_frame(delta(102, 102));
+    BOOST_TEST((role.frame_notice(encoded(notice_of(d102, 102))) == oar::Status::ok));
+    auto st = role.stream_status(0).value();
+    BOOST_TEST(!st.role.bulk_up);
+    BOOST_TEST(st.role.pending_notices == 2U);
+    BOOST_TEST(st.role.bulk_fallbacks == 1U);
+    BOOST_TEST(st.role.bulk_failures == 2U);
+
+    // The controller sends 101 inline: its notice is let go.
+    BOOST_TEST((role.edge_mapping(d101) == oar::Status::ok));
+    BOOST_TEST(role.pending_notices().size() == 1U);
+    BOOST_TEST(role.counters().notices_superseded == 1U);
+
+    // The store comes back; the probe (101 again, the last to fall back)
+    // finds it, and 102 goes over the channel.
+    frames->put(d101, notice_of(d101, 101));
+    frames->put(d102, notice_of(d102, 102));
+    static_cast<void>(role.tick(r.now));
+    BOOST_TEST(role.counters().bulk_probes == 0U);
+    r.now += std::chrono::seconds{6};
+    static_cast<void>(role.tick(r.now));
+    BOOST_TEST(role.counters().bulk_probes == 1U);
+    BOOST_REQUIRE(settle(role, [&] { return role.table().applied_sequence() == 102U; }));
+    BOOST_TEST(role.bulk_up());
+    BOOST_TEST(role.counters().bulk_up_again == 1U);
+    BOOST_TEST(role.pending_notices().empty());
+}
+
+// Without an enrollment the role answers the certificate requests
+// unsupported, as a host role does; a configuration without a
+// certificate starts no channel.
+BOOST_AUTO_TEST_CASE(an_edge_role_without_an_identity_has_no_channel) {
+    Rig r;
+    BOOST_TEST((r.role->cert_request().error() == oar::Status::unsupported));
+    BOOST_TEST((r.role->role_certificate({}) == oar::Status::unsupported));
+    net::BulkFetchConfig cfg;
+    cfg.endpoints = {{.host = "127.0.0.1", .port = 1}};
+    r.role->set_bulk_channel(cfg);
+    BOOST_TEST(r.role->bulk_worker() == nullptr);
+    BOOST_TEST(!r.role->bulk_up());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

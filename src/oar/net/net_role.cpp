@@ -225,7 +225,21 @@ NetRole::NetRole(NetRoleConfig config, MapVerifier verifier)
           StreamApplierConfig{.max_held = default_max_held_deltas,
                               .gap_timeout = default_gap_timeout,
                               .held_budget = _config.budgets.held_deltas}},
-      _lookups{_config.lookups} {}
+      _lookups{_config.lookups},
+      _bulk{_counters,
+            BulkChannel::Hooks{
+                .deliver =
+                    [this](const FetchResult& r) {
+                        if (r.notice.kind != proto::FrameKind::vpc_stream) {
+                            return false;  // kept for take_fetched()
+                        }
+                        // Applied here, as if helm had sent it in chunks.
+                        static_cast<void>(vpc_stream(r.frame));
+                        return true;
+                    },
+                .superseded = [this](const proto::FrameNotice& n) { return notice_superseded(n); },
+                .started = [this] { start_lookups(); },
+                .clock = _config.clock}} {}
 
 NetRole::~NetRole() = default;
 
@@ -782,7 +796,7 @@ auto NetRole::stream_status(std::uint32_t cursor)
         oar::StreamStatusPager::Snapshot out;
         const auto& sc = _streams.counters();
         auto& r = out.role;
-        prune_notices();
+        _bulk.prune();
         r.bulk_up = bulk_up();
         r.nic_entries = {.use = clamp(_mappings.snapshot()->nic_count()),
                          .budget = clamp(_config.budgets.nic_entries)};
@@ -798,13 +812,13 @@ auto NetRole::stream_status(std::uint32_t cursor)
             r.credentials = {.use = clamp(cache.size()), .budget = clamp(cache.capacity())};
         }
         r.lookup_cache = {.use = clamp(_lookups.size()), .budget = clamp(_config.lookups.entries)};
-        r.pending_notices = clamp(_notices.size());
+        r.pending_notices = clamp(_bulk.pending().size());
         r.refused = sc.refused;
         r.over_budget = sc.refused_over_budget + sc.held_over_budget + _counters.map_over_budget;
         r.deltas_dropped = sc.deltas_dropped;
         r.bulk_fallbacks = _counters.bulk_fallbacks;
-        if (_bulk_worker) {
-            const auto bc = _bulk_worker->counters();
+        if (const auto* worker = _bulk.worker(); worker != nullptr) {
+            const auto bc = worker->counters();
             r.bulk_bytes = bc.bytes;
             r.bulk_fetch_ms = bc.fetch_ms;
             for (const auto f : bc.failures) {
@@ -1057,14 +1071,7 @@ auto NetRole::vtep_credential(std::span<const std::byte> frame) -> oar::Status {
 }
 
 auto NetRole::frame_notice(std::span<const std::byte> notice) -> oar::Status {
-    const auto n = proto::decode_frame_notice(notice);
-    if (!n) {
-        ++_counters.frame_notices_refused;
-        return oar::Status::bad_request;
-    }
-    ++_counters.frame_notices;
-    route_notice(*n);
-    return oar::Status::ok;
+    return _bulk.notice(notice);
 }
 
 auto NetRole::vpc_stream(std::span<const std::byte> frame) -> oar::Status {
@@ -1094,8 +1101,8 @@ auto NetRole::vpc_stream(std::span<const std::byte> frame) -> oar::Status {
     ++_counters.stream_frames;
     const auto submitted =
         _streams.submit(*stream, _config.clock ? _config.clock() : VtepClock::now());
-    if (!_notices.empty()) {
-        prune_notices();  // a frame sent inline may stand in for a notice
+    if (!_bulk.pending().empty()) {
+        _bulk.prune();  // a frame sent inline may stand in for a notice
     }
     switch (submitted) {
         case StreamSubmit::part_stored:
@@ -1373,79 +1380,33 @@ auto NetRole::reinject(std::vector<HeldPacket> packets) -> void {
     _reinjecting = false;
 }
 
-auto NetRole::route_notice(const proto::FrameNotice& n) -> void {
-    // A channel counted down takes only its probe: the rest wait for
-    // OarLink, or for the channel to come back.
-    if (bulk_up() && _bulk_worker->submit(n)) {
-        return;
-    }
-    if (bulk_up()) {
-        ++_counters.bulk_fallbacks;  // the worker's queue is full
-    }
-    keep_for_oarlink(n);
-}
-
-auto NetRole::keep_for_oarlink(const proto::FrameNotice& n) -> void {
-    if (_notices.size() >= max_pending_notices) {
-        _notices.pop_front();
-        ++_counters.frame_notices_dropped;
-    }
-    _notices.push_back(n);
-}
-
 auto NetRole::set_bulk_tls(const tls::Config& config) -> void {
-    _bulk_tls = config;
-    start_bulk();
+    const auto failed = _counters.bulk_setup_failed;
+    _bulk.set_tls(config);
+    // A certificate the channel refused is not tried on the lookups too.
+    if (_counters.bulk_setup_failed == failed && _lookup_source != nullptr &&
+        !_lookup_source->set_config(config)) {
+        ++_counters.bulk_setup_failed;  // keeps the certificate it had
+    }
 }
 
 auto NetRole::set_bulk_channel(BulkFetchConfig config) -> void {
-    _bulk_config = std::move(config);
-    start_bulk();
-}
-
-auto NetRole::start_bulk() -> void {
-    if (!_bulk_config || !_bulk_tls) {
-        return;
-    }
-    if (_bulk_source != nullptr) {
-        if (!_bulk_source->set_config(*_bulk_tls) ||
-            (_lookup_source != nullptr && !_lookup_source->set_config(*_bulk_tls))) {
-            ++_counters.bulk_setup_failed;  // keeps the certificate it had
-        }
-        return;
-    }
-    if (_bulk_worker) {
-        return;  // a worker the caller supplied
-    }
-    auto source = TlsFrameSource::create(*_bulk_tls);
-    if (!source) {
-        ++_counters.bulk_setup_failed;
-        return;
-    }
-    auto* raw = source->get();
-    auto worker = BulkWorker::create(std::move(*source), *_bulk_config);
-    if (!worker) {
-        ++_counters.bulk_setup_failed;
-        return;
-    }
-    set_bulk_worker(std::move(*worker), _bulk_config->probe_interval);
-    _bulk_source = raw;
-    start_lookups();
+    _bulk.set_config(std::move(config));
 }
 
 auto NetRole::start_lookups() -> void {
-    if (_lookup_worker) {
-        return;  // a worker the caller supplied
+    if (_lookup_worker || !_bulk.tls() || !_bulk.config()) {
+        return;  // a worker the caller supplied, or no channel yet
     }
     // Lookups ask the same stores on a connection of their own.
-    auto source = TlsFrameSource::create(*_bulk_tls);
+    auto source = TlsFrameSource::create(*_bulk.tls());
     if (!source) {
         ++_counters.bulk_setup_failed;
         return;
     }
     auto* raw = source->get();
     auto worker = LookupWorker::create(
-        std::move(*source), LookupClientConfig{.endpoints = _bulk_config->endpoints,
+        std::move(*source), LookupClientConfig{.endpoints = _bulk.config()->endpoints,
                                                .attempts = 2,
                                                .attempt_timeout = std::chrono::milliseconds{500}});
     if (!worker) {
@@ -1458,59 +1419,19 @@ auto NetRole::start_lookups() -> void {
 
 auto NetRole::set_bulk_worker(std::unique_ptr<BulkWorker> worker,
                               std::chrono::milliseconds probe_interval) -> void {
-    _probe_interval = probe_interval;
-    _bulk_source = nullptr;
-    _bulk_worker = std::move(worker);
-    _bulk_healthy = true;
-    _probe.reset();
-    _probe_in_flight = false;
-    _next_probe.reset();
-    if (!_bulk_worker) {
-        return;
-    }
-    prune_notices();
-    auto waiting = std::exchange(_notices, {});
-    for (const auto& n : waiting) {
-        route_notice(n);
-    }
+    _bulk.set_worker(std::move(worker), probe_interval);
 }
 
-auto NetRole::prune_notices() -> void {
-    std::erase_if(_notices, [this](const proto::FrameNotice& n) {
-        if (n.kind != proto::FrameKind::vpc_stream) {
-            return false;
-        }
-        const auto state = _streams.state(n.vni_or_scope);
-        if (!state || state->sequence() < n.sequence_or_version) {
-            return false;
-        }
-        ++_counters.notices_superseded;
-        return true;
-    });
-}
-
-auto NetRole::probe_bulk(VtepClock::time_point now) -> void {
-    if (!_bulk_worker || _bulk_healthy || !_probe || _probe_in_flight) {
-        return;
+auto NetRole::notice_superseded(const proto::FrameNotice& n) const -> bool {
+    if (n.kind != proto::FrameKind::vpc_stream) {
+        return false;
     }
-    if (!_next_probe) {
-        _next_probe = now + _probe_interval;
-        return;
-    }
-    if (now < *_next_probe) {
-        return;
-    }
-    _next_probe = now + _probe_interval;
-    if (_bulk_worker->submit(*_probe)) {
-        _probe_in_flight = true;
-        ++_counters.bulk_probes;
-    }
+    const auto state = _streams.state(n.vni_or_scope);
+    return state && state->sequence() >= n.sequence_or_version;
 }
 
 auto NetRole::bulk_poll_fds(std::vector<pollfd>& out) const -> void {
-    if (_bulk_worker) {
-        out.push_back({.fd = _bulk_worker->fd(), .events = POLLIN, .revents = 0});
-    }
+    _bulk.poll_fds(out);
     if (_lookup_worker) {
         out.push_back({.fd = _lookup_worker->fd(), .events = POLLIN, .revents = 0});
     }
@@ -1522,10 +1443,7 @@ auto NetRole::set_lookup_worker(std::unique_ptr<LookupWorker> worker) -> void {
 }
 
 auto NetRole::take_fetched() -> std::vector<FetchResult> {
-    std::vector<FetchResult> out{std::make_move_iterator(_fetched.begin()),
-                                 std::make_move_iterator(_fetched.end())};
-    _fetched.clear();
-    return out;
+    return _bulk.take_fetched();
 }
 
 auto NetRole::cert_request() -> std::expected<oar::CertAnswer, oar::Status> {
@@ -1577,60 +1495,7 @@ auto NetRole::pump(DatagramEndpoint& endpoint, std::span<std::byte> buffer, std:
 
 auto NetRole::poll() -> bool {
     bool more = false;
-    if (_bulk_worker) {
-        bool back_up = false;
-        for (auto& r : _bulk_worker->take()) {
-            if (_probe_in_flight && _probe && r.notice == *_probe) {
-                _probe_in_flight = false;
-            }
-            switch (r.outcome) {
-                case FetchOutcome::fetched:
-                    ++_counters.bulk_fetched;
-                    if (!_bulk_healthy) {
-                        _bulk_healthy = true;
-                        _probe.reset();
-                        _next_probe.reset();
-                        ++_counters.bulk_up_again;
-                        back_up = true;
-                    }
-                    if (r.notice.kind == proto::FrameKind::vpc_stream) {
-                        // Applied here, as if helm had sent it in chunks.
-                        static_cast<void>(vpc_stream(r.frame));
-                        break;
-                    }
-                    if (_fetched.size() >= max_pending_notices) {
-                        _fetched.pop_front();
-                        ++_counters.bulk_fetched_dropped;
-                    }
-                    _fetched.push_back(std::move(r));
-                    break;
-                case FetchOutcome::fallback:
-                    ++_counters.bulk_fallbacks;
-                    if (_bulk_healthy) {
-                        _bulk_healthy = false;
-                        ++_counters.bulk_down;
-                    }
-                    _probe = r.notice;
-                    _next_probe =
-                        (_config.clock ? _config.clock() : VtepClock::now()) + _probe_interval;
-                    if (std::ranges::find(_notices, r.notice) == _notices.end()) {
-                        keep_for_oarlink(r.notice);  // a probe's notice is pending already
-                    }
-                    break;
-                case FetchOutcome::rejected:
-                    ++_counters.bulk_rejected;
-                    break;
-            }
-        }
-        if (back_up) {
-            // The notices still needed go to the channel again.
-            prune_notices();
-            auto waiting = std::exchange(_notices, {});
-            for (const auto& n : waiting) {
-                route_notice(n);
-            }
-        }
-    }
+    _bulk.poll();
     if (_lookup_worker) {
         take_lookups();
     }
@@ -1656,7 +1521,7 @@ auto NetRole::tick(VtepClock::time_point now) -> VtepClock::time_point {
     // timeouts are whole seconds, so once a second is often enough.
     _vswitch->poll();
     static_cast<void>(_streams.tick(now));
-    probe_bulk(now);
+    _bulk.probe(now);
     next = std::min(next, now + vswitch_poll_interval);
     for (const auto& p : _lookups.expire(now)) {
         publish_lookup(p);

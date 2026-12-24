@@ -1493,6 +1493,10 @@ auto HelmDaemon::is_net_role(const SlotState& slot) -> bool {
     return slot.link && slot.inventory && slot.inventory->role == oar::Role::net;
 }
 
+auto HelmDaemon::is_edge_role(const SlotState& slot) -> bool {
+    return slot.link && slot.inventory && slot.inventory->role == oar::Role::edge;
+}
+
 auto HelmDaemon::count_vpc_refusal(const std::expected<void, LinkError>& r) -> void {
     if (!r) {
         const std::scoped_lock lock{_inbox_mutex};
@@ -1892,10 +1896,17 @@ auto HelmDaemon::forward_notice(const proto::FrameNotice& notice) -> void {
     // Not kept for a role whose sideband reopens: a role that missed a
     // stream notice asks for a snapshot through its stream_status
     // (design "VPC streams").
+    // An edge_mapping frame is for the edge roles (task 19); every other
+    // kind is for the network roles.
     const auto body = proto::encode_frame_notice(notice);
+    const bool edge = notice.kind == proto::FrameKind::edge_mapping;
+    if (edge) {
+        _edges.on_notice(notice.sequence_or_version);  // its frame never passes helm
+    }
     std::uint64_t refused = 0;
     for (auto& [n, slot] : _slots) {
-        if (is_net_role(*slot) && (!body || !slot->link->frame_notice(*body))) {
+        const bool to_slot = edge ? is_edge_role(*slot) : is_net_role(*slot);
+        if (to_slot && (!body || !slot->link->frame_notice(*body))) {
             ++refused;
         }
     }
@@ -2135,6 +2146,9 @@ auto HelmDaemon::poll_identity(SlotState& slot) -> void {
             case oar::Role::khold:
                 return proto::StorageRole::khold;
             case oar::Role::net:
+            case oar::Role::edge:
+                // The edge role is oar-net in edge mode (fleet-scale-
+                // networking task 19): the same certificate profile.
                 return proto::StorageRole::net;
             default:
                 return proto::StorageRole::initiator;
@@ -2501,8 +2515,10 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
         return true;
     }
     if (inv->role == oar::Role::edge) {
-        // Nor has an edge role: it gets the kept edge table and is polled.
+        // Nor has an edge role: it gets the kept edge table and is polled,
+        // and its bulk channel's state is reported (task 19).
         _edges.add_slot(slot.number, slot.port);
+        _stream_status.add_slot(slot.number, slot.port);
         return true;
     }
     replay_vpc_configs(slot);        // before the router can prepare a NIC here

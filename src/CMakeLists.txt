@@ -369,7 +369,7 @@ target_link_libraries(ak_oar_blk
 # MappingTable, VSwitch and Vtep, and one virtio-net function per
 # transport (oar-net tasks 9 and 11). Apart from ak_oar_net for the same
 # reason as ak_oar_blk_role.
-add_library(ak_oar_net_role oar/net/net_role.cpp oar/net/edge/edge_role.cpp)
+add_library(ak_oar_net_role oar/net/net_role.cpp oar/net/bulk_channel.cpp oar/net/edge/edge_role.cpp)
 add_library(ak::oar_net_role ALIAS ak_oar_net_role)
 target_link_libraries(ak_oar_net_role
   PUBLIC ak::oar_net ak::oar_net_bulk ak::helm ak::proto

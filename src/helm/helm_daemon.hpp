@@ -917,6 +917,7 @@ private:
     // VPC configs: kept per VNI, to every attached net role (with or
     // without a VTEP).
     [[nodiscard]] static auto is_net_role(const SlotState& slot) -> bool;
+    [[nodiscard]] static auto is_edge_role(const SlotState& slot) -> bool;
     auto forward_vpc_config(VpcFrame& config) -> void;
     auto replay_vpc_configs(SlotState& slot) -> void;
     auto count_vpc_refusal(const std::expected<void, LinkError>& r) -> void;

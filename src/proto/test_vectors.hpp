@@ -439,15 +439,17 @@ inline constexpr std::string_view placement24_signature =
 
 // Vector 25: an unsigned card_status report (format v2, kind 40) from
 // server 7, report_seq 5: running slot B, fallback A, eMMC life 2 / 1,
-// pre-EOL normal, up one day; helm 300 MiB (no limit, no restarts),
-// oar-net 3 GiB of 4 GiB (one restart), oar-blk 5 GiB of 6 GiB; SoC
+// pre-EOL normal, up one day; carries 16 guest NICs and 32 volumes,
+// measured at 2,000,000 packets/s and 400,000 IOPS; helm 300 MiB (no
+// limit, no restarts), oar-net 3 GiB of 4 GiB (one restart), oar-blk
+// 5 GiB of 6 GiB; SoC
 // 71.5 C, NIC 80.2 C; eight cores at 120, 80, 990, 1000, 950, 970, 400
 // and 410 per mille.
 inline constexpr std::string_view report_card_status25 =
-    "414b525002002800070000000000000005000000000000007000000000000000020108020302010180510100"
-    "0000000001000000000000000000c0120000000000000000000000000200000001000000000000c000000000"
-    "00000000010000000300000000000000000000400100000000000080010000000100cb020200220378005000"
-    "de03e803b603ca0390019a01";
+    "414b525002002800070000000000000005000000000000008000000000000000020108020302010180510100"
+    "00000000100020000000000080841e00801a060001000000000000000000c012000000000000000000000000"
+    "0200000001000000000000c00000000000000000010000000300000000000000000000400100000000000080"
+    "010000000100cb020200220378005000de03e803b603ca0390019a01";
 
 // Vector 26: an unsigned hardware_identity report (format v2) from server
 // 7, report_seq 6: EK hash 0xE7 x 32, board "R640-7XK2", firmware "helm

@@ -108,27 +108,29 @@ auto identity() -> proto::HardwareIdentity {
 
 // Vector 25's status.
 auto status() -> proto::CardStatus {
-    return {.running_slot = proto::CardSlot::b,
-            .fallback_slot = proto::CardSlot::a,
-            .emmc_life_a = 2,
-            .emmc_life_b = 1,
-            .emmc_pre_eol = 1,
-            .uptime_s = 86'400,
-            .roles = {{.role = proto::CardRole::helm,
-                       .restarts = 0,
-                       .memory_bytes = 300ULL << 20,
-                       .memory_limit = 0},
-                      {.role = proto::CardRole::oar_net,
-                       .restarts = 1,
-                       .memory_bytes = 3ULL << 30,
-                       .memory_limit = 4ULL << 30},
-                      {.role = proto::CardRole::oar_blk,
-                       .restarts = 0,
-                       .memory_bytes = 5ULL << 30,
-                       .memory_limit = 6ULL << 30}},
-            .temperatures = {{.sensor = proto::CardSensor::soc, .decidegrees = 715},
-                             {.sensor = proto::CardSensor::nic, .decidegrees = 802}},
-            .core_loads = {120, 80, 990, 1000, 950, 970, 400, 410}};
+    return {
+        .running_slot = proto::CardSlot::b,
+        .fallback_slot = proto::CardSlot::a,
+        .emmc_life_a = 2,
+        .emmc_life_b = 1,
+        .emmc_pre_eol = 1,
+        .uptime_s = 86'400,
+        .capacity = {.guest_nics = 16, .volumes = 32, .packets_per_s = 2'000'000, .iops = 400'000},
+        .roles = {{.role = proto::CardRole::helm,
+                   .restarts = 0,
+                   .memory_bytes = 300ULL << 20,
+                   .memory_limit = 0},
+                  {.role = proto::CardRole::oar_net,
+                   .restarts = 1,
+                   .memory_bytes = 3ULL << 30,
+                   .memory_limit = 4ULL << 30},
+                  {.role = proto::CardRole::oar_blk,
+                   .restarts = 0,
+                   .memory_bytes = 5ULL << 30,
+                   .memory_limit = 6ULL << 30}},
+        .temperatures = {{.sensor = proto::CardSensor::soc, .decidegrees = 715},
+                         {.sensor = proto::CardSensor::nic, .decidegrees = 802}},
+        .core_loads = {120, 80, 990, 1000, 950, 970, 400, 410}};
 }
 
 auto report_error(const proto::ReportBody& body) -> DecodeError {
@@ -360,6 +362,7 @@ BOOST_AUTO_TEST_CASE(round_trips) {
     // The least a card can say: one core, no fallback, nothing else read.
     const proto::CardStatus bare{.running_slot = proto::CardSlot::a,
                                  .fallback_slot = {},
+                                 .capacity = {},
                                  .roles = {},
                                  .temperatures = {},
                                  .core_loads = {0}};
@@ -414,6 +417,9 @@ BOOST_AUTO_TEST_CASE(decode_is_strict) {
     constexpr std::size_t body = proto::report_header_size;
     constexpr std::size_t roles = body + proto::card_status_fixed_size;
     auto b = good;
+    b[body + 20] = std::byte{1};  // capacity reserved
+    BOOST_TEST((decoded_error(b) == DecodeError::reserved_not_zero));
+    b = good;
     b[roles + 1] = std::byte{1};  // role reserved
     BOOST_TEST((decoded_error(b) == DecodeError::reserved_not_zero));
     b = good;

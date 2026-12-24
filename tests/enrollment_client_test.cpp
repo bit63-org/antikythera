@@ -74,7 +74,7 @@ struct Endpoint {
     ak::test::TestCa ca{"metal-ca"};
     std::string san = "URI:urn:kythira:metal:host:4242,URI:urn:antikythera:server:4242";
     bool credential_for_other_ak{false};
-    std::optional<helm::HttpReply> refuse;  // instead of the next answer
+    std::optional<helm::EnrollReply> refuse;  // instead of the next answer
     std::vector<std::string> paths;
     std::vector<std::string> bodies;
     tpm2::Bytes nonce = tpm2::Bytes(32, std::byte{0x6E});
@@ -82,7 +82,7 @@ struct Endpoint {
 
     auto post() -> helm::EnrollPost {
         return [this](std::string_view path,
-                      std::string_view body) -> std::expected<helm::HttpReply, std::string> {
+                      std::string_view body) -> std::expected<helm::EnrollReply, std::string> {
             paths.emplace_back(path);
             bodies.emplace_back(body);
             if (refuse) {
@@ -100,15 +100,15 @@ struct Endpoint {
                 const auto cred =
                     tpm2::make_credential(*element->endorsement_key(), tpm2::name_of(*ak),
                                           tpm2::Bytes(32, std::byte{0x5A}));
-                return helm::HttpReply{.status = 200,
-                                       .body = R"({"id_object":")" +
-                                               enroll::base64_encode(cred->id_object) +
-                                               R"(","encrypted_secret":")" +
-                                               enroll::base64_encode(cred->encrypted_secret) +
-                                               "\"," + nonce_json + pcrs + "}"};
+                return helm::EnrollReply{.status = 200,
+                                         .body = R"({"id_object":")" +
+                                                 enroll::base64_encode(cred->id_object) +
+                                                 R"(","encrypted_secret":")" +
+                                                 enroll::base64_encode(cred->encrypted_secret) +
+                                                 "\"," + nonce_json + pcrs + "}"};
             }
             if (path == enroll::renew_begin_path) {
-                return helm::HttpReply{.status = 200, .body = "{" + nonce_json + pcrs + "}"};
+                return helm::EnrollReply{.status = 200, .body = "{" + nonce_json + pcrs + "}"};
             }
             // finish: sign the CSR helm sent.
             const auto at = body.find(R"("csr":")");
@@ -127,9 +127,9 @@ struct Endpoint {
             for (const char c : leaf) {
                 escaped += c == '\n' ? std::string{"\\n"} : std::string{c};
             }
-            return helm::HttpReply{.status = 200,
-                                   .body = R"({"certificate":")" + escaped +
-                                           R"(","chain":"","not_after":"2026-12-05T00:00:00Z"})"};
+            return helm::EnrollReply{.status = 200,
+                                     .body = R"({"certificate":")" + escaped +
+                                             R"(","chain":"","not_after":"2026-12-05T00:00:00Z"})"};
         };
     }
 };
@@ -219,24 +219,24 @@ BOOST_AUTO_TEST_CASE(refusals_and_bad_replies_stop_enrollment) {
     ep.element = se.get();
     helm::EnrollmentClient client{*se, ep.post()};
 
-    ep.refuse = helm::HttpReply{
+    ep.refuse = helm::EnrollReply{
         .status = 403, .body = R"({"error":"unknown_host","message":"EK not registered"})"};
     auto r = client.enroll(server);
     BOOST_REQUIRE(!r.has_value());
     BOOST_TEST((r.error().failure == helm::EnrollFailure::refused));
     BOOST_TEST(r.error().detail == "unknown_host: EK not registered");
 
-    ep.refuse = helm::HttpReply{.status = 502, .body = "<html>bad gateway</html>"};
+    ep.refuse = helm::EnrollReply{.status = 502, .body = "<html>bad gateway</html>"};
     r = client.enroll(server);
     BOOST_TEST(r.error().detail == "HTTP 502");
 
-    ep.refuse = helm::HttpReply{.status = 200, .body = "{}"};
+    ep.refuse = helm::EnrollReply{.status = 200, .body = "{}"};
     r = client.enroll(server);
     BOOST_TEST((r.error().failure == helm::EnrollFailure::bad_reply));
 
     // A begin answered without a credential is not an enrollment.
     ep.refuse =
-        helm::HttpReply{.status = 200, .body = R"({"nonce":"bg==","pcrs":[0],"expires_in":1})"};
+        helm::EnrollReply{.status = 200, .body = R"({"nonce":"bg==","pcrs":[0],"expires_in":1})"};
     r = client.enroll(server);
     BOOST_TEST((r.error().failure == helm::EnrollFailure::bad_reply));
 
@@ -248,7 +248,7 @@ BOOST_AUTO_TEST_CASE(refusals_and_bad_replies_stop_enrollment) {
     BOOST_TEST(ep.paths.size() == sent + 1);  // begin only
 
     const helm::EnrollPost down =
-        [](std::string_view, std::string_view) -> std::expected<helm::HttpReply, std::string> {
+        [](std::string_view, std::string_view) -> std::expected<helm::EnrollReply, std::string> {
         return std::unexpected("refused");
     };
     helm::EnrollmentClient offline{*se, down};
@@ -409,7 +409,7 @@ BOOST_AUTO_TEST_CASE(a_failed_or_interrupted_enrollment_starts_again) {
     helm::Enrollment enrollment{nullptr};
 
     // Refused: back to unenrolled, no certificate.
-    ep.refuse = helm::HttpReply{.status = 403, .body = R"({"error":"x","message":"y"})"};
+    ep.refuse = helm::EnrollReply{.status = 403, .body = R"({"error":"x","message":"y"})"};
     auto r = helm::ensure_enrolled(enrollment, client, server, cert);
     BOOST_REQUIRE(!r.has_value());
     BOOST_TEST((r.error().failure == helm::EnrollFailure::refused));
@@ -456,7 +456,7 @@ BOOST_AUTO_TEST_CASE(renewal_keeps_the_new_certificate_and_is_due_a_third_before
 
     // A failed renewal leaves the certificate as it was.
     const auto kept = slurp(cert);
-    ep.refuse = helm::HttpReply{.status = 500, .body = ""};
+    ep.refuse = helm::EnrollReply{.status = 500, .body = ""};
     BOOST_TEST(!helm::renew_certificate(client, server, cert).has_value());
     BOOST_TEST(slurp(cert) == kept);
 

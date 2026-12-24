@@ -204,6 +204,41 @@ BOOST_AUTO_TEST_CASE(limits) {
                 InitConfigError::bad_name));
 }
 
+// Task 9: what each card of the placement starts.
+BOOST_AUTO_TEST_CASE(roles_pick_the_services_of_a_part) {
+    const auto c = card::parse_init_config(
+                       "cgroup a\noneshot restrict a /bin/r\nservice helm a /bin/h\n"
+                       "service oar-net a /bin/n\nroles control helm\nroles data oar-net\n")
+                       .value();
+    BOOST_TEST_REQUIRE(c.roles.size() == 2U);
+    const auto& restrict = c.programs[0];
+    const auto& helm = c.programs[1];
+    const auto& net = c.programs[2];
+    BOOST_TEST(card::starts_in(c, "control", helm));
+    BOOST_TEST(!card::starts_in(c, "control", net));
+    BOOST_TEST(!card::starts_in(c, "data", helm));
+    BOOST_TEST(card::starts_in(c, "data", net));
+    BOOST_TEST(card::starts_in(c, "data", restrict));  // oneshots always run
+    BOOST_TEST(card::starts_in(c, "combined", helm));  // no line: everything
+    BOOST_TEST(card::starts_in(c, "combined", net));
+    const auto err = [](std::string_view text) {
+        return card::parse_init_config(text).error().error;
+    };
+    BOOST_TEST((err("cgroup a\nservice h a /h\nroles split h\n") == InitConfigError::unknown_part));
+    BOOST_TEST((err("cgroup a\nservice h a /h\nroles data h\nroles data h\n") ==
+                InitConfigError::unknown_part));
+    BOOST_TEST((err("cgroup a\nroles data h\nservice h a /h\n") ==
+                InitConfigError::unknown_program));  // declared below
+    BOOST_TEST(
+        (err("cgroup a\noneshot h a /h\nroles data h\n") == InitConfigError::unknown_program));
+    BOOST_TEST(
+        (err("cgroup a\nservice h a /h\nroles data h h\n") == InitConfigError::duplicate_name));
+    BOOST_TEST((err("cgroup a\nservice h a /h\nroles\n") == InitConfigError::missing_field));
+    // A part may start no service at all.
+    const auto none = card::parse_init_config("cgroup a\nservice h a /h\nroles data\n").value();
+    BOOST_TEST(!card::starts_in(none, "data", none.programs[0]));
+}
+
 BOOST_AUTO_TEST_CASE(comments_blank_lines_and_crlf) {
     const auto c = card::parse_init_config("\n  # x\r\ncgroup a # trailing\r\n\t\n").value();
     BOOST_TEST(c.cgroups.size() == 1U);
@@ -296,6 +331,45 @@ BOOST_AUTO_TEST_CASE(init_runs_oneshots_then_services_in_their_cgroups) {
     const auto broken = s.write("broken.conf", "cgroup roles\nservice x roles relative\n");
     BOOST_TEST(run({init, "--no-mount", "--once", "--config", broken.string(), "--cgroup-root",
                     cg.string(), "--status", status.string()}) == 1);
+}
+
+// A data card's init starts only the data roles, and says so in the role
+// status helm's counterpart never reads (there is no helm on it).
+BOOST_AUTO_TEST_CASE(a_data_card_starts_only_its_roles) {
+    const auto init = arg("--init");
+    BOOST_TEST_REQUIRE(!init.empty());
+    Scratch s;
+    const auto exec = fs::perms::owner_all;
+    const auto out = s.dir / "ran";
+    const auto helm = s.write("helm.sh", "#!/bin/sh\necho helm >>" + out.string() + "\n", exec);
+    const auto net = s.write("net.sh", "#!/bin/sh\necho oar-net >>" + out.string() + "\n", exec);
+    const auto cg = s.dir / "cg";
+    fs::create_directory(cg);
+    const auto conf =
+        s.write("c.conf", "cgroup a\nservice helm a " + helm.string() + "\nservice oar-net a " +
+                              net.string() + "\nroles control helm\nroles data oar-net\n");
+    const auto status = s.dir / "roles";
+    BOOST_TEST(run({init, "--no-mount", "--once", "--config", conf.string(), "--cgroup-root",
+                    cg.string(), "--status", status.string(), "--placement", "data"}) == 0);
+    BOOST_TEST(slurp(out) == "oar-net\n");
+    BOOST_TEST(slurp(status) == "role oar-net a 0\n");
+    // Without --placement: the part helm set in AkPlacement...
+    const auto efi = s.dir / "efivars";
+    fs::create_directory(efi);
+    (void)s.write("efivars/AkPlacement-3c5e1a7d-8b42-4f6e-a1d9-5b0c7e2f9a14",
+                  std::string{"\x07\0\0\0control", 11});
+    fs::remove(out);
+    BOOST_TEST(run({init, "--no-mount", "--once", "--config", conf.string(), "--cgroup-root",
+                    cg.string(), "--status", status.string(), "--efivars", efi.string()}) == 0);
+    BOOST_TEST(slurp(out) == "helm\n");
+    // ...and without one, combined: everything.
+    fs::remove(efi / "AkPlacement-3c5e1a7d-8b42-4f6e-a1d9-5b0c7e2f9a14");
+    fs::remove(out);
+    BOOST_TEST(run({init, "--no-mount", "--once", "--config", conf.string(), "--cgroup-root",
+                    cg.string(), "--status", status.string(), "--efivars", efi.string()}) == 0);
+    BOOST_TEST(slurp(out).size() == std::string{"helm\noar-net\n"}.size());
+    BOOST_TEST(run({init, "--no-mount", "--once", "--config", conf.string(), "--cgroup-root",
+                    cg.string(), "--placement", "split"}) == 1);
 }
 
 // Without --once a service that exits is restarted after the back-off,

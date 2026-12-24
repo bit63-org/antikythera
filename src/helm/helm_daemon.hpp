@@ -217,6 +217,7 @@
 
 #include "helm/audit_log.hpp"
 #include "helm/card_checks.hpp"
+#include "helm/card_placement.hpp"
 #include "helm/card_slots.hpp"
 #include "helm/card_status.hpp"
 #include "helm/command_router.hpp"
@@ -446,6 +447,10 @@ struct DaemonConfig {
     // petted from every poll(). Not owned.
     std::optional<CardStatusConfig> card_status;
     CardWatchdog* card_watchdog{nullptr};
+    // card_placement records (task 9) go to card_placement, which keeps
+    // the newest and sets this card's part for its next boot. Null: they
+    // are refused and counted. Not owned.
+    CardPlacementKeeper* card_placement{nullptr};
     const HostFirmwarePolicy* firmware_policy{nullptr};
     bool firmware_apply_open{false};
     // Empty: steady_clock::now.
@@ -544,6 +549,8 @@ struct DaemonStats {
     std::uint64_t card_promotions{0};          // keep_image made the running slot the primary
     std::uint64_t card_promotions_refused{0};  // its trial had ended, or BootOrder failed
     std::uint64_t card_watchdog_failures{0};   // pets the watchdog refused
+    std::uint64_t card_placements{0};          // kept for the next card boot
+    std::uint64_t card_placements_refused{0};  // stale, unverified, another card's
     std::uint64_t card_slots_unread{0};  // boot(): the boot variables did not read     // the BMC
                                          // refused the shutdown after the answer
     std::uint64_t firmware_applies{0};   // host_firmware_apply staged (or already matching)
@@ -716,6 +723,8 @@ public:
         -> void override;
     auto on_boot_image(const proto::BootImage& assignment, std::span<const std::byte> frame)
         -> void override;
+    auto on_card_placement(const proto::CardPlacement& placement, std::span<const std::byte> frame)
+        -> void override;
     auto on_host_firmware_apply(const proto::HostFirmwareApply& order,
                                 std::span<const std::byte> frame) -> void override;
     auto on_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
@@ -869,6 +878,10 @@ private:
         proto::HostFirmwareApply order;
         std::vector<std::byte> frame;
     };
+    struct CardPlacementFrame {
+        proto::CardPlacement placement;
+        std::vector<std::byte> frame;
+    };
     // How one slot's media sanitize stands.
     enum class SanitizeStep : std::uint8_t {
         pending,
@@ -889,7 +902,7 @@ private:
                      proto::SelfTest, PowerPolicyFrame, StandingSetFrame, BootImageFrame,
                      HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
                      RevocationsFrame, SecurityFrame, CellKeyFrame, EdgeFrame, proto::FrameNotice,
-                     StreamFrame, EdgeGroupFrame, FirmwareApplyFrame>;
+                     StreamFrame, EdgeGroupFrame, FirmwareApplyFrame, CardPlacementFrame>;
     // Where a NIC with a kept record is plugged: its network role's slot
     // and function.
     struct MetadataHome {

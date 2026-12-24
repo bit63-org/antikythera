@@ -38,6 +38,8 @@ auto to_string(PolicyVerdict v) noexcept -> const char* {
             return "sealed store failed";
         case PolicyVerdict::wrong_kind:
             return "image kind is not this keeper's";
+        case PolicyVerdict::wrong_card:
+            return "names neither role of this card";
     }
     return "unknown";
 }

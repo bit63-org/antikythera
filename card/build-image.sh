@@ -161,16 +161,33 @@ while read -r digest source dest mode service cgroup args; do
     fi
 done <"${card_dir}/vendor.manifest"
 
-# Drop services whose program is not in the root.
+# Drop services whose program is not in the root, and their names from the
+# roles lines, which go last so that they follow every service they name
+# (vendored ones included; init_config.hpp).
 tmp_conf="$(mktemp)"
+declare -A dropped=()
+roles_lines=()
 while IFS= read -r line; do
-    read -r directive _ _ program _ <<<"${line}"
+    read -r directive name _ program _ <<<"${line}"
     if [[ "${directive}" == service && ! -e "${root}${program}" ]]; then
         warn "dropping '${line}': ${program} is not in the root"
+        dropped["${name}"]=1
+        continue
+    fi
+    if [[ "${directive}" == roles ]]; then
+        roles_lines+=("${line}")
         continue
     fi
     printf '%s\n' "${line}" >>"${tmp_conf}"
 done <"${conf}"
+for line in "${roles_lines[@]}"; do
+    read -r -a words <<<"${line%%#*}"
+    kept=("${words[0]}" "${words[1]}")
+    for name in "${words[@]:2}"; do
+        [[ -n "${dropped[${name}]:-}" ]] || kept+=("${name}")
+    done
+    printf '%s\n' "${kept[*]}" >>"${tmp_conf}"
+done
 mv "${tmp_conf}" "${conf}"
 chmod 0644 "${conf}"
 

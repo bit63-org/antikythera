@@ -1243,6 +1243,11 @@ auto HelmDaemon::on_boot_image(const proto::BootImage& assignment, std::span<con
     enqueue(BootImageFrame{.assignment = assignment, .frame = {frame.begin(), frame.end()}});
 }
 
+auto HelmDaemon::on_card_placement(const proto::CardPlacement& placement,
+                                   std::span<const std::byte> frame) -> void {
+    enqueue(CardPlacementFrame{.placement = placement, .frame = {frame.begin(), frame.end()}});
+}
+
 auto HelmDaemon::on_host_firmware_apply(const proto::HostFirmwareApply& order,
                                         std::span<const std::byte> frame) -> void {
     enqueue(FirmwareApplyFrame{.order = order, .frame = {frame.begin(), frame.end()}});
@@ -1530,6 +1535,16 @@ auto HelmDaemon::handle(Item& item) -> void {
             _sequencer.release_host()) {
             watch_host_start();
         }
+    } else if (const auto* placement = std::get_if<CardPlacementFrame>(&item)) {
+        // Kept for the next card boot: nothing moves under a running host
+        // (design "Migration between placements").
+        const auto verdict =
+            _config.card_placement != nullptr
+                ? _config.card_placement->offer(placement->placement, placement->frame)
+                : PolicyVerdict::bad_signature;
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(verdict == PolicyVerdict::kept ? _stats.card_placements
+                                          : _stats.card_placements_refused);
     } else if (const auto* apply = std::get_if<FirmwareApplyFrame>(&item)) {
         const auto status = apply_host_firmware(apply->order, apply->frame);
         const std::scoped_lock lock{_inbox_mutex};

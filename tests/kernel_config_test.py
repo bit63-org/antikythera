@@ -59,10 +59,36 @@ class ParseTest(unittest.TestCase):
         })
 
 
+def card_config(arch="arm64", **overrides):
+    """A resolved .config that satisfies every card rule, plus overrides."""
+    config = {name: "y" for name in cc.REQUIRED_CARD + cc.REQUIRED_CARD_ARCH[arch]}
+    for name in cc.FORBIDDEN_CARD:
+        config[name] = "n"
+    config.update(overrides)
+    return config
+
+
 class CheckTest(unittest.TestCase):
-    def test_clean_config_passes_both_variants(self):
-        for variant in cc.VARIANTS:
+    def test_clean_config_passes_hull_variants(self):
+        for variant in ("hull", "l1-debug"):
             self.assertEqual(cc.check(full_config(), [], variant, "x86_64"), [])
+
+    def test_clean_card_config_passes_both_arches(self):
+        for arch in ("arm64", "x86_64"):
+            self.assertEqual(cc.check(card_config(arch), [], "card", arch), [])
+
+    def test_card_forbids_modules_and_the_host_console(self):
+        for name in ("CONFIG_MODULES", "CONFIG_MLXBF_TMFIFO", "CONFIG_BLK_DEV_INITRD"):
+            problems = cc.check(card_config(**{name: "y"}), [], "card", "arm64")
+            self.assertEqual(len(problems), 1, name)
+            self.assertIn(f"{name}: forbidden on the card", problems[0])
+
+    def test_card_requires_its_own_list(self):
+        problems = cc.check(card_config(CONFIG_DM_VERITY="m"), [], "card", "arm64")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("CONFIG_DM_VERITY: required built in (card)", problems[0])
+        # hull's own requirements do not apply to the card.
+        self.assertNotIn("CONFIG_VFIO_PCI", cc.REQUIRED_CARD)
 
     def test_dropped_fragment_option_is_reported(self):
         problems = cc.check(full_config(), [{"CONFIG_NEW": "y"}], "hull",
@@ -106,6 +132,8 @@ class CheckTest(unittest.TestCase):
             cc.check({}, [], "lax", "x86_64")
         with self.assertRaises(ValueError):
             cc.check({}, [], "hull", "sparc")
+        with self.assertRaises(ValueError):
+            cc.check({}, [], "hull", "arm64")
 
 
 class FragmentTest(unittest.TestCase):
@@ -140,6 +168,28 @@ class FragmentTest(unittest.TestCase):
             self.assertEqual(self.l1.get(name), self.hull.get(name), name)
         self.assertEqual(self.l1.get("CONFIG_INET"), "y")
         self.assertEqual(self.l1.get("CONFIG_HOTPLUG_PCI_PCIE"), "n")
+
+
+class CardFragmentTest(unittest.TestCase):
+    def fragments(self, arch):
+        merged = {}
+        merged.update(load("card.config"))
+        merged.update(load(f"card-{arch}.config"))
+        return merged
+
+    def test_card_requests_every_required_option(self):
+        for arch in ("arm64", "x86_64"):
+            merged = self.fragments(arch)
+            for name in cc.REQUIRED_CARD + cc.REQUIRED_CARD_ARCH[arch]:
+                self.assertEqual(merged.get(name), "y", f"{arch} {name}")
+
+    def test_card_turns_off_every_forbidden_option(self):
+        for arch in ("arm64", "x86_64"):
+            merged = self.fragments(arch)
+            for name in cc.FORBIDDEN_CARD:
+                if name == "CONFIG_MLXBF_TMFIFO" and arch == "x86_64":
+                    continue  # not an x86_64 symbol
+                self.assertEqual(merged.get(name), "n", f"{arch} {name}")
 
 
 if __name__ == "__main__":

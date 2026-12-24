@@ -7,14 +7,24 @@
 # then checks the resolved .config with check-config.py.
 #
 # Usage: harbor/kernel/build.sh --src LINUX_TREE [--out DIR]
-#            [--variant hull|l1-debug] [--arch x86_64] [--build] [-j N]
+#            [--variant hull|l1-debug|card] [--arch x86_64|arm64] [--build]
+#            [-j N]
 #   --src      a Linux source tree (kernel.org tarball or Ubuntu's
 #              linux-source package); it is not modified, output goes to
 #              --out via O=
 #   --out      build directory (default harbor/.run/kernel/<variant>)
 #   --variant  hull (strict, default) or l1-debug (hull plus IP, virtio
-#              disks and ext4, for booting harbor's L1 disk)
-#   --build    also build the kernel image (bzImage on x86_64)
+#              disks and ext4, for booting harbor's L1 disk) or card (the
+#              BlueField card image's kernel, card.config plus
+#              card-<arch>.config: arm64 for the card, x86_64 for
+#              harbor's native card VM; bluefield2-control-card task 5)
+#   --build    also build the kernel image (bzImage on x86_64, Image on
+#              arm64)
+#
+# Building for an arch other than the host's uses $CROSS_COMPILE, or
+# aarch64-linux-gnu- for arm64 when that compiler is installed. Without
+# one the config still resolves, with the host compiler's answers to
+# Kconfig's compiler checks.
 
 set -euo pipefail
 # shellcheck source=harbor/lib.sh
@@ -42,14 +52,29 @@ done
 
 [[ -n "${src}" ]] || die "--src LINUX_TREE is required"
 [[ -f "${src}/Makefile" && -d "${src}/scripts/kconfig" ]] || die "not a Linux source tree: ${src}"
-[[ -f "${kernel_dir}/${arch}.config" ]] || die "no fragment for arch ${arch}"
-
-fragments=("${kernel_dir}/hull.config" "${kernel_dir}/${arch}.config")
 case "${variant}" in
-    hull) ;;
-    l1-debug) fragments+=("${kernel_dir}/l1-debug.config") ;;
+    hull | l1-debug)
+        [[ -f "${kernel_dir}/${arch}.config" ]] || die "no fragment for arch ${arch}"
+        fragments=("${kernel_dir}/hull.config" "${kernel_dir}/${arch}.config")
+        [[ "${variant}" == l1-debug ]] && fragments+=("${kernel_dir}/l1-debug.config")
+        ;;
+    card)
+        [[ -f "${kernel_dir}/card-${arch}.config" ]] || die "no card fragment for arch ${arch}"
+        fragments=("${kernel_dir}/card.config" "${kernel_dir}/card-${arch}.config")
+        ;;
     *) die "unknown variant: ${variant}" ;;
 esac
+
+cross=()
+if [[ -n "${CROSS_COMPILE:-}" ]]; then
+    cross=(CROSS_COMPILE="${CROSS_COMPILE}")
+elif [[ "${arch}" == arm64 && "$(uname -m)" != aarch64 ]]; then
+    if command -v aarch64-linux-gnu-gcc >/dev/null; then
+        cross=(CROSS_COMPILE=aarch64-linux-gnu-)
+    elif [[ "${build}" -eq 1 ]]; then
+        die "building arm64 needs aarch64-linux-gnu-gcc or CROSS_COMPILE"
+    fi
+fi
 
 out="${out:-${RUN_DIR}/kernel/${variant}}"
 mkdir -p "${out}"
@@ -59,7 +84,7 @@ out="$(cd "${out}" && pwd)"
 # turns everything else off; later fragments override earlier ones.
 cat "${fragments[@]}" >"${out}/fragments.config"
 log "resolving ${variant} config for ${arch} in ${out}"
-make -s -C "${src}" O="${out}" ARCH="${arch}" \
+make -s -C "${src}" O="${out}" ARCH="${arch}" "${cross[@]}" \
     KCONFIG_ALLCONFIG="${out}/fragments.config" allnoconfig
 
 python3 "${kernel_dir}/check-config.py" --config "${out}/.config" \
@@ -67,6 +92,6 @@ python3 "${kernel_dir}/check-config.py" --config "${out}/.config" \
 
 if [[ "${build}" -eq 1 ]]; then
     log "building ${variant} kernel (-j${jobs})"
-    make -s -C "${src}" O="${out}" ARCH="${arch}" -j"${jobs}"
-    log "kernel image: ${out}/$(make -s -C "${src}" O="${out}" ARCH="${arch}" image_name)"
+    make -s -C "${src}" O="${out}" ARCH="${arch}" "${cross[@]}" -j"${jobs}"
+    log "kernel image: ${out}/$(make -s -C "${src}" O="${out}" ARCH="${arch}" "${cross[@]}" image_name)"
 fi

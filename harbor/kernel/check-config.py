@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Clark Rawlins
 # SPDX-License-Identifier: Apache-2.0
-"""Check a resolved kernel .config against hull's fragments and rules.
+"""Check a resolved kernel .config against its fragments and rules.
 
 Kconfig drops a fragment option silently when its dependencies are not
 met, so a fragment alone proves nothing. This checks the .config that
@@ -14,8 +14,12 @@ met, so a fragment alone proves nothing. This checks the .config that
 3. for the strict hull variant, nothing Requirement 2.3 forbids is
    enabled.
 
-Usage: check-config.py --config .config --variant hull|l1-debug
-                       [--arch x86_64] FRAGMENT...
+The card variant (.kiro/specs/bluefield2-control-card/ task 5) has its own
+required and forbidden lists, for arm64 (the BlueField-2) and x86_64
+(harbor's native card VM).
+
+Usage: check-config.py --config .config --variant hull|l1-debug|card
+                       [--arch x86_64|arm64] FRAGMENT...
 Exits 0 when every check passes, 1 otherwise, listing every problem.
 """
 
@@ -81,7 +85,63 @@ FORBIDDEN_HULL = [
     "CONFIG_KEXEC_FILE",
 ]
 
-VARIANTS = ("hull", "l1-debug")
+# The card (bluefield2-control-card Requirements 2.1, 4.1, 6.1, 6.4): its
+# root on erofs behind dm-verity with no initramfs, cgroup v2 budgets, the
+# ConnectX NIC with its eswitch, AF_XDP, the controller link's IP, the
+# watchdog. No modules.
+REQUIRED_CARD = [
+    "CONFIG_BLOCK",
+    "CONFIG_BLK_DEV_DM",
+    "CONFIG_DM_INIT",
+    "CONFIG_DM_VERITY",
+    "CONFIG_EROFS_FS",
+    "CONFIG_EROFS_FS_ZIP",
+    "CONFIG_CGROUPS",
+    "CONFIG_CPUSETS",
+    "CONFIG_MEMCG",
+    "CONFIG_INET",
+    "CONFIG_PACKET",
+    "CONFIG_UNIX",
+    "CONFIG_XDP_SOCKETS",
+    "CONFIG_MLX5_CORE",
+    "CONFIG_MLX5_CORE_EN",
+    "CONFIG_MLX5_ESWITCH",
+    "CONFIG_NET_SWITCHDEV",
+    "CONFIG_VFIO",
+    "CONFIG_WATCHDOG",
+    "CONFIG_TTY",
+]
+REQUIRED_CARD_ARCH = {
+    "arm64": [
+        "CONFIG_EFI_STUB",
+        "CONFIG_ARM_SMMU_V3",
+        "CONFIG_ARM_SBSA_WATCHDOG",
+        "CONFIG_MMC_DW_BLUEFIELD",
+        "CONFIG_MMC_BLOCK",
+        "CONFIG_SERIAL_AMBA_PL011_CONSOLE",
+        "CONFIG_CRYPTO_AES_ARM64_CE",
+    ],
+    "x86_64": [
+        "CONFIG_EFI_STUB",
+        "CONFIG_VIRTIO_BLK",
+        "CONFIG_VIRTIO_NET",
+        "CONFIG_SERIAL_8250_CONSOLE",
+        "CONFIG_I6300ESB_WDT",
+    ],
+}
+FORBIDDEN_CARD = [
+    "CONFIG_MODULES",
+    "CONFIG_KEXEC",
+    "CONFIG_KEXEC_FILE",
+    "CONFIG_BLK_DEV_INITRD",
+    "CONFIG_MAGIC_SYSRQ",
+    "CONFIG_SOUND",
+    "CONFIG_DRM",
+    # The card side of rshim: the host must not reach the card's console.
+    "CONFIG_MLXBF_TMFIFO",
+]
+
+VARIANTS = ("hull", "l1-debug", "card")
 
 
 def parse(lines):
@@ -107,8 +167,10 @@ def check(config, fragments, variant, arch):
     """Return a list of problems; empty means the .config passes."""
     if variant not in VARIANTS:
         raise ValueError(f"unknown variant: {variant}")
-    if arch not in REQUIRED_ARCH:
-        raise ValueError(f"unknown arch: {arch}")
+    card = variant == "card"
+    arches = REQUIRED_CARD_ARCH if card else REQUIRED_ARCH
+    if arch not in arches:
+        raise ValueError(f"unknown arch for {variant}: {arch}")
 
     wanted = {}
     for fragment in fragments:
@@ -120,10 +182,15 @@ def check(config, fragments, variant, arch):
         if got != want:
             problems.append(f"{name}: fragment sets {want}, resolved to {got}")
 
-    for name in REQUIRED + REQUIRED_ARCH[arch]:
+    required = REQUIRED_CARD + REQUIRED_CARD_ARCH[arch] if card else REQUIRED + REQUIRED_ARCH[arch]
+    for name in required:
         if config.get(name) != "y":
-            problems.append(f"{name}: required built in (Requirement 2.2), "
+            problems.append(f"{name}: required built in ({variant}), "
                             f"resolved to {config.get(name, 'n')}")
+    if card:
+        for name in FORBIDDEN_CARD:
+            if is_enabled(config, name):
+                problems.append(f"{name}: forbidden on the card, resolved to {config[name]}")
 
     if variant == "hull":
         for name in FORBIDDEN_HULL:
@@ -137,7 +204,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", required=True, help="resolved .config")
     ap.add_argument("--variant", required=True, choices=VARIANTS)
-    ap.add_argument("--arch", default="x86_64", choices=sorted(REQUIRED_ARCH))
+    ap.add_argument("--arch", default="x86_64",
+                    choices=sorted(set(REQUIRED_ARCH) | set(REQUIRED_CARD_ARCH)))
     ap.add_argument("fragments", nargs="+", help="fragments, in apply order")
     args = ap.parse_args(argv)
 

@@ -216,6 +216,7 @@
 #include <vector>
 
 #include "helm/audit_log.hpp"
+#include "helm/card_checks.hpp"
 #include "helm/command_router.hpp"
 #include "helm/controller_link.hpp"
 #include "helm/decommission.hpp"
@@ -406,6 +407,13 @@ struct DaemonConfig {
     // (Requirement 5.4). Empty: the decommission record is removed from
     // the store and the daemon stays decommissioned.
     std::function<void()> on_decommissioned;
+    // The BlueField card's checks on this card boot
+    // (bluefield2-control-card Requirements 1 and 2, task 2). Unless it
+    // serves, the host stays parked (never released) and host slots are
+    // dropped; without the crypto extensions an oar-blk role is not
+    // attached. Each failed check is reported once as a host fault. Null:
+    // no card (harbor's QEMU rig, the backplane). Not owned.
+    const CardGate* card_gate{nullptr};
     // Empty: steady_clock::now.
     std::function<Clock::time_point()> clock;
 };
@@ -493,6 +501,9 @@ struct DaemonStats {
     std::uint64_t identity_reports{0};   // hardware_identity reports sent
     std::uint64_t hardware_changes{0};   // reports that differed from the baseline
     std::uint64_t identity_failures{0};  // a role's identity could not be read (not unsupported)
+    // BlueField card checks (bluefield2-control-card task 2).
+    std::uint64_t card_host_slots_dropped{0};  // host slots while the card does not serve
+    std::uint64_t card_blk_refused{0};         // oar-blk attaches refused for crypto
     // Decommission (server-provisioning Requirement 5).
     std::uint64_t decommissions{0};            // accepted (or resumed)
     std::uint64_t decommissions_refused{0};    // unsigned, stale, or something still on the server
@@ -887,7 +898,8 @@ private:
         std::unique_ptr<Binding> binding;
         std::unique_ptr<OarLink> link;  // set while attached
         std::optional<oar::Inventory> inventory;
-        bool pending{false};  // link-ready, attach failed: retried on check
+        bool pending{false};       // link-ready, attach failed: retried on check
+        bool card_refused{false};  // oar-blk refused for the card's crypto: reported once
         // The role has answered (or refused) role_identity at least once.
         bool identity_read{false};
         // The certificate request last reported for this slot, and when.
@@ -1060,6 +1072,11 @@ private:
     std::optional<DecommissionRun> _decommission;
     bool _decommissioned{false};
     bool _mismatch_reported{false};
+    bool _card_reported{false};
+    // The card lets helm serve the host (or there is no card).
+    [[nodiscard]] auto card_serves() const noexcept -> bool {
+        return _config.card_gate == nullptr || _config.card_gate->serve();
+    }
     std::map<SlotNumber, std::unique_ptr<SlotState>> _slots;
     Clock::time_point _next_check;
     Clock::time_point _next_reports;

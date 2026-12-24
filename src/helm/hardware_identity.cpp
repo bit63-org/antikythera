@@ -76,6 +76,32 @@ auto HardwareIdentityTracker::clear_baseline() -> void {
     }
 }
 
+auto HardwareIdentityTracker::set_cards(std::vector<proto::IdentityCard> cards) -> void {
+    std::ranges::sort(cards, {}, &proto::IdentityCard::serial);
+    if (cards.size() > proto::max_identity_cards) {
+        cards.resize(proto::max_identity_cards);
+    }
+    _cards = std::move(cards);
+}
+
+namespace {
+
+// What of a card is hardware (bluefield2-control-card Requirement 1.4):
+// not the image it runs or the slot that image is in, which change with
+// every update, and not the host restriction, which helm checks and
+// reports on its own.
+auto hardware_part(proto::HardwareIdentity id) -> proto::HardwareIdentity {
+    for (auto& c : id.cards) {
+        c.slot.reset();
+        c.image_digest = {};
+        c.restriction = proto::HostRestriction::unknown;
+        c.flags &= static_cast<std::uint8_t>(~proto::card_debug_image);
+    }
+    return id;
+}
+
+}  // namespace
+
 auto HardwareIdentityTracker::current() const -> proto::HardwareIdentity {
     proto::HardwareIdentity id;
     id.ek_hash = _helm.ek_hash;
@@ -92,6 +118,11 @@ auto HardwareIdentityTracker::current() const -> proto::HardwareIdentity {
         if (_host->iommu) {
             id.flags |= proto::identity_iommu;
         }
+    }
+    // Cards only on the boards that have them; the report refuses others.
+    if (_helm.profile == proto::Profile::bluefield2 ||
+        _helm.profile == proto::Profile::bluefield3) {
+        id.cards = _cards;
     }
     // The map keeps slots in order, and each role's drives are in serial
     // order, so slots and drives come out as the report requires.
@@ -158,7 +189,7 @@ auto HardwareIdentityTracker::poll(bool settled) -> std::optional<Update> {
         compared.memory_bytes = _baseline->memory_bytes;
         compared.cpu_count = _baseline->cpu_count;
     }
-    const bool changed = *_baseline != compared;
+    const bool changed = hardware_part(*_baseline) != hardware_part(compared);
     return Update{.report = std::move(id), .changed = changed};
 }
 

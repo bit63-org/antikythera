@@ -87,6 +87,7 @@
 #include "helm/power_sequencer.hpp"
 #include "helm/http_boot.hpp"
 #include "helm/profile.hpp"
+#include "helm/card_checks.hpp"
 #include "helm/release_fetch.hpp"
 #include "helm/sealed_store.hpp"
 #include "helm/secure_element.hpp"
@@ -407,13 +408,48 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // server ID and certificate (as harbor's are) adopts that enrollment
     // the first time. Once enrolled, a configuration naming another server
     // keeps the host in reset (Requirement 2.4).
+    // The BlueField card's checks (bluefield2-control-card Requirements 1
+    // and 2), on every card boot and before anything else talks to the
+    // host or the enrollment endpoint: host restriction applied and read
+    // back, DPU mode, crypto extensions. A card that fails them does not
+    // enroll, keeps the host parked and opens no mailbox; the daemon
+    // reports why.
+    helm::SpawnRunner card_runner;
+    std::unique_ptr<helm::CardChecks> card_checks;
+    std::unique_ptr<helm::HostRestrictionControl> card_restriction;
+    if (cfg.card_device) {
+        const helm::Bluefield2CardConfig card_cfg{.device = *cfg.card_device};
+        card_checks = std::make_unique<helm::Bluefield2CardChecks>(card_cfg, card_runner);
+        card_restriction = std::make_unique<helm::MlxHostRestriction>(card_cfg, card_runner);
+    } else if (cfg.card_facts) {
+        card_checks = std::make_unique<helm::FileCardChecks>(*cfg.card_facts);
+        card_restriction = std::make_unique<helm::FileHostRestriction>(*cfg.card_restriction);
+    }
+    std::optional<helm::CardGate> card_gate;
+    if (card_checks) {
+        card_gate = helm::run_card_gate(*card_checks, *card_restriction);
+        daemon_config.card_gate = &*card_gate;
+        if (card_gate->facts_error) {
+            std::println(stderr, "{}: card: {}", log_name,
+                         helm::to_string(*card_gate->facts_error));
+        }
+        for (const auto& f : card_gate->faults()) {
+            std::println(stderr, "{}: card check failed: fault {} detail {}", log_name,
+                         static_cast<int>(f.code), f.detail);
+        }
+    }
+    const bool card_refuses = card_gate && !card_gate->serve();
+
     helm::Enrollment enrollment{store ? &*store : nullptr};
     if (auto ok = enrollment.load(); !ok) {
         std::println(stderr, "{}: stored enrollment: {}", log_name, helm::to_string(ok.error()));
     }
     std::unique_ptr<helm::SoftwareAttestation> attestation;
     std::optional<std::string> enroll_ca;
-    if (!cfg.enroll_host.empty()) {
+    if (card_refuses) {
+        // Requirement 1.1: no enrollment on a card that failed its checks.
+        std::println(stderr, "{}: card checks failed: not enrolling, host parked", log_name);
+    } else if (!cfg.enroll_host.empty()) {
         enroll_ca = read_file(cfg.enroll_ca);
         if (!enroll_ca) {
             std::println(stderr, "{}: cannot read {}", log_name, cfg.enroll_ca.string());
@@ -520,6 +556,11 @@ auto run(const helm::HelmConfig& cfg) -> int {
                                .profile = cfg.profile},
             store ? &*store : nullptr);
         identity->load();
+        if (card_gate) {
+            if (auto card = card_gate->identity(cfg.card_use)) {
+                identity->set_cards({*card});
+            }
+        }
         daemon_config.identity = &*identity;
     }
     std::unique_ptr<ak::objstore::S3ObjectStore> boot_layer;
@@ -560,7 +601,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // HTTP Boot on the host port (dpu-profiles Requirement 4): the image
     // goes to the host's UEFI from helm instead of into a boot function.
     std::unique_ptr<helm::HttpBootRunner> http_boot;
-    if (cfg.http_boot && images) {
+    // Nor does it answer DHCP or HTTP on the host port (Requirement 3.1:
+    // the host is parked).
+    if (cfg.http_boot && images && !card_refuses) {
         helm::HttpBootConfig http{};
         http.client_mac = *cfg.http_boot_mac;
         http_boot = std::make_unique<helm::HttpBootRunner>(http);
@@ -830,7 +873,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
         host = &mailbox->host_port();
     }
 #endif
-    if (cfg.mailbox_link) {
+    // A card that failed its checks opens no mailbox (Requirement 1.1):
+    // the host port stays detached.
+    if (cfg.mailbox_link && !card_refuses) {
         auto opened = helm::PacketLink::open(*cfg.mailbox_link);
         if (!opened) {
             std::println(stderr, "{}: mailbox-link {}: {}", log_name, *cfg.mailbox_link,

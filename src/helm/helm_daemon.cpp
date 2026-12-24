@@ -314,7 +314,17 @@ auto HelmDaemon::boot() -> BootResult {
                                       .detail = _config.enrollment->server_id()});
         _mismatch_reported = true;
     }
-    const bool release = enrolled() && !_decommission && !_decommissioned &&
+    if (_config.card_gate != nullptr && !_card_reported) {
+        // Requirement 1.4: on every card boot, which is every helm start.
+        for (const auto& fault : _config.card_gate->faults()) {
+            report(fault);
+        }
+        _card_reported = true;
+    }
+    // A card that does not serve keeps the host parked (Requirements 1.1
+    // and 2.2): the boot function is never filled and the host never
+    // released.
+    const bool release = enrolled() && !_decommission && !_decommissioned && card_serves() &&
                          (_config.host_booter == nullptr || fill_boot_function(std::nullopt));
     auto result = _sequencer.boot(release);
     if (result.host_released) {
@@ -1193,6 +1203,12 @@ auto HelmDaemon::on_credential_revocations(const proto::CredentialRevocations& l
 }
 
 auto HelmDaemon::post_host_slot(const mailbox::Slot& slot) -> void {
+    if (!card_serves()) {
+        // No mailbox on a card that failed its checks (Requirement 1.1).
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.card_host_slots_dropped;
+        return;
+    }
     enqueue(slot);
 }
 
@@ -2481,6 +2497,23 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
             const std::scoped_lock lock{_inbox_mutex};
             ++_stats.sideband_failures;
         }
+        return false;
+    }
+    if (inv->role == oar::Role::blk && _config.card_gate != nullptr &&
+        !_config.card_gate->blk_allowed()) {
+        // Requirement 1.2: no oar-blk without the crypto extensions (or on
+        // a card that does not serve at all). Not retried as pending: the
+        // card will not grow them before its next boot.
+        detach(slot);
+        // A card that does not serve has already reported why; the slot
+        // fault names the missing crypto only when that is the reason.
+        if (!slot.card_refused && _config.card_gate->serve()) {
+            report(proto::HostFaultReport{
+                .code = proto::FaultCode::card_no_crypto, .slot = slot.number, .detail = 0});
+            slot.card_refused = true;
+        }
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.card_blk_refused;
         return false;
     }
     slot.pending = false;

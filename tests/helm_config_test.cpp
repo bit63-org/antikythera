@@ -432,4 +432,38 @@ BOOST_AUTO_TEST_CASE(mistakes_name_their_line) {
     }
 }
 
+// bluefield2-control-card task 2: the card's checks. The tools need the
+// bluefield2 profile, which this build refuses until dpu-profiles tasks
+// 3-5 land, so only harbor's file stand-ins parse here.
+BOOST_AUTO_TEST_CASE(card_directives_parse) {
+    auto plain = helm::parse_helm_config(base);
+    BOOST_REQUIRE(plain.has_value());
+    BOOST_TEST(!plain->card_device.has_value());
+    BOOST_TEST(!plain->card_facts.has_value());
+    BOOST_TEST((plain->card_use == proto::CardUse::combined));
+
+    const std::string files = "card-facts /run/card/facts\ncard-restriction /run/card/priv\n";
+    auto c = helm::parse_helm_config(base + files + "card-use control\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), c.error());
+    BOOST_TEST(c->card_facts->string() == "/run/card/facts");
+    BOOST_TEST(c->card_restriction->string() == "/run/card/priv");
+    BOOST_TEST((c->card_use == proto::CardUse::control));
+
+    BOOST_TEST(contains(error_of(base + "card-facts /f\n"),
+                        "card-facts and card-restriction go together"));
+    BOOST_TEST(contains(error_of(base + "card-restriction /r\n"),
+                        "card-facts and card-restriction go together"));
+    BOOST_TEST(contains(error_of(base + "card-device /dev/mst/mt41686_pciconf0\n"),
+                        "card-device with profile harbor"));
+    BOOST_TEST(contains(error_of(base + "card-device mt41686\n"), "absolute device path"));
+    BOOST_TEST(contains(error_of(base + files + "card-device /dev/mst/x\n"),
+                        "card-device and card-facts together"));
+    BOOST_TEST(contains(error_of(base + files + "profile backplane\n"),
+                        "card-facts with profile backplane"));
+    BOOST_TEST(contains(error_of(base + "card-use control\n"),
+                        "card-use without card-device or card-facts"));
+    BOOST_TEST(contains(error_of(base + files + "card-use data\n"),
+                        "card-use must be combined or control"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -111,6 +111,19 @@
 //                               http-boot-mac; profiles harbor and
 //                               bluefield2; not with boot-function
 //   http-boot-mac MAC           the host port's MAC, aa:bb:cc:dd:ee:ff
+//   card-device DEV             check the BlueField card through its mst
+//                               device DEV on every card boot: DPU mode,
+//                               crypto extensions, host restriction applied
+//                               and read back (bluefield2-control-card
+//                               Requirements 1 and 2; helm/card_checks.hpp).
+//                               Profile bluefield2
+//   card-facts PATH             harbor's stand-in for card-device: the card
+//   card-restriction PATH       facts and the restriction as files the test
+//                               writes (Requirement 9.4). Both together;
+//                               profiles harbor and bluefield2; not with
+//                               card-device
+//   card-use combined|control   what this card does (default combined; the
+//                               split placement's control card is control)
 //   power-marker PATH           a file in a tmpfs whose absence means helm's
 //                               own power returned (default
 //                               /run/ak-helm/powered; cold-start Requirement 3.6)
@@ -202,6 +215,10 @@ struct HelmConfig {
     std::optional<std::string> mailbox_link;       // nullopt: not the Ethernet mailbox
     std::optional<std::string> http_boot;          // nullopt: no HTTP Boot
     std::optional<std::array<std::uint8_t, 6>> http_boot_mac;
+    std::optional<std::string> card_device;           // nullopt: no card tools
+    std::optional<std::filesystem::path> card_facts;  // harbor's stand-in
+    std::optional<std::filesystem::path> card_restriction;
+    proto::CardUse card_use{proto::CardUse::combined};
     std::string board_serial;    // empty: no hardware identity reported
     std::string board_firmware;  // empty: none given
     std::filesystem::path power_marker{"/run/ak-helm/powered"};

@@ -4088,4 +4088,106 @@ BOOST_AUTO_TEST_CASE(the_boot_cache_is_read_before_each_publish) {
     BOOST_TEST(reads >= 2);
 }
 
+// bluefield2-control-card task 2 (Requirements 1.1, 1.2, 1.4, 2.2): the
+// card's checks gate the daemon.
+auto card_gate(proto::CardMode mode, bool crypto, proto::HostRestriction restriction)
+    -> helm::CardGate {
+    helm::CardFacts f;
+    f.mode = mode;
+    f.crypto = crypto;
+    f.serial = proto::identity_text("MT2133X00001");
+    return {.facts = f, .facts_error = std::nullopt, .restriction = restriction};
+}
+
+BOOST_AUTO_TEST_CASE(a_card_that_fails_its_checks_parks_the_host) {
+    for (const auto& gate :
+         {card_gate(proto::CardMode::nic, true, proto::HostRestriction::restricted),
+          card_gate(proto::CardMode::dpu, true, proto::HostRestriction::unrestricted),
+          card_gate(proto::CardMode::dpu, true, proto::HostRestriction::unknown)}) {
+        Rig r{link_timeout,
+              nullptr,
+              false,
+              false,
+              nullptr,
+              nullptr,
+              {},
+              nullptr,
+              nullptr,
+              nullptr,
+              [&](helm::DaemonConfig& c) { c.card_gate = &gate; }};
+        const auto booted = r.daemon.boot();
+        BOOST_TEST(!booted.host_released);
+        BOOST_REQUIRE(r.count<proto::HostFaultReport>() == 1U);
+        const auto fault = r.last<proto::HostFaultReport>();
+        BOOST_TEST(((fault.code == proto::FaultCode::card_mode) ||
+                    (fault.code == proto::FaultCode::host_unrestricted)));
+        BOOST_TEST(fault.slot == 0xFF);
+
+        // No mailbox: a host slot is dropped, never routed.
+        r.daemon.post_host_slot(response(1, mb::Type::create_vm));
+        r.daemon.run_once(0ms);
+        BOOST_TEST(r.daemon.stats().card_host_slots_dropped == 1U);
+
+        // Booting again (a restarted sequencer) reports nothing new.
+        (void)r.daemon.boot();
+        BOOST_TEST(r.count<proto::HostFaultReport>() == 1U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_card_without_crypto_runs_no_blk_role) {
+    const auto gate = card_gate(proto::CardMode::dpu, false, proto::HostRestriction::restricted);
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [&](helm::DaemonConfig& c) { c.card_gate = &gate; }};
+    const auto booted = r.daemon.boot();
+    BOOST_TEST(booted.host_released);  // helm serves; only oar-blk is refused
+    BOOST_TEST(r.daemon.attached(net_slot));
+    BOOST_TEST(!r.daemon.attached(blk_slot));
+    BOOST_TEST(r.daemon.stats().card_blk_refused >= 1U);
+    for (int i = 0; i < 5; ++i) {
+        r.daemon.run_once(0ms);
+    }
+    BOOST_TEST(!r.daemon.attached(blk_slot));
+    // The card's own fault, and one for the refused slot, each once.
+    std::vector<proto::HostFaultReport> faults;
+    for (const auto& b : r.reports) {
+        if (const auto* f = std::get_if<proto::HostFaultReport>(&b)) {
+            faults.push_back(*f);
+        }
+    }
+    BOOST_REQUIRE(faults.size() == 2U);
+    BOOST_TEST((faults[0].code == proto::FaultCode::card_no_crypto));
+    BOOST_TEST(faults[0].slot == 0xFF);
+    BOOST_TEST((faults[1].code == proto::FaultCode::card_no_crypto));
+    BOOST_TEST(faults[1].slot == blk_slot);
+}
+
+BOOST_AUTO_TEST_CASE(a_card_that_passes_changes_nothing) {
+    const auto gate = card_gate(proto::CardMode::dpu, true, proto::HostRestriction::restricted);
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [&](helm::DaemonConfig& c) { c.card_gate = &gate; }};
+    const auto booted = r.daemon.boot();
+    BOOST_TEST(booted.host_released);
+    BOOST_TEST(r.daemon.attached(net_slot));
+    BOOST_TEST(r.daemon.attached(blk_slot));
+    BOOST_TEST(r.count<proto::HostFaultReport>() == 0U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

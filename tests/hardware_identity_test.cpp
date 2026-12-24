@@ -65,6 +65,23 @@ auto board(std::string_view serial, std::vector<oar::RoleDrive> drives = {}) -> 
             .drives = std::move(drives)};
 }
 
+// A BlueField card entry as helm's card gate builds it.
+auto card(std::string_view serial, proto::CardUse use) -> proto::IdentityCard {
+    return {.use = use,
+            .slot = std::nullopt,
+            .mode = proto::CardMode::dpu,
+            .restriction = proto::HostRestriction::restricted,
+            .flags = proto::card_crypto,
+            .image_digest = {},
+            .model = proto::identity_text("MBF2M345A-HECOT"),
+            .psid = proto::identity_text("MT_0000000765"),
+            .serial = proto::identity_text(serial),
+            .nic_firmware = proto::identity_text("24.35.1012"),
+            .atf = proto::identity_text("v2.2(release):4.2.0"),
+            .uefi = proto::identity_text("4.2.0-77-g4e2d9a1"),
+            .emulation = {}};
+}
+
 auto drive(std::string_view serial) -> oar::RoleDrive {
     return {.serial = proto::identity_text(serial), .size_bytes = drive_bytes};
 }
@@ -277,4 +294,53 @@ BOOST_AUTO_TEST_CASE(the_key_hash_is_sha256) {
     std::array<unsigned char, SHA256_DIGEST_LENGTH> want{};
     SHA256(reinterpret_cast<const unsigned char*>(key.data()), key.size(), want.data());
     BOOST_TEST(std::memcmp(h->data(), want.data(), want.size()) == 0);
+}
+
+// bluefield2-control-card Requirements 1.3 and 1.4: the cards go into the
+// report in serial order, only on a BlueField board, and an image update
+// (slot, digest, debug flag) or a restriction change is reported but is
+// not a hardware change; another card is.
+BOOST_AUTO_TEST_CASE(cards_are_reported_and_only_a_card_swap_is_a_change) {
+    helm::HardwareIdentityTracker harbor{server, helm_identity(), nullptr};
+    harbor.set_cards({card("MT2133X00001", proto::CardUse::combined)});
+    BOOST_TEST(harbor.current().cards.empty());
+
+    auto bf2 = helm_identity();
+    bf2.profile = proto::Profile::bluefield2;
+    helm::HardwareIdentityTracker t{server, bf2, nullptr};
+    t.set_cards({card("MT2133X00002", proto::CardUse::data),
+                 card("MT2133X00001", proto::CardUse::control)});
+    t.set_slot(1, oar::Role::net, board("NET-1"));
+    const auto first = t.poll();
+    BOOST_REQUIRE(first.has_value());
+    BOOST_TEST(!first->changed);
+    BOOST_REQUIRE(first->report.cards.size() == 2U);
+    BOOST_TEST(proto::identity_text_view(first->report.cards[0].serial) == "MT2133X00001");
+    BOOST_TEST((first->report.cards[1].use == proto::CardUse::data));
+    BOOST_TEST(proto::encode_report({.server_id = server, .report_seq = 1, .body = first->report})
+                   .has_value());
+
+    // A new card image in slot b: reported, not a change.
+    auto updated = card("MT2133X00001", proto::CardUse::control);
+    updated.slot = proto::CardSlot::b;
+    updated.image_digest.fill(std::byte{0x5A});
+    updated.flags |= proto::card_debug_image;
+    updated.restriction = proto::HostRestriction::unrestricted;
+    t.set_cards({updated, card("MT2133X00002", proto::CardUse::data)});
+    const auto image = t.poll();
+    BOOST_REQUIRE(image.has_value());
+    BOOST_TEST(!image->changed);
+    BOOST_TEST((image->report.cards[0].slot == proto::CardSlot::b));
+
+    // The data card swapped for another.
+    t.set_cards({updated, card("MT2133X00009", proto::CardUse::data)});
+    const auto swapped = t.poll();
+    BOOST_REQUIRE(swapped.has_value());
+    BOOST_TEST(swapped->changed);
+
+    // More than four is cut to the four the report carries.
+    t.set_cards({card("A1", proto::CardUse::control), card("A2", proto::CardUse::data),
+                 card("A3", proto::CardUse::data), card("A4", proto::CardUse::data),
+                 card("A5", proto::CardUse::data)});
+    BOOST_TEST(t.current().cards.size() == proto::max_identity_cards);
 }

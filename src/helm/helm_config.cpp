@@ -217,6 +217,27 @@ public:
                                        " (it boots from the boot function)");
             }
         }
+        // The card's checks (bluefield2-control-card task 2): the tools on
+        // a BlueField-2, or harbor's files.
+        if (_config.card_facts.has_value() != _config.card_restriction.has_value()) {
+            return std::unexpected("card-facts and card-restriction go together");
+        }
+        if (_config.card_device && _config.card_facts) {
+            return std::unexpected("card-device and card-facts together");
+        }
+        if (_config.card_device && _config.profile != proto::Profile::bluefield2) {
+            return std::unexpected("card-device with profile " +
+                                   std::string{profile_name(_config.profile)} +
+                                   " (it is a BlueField-2's)");
+        }
+        if (_config.card_facts && _config.profile != proto::Profile::harbor &&
+            _config.profile != proto::Profile::bluefield2) {
+            return std::unexpected("card-facts with profile " +
+                                   std::string{profile_name(_config.profile)});
+        }
+        if (_seen.contains("card-use") && !_config.card_device && !_config.card_facts) {
+            return std::unexpected("card-use without card-device or card-facts");
+        }
         const bool delivers = _config.boot_function || _config.http_boot;
         if (_config.boot_layer && !delivers) {
             return std::unexpected("boot-layer without boot-function or http-boot");
@@ -383,6 +404,21 @@ private:
                 return fail("http-boot-mac needs a unicast MAC as six hex pairs");
             }
             _config.http_boot_mac = *mac;
+        } else if (name == "card-device") {
+            if (!value.starts_with('/')) {
+                return fail("card-device must be an absolute device path");
+            }
+            _config.card_device = std::string{value};
+        } else if (name == "card-facts") {
+            _config.card_facts = std::filesystem::path{value};
+        } else if (name == "card-restriction") {
+            _config.card_restriction = std::filesystem::path{value};
+        } else if (name == "card-use") {
+            if (value != "combined" && value != "control") {
+                return fail("card-use must be combined or control");
+            }
+            _config.card_use =
+                value == "combined" ? proto::CardUse::combined : proto::CardUse::control;
         } else if (name == "host-start-timeout-ms") {
             return millis(value, _config.host_start_timeout);
         } else if (name == "board-serial" || name == "board-firmware") {

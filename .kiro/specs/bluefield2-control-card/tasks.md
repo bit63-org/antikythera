@@ -16,7 +16,7 @@ because its answers decide details in them.
     mode, restriction state); `use_redfish_driver` refusal reason
   - _Requirements: 1.3, 4.5, 6.5, 7.6_
 
-- [ ] 2. Card checks and host restriction
+- [x] 2. Card checks and host restriction (interface `HostRestrictionControl`; `HostRestriction` is the report enum)
   - `CardChecks` (DPU mode, Arm crypto extensions) and a
     `HostRestriction` interface with a `bluefield2` implementation
     (apply and read back through `mlxprivhost` / `mlxconfig`) and a

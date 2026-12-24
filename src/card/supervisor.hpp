@@ -19,12 +19,13 @@ namespace ak::card {
 
 // The controllers the budgets use, enabled in the root's
 // cgroup.subtree_control.
-inline constexpr std::string_view card_controllers = "+cpuset +memory +pids";
+inline constexpr std::string_view card_controllers = "+cpu +cpuset +memory +pids";
 
 // Writes card_controllers to ROOT/cgroup.subtree_control, then for each
 // budget creates ROOT/NAME and writes the limits it sets (cpuset.cpus,
-// cpuset.mems, memory.min, memory.max, pids.max). Every write is checked; the first
-// failure is returned with the file it was for.
+// cpuset.mems, memory.min, memory.max with memory.oom.group, cpu.weight,
+// pids.max). Every write is checked; the first failure is returned with
+// the file it was for.
 [[nodiscard]] auto apply_budgets(const std::filesystem::path& root, const InitConfig& config)
     -> std::expected<void, std::string>;
 

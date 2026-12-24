@@ -16,7 +16,12 @@
 //   4. start every service, and the console if the debug image has one,
 //      each in its cgroup;
 //   5. reap everything, and restart a service that exits after a
-//      back-off (card/supervisor.hpp).
+//      back-off (card/supervisor.hpp), alone: its cgroup is killed whole
+//      when it runs out of memory (memory.oom.group), and nothing else
+//      is touched (Requirement 6.3);
+//   6. keep /run/ak-card/roles, each service's restart count, for helm's
+//      card_status (helm/card_status.hpp), rewritten whenever a service
+//      starts.
 //
 // A failure in steps 1-2 is fatal: init exits, which as PID 1 panics the
 // kernel, and an image that cannot set up its budgets never runs helm
@@ -26,7 +31,7 @@
 // fault to the controller, where a panic loop would report nothing.
 //
 // For harbor and tests, --no-mount skips step 1, --config and
-// --cgroup-root move the paths, and --once runs each service once and
+// --cgroup-root and --status move the paths, and --once runs each service once and
 // exits when all have, with status 1 if any program failed.
 
 #include <fcntl.h>
@@ -37,8 +42,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -54,6 +61,7 @@
 
 #include "card/init_config.hpp"
 #include "card/supervisor.hpp"
+#include "helm/card_status.hpp"
 
 namespace fs = std::filesystem;
 using namespace ak::card;
@@ -66,6 +74,7 @@ struct Options {
     bool once{false};
     fs::path config{"/etc/ak-card/init.conf"};
     fs::path cgroup_root{"/sys/fs/cgroup"};
+    fs::path status{"/run/ak-card/roles"};
 };
 
 auto log(const std::string& what) -> void {
@@ -79,8 +88,10 @@ auto log(const std::string& what) -> void {
 }
 
 auto usage() -> void {
-    std::fputs("usage: ak-card-init [--no-mount] [--once] [--config FILE] [--cgroup-root DIR]\n",
-               stderr);
+    std::fputs(
+        "usage: ak-card-init [--no-mount] [--once] [--config FILE] [--cgroup-root DIR]\n"
+        "                    [--status FILE]\n",
+        stderr);
 }
 
 auto parse_args(int argc, char** argv) -> Options {
@@ -102,6 +113,8 @@ auto parse_args(int argc, char** argv) -> Options {
             o.config = value();
         } else if (a == "--cgroup-root") {
             o.cgroup_root = value();
+        } else if (a == "--status") {
+            o.status = value();
         } else {
             // The kernel passes init its unrecognised command-line words;
             // as PID 1 those are ignored, anywhere else they are a mistake.
@@ -224,6 +237,10 @@ public:
         }
         _running[pid] = Running{.program = &p, .started = Clock::now()};
         log("started " + p.name + " (pid " + std::to_string(pid) + ")");
+        if (p.kind != RunKind::oneshot) {
+            ++_starts[&p];
+            write_status();
+        }
         return pid;
     }
 
@@ -313,6 +330,39 @@ public:
     }
 
 private:
+    // Written to a temporary and renamed, so helm never reads half a file.
+    // A failure is logged and the card goes on: the status is a report,
+    // not a gate.
+    auto write_status() -> void {
+        std::vector<ak::helm::InitRoleStatus> roles;
+        for (const auto& p : _config.programs) {
+            if (p.kind == RunKind::oneshot) {
+                continue;
+            }
+            const auto it = _starts.find(&p);
+            const std::uint64_t starts = it == _starts.end() ? 0 : it->second;
+            roles.push_back({.name = p.name,
+                             .cgroup = p.cgroup,
+                             .restarts = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                                 starts > 0 ? starts - 1 : 0, UINT32_MAX))});
+        }
+        std::error_code ec;
+        fs::create_directories(_options.status.parent_path(), ec);
+        const auto tmp = fs::path{_options.status.string() + ".new"};
+        {
+            std::ofstream out{tmp, std::ios::trunc};
+            out << ak::helm::encode_init_status(roles);
+            if (!out.flush()) {
+                log("cannot write " + tmp.string());
+                return;
+            }
+        }
+        fs::rename(tmp, _options.status, ec);
+        if (ec) {
+            log("cannot write " + _options.status.string() + ": " + ec.message());
+        }
+    }
+
     auto schedule(const Program& p, std::chrono::milliseconds ran) -> void {
         const auto previous =
             _delays.contains(&p) ? _delays[&p] : std::chrono::milliseconds::zero();
@@ -354,6 +404,7 @@ private:
     std::map<pid_t, Running> _running;
     std::map<const Program*, Pending> _pending;
     std::map<const Program*, std::chrono::milliseconds> _delays;
+    std::map<const Program*, std::uint64_t> _starts;
 };
 
 }  // namespace

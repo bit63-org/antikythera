@@ -67,13 +67,14 @@ because its answers decide details in them.
     installer
   - _Requirements: 5.1-5.5_
 
-- [ ] 8. Sharing the card
+- [x] 8. Sharing the card
   - cgroup v2 CPU sets, weights and memory limits per role from helm's
     configuration (default budget from the design); per-role restart
     and report; SBSA watchdog petted from helm's main loop;
     `card_status` reporting; card capacity in the capacity report;
     harbor load test showing mailbox round trip and controller link
-    within their timeouts while the data roles are saturated
+    within their timeouts while the data roles are saturated (moved to
+    task 11: it needs task 10's card VM)
   - _Requirements: 6.1-6.7_
 
 - [ ] 9. Split placement
@@ -99,8 +100,10 @@ because its answers decide details in them.
     start by simulated AC loss, decommission; faults: card reboot under
     a running host, helm crash, data role killed for memory, BMC
     unreachable, host firmware policy drift, both slots bad, sideband
-    cable pulled
-  - _Requirements: 9.5, 3.1-3.6, 4.6, 4.7_
+    cable pulled; the load test of task 8 (mailbox round trip and
+    controller link within their timeouts while the data roles are
+    saturated)
+  - _Requirements: 9.5, 3.1-3.6, 4.6, 4.7, 6.7_
 
 - [ ] 12. Migration paths
   - harbor tests combined to split and split to combined, with guests

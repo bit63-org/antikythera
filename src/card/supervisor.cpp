@@ -55,6 +55,14 @@ auto apply_budgets(const std::filesystem::path& root, const InitConfig& config)
             if (auto ok = write_file(dir / "memory.max", std::to_string(*c.memory_max)); !ok) {
                 return ok;
             }
+            if (auto ok = write_file(dir / "memory.oom.group", "1"); !ok) {
+                return ok;
+            }
+        }
+        if (c.cpu_weight) {
+            if (auto ok = write_file(dir / "cpu.weight", std::to_string(*c.cpu_weight)); !ok) {
+                return ok;
+            }
         }
         if (c.pids_max) {
             if (auto ok = write_file(dir / "pids.max", std::to_string(*c.pids_max)); !ok) {

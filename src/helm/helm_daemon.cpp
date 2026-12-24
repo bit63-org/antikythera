@@ -293,6 +293,16 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
     if (_config.boot_cache) {
         _boot_cache = _config.boot_cache();
     }
+    if (_config.card_status) {
+        auto c = *_config.card_status;
+        if (!c.clock) {
+            c.clock = [this] { return now(); };
+        }
+        if (!c.slots && _config.card_updater != nullptr) {
+            c.slots = [u = _config.card_updater] { return u->status(); };
+        }
+        _card_status.emplace(std::move(c), *this);
+    }
 }
 
 HelmDaemon::~HelmDaemon() = default;
@@ -1082,6 +1092,12 @@ auto HelmDaemon::run_once(std::chrono::milliseconds wait) -> void {
     _nat_usage.poll();
     _stream_status.poll();
     _edges.poll();
+    if (_card_status) {
+        _card_status->poll();
+    }
+    if (_config.card_watchdog != nullptr && !_config.card_watchdog->pet(now())) {
+        ++_stats.card_watchdog_failures;
+    }
     publish();
 }
 

@@ -216,6 +216,11 @@ auto parse_init_config(std::string_view text) -> std::expected<InitConfig, InitC
                     if (!c.memory_max) {
                         return fail(InitConfigError::bad_size);
                     }
+                } else if (key == "weight" && !c.cpu_weight) {
+                    c.cpu_weight = parse_u64(value);
+                    if (!c.cpu_weight || *c.cpu_weight == 0 || *c.cpu_weight > max_cpu_weight) {
+                        return fail(InitConfigError::bad_count);
+                    }
                 } else if (key == "pids" && !c.pids_max) {
                     c.pids_max = parse_u64(value);
                     if (!c.pids_max || *c.pids_max == 0 || *c.pids_max > max_pids) {

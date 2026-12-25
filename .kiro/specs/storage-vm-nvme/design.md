@@ -540,5 +540,8 @@ in task 9.
    (Clark, 2026-12-03): no spare drive and no free M.2 or U.2 port. The
    direct run waits for a PCIe NVMe adapter card and a drive in one of
    reliant's empty x16 slots, alone in its IOMMU group.
-5. Which Cloud Hypervisor release has a hot-pluggable ivshmem device, or
-   must the patch carry one? (Task 2.)
+5. ~~Which Cloud Hypervisor release has a hot-pluggable ivshmem device, or
+   must the patch carry one?~~ None up to v54.0 and upstream main
+   (2026-12-25): one cold-plugged device, behind a cargo feature the
+   release binaries leave out. antikythera carries two patches on v54.0
+   (task 2, `docs/storage-vm-cloud-hypervisor.md`).

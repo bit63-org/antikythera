@@ -7,14 +7,17 @@
 # then checks the resolved .config with check-config.py.
 #
 # Usage: harbor/kernel/build.sh --src LINUX_TREE [--out DIR]
-#            [--variant hull|l1-debug|card|card-installer]
+#            [--variant hull|hull-packet|l1-debug|card|card-installer]
 #            [--arch x86_64|arm64] [--build]
 #            [-j N]
 #   --src      a Linux source tree (kernel.org tarball or Ubuntu's
 #              linux-source package); it is not modified, output goes to
 #              --out via O=
 #   --out      build directory (default harbor/.run/kernel/<variant>)
-#   --variant  hull (strict, default) or l1-debug (hull plus IP, virtio
+#   --variant  hull (strict, default) or hull-packet (hull plus IPv4 code
+#              and the mlx5 Ethernet driver, for the AF_PACKET mailbox on
+#              a card without virtio-net emulation; dpu-profiles task 3)
+#              or l1-debug (hull plus IP, virtio
 #              disks and ext4, for booting harbor's L1 disk) or card (the
 #              BlueField card image's kernel, card.config plus
 #              card-<arch>.config: arm64 for the card, x86_64 for
@@ -56,10 +59,11 @@ done
 [[ -n "${src}" ]] || die "--src LINUX_TREE is required"
 [[ -f "${src}/Makefile" && -d "${src}/scripts/kconfig" ]] || die "not a Linux source tree: ${src}"
 case "${variant}" in
-    hull | l1-debug)
+    hull | hull-packet | l1-debug)
         [[ -f "${kernel_dir}/${arch}.config" ]] || die "no fragment for arch ${arch}"
         fragments=("${kernel_dir}/hull.config" "${kernel_dir}/${arch}.config")
         [[ "${variant}" == l1-debug ]] && fragments+=("${kernel_dir}/l1-debug.config")
+        [[ "${variant}" == hull-packet ]] && fragments+=("${kernel_dir}/hull-packet.config")
         ;;
     card | card-installer)
         [[ -f "${kernel_dir}/card-${arch}.config" ]] || die "no card fragment for arch ${arch}"

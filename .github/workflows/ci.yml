@@ -302,6 +302,9 @@ jobs:
       - name: l1-debug
         run: harbor/kernel/build.sh --src "$RUNNER_TEMP/linux" --variant l1-debug
 
+      - name: hull-packet (the AF_PACKET mailbox)
+        run: harbor/kernel/build.sh --src "$RUNNER_TEMP/linux" --variant hull-packet
+
       # The BlueField card kernel (bluefield2-control-card task 5): the
       # card itself (arm64, resolved with the cross compiler's answers to
       # Kconfig's checks) and harbor's native card VM.

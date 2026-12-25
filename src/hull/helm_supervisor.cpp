@@ -279,6 +279,8 @@ auto HelmSupervisor::promote(std::uint8_t guest, Guest& g) -> bool {
     }
     g.state = proto::HelmGuestState::active;
     _change = _stats.promotions == 0 ? proto::HelmGroupChange::boot : _next_change;
+    // It is fenced if nothing is heard by the end of its grace.
+    _heard = _now() + _config.heartbeat_grace - (_config.heartbeat * _config.misses);
     ++_epoch;
     ++_stats.promotions;
     _events.emplace_back(
@@ -357,9 +359,56 @@ auto HelmSupervisor::poll() -> bool {
     return changed;
 }
 
-auto HelmSupervisor::status() const -> proto::HelmGroupStatus {
+auto HelmSupervisor::note_heartbeat() -> void {
+    if (active()) {
+        _heard = std::max(_heard, _now());
+    }
+}
+
+auto HelmSupervisor::heartbeat_deadline() const -> std::optional<Clock::time_point> {
+    if (!active()) {
+        return std::nullopt;
+    }
+    return _heard + _config.heartbeat * _config.misses;
+}
+
+auto HelmSupervisor::check_heartbeats() -> bool {
+    const auto deadline = heartbeat_deadline();
+    if (!deadline || _now() < *deadline) {
+        return false;
+    }
+    ++_stats.heartbeat_fences;
+    return fence(*active());
+}
+
+auto HelmSupervisor::apply_group(const proto::HelmGroup& group) -> helm::mailbox::Status {
+    namespace mb = helm::mailbox;
+    if (group.group_version <= _group_version) {
+        return mb::Status::stale_sequence;
+    }
+    if (group.guests == 0 || group.guests > _guests.size()) {
+        return mb::Status::insufficient_resources;
+    }
+    const bool other_image =
+        std::ranges::any_of(group.standby_image, [](std::byte b) { return b != std::byte{0}; }) &&
+        group.standby_image != _config.measured_image;
+    if ((group.flags & proto::helm_group_handover) != 0 || other_image) {
+        return mb::Status::unsupported;
+    }
+    if (!resize(group.guests)) {
+        return mb::Status::internal_error;
+    }
+    _group_version = group.group_version;
+    _change = proto::HelmGroupChange::group;
+    ++_stats.groups_applied;
+    return mb::Status::ok;
+}
+
+auto HelmSupervisor::status(std::vector<proto::SoftwareBoardStatus> boards) const
+    -> proto::HelmGroupStatus {
     proto::HelmGroupStatus s;
-    s.group_version = 0;
+    s.group_version = _group_version;
+    s.boards = std::move(boards);
     s.epoch = _epoch;
     s.failovers = _failovers;
     s.active = active().value_or(0);

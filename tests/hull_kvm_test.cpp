@@ -786,3 +786,79 @@ BOOST_AUTO_TEST_CASE(failed_launches_are_retried_after_a_pause,
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+// helm-kvm-guests task 5: heartbeat loss and the helm_group command.
+BOOST_AUTO_TEST_SUITE(failover)
+
+BOOST_AUTO_TEST_CASE(missed_heartbeats_fence_the_active,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    using std::chrono::seconds;
+    supervisor::Harness h;
+    h.supervisor.poll();
+    h.up(1);
+    const auto t0 = h.now;
+    // A new active guest has its 60 s grace.
+    BOOST_TEST((h.supervisor.heartbeat_deadline() == std::optional{t0 + seconds{60}}));
+    h.now = t0 + seconds{59};
+    BOOST_TEST(!h.supervisor.check_heartbeats());
+    h.now = t0 + seconds{50};
+    h.supervisor.note_heartbeat();
+    // Three 5 s heartbeats may be missed after the last one heard.
+    BOOST_TEST((h.supervisor.heartbeat_deadline() == std::optional{t0 + seconds{65}}));
+    h.now = t0 + seconds{64};
+    BOOST_TEST(!h.supervisor.check_heartbeats());
+    h.now = t0 + seconds{65};
+    BOOST_TEST(h.supervisor.check_heartbeats());
+    BOOST_TEST(h.supervisor.state(1) == State::fenced);
+    BOOST_TEST(h.supervisor.stats().heartbeat_fences == 1U);
+    BOOST_TEST(!h.supervisor.heartbeat_deadline().has_value());
+    BOOST_TEST(!h.supervisor.check_heartbeats());
+    // The seat restarts in place on the next poll.
+    h.supervisor.poll();
+    BOOST_TEST(h.supervisor.state(1) == State::starting);
+}
+
+BOOST_AUTO_TEST_CASE(helm_group_resizes_within_the_seats,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    namespace mb = ak::helm::mailbox;
+    supervisor::Harness h;
+    h.supervisor.poll();
+    h.up(1);
+    proto::HelmGroup g{.key_id = 1,
+                       .server_id = 7,
+                       .group_version = 5,
+                       .guests = 3,
+                       .flags = 0,
+                       .standby_image = {},
+                       .signature = {}};
+    BOOST_TEST((h.supervisor.apply_group(g) == mb::Status::ok));
+    BOOST_TEST(h.supervisor.size() == 3);
+    h.supervisor.poll();
+    BOOST_TEST(h.launcher.launches.size() == 3U);
+    BOOST_TEST(h.supervisor.state(3) == State::starting);
+    // Not newer.
+    g.guests = 1;
+    BOOST_TEST((h.supervisor.apply_group(g) == mb::Status::stale_sequence));
+    g.group_version = 6;
+    g.guests = 4;
+    BOOST_TEST((h.supervisor.apply_group(g) == mb::Status::insufficient_resources));
+    // A new image or a handover needs the streamed image: not yet.
+    g.guests = 2;
+    g.standby_image.fill(std::byte{0x11});
+    BOOST_TEST((h.supervisor.apply_group(g) == mb::Status::unsupported));
+    g.standby_image = supervisor::Harness::digest();  // the image it already runs
+    BOOST_TEST((h.supervisor.apply_group(g) == mb::Status::ok));
+    BOOST_TEST(h.supervisor.state(3) == State::fenced);  // shrunk away
+    g.group_version = 7;
+    g.flags = proto::helm_group_handover;
+    BOOST_TEST((h.supervisor.apply_group(g) == mb::Status::unsupported));
+
+    const auto s = h.supervisor.status({{.board = proto::SoftwareBoard::oar_net, .restarts = 2}});
+    BOOST_TEST(s.group_version == 6U);
+    BOOST_TEST(s.change == proto::HelmGroupChange::group);
+    BOOST_TEST_REQUIRE(s.boards.size() == 1U);
+    BOOST_TEST(s.boards[0].restarts == 2U);
+    BOOST_TEST(h.supervisor.stats().groups_applied == 2U);
+}
+
+BOOST_AUTO_TEST_SUITE_END()

@@ -181,10 +181,38 @@ auto MailboxClient::service_helm_command(const mb::Message& msg) -> void {
         reply(_cell_keys->chunk(*key_chunk));
         return;
     }
-    // The `kvm` relays wait for hull's helm supervisor and HullPower
-    // (helm-kvm-guests tasks 5 and 11); until then hull refuses them.
-    if (std::holds_alternative<mb::HostPowerRelay>(*body) ||
-        std::holds_alternative<mb::HelmGroupRelay>(*body)) {
+    // HELM_GROUP (helm-kvm-guests task 5): helm relays the controller's
+    // record, and hull trusts it only once the record itself names this
+    // server and verifies under a controller key.
+    if (const auto* relay = std::get_if<mb::HelmGroupRelay>(&*body)) {
+        if (_helm_group == nullptr) {
+            ++_stats.unsupported;
+            reply(mb::Status::unsupported);
+            return;
+        }
+        const auto group = proto::decode_helm_group(relay->frame);
+        if (!group) {
+            ++_stats.malformed;
+            reply(mb::Status::malformed);
+            return;
+        }
+        if (group->server_id != _server_id) {
+            ++_stats.wrong_server;
+            reply(mb::Status::wrong_server);
+            return;
+        }
+        if (!_verifier->verify(proto::helm_group_signed_bytes(relay->frame),
+                               Signature{group->signature}, group->key_id)) {
+            ++_stats.bad_signature;
+            reply(mb::Status::bad_signature);
+            return;
+        }
+        ++_stats.commands;
+        reply(_helm_group->apply_group(*group));
+        return;
+    }
+    // HOST_POWER waits for HullPower (task 11); until then hull refuses it.
+    if (std::holds_alternative<mb::HostPowerRelay>(*body)) {
         ++_stats.unsupported;
         reply(mb::Status::unsupported);
         return;

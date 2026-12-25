@@ -122,9 +122,21 @@
 //       (members the group has recorded as lagging) | drive u8 | rsvd u32
 //       allocated_bytes u64 (0 for a witness)
 //   capacity  -- the role's drives and link, whole (Requirements 4.6, 12.1)
-//     slot u8 | rsvd u8 | count u16 | link_mbps u32
+//     slot u8 | storage_vm u8 (0 for a khold, hold or card role; n for
+//     the oar-blk of storage VM n, 1..max_storage_vms, the n of hull's
+//     `vfio-user storage-vm <n>`; storage-vm-nvme Requirement 6.4)
+//     count u16 | link_mbps u32 (a storage VM's: its storage network
+//     function)
+//     storage VM only, 20 bytes, present exactly when storage_vm != 0:
+//       state u8 (StorageVmState) | vcpus u8 (pinned, non-zero) | rsvd u16
+//       read_iops u32 | write_iops u32 | read_mib_per_s u32 |
+//       write_mib_per_s u32 (the storage VM's measured budget over all its
+//       drives and back ends, which its cores bound; the controller places
+//       volumes against the smaller of it and the drives' sum)
 //     entries  count x 56, strictly increasing drive:
-//       drive u8 | state u8 (DriveState) | rsvd [6]
+//       drive u8 | state u8 (DriveState) | critical_warning u8 (the
+//       drive's NVMe SMART / Health log Critical Warning byte; 0 where the
+//       role cannot read it) | rsvd [5]
 //       capacity_bytes u64 | allocated_bytes u64 (<= capacity) | reserved_bytes u64
 //       read_iops u32 | write_iops u32 | read_mib_per_s u32 | write_mib_per_s u32
 //       replicas u32 | rsvd u32
@@ -219,7 +231,14 @@
 //     server with no BlueField card)
 //     key_custody u8 (KeyCustody; helm-kvm-guests Requirement 2.6:
 //     non-zero exactly with profile kvm) | guest_flags u8 (kvm only, else
-//     0; bit 0: helm runs as a confidential guest) | rsvd [4]
+//     0; bit 0: helm runs as a confidential guest)
+//     block_interfaces u8 (bit n-1 set for each GuestBlockInterface n the
+//     server can serve a guest; storage-vm-nvme Requirement 1.5. 0 from a
+//     helm that predates the field, which serves virtio_blk only; nvme only
+//     with storage_vms non-zero or profile bluefield3)
+//     storage_vms u8 (storage VMs hull runs, 0..max_storage_vms; non-zero
+//     only with profile kvm or bluefield2, where oar-blk is placed in them
+//     rather than on a card or in a software board; Requirement 9.4) | rsvd [2]
 //     slots   slot_count x 72, strictly increasing slot, at most
 //             max_identity_slots:
 //       slot u8 | kind u8 (SlotKind) | rsvd [6] | serial [32] (text,
@@ -497,6 +516,12 @@ inline constexpr std::size_t max_group_status_entries = 1024;  // more members: 
 inline constexpr std::size_t max_group_status_size =
     group_status_fixed_size + (max_group_status_entries * group_status_entry_size);
 inline constexpr std::size_t capacity_fixed_size = 8;
+inline constexpr std::size_t storage_vm_capacity_size = 20;
+// Storage VMs one host runs (storage-vm-nvme Requirement 9.3).
+inline constexpr std::uint8_t max_storage_vms = 8;
+// The NVMe SMART / Health log Critical Warning bits defined by NVMe base
+// 1.4 (spare, temperature, reliability, read only, volatile backup, PMR).
+inline constexpr std::uint8_t known_critical_warning = 0x3F;
 inline constexpr std::size_t capacity_entry_size = 56;
 inline constexpr std::size_t max_capacity_drives = 64;
 inline constexpr std::size_t group_fault_size = 48;
@@ -834,6 +859,30 @@ enum class DriveState : std::uint8_t {
     warning = 2,  // physical use above the warning watermark
     full = 3,     // above the refusal watermark: place nothing new here
     failed = 4,
+};
+
+// How a guest sees a volume (.kiro/specs/storage-vm-nvme/ Requirements
+// 1.5 and 14.1): reported as a set in hardware_identity, chosen per
+// attachment, and named to oar-blk in prepare_function.
+enum class GuestBlockInterface : std::uint8_t {
+    virtio_blk = 1,  // vfio-user or card virtio-blk function
+    nvme = 2,        // emulated NVMe controller (storage VM, or SNAP on a card)
+    nvme_tcp = 3,    // NVMe/TCP namespace at the storage target address
+    iscsi = 4,       // iSCSI LUN at the storage target address
+};
+
+[[nodiscard]] constexpr auto block_interface_bit(GuestBlockInterface i) noexcept -> std::uint8_t {
+    return static_cast<std::uint8_t>(1U << (static_cast<unsigned>(i) - 1U));
+}
+inline constexpr std::uint8_t known_block_interfaces = 0x0F;
+
+// A storage VM's state in its capacity report (storage-vm-nvme
+// Requirements 6.4 and 7). A storage VM that is away sends nothing; its
+// restart is a host fault, and its next report says recovering.
+enum class StorageVmState : std::uint8_t {
+    running = 1,     // serving; place volumes here
+    recovering = 2,  // restarted: helm is re-preparing functions and keys
+    draining = 3,    // a planned stop or image update: place nothing new
 };
 
 enum class GroupFaultKind : std::uint8_t {
@@ -1271,6 +1320,7 @@ struct GroupStatus {
 struct DriveCapacity {
     std::uint8_t drive{0};
     DriveState state{DriveState::ok};
+    std::uint8_t critical_warning{0};  // NVMe SMART Critical Warning bits
     std::uint64_t capacity_bytes{0};
     std::uint64_t allocated_bytes{0};
     std::uint64_t reserved_bytes{0};
@@ -1282,10 +1332,24 @@ struct DriveCapacity {
     friend auto operator==(const DriveCapacity&, const DriveCapacity&) -> bool = default;
 };
 
+// The storage VM part of a capacity report (storage-vm-nvme Requirement
+// 6.4).
+struct StorageVmCapacity {
+    std::uint8_t number{0};  // 1..max_storage_vms
+    StorageVmState state{StorageVmState::running};
+    std::uint8_t vcpus{0};  // non-zero
+    std::uint32_t read_iops{0};
+    std::uint32_t write_iops{0};
+    std::uint32_t read_mib_per_s{0};
+    std::uint32_t write_mib_per_s{0};
+    friend auto operator==(const StorageVmCapacity&, const StorageVmCapacity&) -> bool = default;
+};
+
 struct Capacity {
     std::uint8_t slot{0};
     std::uint32_t link_mbps{0};
-    std::vector<DriveCapacity> drives;  // strictly increasing drive
+    std::vector<DriveCapacity> drives;              // strictly increasing drive
+    std::optional<StorageVmCapacity> storage_vm{};  // only from a storage VM's oar-blk
     friend auto operator==(const Capacity&, const Capacity&) -> bool = default;
 };
 
@@ -1401,6 +1465,8 @@ struct HardwareIdentity {
     std::vector<IdentityCard> cards;        // strictly increasing serial
     std::optional<KeyCustody> key_custody;  // exactly with profile kvm
     std::uint8_t guest_flags{0};            // guest_* bits; kvm only
+    std::uint8_t block_interfaces{0};       // block_interface_bit()s; 0: virtio_blk only
+    std::uint8_t storage_vms{0};            // kvm or bluefield2 only
     friend auto operator==(const HardwareIdentity&, const HardwareIdentity&) -> bool = default;
 };
 
@@ -2109,6 +2175,12 @@ namespace detail {
 [[nodiscard]] constexpr auto known(HelmGroupChange c) noexcept -> bool {
     return c >= HelmGroupChange::boot && c <= HelmGroupChange::board_restart;
 }
+[[nodiscard]] constexpr auto known(GuestBlockInterface i) noexcept -> bool {
+    return i >= GuestBlockInterface::virtio_blk && i <= GuestBlockInterface::iscsi;
+}
+[[nodiscard]] constexpr auto known(StorageVmState s) noexcept -> bool {
+    return s >= StorageVmState::running && s <= StorageVmState::draining;
+}
 [[nodiscard]] constexpr auto known(SoftwareBoard b) noexcept -> bool {
     return b == SoftwareBoard::oar_net || b == SoftwareBoard::oar_blk;
 }
@@ -2225,6 +2297,20 @@ namespace detail {
     if (h.key_custody.has_value() != kvm || (h.key_custody && !known(*h.key_custody)) ||
         (h.guest_flags & ~known_guest_flags) != 0 || (!kvm && h.guest_flags != 0)) {
         return std::unexpected(DecodeError::unknown_value);
+    }
+    // Storage VMs run on kvm, and on bluefield2 as its NVMe front end; an
+    // emulated NVMe controller needs one, or SNAP on a BlueField-3
+    // (storage-vm-nvme Requirements 1.5, 9.4 and 11.3-11.4).
+    if ((h.block_interfaces & ~known_block_interfaces) != 0) {
+        return std::unexpected(DecodeError::unknown_value);
+    }
+    if (h.storage_vms > max_storage_vms) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    if ((h.storage_vms != 0 && !kvm && h.profile != Profile::bluefield2) ||
+        ((h.block_interfaces & block_interface_bit(GuestBlockInterface::nvme)) != 0 &&
+         h.storage_vms == 0 && h.profile != Profile::bluefield3)) {
+        return std::unexpected(DecodeError::bad_storage_vm);
     }
     if (h.slots.size() > max_identity_slots || h.drives.size() > max_identity_drives) {
         return std::unexpected(DecodeError::too_many_entries);
@@ -2548,8 +2634,16 @@ namespace detail {
     if (c.drives.size() > max_capacity_drives) {
         return std::unexpected(DecodeError::too_many_entries);
     }
+    if (const auto& vm = c.storage_vm) {
+        if (!known(vm->state)) {
+            return std::unexpected(DecodeError::unknown_value);
+        }
+        if (vm->number == 0 || vm->number > max_storage_vms || vm->vcpus == 0) {
+            return std::unexpected(DecodeError::bad_storage_vm);
+        }
+    }
     for (const auto& d : c.drives) {
-        if (!known(d.state)) {
+        if (!known(d.state) || (d.critical_warning & ~known_critical_warning) != 0) {
             return std::unexpected(DecodeError::unknown_value);
         }
         if (d.allocated_bytes > d.capacity_bytes) {
@@ -3652,31 +3746,43 @@ inline auto write_edge_body(wire::Writer& w, const EdgeUsage& u) -> void {
 [[nodiscard]] inline auto decode_capacity(std::span<const std::byte> body)
     -> std::expected<Capacity, DecodeError> {
     BodyReader in{.r = wire::Reader{body}};
-    Capacity c{.slot = in.u8(), .link_mbps = 0, .drives = {}};
-    bool zero = in.zeros(1);
+    Capacity c{.slot = in.u8(), .link_mbps = 0, .drives = {}, .storage_vm = std::nullopt};
+    const std::uint8_t storage_vm = in.u8();
     const std::size_t count = in.le16();
     c.link_mbps = in.le32();
     if (!in.ok) {
         return std::unexpected(DecodeError::truncated);
     }
-    if (!zero) {
-        return std::unexpected(DecodeError::reserved_not_zero);
-    }
     if (count > max_capacity_drives) {
         return std::unexpected(DecodeError::too_many_entries);
     }
-    const std::size_t want = capacity_fixed_size + (count * capacity_entry_size);
+    const std::size_t want = capacity_fixed_size +
+                             (storage_vm != 0 ? storage_vm_capacity_size : 0) +
+                             (count * capacity_entry_size);
     if (body.size() < want) {
         return std::unexpected(DecodeError::truncated);
     }
     if (body.size() > want) {
         return std::unexpected(DecodeError::trailing_bytes);
     }
+    bool zero = true;
+    if (storage_vm != 0) {
+        StorageVmCapacity& vm = c.storage_vm.emplace();
+        vm.number = storage_vm;
+        vm.state = static_cast<StorageVmState>(in.u8());
+        vm.vcpus = in.u8();
+        zero = in.zeros(2);
+        vm.read_iops = in.le32();
+        vm.write_iops = in.le32();
+        vm.read_mib_per_s = in.le32();
+        vm.write_mib_per_s = in.le32();
+    }
     c.drives.resize(count);
     for (auto& d : c.drives) {
         d.drive = in.u8();
         d.state = static_cast<DriveState>(in.u8());
-        zero = in.zeros(6) && zero;
+        d.critical_warning = in.u8();
+        zero = in.zeros(5) && zero;
         d.capacity_bytes = in.le64();
         d.allocated_bytes = in.le64();
         d.reserved_bytes = in.le64();
@@ -3839,7 +3945,9 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
         h.key_custody = static_cast<KeyCustody>(custody);
     }
     h.guest_flags = in.u8();
-    bool zero = in.zeros(4);
+    h.block_interfaces = in.u8();
+    h.storage_vms = in.u8();
+    bool zero = in.zeros(2);
     if (!in.ok) {
         return std::unexpected(DecodeError::truncated);
     }
@@ -4085,7 +4193,9 @@ inline auto write_provisioning_body(wire::Writer& w, const HardwareIdentity& h) 
     w.u8(static_cast<std::uint8_t>(h.cards.size()));
     w.u8(h.key_custody ? static_cast<std::uint8_t>(*h.key_custody) : std::uint8_t{0});
     w.u8(h.guest_flags);
-    w.bytes(std::array<std::byte, 4>{});
+    w.u8(h.block_interfaces);
+    w.u8(h.storage_vms);
+    w.bytes(std::array<std::byte, 2>{});
     for (const auto& s : h.slots) {
         w.u8(s.slot);
         w.u8(static_cast<std::uint8_t>(s.kind));
@@ -4211,13 +4321,23 @@ inline auto write_khold_body(wire::Writer& w, const GroupStatus& s) -> void {
 
 inline auto write_khold_body(wire::Writer& w, const Capacity& c) -> void {
     w.u8(c.slot);
-    w.u8(0);
+    w.u8(c.storage_vm ? c.storage_vm->number : std::uint8_t{0});
     w.le16(static_cast<std::uint16_t>(c.drives.size()));
     w.le32(c.link_mbps);
+    if (const auto& vm = c.storage_vm) {
+        w.u8(static_cast<std::uint8_t>(vm->state));
+        w.u8(vm->vcpus);
+        w.le16(0);
+        w.le32(vm->read_iops);
+        w.le32(vm->write_iops);
+        w.le32(vm->read_mib_per_s);
+        w.le32(vm->write_mib_per_s);
+    }
     for (const auto& d : c.drives) {
         w.u8(d.drive);
         w.u8(static_cast<std::uint8_t>(d.state));
-        w.bytes(std::array<std::byte, 6>{});
+        w.u8(d.critical_warning);
+        w.bytes(std::array<std::byte, 5>{});
         w.le64(d.capacity_bytes);
         w.le64(d.allocated_bytes);
         w.le64(d.reserved_bytes);

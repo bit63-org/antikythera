@@ -480,6 +480,22 @@ inline constexpr Ipv6Address metadata_ipv6{
     std::byte{0},    std::byte{0},    std::byte{0},    std::byte{0},    std::byte{0}, std::byte{0},
     std::byte{0},    std::byte{0},    std::byte{0x02}, std::byte{0x54}};  // fd00:ec2::254
 
+// The storage target addresses (.kiro/specs/storage-vm-nvme/ Requirement
+// 14.3): where a guest reaches its NVMe/TCP and iSCSI attachments. Like the
+// metadata address they are the same in every VPC and never leave the
+// server: oar-net sends a NIC's traffic to them, on the target ports only,
+// to the storage VM that serves its attachments, and to nothing else. The
+// neighbours of 169.254.169.254 that AWS gives meaning to (.253 DNS, .123
+// time) stay free.
+inline constexpr neighbor::Ipv4Address storage_target_ipv4{std::byte{169}, std::byte{254},
+                                                           std::byte{169}, std::byte{252}};
+inline constexpr Ipv6Address storage_target_ipv6{
+    std::byte{0xfd}, std::byte{0x00}, std::byte{0x0e}, std::byte{0xc2}, std::byte{0}, std::byte{0},
+    std::byte{0},    std::byte{0},    std::byte{0},    std::byte{0},    std::byte{0}, std::byte{0},
+    std::byte{0},    std::byte{0},    std::byte{0x02}, std::byte{0x52}};  // fd00:ec2::252
+inline constexpr std::uint16_t storage_target_nvme_tcp_port = 4420;       // IANA nvme-tcp
+inline constexpr std::uint16_t storage_target_iscsi_port = 3260;          // IANA iscsi-target
+
 inline constexpr std::chrono::seconds ra_interval{200};
 inline constexpr std::uint16_t ra_router_lifetime_seconds = 1800;
 inline constexpr std::uint32_t metadata_rate_pps = 1024;  // per NIC

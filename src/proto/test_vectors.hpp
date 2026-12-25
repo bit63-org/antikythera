@@ -510,6 +510,28 @@ inline constexpr std::string_view report_hardware_identity29 =
     "000000000000000068656c6d20312e362e300000000000000000000000000000000000000000000000000000"
     "6000000060000000070000000500010000000000";
 
+// Vector 34: an unsigned hardware_identity report (format v2) from server
+// 7, report_seq 9, of a `kvm` server with one storage VM
+// (.kiro/specs/storage-vm-nvme/): vector 29's server on helm "helm 1.7.0",
+// serving virtio_blk, nvme, nvme_tcp and iscsi.
+inline constexpr std::string_view report_hardware_identity34 =
+    "414b525002001900070000000000000009000000000000007800000000000000e9e9e9e9e9e9e9e9e9e9e9e9"
+    "e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9523634302d39514b31000000000000000000000000000000"
+    "000000000000000068656c6d20312e372e300000000000000000000000000000000000000000000000000000"
+    "600000006000000007000000050001000f010000";
+
+// Vector 35: an unsigned capacity report (format v2) from server 7,
+// report_seq 9, of storage VM 1 (.kiro/specs/storage-vm-nvme/): slot 0,
+// 25 Gb/s storage function, running with 3 vCPUs and a budget of 600k/200k
+// IOPS and 5000/2500 MiB/s; drive 0 4 TiB (1 TiB allocated, 900k/250k
+// IOPS, 6800/4000 MiB/s), drive 1 2 TiB in warning with the spare-capacity
+// Critical Warning bit (500k/120k IOPS, 3200/1800 MiB/s).
+inline constexpr std::string_view report_capacity35 =
+    "414b525002001200070000000000000009000000000000008c0000000000000000010200a861000001030000"
+    "c0270900400d030088130000c409000000010000000000000000000000040000000000000001000000000000"
+    "00000000a0bb0d0090d00300901a0000a00f0000000000000000000001020100000000000000000000020000"
+    "0000000000000000000000000000000020a10700c0d40100800c0000080700000000000000000000";
+
 // Vector 30: a TunnelPeers (format v2) for server 7, VTEP fd00::1,
 // peers_version 3, signed with key 1 (key_id 1): fd00::2 (WireGuard, key
 // 0x22 x 32) and the edge VTEP fd00::e1 (WireGuard, key 0x33 x 32, edge).

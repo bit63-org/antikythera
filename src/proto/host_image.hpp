@@ -71,6 +71,11 @@ enum class HostImageKind : std::uint8_t {
     // the hull UKI in the inactive slot of the helm disk's ESP, and hull
     // verifies it before it starts a helm guest from it.
     helm_guest = 6,
+    // The storage VM image a `kvm` server's hull starts its storage VMs
+    // from (.kiro/specs/storage-vm-nvme/ Requirement 1.3): delivered like
+    // the helm guest image, in the helm disk's boot slot, and verified by
+    // hull before the storage VM starts.
+    storage_vm = 7,
 };
 
 struct HostImage {
@@ -121,7 +126,7 @@ inline auto set_host_image_signature(
 namespace detail {
 
 [[nodiscard]] constexpr auto known(HostImageKind k) noexcept -> bool {
-    return k >= HostImageKind::hull && k <= HostImageKind::helm_guest;
+    return k >= HostImageKind::hull && k <= HostImageKind::storage_vm;
 }
 
 [[nodiscard]] inline auto check_host_image(const HostImage& h) noexcept

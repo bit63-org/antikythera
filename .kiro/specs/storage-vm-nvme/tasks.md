@@ -9,7 +9,9 @@ server and Clark's typed go. This spec builds on `helm-kvm-guests` tasks
 1-5 (the `kvm` profile, hull's supervisor and software boards) and on
 oar-blk's block layer.
 
-- [ ] 1. Numbers and formats
+- [x] 1. Numbers and formats (the numbers as built are in the design's
+  "Number reservations"; oar-blk's existing role refuses any interface
+  but virtio-blk until tasks 9 and 17)
   - re-check the reservations in the design against `main`;
     `HostImageKind::storage_vm = 7`; guest block interface enum
     (`virtio_blk`, `nvme`, `nvme_tcp`, `iscsi`) in `hardware_identity`

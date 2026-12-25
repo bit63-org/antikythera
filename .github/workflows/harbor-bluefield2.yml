@@ -1,0 +1,125 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# harbor's bluefield2 mode (bluefield2-control-card task 10, Requirement
+# 9.2): harbor/bluefield2.sh smoke on a harbor host. The card installs
+# from its signed installer under UEFI Secure Boot, boots its eMMC to
+# helm, the host L1 network-boots from the host port, a guest NIC is
+# hot-plugged and unplugged, a warm reset keeps the card and power off
+# stops both VMs.
+#
+# - native: an x86-64 build of the card image under KVM, on pull requests
+#   that touch the card, harbor or the card's helm code;
+# - aarch64: the real arm64 image under TCG, nightly. Slow; it checks
+#   function, never performance.
+#
+# Both need a harbor host as a self-hosted runner labelled `harbor` (harbor-
+# virt-on-virt task 9), so both are skipped until the repository variable
+# AK_HARBOR_RUNNER is `true`. Not a required check.
+
+name: harbor bluefield2
+
+on:
+  pull_request:
+    paths:
+      - "card/**"
+      - "harbor/**"
+      - "src/card/**"
+      - "src/helm/card_*"
+      - "src/helm/efi_vars*"
+      - ".github/workflows/harbor-bluefield2.yml"
+  schedule:
+    - cron: "41 8 * * *"
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: card architecture
+        type: choice
+        options: [x86_64, arm64]
+        default: x86_64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harbor-bf2-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CMAKE_GENERATOR: Ninja
+
+jobs:
+  smoke:
+    name: bluefield2 smoke (${{ matrix.arch }})
+    if: vars.AK_HARBOR_RUNNER == 'true'
+    strategy:
+      matrix:
+        # One architecture per run: x86_64 for pull requests, arm64 nightly,
+        # the chosen one for a dispatch.
+        arch: ${{ fromJSON(github.event_name == 'schedule' && '["arm64"]' || github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.arch) || '["x86_64"]') }}
+    runs-on: [self-hosted, harbor]
+    timeout-minutes: ${{ matrix.arch == 'arm64' && 240 || 90 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CPU budget
+        run: echo "AK_JOBS=$(.github/scripts/cpu-jobs.sh)" >> "$GITHUB_ENV"
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            linux-source-6.8.0 flex bison bc libelf-dev libssl-dev bzip2 build-essential \
+            erofs-utils cryptsetup-bin systemd-ukify sbsigntool systemd-boot-efi \
+            dosfstools mtools cpio gdisk ovmf python3-virt-firmware qemu-system-x86 \
+            ${{ matrix.arch == 'arm64' && 'qemu-system-arm qemu-efi-aarch64 gcc-aarch64-linux-gnu' || '' }}
+          mkdir -p "$RUNNER_TEMP/linux"
+          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+            -C "$RUNNER_TEMP/linux" --strip-components=1
+
+      - name: Cross toolchain and arm64 libraries
+        if: matrix.arch == 'arm64'
+        run: .github/scripts/arm64-multiarch.sh
+
+      - name: Build (native)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DAK_TESTS=OFF -DAK_VFIO_USER=OFF
+          cmake --build build --parallel "$AK_JOBS" --target ak-helm ak-card-init ak-card-install ak-card-pack
+
+      - name: Build (arm64)
+        if: matrix.arch == 'arm64'
+        run: |
+          cmake -S . -B build-arm64 -DCMAKE_BUILD_TYPE=Debug -DAK_TESTS=OFF -DAK_VFIO_USER=OFF \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/aarch64-linux-gnu.cmake
+          cmake --build build-arm64 --parallel "$AK_JOBS" --target ak-helm ak-card-init ak-card-install
+
+      - name: Card image, installer and kernels
+        run: |
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            harbor/bf2/build.sh --arch arm64 --bin-dir build-arm64/src --pack build/src/ak-card-pack \
+              --linux-src "$RUNNER_TEMP/linux" --out "$RUNNER_TEMP/bf2" -j "$AK_JOBS"
+          else
+            harbor/bf2/build.sh --arch x86_64 --bin-dir build/src \
+              --linux-src "$RUNNER_TEMP/linux" --out "$RUNNER_TEMP/bf2" -j "$AK_JOBS"
+          fi
+
+      - name: Smoke
+        run: |
+          harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" prepare --arch "${{ matrix.arch }}" \
+            --image-dir "$RUNNER_TEMP/bf2/image" --installer "$RUNNER_TEMP/bf2/installer/installer.efi" \
+            --cert "$RUNNER_TEMP/bf2/db.crt"
+          harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" smoke
+
+      - name: Stop
+        if: always()
+        run: harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" down || true
+
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bluefield2-${{ matrix.arch }}-logs
+          path: |
+            ${{ runner.temp }}/bf2-run/*.log
+            ${{ runner.temp }}/bf2-run/*.cmdline
+            ${{ runner.temp }}/bf2-run/bf2.env

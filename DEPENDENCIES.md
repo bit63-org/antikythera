@@ -125,6 +125,11 @@ build also works against system packages. See
     (`card/build-installer.sh`, task 7).
 - The kernel is the card variant of `harbor/kernel/build.sh` (see "hull
   kernel source"); an arm64 build needs `gcc-aarch64-linux-gnu`.
+- harbor's bluefield2 mode (`harbor/bluefield2.sh`, task 10) also needs
+  `ovmf` (and `qemu-efi-aarch64` with `qemu-system-arm` for an arm64
+  card), `python3-virt-firmware` (`virt-fw-vars`, to enroll the Secure
+  Boot keys) and `mtools` (the installer's boot media). `openssl` makes
+  the throwaway keys.
 
 ### NVIDIA virtio-net controller — vendored into the card image
 - **Status**: not yet vendored. `card/vendor.manifest` lists vendored

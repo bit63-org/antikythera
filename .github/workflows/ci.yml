@@ -347,3 +347,12 @@ jobs:
         run: |
           python3 -I tests/topology_test.py -v
           for t in harbor/topologies/*.topo; do python3 -I harbor/topology.py check "$t"; done
+
+      # bluefield2-control-card task 10: ak-bmc-sim and the bluefield2
+      # mode's QEMU command lines. The VMs run on a harbor host
+      # (harbor-bluefield2.yml).
+      - name: bluefield2 mode
+        run: |
+          python3 -I tests/bmc_sim_test.py -v
+          python3 -I tests/harbor_bf2_test.py -v
+          harbor/bluefield2.sh --help >/dev/null

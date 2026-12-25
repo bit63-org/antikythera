@@ -508,6 +508,40 @@ L0
   architecture. A scheduled job runs the real aarch64 image under TCG;
   it is slow and checks function, never performance.
 
+Task 10 built this as `harbor/bluefield2.sh`, `harbor/bf2/` and
+`harbor/bmc_sim.py`. It differs from the plan above in these ways:
+
+- Guest NIC hot-plug is a `device_add` on the host only. The card VM
+  boots with one spare NIC per spare root port, listening on its socket,
+  and a hot-plugged host function connects to the next free one. A real
+  card makes its representors in software, so the card needs no PCI
+  hot-plug. The card kernel stays as it is on hardware, and the aarch64
+  job hot-plugs the same way.
+- The card is installed the factory way, from install media. The signed
+  installer sits at the removable-media path of a small FAT disk, and
+  the card UEFI boots it under Secure Boot. The installer writes the eMMC
+  and the boot entries into the card's UEFI variables. The card's eMMC is
+  its first virtio disk, so the installer is built with `--disk /dev/vda`.
+- Secure Boot enrolls one throwaway certificate as PK, KEK and db
+  (`virt-fw-vars`). `harbor/bf2/build.sh` makes it and signs the image
+  and the installer with it.
+- ak-bmc-sim fails a power change whose VM command fails (HTTP 500), and
+  never reports a host on that did not start. A failed host start takes
+  the card's slot power away again. Faults come in over a control
+  socket: AC loss and return, BIOS drift, an unreachable BMC (503), and a
+  card reboot.
+- AC recovery follows iDRAC's attributes as helm sets them:
+  `AcPwrRcvry`, `AcPwrRcvryDelay` and `AcPwrRcvryUserDelay`, clamped to
+  60-240 s. The host comes back with `LastResetCause` set to
+  `PowerRestorePolicy`, which is what helm's `power_on_reason` reads.
+- Both jobs need a harbor host as a runner labelled `harbor`
+  (harbor-virt-on-virt task 9). They are skipped until the repository
+  variable `AK_HARBOR_RUNNER` is `true`.
+- Not wired yet: the card's helm runs the harbor profile, because
+  ak-helm refuses `bluefield2` until dpu-profiles tasks 3-5. For the
+  same reason, `FileHostRestriction`'s file is not yet given to the card
+  VM. Both come with the profile.
+
 ## Number reservations
 
 Reserved on 2026-12-01 and re-checked against `main` in task 1

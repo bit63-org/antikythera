@@ -280,6 +280,11 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME topology_test
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/topology_test.py -v)
   set_tests_properties(topology_test PROPERTIES TIMEOUT 60)
+  # harbor's bluefield2 mode (bluefield2-control-card task 10): ak-bmc-sim
+  # over TLS on loopback.
+  add_test(NAME bmc_sim_test
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bmc_sim_test.py -v)
+  set_tests_properties(bmc_sim_test PROPERTIES TIMEOUT 120)
 endif()
 
 # Kernel Geneve interop (oar-net task 4): the codec against the Linux geneve

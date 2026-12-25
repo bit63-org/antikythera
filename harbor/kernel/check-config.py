@@ -12,13 +12,15 @@ met, so a fragment alone proves nothing. This checks the .config that
    built in, independent of what the fragments say, so a fragment edit
    cannot quietly drop one;
 3. for the strict hull variant, nothing Requirement 2.3 forbids is
-   enabled.
+   enabled; hull-packet (.kiro/specs/dpu-profiles/ task 3's AF_PACKET
+   mailbox) may add only IPv4 code, AF_PACKET and the host port's NIC
+   driver, and must leave IPv6 out.
 
 The card variant (.kiro/specs/bluefield2-control-card/ task 5) has its own
 required and forbidden lists, for arm64 (the BlueField-2) and x86_64
 (harbor's native card VM).
 
-Usage: check-config.py --config .config --variant hull|l1-debug|card|card-installer
+Usage: check-config.py --config .config --variant hull|hull-packet|l1-debug|card|card-installer
                        [--arch x86_64|arm64] FRAGMENT...
 Exits 0 when every check passes, 1 otherwise, listing every problem.
 """
@@ -150,7 +152,13 @@ FORBIDDEN_CARD = [
 # carries the installer and the image it writes.
 INSTALLER_CARD = ["CONFIG_BLK_DEV_INITRD", "CONFIG_RD_GZIP"]
 
-VARIANTS = ("hull", "l1-debug", "card", "card-installer")
+# The AF_PACKET mailbox (dpu-profiles task 3): what hull-packet adds to
+# hull, every one of them required, and what it must still leave out.
+HULL_PACKET_ALLOWED = ["CONFIG_INET", "CONFIG_NETDEVICES", "CONFIG_ETHERNET"]
+REQUIRED_HULL_PACKET = ["CONFIG_INET", "CONFIG_PACKET", "CONFIG_MLX5_CORE", "CONFIG_MLX5_CORE_EN"]
+FORBIDDEN_HULL_PACKET = ["CONFIG_IPV6", "CONFIG_NETFILTER", "CONFIG_BRIDGE", "CONFIG_TUN"]
+
+VARIANTS = ("hull", "hull-packet", "l1-debug", "card", "card-installer")
 
 
 def parse(lines):
@@ -195,6 +203,8 @@ def check(config, fragments, variant, arch):
     required = REQUIRED_CARD + REQUIRED_CARD_ARCH[arch] if card else REQUIRED + REQUIRED_ARCH[arch]
     if installer:
         required = required + INSTALLER_CARD
+    if variant == "hull-packet":
+        required = required + REQUIRED_HULL_PACKET
     for name in required:
         if config.get(name) != "y":
             problems.append(f"{name}: required built in ({variant}), "
@@ -206,6 +216,12 @@ def check(config, fragments, variant, arch):
             if is_enabled(config, name):
                 problems.append(f"{name}: forbidden on the card, resolved to {config[name]}")
 
+    if variant == "hull-packet":
+        for name in FORBIDDEN_HULL + FORBIDDEN_HULL_PACKET:
+            if name in HULL_PACKET_ALLOWED:
+                continue
+            if is_enabled(config, name):
+                problems.append(f"{name}: forbidden in hull-packet, resolved to {config[name]}")
     if variant == "hull":
         for name in FORBIDDEN_HULL:
             if is_enabled(config, name):

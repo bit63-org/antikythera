@@ -143,6 +143,17 @@ class CheckTest(unittest.TestCase):
                 self.assertIn(f"{name}: forbidden", hull[0])
                 self.assertEqual(cc.check(config, [], "l1-debug", "x86_64"), [])
 
+    def test_hull_packet_adds_only_ipv4_and_the_port(self):
+        # dpu-profiles task 3: IPv4 code, AF_PACKET and mlx5, nothing more.
+        extra = {name: "y" for name in cc.REQUIRED_HULL_PACKET + cc.HULL_PACKET_ALLOWED}
+        self.assertEqual(cc.check(full_config(**extra), [], "hull-packet", "x86_64"), [])
+        missing = cc.check(full_config(), [], "hull-packet", "x86_64")
+        self.assertTrue(any("CONFIG_MLX5_CORE_EN: required" in p for p in missing))
+        for name in ("CONFIG_IPV6", "CONFIG_NETFILTER", "CONFIG_BLOCK", "CONFIG_USB"):
+            problems = cc.check(full_config(**extra, **{name: "y"}), [], "hull-packet", "x86_64")
+            self.assertEqual(len(problems), 1, name)
+            self.assertIn(f"{name}: forbidden in hull-packet", problems[0])
+
     def test_unknown_variant_or_arch(self):
         with self.assertRaises(ValueError):
             cc.check({}, [], "lax", "x86_64")
@@ -178,6 +189,16 @@ class FragmentTest(unittest.TestCase):
                      "CONFIG_BLOCK", "CONFIG_MODULES"):
             self.assertEqual(self.hull.get(name), "n", name)
         self.assertEqual(self.hull.get("CONFIG_EXPERT"), "y")
+
+    def test_hull_packet_fragment_adds_the_port_and_no_ipv6(self):
+        merged = dict(self.hull)
+        merged.update(load("hull-packet.config"))
+        for name in cc.REQUIRED_HULL_PACKET:
+            self.assertEqual(merged.get(name), "y", name)
+        for name in cc.FORBIDDEN_HULL_PACKET:
+            self.assertEqual(merged.get(name, "n"), "n", name)
+        for name in cc.REQUIRED + cc.REQUIRED_ARCH["x86_64"]:
+            self.assertEqual(merged.get(name), self.hull.get(name), name)
 
     def test_l1_debug_keeps_hull_device_paths(self):
         for name in cc.REQUIRED + cc.REQUIRED_ARCH["x86_64"]:

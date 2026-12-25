@@ -11,8 +11,10 @@
 #   card  QEMU, 8 vCPU and 16 GiB by default, UEFI Secure Boot (OVMF, or
 #         AAVMF for arm64), its eMMC as a virtio disk with the real layout,
 #         the out-of-band port on br-dc (user networking when there is no
-#         br-dc), and one NIC per host-side function, each standing in for
-#         the function's representor
+#         br-dc, with ak-bmc-sim at 10.0.2.100:443 and a controller,
+#         BF2_CONTROLLER_PORT on L0 (default 7443), at 10.0.2.101:7443),
+#         and one NIC per host-side function, each standing in for the
+#         function's representor
 #   host  the server's L1: q35 with an emulated IOMMU, OVMF, the host port
 #         first in boot order (helm's UEFI HTTP Boot), the mailbox function
 #         on a root port of its own so hull can bind it to vfio-pci, and the
@@ -82,15 +84,30 @@ root_ports() {
     done
 }
 
+# The accelerator: "-machine ...,accel=X", or, under TCG with
+# BF2_TCG_THREAD set (single), a separate -accel, since the two cannot be
+# combined. Single-threaded TCG is slower but avoids the MTTCG crashes some
+# distribution QEMUs have.
+accel_args() {
+    if [[ "$1" == tcg && -n "${BF2_TCG_THREAD:-}" ]]; then
+        printf '%s\n' -machine "$2" -accel "tcg,thread=${BF2_TCG_THREAD}"
+    else
+        printf '%s\n' -machine "$2,accel=$1"
+    fi
+}
+
 card_args() {
     local accel="tcg" i=0 name
     [[ "${BF2_CARD_ACCEL}" == kvm ]] && accel="kvm"
     if [[ "${BF2_ARCH}" == x86_64 ]]; then
-        printf '%s\n' "${BF2_CARD_QEMU}" -machine "q35,smm=on,accel=${accel}" \
-            -global driver=cfi.pflash01,property=secure,value=on
+        printf '%s\n' "${BF2_CARD_QEMU}"
+        accel_args "${accel}" "q35,smm=on"
+        printf '%s\n' -global driver=cfi.pflash01,property=secure,value=on
         [[ "${accel}" == kvm ]] && printf '%s\n' -cpu host
     else
-        printf '%s\n' "${BF2_CARD_QEMU}" -machine "virt,gic-version=3,accel=${accel}" -cpu max
+        printf '%s\n' "${BF2_CARD_QEMU}"
+        accel_args "${accel}" "virt,gic-version=3"
+        printf '%s\n' -cpu max
     fi
     printf '%s\n' -name "ak-card" -smp "${BF2_CARD_CPUS}" -m "${BF2_CARD_MEM}" \
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=${BF2_FW_CODE}" \
@@ -119,7 +136,12 @@ card_args() {
     if [[ -n "${BF2_OOB_BRIDGE}" ]]; then
         printf '%s\n' -netdev "bridge,id=oob,br=${BF2_OOB_BRIDGE}"
     else
-        printf '%s\n' -netdev "user,id=oob"
+        # QEMU's user network: the card is 10.0.2.15 (init.conf), and the
+        # BMC and controller addresses in its helm.conf are forwarded to
+        # L0, one fwd.py per connection.
+        local fwd="python3 -I ${here}/fwd.py" bmc_port=1
+        [[ -f "${run}/bmc.port" ]] && bmc_port="$(cat "${run}/bmc.port")"
+        printf '%s\n' -netdev "user,id=oob,guestfwd=tcp:10.0.2.100:443-cmd:${fwd} ${bmc_port},guestfwd=tcp:10.0.2.101:7443-cmd:${fwd} ${BF2_CONTROLLER_PORT:-7443}"
     fi
     printf '%s\n' -device "virtio-net-pci,netdev=oob,mac=52:54:bf:00:ff:00"
     while read -r name; do
@@ -134,8 +156,9 @@ host_args() {
     local accel="tcg" i=0 name boot reconnect
     [[ "${BF2_HOST_ACCEL}" == kvm ]] && accel="kvm"
     reconnect="$(reconnect_opt)"
-    printf '%s\n' "${BF2_HOST_QEMU}" -machine "q35,accel=${accel},kernel-irqchip=split" \
-        -name "ak-host" -smp "${BF2_HOST_CPUS}" -m "${BF2_HOST_MEM}" \
+    printf '%s\n' "${BF2_HOST_QEMU}"
+    accel_args "${accel}" "q35,kernel-irqchip=split"
+    printf '%s\n' -name "ak-host" -smp "${BF2_HOST_CPUS}" -m "${BF2_HOST_MEM}" \
         -device "intel-iommu,intremap=on,caching-mode=on,device-iotlb=off" \
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=${BF2_HOST_FW_CODE}" \
         -drive "if=pflash,format=raw,unit=1,file=${run}/host-vars.fd" \

@@ -15,10 +15,11 @@
 #
 # Commands (all take --run DIR, default harbor/.run/bf2):
 #
-#   prepare --image-dir DIR --installer EFI --cert CRT [options]
+#   prepare --image-dir DIR --installer EFI --cert CRT --pki DIR [options]
 #       a blank 16 GiB eMMC, install media holding the signed factory
 #       installer, card UEFI variables with CRT enrolled as PK, KEK and db
-#       (Secure Boot on), the BMC's TLS key, and bf2.env
+#       (Secure Boot on), the BMC's TLS key from DIR (harbor/bf2/build.sh's
+#       pki, whose certificate the card's helm pins), and bf2.env
 #         --arch x86_64|arm64   card architecture (default x86_64: native,
 #                               KVM when /dev/kvm exists; arm64 runs TCG)
 #         --card-cpus N --card-mem SIZE   default 8 and 16G (Requirement 9.1)
@@ -30,7 +31,9 @@
 #         --oob-bridge NAME|none the card's OOB bridge (br-dc if it exists)
 #   install       boot the card from the install media: ak-card-install
 #                 partitions the eMMC, writes both slots and the boot
-#                 entries, and powers off
+#                 entries, and powers off; then the BMC credentials file
+#                 goes into ak-state, where an operator's would (debugfs),
+#                 for helm to seal on its first start
 #   up            start ak-bmc-sim (both VMs off, as after AC is applied)
 #   power on|off|restart   a Redfish reset, as kythira's redfish driver sends
 #   bmc JSON      one control request to ak-bmc-sim (see bmc_sim.py), e.g.
@@ -45,8 +48,9 @@
 #   down          power off and stop ak-bmc-sim
 #
 # The scenarios of tasks 11 and 12 drive these commands. What the card's
-# helm does with the functions (mailbox, HTTP boot, guests) needs ak-helm's
-# bluefield2 profile (dpu-profiles tasks 3-5).
+# helm does with the functions (mailbox, HTTP boot, guests) is ak-helm's
+# bluefield2 profile; with no controller listening on L0's port 7443 it
+# keeps the host parked and retries its link.
 
 set -euo pipefail
 # shellcheck source=harbor/lib.sh
@@ -102,7 +106,7 @@ qemu_for() {
 cmd_prepare() {
     local image_dir="" installer="" cert="" arch="x86_64" card_cpus=8 card_mem="16G"
     local host_cpus=4 host_mem="8G" guest_nics=2 root_ports=8 warm_reset="keep"
-    local host_disk="" oob="auto"
+    local host_disk="" oob="auto" pki=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --image-dir) image_dir="$2"; shift 2 ;;
@@ -118,6 +122,7 @@ cmd_prepare() {
             --warm-reset) warm_reset="$2"; shift 2 ;;
             --host-disk) host_disk="$2"; shift 2 ;;
             --oob-bridge) oob="$2"; shift 2 ;;
+            --pki) pki="$2"; shift 2 ;;
             *) die "prepare: unknown argument: $1" ;;
         esac
     done
@@ -126,6 +131,8 @@ cmd_prepare() {
     [[ -f "${image_dir}/uki-a.efi" ]] || die "--image-dir: card/build-image.sh's --out"
     [[ -f "${installer}" ]] || die "--installer: card/build-installer.sh's installer.efi"
     [[ -f "${cert}" ]] || die "--cert: the certificate the image is signed with"
+    [[ -f "${pki}/bmc.crt" && -f "${pki}/bmc.key" && -f "${pki}/bmc.credentials" ]] ||
+        die "--pki: harbor/bf2/build.sh's OUT/pki"
     [[ "${guest_nics}" =~ ^[0-9]+$ && "${root_ports}" =~ ^[0-9]+$ ]] ||
         die "--guest-nics and --root-ports take a number"
     [[ -z "${host_disk}" || -f "${host_disk}" ]] || die "--host-disk ${host_disk}: no such file"
@@ -181,9 +188,8 @@ cmd_prepare() {
         --set-pk "${key_owner}" "${cert}" --add-kek "${key_owner}" "${cert}" \
         --add-db "${key_owner}" "${cert}" --secure-boot >/dev/null
     cp "${host_vars}" "${run}/host-vars.fd"
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
-        -subj /CN=ak-bmc-sim -addext subjectAltName=IP:127.0.0.1 \
-        -keyout "${run}/bmc.key" -out "${run}/bmc.crt" 2>/dev/null
+    install -m 0600 "${pki}/bmc.key" "${pki}/bmc.credentials" "${run}/"
+    install -m 0644 "${pki}/bmc.crt" "${run}/"
     cp "${image_dir}/uki-a.efi" "${run}/uki-a.efi"
 
     {
@@ -229,7 +235,45 @@ cmd_install() {
         die "the installer stopped early (see ${run}/card-console.log)"
     grep -aq "boot entries .* first in BootOrder" "${run}/card-console.log" ||
         die "the installer wrote no boot entries"
-    log "installed: both slots and the boot entries written"
+    put_credentials
+    log "installed: both slots, the boot entries and the BMC credentials written"
+}
+
+# The operator's step on a real card: the BMC credentials file in
+# ak-state, which helm seals into its store and removes on its first
+# start (dpu-profiles Requirement 3.3). debugfs writes into the ext4
+# partition inside the eMMC image without mounting it.
+put_credentials() {
+    local start sectors part
+    # The GPT's entry named ak-state: first LBA and length in sectors.
+    read -r start sectors < <(python3 -I - "${run}/emmc.img" <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    f.seek(512)
+    hdr = f.read(92)
+    lba, count, size = struct.unpack_from("<QII", hdr, 72)
+    f.seek(lba * 512)
+    for _ in range(count):
+        e = f.read(size)
+        first, last = struct.unpack_from("<QQ", e, 32)
+        if e[56:128].decode("utf-16-le").rstrip("\0") == "ak-state":
+            print(first, last - first + 1)
+PY
+)
+    [[ -n "${start}" ]] || die "the eMMC has no ak-state partition"
+    part="${run}/ak-state.img"
+    dd if="${run}/emmc.img" of="${part}" bs=512 skip="${start}" count="${sectors}" status=none
+    debugfs -w -f - "${part}" >/dev/null 2>&1 <<CMDS
+rm bmc.credentials
+write ${run}/bmc.credentials bmc.credentials
+sif bmc.credentials uid 0
+sif bmc.credentials gid 0
+sif bmc.credentials mode 0100600
+CMDS
+    debugfs -R "stat bmc.credentials" "${part}" 2>/dev/null | grep -q "Mode:  0600" ||
+        die "could not write the BMC credentials into ak-state"
+    dd if="${part}" of="${run}/emmc.img" bs=512 seek="${start}" conv=notrunc status=none
+    rm -f "${part}"
 }
 
 bmc_url() { printf 'https://127.0.0.1:%s\n' "$(cat "${run}/bmc.port")"; }
@@ -343,6 +387,13 @@ cmd_smoke() {
     log "card: booted its eMMC under Secure Boot to helm"
     grep -aq "running as a combined card" "${run}/card-console.log" ||
         die "the card did not start in the combined placement"
+    # helm on the bluefield2 profile: the credentials sealed, the BMC
+    # reached, the representors served, and the host left as it is.
+    wait_console card "bmc-credentials: sealed into the store" 600
+    wait_console card "mailbox: Ethernet on pf0mb" 600
+    wait_console card "http-boot: serving on pf0hpf" 600
+    wait_console card "ak-helm: boot: " 600
+    log "card: helm sealed the BMC credentials and serves the mailbox and HTTP Boot"
     wait_console host "Start (PXE|HTTP) over" 600
     log "host: in UEFI, network-booting from the host port"
     cmd_nic add smoke0

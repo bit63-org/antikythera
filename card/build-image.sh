@@ -24,7 +24,7 @@
 #            [--sysroot DIR] [--helm-conf FILE] [--vendor-dir DIR]
 #            [--kernel IMAGE] [--stub EFI_STUB] [--key KEY --cert CERT |
 #            --unsigned] [--debug [--busybox PATH]] [--root-only]
-#            [--init-extra FILE]
+#            [--init-extra FILE] [--overlay DIR]
 #   --bin-dir  the build tree's src/ (ak-helm, ak-card-init, ak-card-pack
 #              for --arch; ak-card-pack runs here, so with a cross build
 #              give --pack from a native tree)
@@ -37,6 +37,9 @@
 #   --pack     ak-card-pack to run (default BIN_DIR/ak-card-pack)
 #   --init-extra  lines appended to card/init.conf, such as the `link` and
 #              `address` lines naming a machine's ports (harbor's card VM)
+#   --overlay  a directory copied over the root before it is sealed:
+#              harbor's card VM puts its throwaway certificates and card
+#              facts there; a production image has none
 
 set -euo pipefail
 
@@ -66,6 +69,7 @@ busybox="/bin/busybox"
 root_only=0
 pack=""
 init_extra=""
+overlay=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -85,6 +89,7 @@ while [[ $# -gt 0 ]]; do
         --root-only) root_only=1; shift ;;
         --pack) pack="$2"; shift 2 ;;
         --init-extra) init_extra="$2"; shift 2 ;;
+        --overlay) overlay="$2"; shift 2 ;;
         -h | --help)
             # Print the comment block after the copyright notice, matched
             # by content rather than by line numbers.
@@ -208,6 +213,11 @@ if [[ "${debug}" -eq 1 ]]; then
     install -m 0755 "${busybox}" "${root}/bin/busybox"
     ln -s busybox "${root}/bin/sh"
     printf '\n# Debug image only.\nconsole shell system /bin/sh\n' >>"${conf}"
+fi
+
+if [[ -n "${overlay}" ]]; then
+    [[ -d "${overlay}" ]] || die "--overlay ${overlay}: not a directory"
+    cp -a "${overlay}/." "${root}/"
 fi
 
 # --- 2. erofs and dm-verity -------------------------------------------------

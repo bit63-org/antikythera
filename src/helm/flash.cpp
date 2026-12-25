@@ -4,6 +4,8 @@
 #include "helm/flash.hpp"
 
 #include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -58,13 +60,36 @@ auto MemoryFlash::write(std::uint64_t offset, std::span<const std::byte> data)
 
 auto FileFlash::open(const std::filesystem::path& path, std::uint64_t size)
     -> std::expected<std::unique_ptr<FileFlash>, FlashError> {
-    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, flash_file_mode);
+    int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, flash_file_mode);
+    if (fd < 0 && errno == ELOOP) {
+        // A symlink: only to a block device (no O_CREAT, so nothing is
+        // made at its target).
+        std::error_code ec;
+        const auto target = std::filesystem::canonical(path, ec);
+        struct stat tst{};
+        if (!ec && ::stat(target.c_str(), &tst) == 0 && S_ISBLK(tst.st_mode)) {
+            fd = ::open(target.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        }
+    }
     if (fd < 0) {
         return std::unexpected(FlashError::io);
     }
     auto flash = std::make_unique<FileFlash>(fd, size);
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (::fstat(fd, &st) != 0) {
+        return std::unexpected(FlashError::io);
+    }
+    if (S_ISBLK(st.st_mode)) {
+        std::uint64_t bytes = 0;
+        if (::ioctl(fd, BLKGETSIZE64, &bytes) != 0) {
+            return std::unexpected(FlashError::io);
+        }
+        if (bytes < size) {
+            return std::unexpected(FlashError::wrong_size);
+        }
+        return flash;
+    }
+    if (!S_ISREG(st.st_mode)) {
         return std::unexpected(FlashError::io);
     }
     if (st.st_size == 0) {

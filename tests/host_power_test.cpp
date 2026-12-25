@@ -9,10 +9,14 @@
 #define BOOST_TEST_MODULE host_power_test
 #include <boost/test/unit_test.hpp>
 
+#include <unistd.h>
+
 #include <chrono>
 #include <cstdint>
 #include <cstddef>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <ostream>
 #include <memory>
@@ -431,6 +435,34 @@ BOOST_AUTO_TEST_CASE(no_backplane_slots) {
     BOOST_TEST(!bp.link_ready(0));
 }
 
+// A card's slots are the data roles on the card, its host is the BMC's.
+struct SlotBoard final : helm::Backplane {
+    std::vector<std::string> calls;
+    auto set_slot_power(helm::SlotNumber slot, bool on) -> bool override {
+        calls.push_back(std::to_string(slot) + (on ? " on" : " off"));
+        return true;
+    }
+    auto link_ready(helm::SlotNumber /*slot*/) -> bool override { return true; }
+    auto set_host_power(bool on) -> bool override {
+        calls.push_back(on ? "host on" : "host off");
+        return true;
+    }
+};
+
+BOOST_AUTO_TEST_CASE(a_card_backplane_splits_slots_from_the_host) {
+    FakePower power;
+    SlotBoard slots;
+    helm::BmcBackplane bmc{power, helm::HostHold::park};
+    helm::CardBackplane bp{slots, bmc};
+    BOOST_TEST(bp.set_slot_power(1, true));
+    BOOST_TEST(bp.link_ready(1));
+    BOOST_TEST(bp.set_host_power(false));  // parked: nothing sent
+    BOOST_TEST(power.actions.empty());
+    BOOST_TEST(bp.set_host_power(true));
+    BOOST_TEST(power.actions == (std::vector<std::string>{"on"}));
+    BOOST_TEST(slots.calls == (std::vector<std::string>{"1 on"}));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(credentials)
@@ -508,6 +540,65 @@ BOOST_AUTO_TEST_CASE(sealed_in_the_store) {
     auto raw = flash.bytes();
     const std::string_view image{reinterpret_cast<const char*>(raw.data()), raw.size()};
     BOOST_TEST(image.find(needle) == std::string_view::npos);
+}
+
+BOOST_AUTO_TEST_CASE(a_credentials_file_parses) {
+    auto c = helm::parse_bmc_credentials_file("root\ncalvin\n");
+    BOOST_REQUIRE(c);
+    BOOST_TEST(c->username == "root");
+    BOOST_TEST(c->password == "calvin");
+    BOOST_TEST(helm::parse_bmc_credentials_file("root\ncalvin").has_value());
+    BOOST_TEST(helm::parse_bmc_credentials_file("root").error() ==
+               helm::CredentialError::truncated);
+    BOOST_TEST(helm::parse_bmc_credentials_file("root\ncalvin\nmore\n").error() ==
+               helm::CredentialError::trailing);
+    BOOST_TEST(helm::parse_bmc_credentials_file("\ncalvin\n").error() ==
+               helm::CredentialError::bad_text);
+    BOOST_TEST(helm::parse_bmc_credentials_file(std::string(65, 'u') + "\np\n").error() ==
+               helm::CredentialError::too_long);
+}
+
+// Requirement 3.3: the file is imported once, then exists no more; the
+// sealed store is where the credentials rest.
+BOOST_AUTO_TEST_CASE(a_credentials_file_is_sealed_and_removed) {
+    helm::MemoryFlash flash{64 * 1024};
+    auto anchor = helm::SoftwareStoreAnchor::ephemeral();
+    BOOST_REQUIRE(anchor);
+    auto store = helm::SealedStore::open(flash, **anchor);
+    BOOST_REQUIRE(store);
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("ak-bmc-cred-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const auto file = dir / "bmc";
+
+    auto none = helm::import_bmc_credentials(*store, file);
+    BOOST_REQUIRE(none);
+    BOOST_TEST(!*none);
+
+    {
+        std::ofstream out{file};
+        out << "admin\nhunter2\n";
+    }
+    auto imported = helm::import_bmc_credentials(*store, file);
+    BOOST_REQUIRE(imported);
+    BOOST_TEST(*imported);
+    BOOST_TEST(!std::filesystem::exists(file));
+    auto got = helm::load_bmc_credentials(*store);
+    BOOST_REQUIRE(got);
+    BOOST_REQUIRE(got->has_value());
+    BOOST_TEST((*got)->username == "admin");
+    BOOST_TEST((*got)->password == "hunter2");
+
+    // A bad file is left alone and nothing is sealed over the old ones.
+    {
+        std::ofstream out{file};
+        out << "admin\n";
+    }
+    BOOST_TEST(helm::import_bmc_credentials(*store, file).error() ==
+               helm::CredentialError::truncated);
+    BOOST_TEST(std::filesystem::exists(file));
+    BOOST_TEST((*helm::load_bmc_credentials(*store))->password == "hunter2");
+    std::filesystem::remove_all(dir);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -91,6 +91,8 @@ auto to_string(CredentialError e) noexcept -> const char* {
             return "trailing bytes";
         case CredentialError::store:
             return "sealed store failed";
+        case CredentialError::file:
+            return "credentials file unreadable";
     }
     return "unknown";
 }
@@ -312,6 +314,89 @@ auto load_bmc_credentials(SealedStore& store)
         return std::unexpected(c.error());
     }
     return std::optional<BmcCredentials>{std::move(*c)};
+}
+
+auto parse_bmc_credentials_file(std::string_view text)
+    -> std::expected<BmcCredentials, CredentialError> {
+    const auto nl = text.find('\n');
+    if (nl == std::string_view::npos) {
+        return std::unexpected(CredentialError::truncated);
+    }
+    const auto user = text.substr(0, nl);
+    auto pass = text.substr(nl + 1);
+    if (pass.ends_with('\n')) {
+        pass.remove_suffix(1);
+    }
+    if (pass.find('\n') != std::string_view::npos) {
+        return std::unexpected(CredentialError::trailing);
+    }
+    if (pass.empty()) {
+        return std::unexpected(CredentialError::truncated);  // no password line
+    }
+    if (auto ok = credentials_ok(user, pass); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return BmcCredentials{std::string{user}, std::string{pass}};
+}
+
+auto import_bmc_credentials(SealedStore& store, const std::filesystem::path& path)
+    -> std::expected<bool, CredentialError> {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return false;
+        }
+        return std::unexpected(CredentialError::file);
+    }
+    // Small and read whole; a longer file cannot hold valid credentials.
+    constexpr std::size_t limit = max_bmc_username + max_bmc_password + 4;
+    std::string text(limit + 1, '\0');
+    std::size_t got = 0;
+    while (got < text.size()) {
+        const auto n = ::read(fd, text.data() + got, text.size() - got);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        got += static_cast<std::size_t>(n);
+    }
+    const auto parsed = got > limit
+                            ? std::expected<BmcCredentials, CredentialError>{std::unexpected(
+                                  CredentialError::too_long)}
+                            : parse_bmc_credentials_file({text.data(), got});
+    wipe_string(text);
+    if (!parsed) {
+        (void)::close(fd);
+        return std::unexpected(parsed.error());
+    }
+    if (auto sealed = seal_bmc_credentials(store, *parsed); !sealed) {
+        (void)::close(fd);
+        return std::unexpected(sealed.error());
+    }
+    // Overwrite before unlinking: a file system without discard keeps the
+    // blocks until they are reused.
+    std::vector<char> zeros(got, '\0');
+    bool zeroed = ::lseek(fd, 0, SEEK_SET) == 0;
+    std::size_t put = 0;
+    while (zeroed && put < zeros.size()) {
+        const auto n = ::write(fd, zeros.data() + put, zeros.size() - put);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            zeroed = false;
+            break;
+        }
+        put += static_cast<std::size_t>(n);
+    }
+    zeroed = zeroed && ::fsync(fd) == 0;
+    (void)::close(fd);
+    if (::unlink(path.c_str()) != 0 || !zeroed) {
+        return std::unexpected(CredentialError::file);
+    }
+    return true;
 }
 
 // ---- endpoint helpers --------------------------------------------------------

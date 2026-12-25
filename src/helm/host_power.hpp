@@ -58,6 +58,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -188,6 +189,24 @@ private:
     std::optional<PowerError> _last_error;
 };
 
+// A BlueField card's backplane: its slots are the data roles helm starts
+// on the card itself (combined placement), its host is powered through the
+// BMC. Neither is owned; both must outlive it.
+class CardBackplane final : public Backplane {
+public:
+    CardBackplane(Backplane& slots, Backplane& host) noexcept : _slots{&slots}, _host{&host} {}
+
+    auto set_slot_power(SlotNumber slot, bool on) -> bool override {
+        return _slots->set_slot_power(slot, on);
+    }
+    auto link_ready(SlotNumber slot) -> bool override { return _slots->link_ready(slot); }
+    auto set_host_power(bool on) -> bool override { return _host->set_host_power(on); }
+
+private:
+    Backplane* _slots;
+    Backplane* _host;
+};
+
 // ---- credentials -------------------------------------------------------------
 
 inline constexpr std::string_view bmc_credentials_object = "helm.bmc-credentials";
@@ -221,6 +240,7 @@ enum class CredentialError : std::uint8_t {
     bad_text,  // empty username, a control byte, or ':' in the username
     trailing,  // bytes after the last field
     store,     // the sealed store failed
+    file,      // the credentials file could not be read or removed
 };
 
 [[nodiscard]] auto to_string(CredentialError e) noexcept -> const char*;
@@ -237,6 +257,16 @@ auto seal_bmc_credentials(SealedStore& store, const BmcCredentials& c)
 // nullopt: none stored.
 [[nodiscard]] auto load_bmc_credentials(SealedStore& store)
     -> std::expected<std::optional<BmcCredentials>, CredentialError>;
+
+// The operator's credentials file: the user on the first line, the
+// password on the second, a final newline optional, nothing after it.
+[[nodiscard]] auto parse_bmc_credentials_file(std::string_view text)
+    -> std::expected<BmcCredentials, CredentialError>;
+// When `path` exists: seals its credentials, overwrites the file with zeros
+// and removes it, so they rest only in the sealed store (Requirement 3.3).
+// true: imported; false: no file.
+auto import_bmc_credentials(SealedStore& store, const std::filesystem::path& path)
+    -> std::expected<bool, CredentialError>;
 
 // ---- Redfish -----------------------------------------------------------------
 

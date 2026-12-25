@@ -355,4 +355,5 @@ jobs:
         run: |
           python3 -I tests/bmc_sim_test.py -v
           python3 -I tests/harbor_bf2_test.py -v
+          python3 -I tests/bench_bf2_run1_test.py -v
           harbor/bluefield2.sh --help >/dev/null

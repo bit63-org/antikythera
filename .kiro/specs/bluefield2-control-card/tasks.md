@@ -123,6 +123,9 @@ because its answers decide details in them.
     Arm crypto extensions, iDRAC9 AC recovery delay range and BIOS
     attribute names, host BAR listing; results written into this design
   - _Requirements: 10.1, 10.4_
+  - Clark's go 2026-12-25. Built: `bench/bf2/run1.py` (README beside
+    it), tested against ak-bmc-sim with a fake ssh. Open: the run on the
+    R640, then its results into the design.
 
 - [ ] 14. Bench run 2: the card image, end to end (needs Clark's typed go)
   - install the card image; `dpu-profiles` task 10 lifecycle plus

@@ -288,6 +288,11 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME harbor_bf2_test
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/harbor_bf2_test.py -v)
   set_tests_properties(harbor_bf2_test PROPERTIES TIMEOUT 60)
+  # bench/bf2/run1.py (bluefield2-control-card task 13) against ak-bmc-sim
+  # as the iDRAC and a fake ssh, before it meets the R640.
+  add_test(NAME bench_bf2_run1_test
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench_bf2_run1_test.py -v)
+  set_tests_properties(bench_bf2_run1_test PROPERTIES TIMEOUT 120)
 endif()
 
 # Kernel Geneve interop (oar-net task 4): the codec against the Linux geneve

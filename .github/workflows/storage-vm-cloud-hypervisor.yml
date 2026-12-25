@@ -1,0 +1,107 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# The storage VM's Cloud Hypervisor (.kiro/specs/storage-vm-nvme/ task 2,
+# docs/storage-vm-cloud-hypervisor.md): builds v54.0 with the carried
+# patches, checks the binaries against their pins, and boots a guest
+# under KVM that takes memory windows at boot, by hot-add and by removal.
+#
+# On a GitHub-hosted VM (it has /dev/kvm; an ARC runner pod does not), and
+# only when the patches, the build or the check change. A workflow of its
+# own so its hosted queue wait never holds ci.yml's concurrency group. Not
+# a required check.
+
+name: storage-vm-cloud-hypervisor
+
+on:
+  pull_request:
+    paths:
+      - "hull/cloud-hypervisor/**"
+      - "harbor/lib.sh"
+      - ".github/workflows/storage-vm-cloud-hypervisor.yml"
+  push:
+    branches: [main]
+    paths:
+      - "hull/cloud-hypervisor/**"
+      - "harbor/lib.sh"
+      - ".github/workflows/storage-vm-cloud-hypervisor.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: storage-vm-ch-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows:
+    name: build and window check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            musl-tools busybox-static cpio zstd
+          # The runner user may open /dev/kvm.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          # Ubuntu keeps the kernel image root-only.
+          sudo install -m 0644 "/boot/vmlinuz-$(uname -r)" "$RUNNER_TEMP/vmlinuz"
+
+      - name: Build
+        run: hull/cloud-hypervisor/build.sh --out "$RUNNER_TEMP/ch"
+
+      - name: Window check
+        run: |
+          hull/cloud-hypervisor/window-check.sh --bin "$RUNNER_TEMP/ch" \
+            --kernel "$RUNNER_TEMP/vmlinuz" --work "$RUNNER_TEMP/window-check"
+
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: window-check-logs
+          path: ${{ runner.temp }}/window-check/*.log
+          if-no-files-found: ignore
+
+      # The same logs in the job log, for readers who cannot fetch
+      # artifacts: a VMM panic (release builds abort) shows up here.
+      - name: Show logs
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP"/window-check/*.log; do
+            [ -f "$f" ] || continue
+            echo "::group::$(basename "$f")"
+            tail -n 200 "$f"
+            echo "::endgroup::"
+          done
+
+      # On a pin mismatch: per-section hashes in the log, so a local build
+      # of the same sources shows where the two differ, and the binaries.
+      - name: Sections
+        if: failure()
+        run: |
+          bin="$RUNNER_TEMP/ch/cloud-hypervisor"
+          [ -f "$bin" ] || exit 0
+          ls -l "$bin"
+          readelf -SW "$bin" | sed -n 's/^ *\[ *[0-9]*\] *\(\.[^ ]*\).*/\1/p' | while read -r s; do
+            printf '%-24s %s\n' "$s" "$(readelf -x "$s" "$bin" | sha256sum | cut -c1-16)"
+          done
+          strings -n 8 "$bin" | grep -E '^/|v[0-9]+\.[0-9]+' | sort -u | head -50
+
+      # On a pin mismatch, the binaries themselves, to compare with a
+      # local build of the same sources.
+      - name: Binaries
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-hypervisor-binaries
+          path: ${{ runner.temp }}/ch/
+          if-no-files-found: ignore

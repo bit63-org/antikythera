@@ -205,8 +205,10 @@ struct SetupFailure {
 // --- The inventory file -----------------------------------------------------------
 //
 // One function per line: "<slot> <type> <function> <bdf> <group> <reset>",
-// for example "3 nic_vf 1 0000:03:00.1 11 flr". Written by init, read by the
-// agent, strictly.
+// for example "3 nic_vf 1 0000:03:00.1 11 flr", or for a software board's
+// function on `kvm` "<slot> <type> <function> vfio-user <board> <n>", for
+// example "8 nic_vf 0 vfio-user oar-net 0" (helm-kvm-guests task 4).
+// Written by init, read by the agent, strictly.
 
 [[nodiscard]] auto format_inventory(const std::vector<InventoryEntry>& entries) -> std::string;
 [[nodiscard]] auto parse_inventory(std::string_view text)

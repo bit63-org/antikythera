@@ -66,8 +66,8 @@ profile kvm
 helm-guest cpus 0,48 standby-cpus 1,49/2,50 memory 2048 standby-memory 1024 max 3
 helm-control-port pci 0000:19:00.1          # or: helm-control-port oar-net vlan 10
 helm-disk pci 0000:3b:00.0                  # whole device, alone in its IOMMU group
-board oar-net cpus 3-5 memory 4096 uplink pci 0000:19:00.0 driver vfio
-board oar-blk cpus 6-7 memory 6144
+board oar-net cpus 3-5 memory 4096 uplink pci 0000:19:00.0 driver vfio slot 8 functions 4
+board oar-blk cpus 6-7 memory 6144 slot 9 functions 2 args --queue-depth 64
 tpm-proxy /dev/tpmrm0 nv-range 0x01c10000-0x01c100ff
 )";
 
@@ -120,6 +120,23 @@ BOOST_AUTO_TEST_CASE(the_design_example_parses, *boost::unit_test::timeout(unit_
     BOOST_TEST((k.boards[0].driver == ak::hull::UplinkDriver::vfio));
     BOOST_TEST((k.boards[1].board == proto::SoftwareBoard::oar_blk));
     BOOST_TEST(k.boards[1].memory_mib == 6144U);
+    BOOST_TEST(k.boards[0].slot == 8);
+    BOOST_TEST(k.boards[0].functions == 4U);
+    BOOST_TEST(k.boards[0].args.empty());
+    BOOST_TEST(k.boards[1].args == (std::vector<std::string>{"--queue-depth", "64"}),
+               boost::test_tools::per_element());
+    const auto inv = ak::hull::kvm_board_inventory(k);
+    BOOST_TEST_REQUIRE(inv.size() == 6U);
+    BOOST_TEST((inv[3].ref ==
+                ak::helm::mailbox::DeviceRef{
+                    .slot = 8, .type = ak::helm::mailbox::DeviceType::nic_vf, .function = 3}));
+    BOOST_TEST((inv[5].ref ==
+                ak::helm::mailbox::DeviceRef{
+                    .slot = 9, .type = ak::helm::mailbox::DeviceType::blk_fn, .function = 1}));
+    BOOST_TEST((inv[5].kind == ak::hull::FunctionKind::vfio_user));
+    BOOST_TEST(inv[5].board_function == 1U);
+    // The text the inventory file carries round-trips.
+    BOOST_TEST((ak::hull::parse_inventory(ak::hull::format_inventory(inv)).value() == inv));
     BOOST_TEST_REQUIRE(k.tpm.has_value());
     BOOST_TEST(k.tpm->device == fs::path{"/dev/tpmrm0"});
     BOOST_TEST(k.tpm->nv_first == 0x01c1'0000U);
@@ -137,7 +154,7 @@ profile kvm
 helm-guest memory 1024 cpus 7 image /helm/guest.img
 helm-control-port oar-net vlan 10
 helm-disk pci 0000:3b:00.0
-board oar-net cpus 2-5 memory 4096 uplink pci 0000:19:00.0 driver xdp
+board oar-net cpus 2-5 memory 4096 uplink pci 0000:19:00.0 driver xdp slot 8 functions 1
 )");
     BOOST_TEST(v.helm.image == fs::path{"/helm/guest.img"});
     BOOST_TEST((v.control_port.kind == ak::hull::ControlPortKind::oar_net_vlan));
@@ -145,8 +162,9 @@ board oar-net cpus 2-5 memory 4096 uplink pci 0000:19:00.0 driver xdp
     BOOST_TEST((v.boards.at(0).driver == ak::hull::UplinkDriver::xdp));
     // Boards come out in board order whatever the file's.
     const auto o =
-        kvm_of(with("board oar-blk cpus 6 memory 64\n"
-                    "board oar-net cpus 5 memory 64 uplink pci 0000:19:00.0 driver vfio"));
+        kvm_of(with("board oar-blk cpus 6 memory 64 slot 9 functions 1\n"
+                    "board oar-net cpus 5 memory 64 uplink pci 0000:19:00.0 driver vfio slot 8 "
+                    "functions 1"));
     BOOST_TEST((o.boards.at(0).board == proto::SoftwareBoard::oar_net));
 }
 
@@ -201,7 +219,13 @@ BOOST_AUTO_TEST_CASE(helm_guest_budgets, *boost::unit_test::timeout(unit_timeout
 }
 
 BOOST_AUTO_TEST_CASE(nothing_is_in_two_places, *boost::unit_test::timeout(unit_timeout_seconds)) {
-    BOOST_TEST(refusal(with("board oar-blk cpus 48 memory 64")) ==
+    BOOST_TEST(refusal(with("board oar-blk cpus 5 memory 64 slot 9 functions 1\n"
+                            "board oar-net cpus 6 memory 64 uplink pci 0000:19:00.0 driver vfio "
+                            "slot 9 functions 1")) == "two boards in one slot");
+    BOOST_TEST(refusal(with("slot 9 port 0000:00:01.0 type gpu_whole id 10de:2236\n"
+                            "board oar-blk cpus 5 memory 64 slot 9 functions 1")) ==
+               "a board's slot is also a slot line's");
+    BOOST_TEST(refusal(with("board oar-blk cpus 48 memory 64 slot 9 functions 1")) ==
                "a CPU is in two helm seats or boards");
     BOOST_TEST(refusal(R"(server-id cmdline
 profile kvm
@@ -215,10 +239,11 @@ helm-guest cpus 0 memory 1024
 helm-control-port pci 0000:3b:00.0
 helm-disk pci 0000:3b:00.0
 )") == "helm-control-port and helm-disk name the same function");
-    BOOST_TEST(
-        refusal(with("board oar-net cpus 5 memory 64 uplink pci 0000:19:00.1 driver vfio")) ==
-        "oar-net's uplink is also the control port or the helm disk");
-    BOOST_TEST(refusal(with("board oar-blk cpus 5 memory 64\nboard oar-blk cpus 6 memory 64")) ==
+    BOOST_TEST(refusal(with("board oar-net cpus 5 memory 64 uplink pci 0000:19:00.1 driver vfio "
+                            "slot 8 functions 1")) ==
+               "oar-net's uplink is also the control port or the helm disk");
+    BOOST_TEST(refusal(with("board oar-blk cpus 5 memory 64 slot 9 functions 1\n"
+                            "board oar-blk cpus 6 memory 64 slot 10 functions 1")) ==
                "board listed twice");
     BOOST_TEST(refusal(R"(server-id cmdline
 profile kvm
@@ -235,13 +260,21 @@ BOOST_AUTO_TEST_CASE(each_line_is_strict, *boost::unit_test::timeout(unit_timeou
         {"helm-disk 0000:3b:00.0", "second helm-disk line"},
         {"board oar-gpu cpus 1 memory 1", "unknown board"},
         {"board oar-blk cpus 9 memory 64 uplink pci 0000:19:00.0 driver vfio",
-         "board oar-blk cpus <list> memory <MiB>"},
+         "a board line ends slot <n> functions <n> [args ARG...]"},
+        {"board oar-blk cpus 9 memory 64",
+         "a board line ends slot <n> functions <n> [args ARG...]"},
+        {"board oar-blk cpus 9 memory 64 slot 9 functions 1 args",
+         "a board line ends slot <n> functions <n> [args ARG...]"},
+        {"board oar-blk cpus 9 memory 64 slot 255 functions 1", "bad board slot"},
+        {"board oar-blk cpus 9 memory 64 slot 9 functions 0", "board functions is 1 to 64"},
+        {"board oar-blk cpus 9 memory 64 slot 9 functions 65", "board functions is 1 to 64"},
         {"board oar-net cpus 9 memory 64",
-         "board oar-net cpus <list> memory <MiB> uplink pci <bdf> driver vfio|xdp"},
-        {"board oar-net cpus 9 memory 64 uplink pci 0000:19:00.0 driver dpdk",
+         "board oar-net cpus <list> memory <MiB> uplink pci <bdf> driver vfio|xdp slot <n> "
+         "functions <n> [args ...]"},
+        {"board oar-net cpus 9 memory 64 uplink pci 0000:19:00.0 driver dpdk slot 8 functions 1",
          "oar-net uplink driver is vfio or xdp"},
-        {"board oar-blk cpus 9-8 memory 64", "bad board cpus"},
-        {"board oar-blk cpus 9 memory 0", "bad board memory"},
+        {"board oar-blk cpus 9-8 memory 64 slot 9 functions 1", "bad board cpus"},
+        {"board oar-blk cpus 9 memory 0 slot 9 functions 1", "bad board memory"},
         {"tpm-proxy /dev/tpmrm0 nv-range 0x01000000-0x01ffffff", ""},
         {"tpm-proxy /dev/tpmrm0 nv-range 0x00ffffff-0x01000000",
          "tpm-proxy nv-range is NV index handles 0x01000000-0x01ffffff, first <= last"},
@@ -276,7 +309,7 @@ BOOST_AUTO_TEST_CASE(each_line_is_strict, *boost::unit_test::timeout(unit_timeou
         }
     }
     // A refused kvm line reports its own line number.
-    const auto c = parse_host_config(with("board oar-blk cpus 9 memory 0"));
+    const auto c = parse_host_config(with("board oar-blk cpus 9 memory 0 slot 9 functions 1"));
     BOOST_TEST_REQUIRE(!c.has_value());
     BOOST_TEST(c.error().line == 6U);
 }
@@ -319,7 +352,7 @@ profile kvm
 helm-guest cpus 4 memory 1024
 helm-control-port pci 0000:19:00.1
 helm-disk pci 0000:3b:00.0
-board oar-blk cpus 1 memory 64
+board oar-blk cpus 1 memory 64 slot 9 functions 1
 )");
     const std::vector<CpuId> all{0, 1, 2, 3, 4, 5, 6, 7};
     const auto tenants = ak::hull::kvm_tenant_cpus(all, k);

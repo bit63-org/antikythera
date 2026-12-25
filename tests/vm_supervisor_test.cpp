@@ -101,6 +101,16 @@ public:
         }
         return {};
     }
+    auto add_user_device(std::string_view id, const std::filesystem::path& socket)
+        -> Result override {
+        _log->calls.push_back("user " + std::string{id} + " " + socket.native());
+        if (fail_add == VmmApiError::refused) {
+            return std::unexpected(
+                VmmApiFailure{.error = VmmApiError::refused, .http_status = 500});
+        }
+        devices.emplace_back(id);
+        return {};
+    }
     auto remove_device(std::string_view id) -> Result override {
         _log->calls.push_back("remove " + std::string{id});
         const auto it = std::ranges::find(devices, id);
@@ -156,6 +166,14 @@ public:
     }
     auto revoke_group(std::uint32_t g) -> bool override {
         _log->calls.push_back("revoke " + std::to_string(g));
+        return true;
+    }
+    auto grant_socket(const std::filesystem::path& p) -> bool override {
+        _log->calls.push_back("grant " + p.native());
+        return true;
+    }
+    auto revoke_socket(const std::filesystem::path& p) -> bool override {
+        _log->calls.push_back("revoke " + p.native());
         return true;
     }
 
@@ -767,4 +785,116 @@ BOOST_AUTO_TEST_CASE(destroy_and_exit_release_held_functions,
     BOOST_TEST_REQUIRE(events.size() == 2U);
     BOOST_TEST(std::holds_alternative<mb::VmExited>(events[0]));
     BOOST_TEST((released(events[1]).vm_id == 2U));
+}
+
+// helm-kvm-guests task 4: on kvm a tenant's NIC and disks are software
+// boards' vfio-user functions. They attach by socket, need no VFIO group,
+// and are unplugged and re-plugged when their board restarts.
+namespace {
+
+struct KvmHarness {
+    KvmHarness()
+        : topo{topology()},
+          allocator{topo, std::vector<ak::hull::CpuId>{0, 1, 2, 3, 4, 5, 6, 7}, 8},
+          inventory{std::vector<InventoryEntry>{
+              {.ref = nic,
+               .bdf = {},
+               .iommu_group = 0,
+               .reset = ResetMethod::bus,
+               .kind = ak::hull::FunctionKind::vfio_user,
+               .board = ak::proto::SoftwareBoard::oar_net,
+               .board_function = 2},
+              {.ref = blk,
+               .bdf = {},
+               .iommu_group = 0,
+               .reset = ResetMethod::bus,
+               .kind = ak::hull::FunctionKind::vfio_user,
+               .board = ak::proto::SoftwareBoard::oar_blk,
+               .board_function = 0},
+          }},
+          supervisor{allocator,
+                     launcher,
+                     resetter,
+                     inventory,
+                     {.firmware = "/fw", .kernel = {}, .cmdline = {}, .initramfs = {}}} {
+        supervisor.set_vm_extras({.vsock = std::nullopt, .prefault = false, .shared_memory = true});
+        supervisor.set_user_device_dir("/run/hull/boards");
+    }
+
+    static constexpr mb::DeviceRef nic{.slot = 8, .type = mb::DeviceType::nic_vf, .function = 2};
+    static constexpr mb::DeviceRef blk{.slot = 9, .type = mb::DeviceType::blk_fn, .function = 0};
+
+    CpuTopology topo;
+    ResourceAllocator allocator;
+    DeviceInventory inventory;
+    FakeLauncher launcher;
+    FakeResetter resetter;
+    VmSupervisor supervisor;
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(vfio_user_functions_attach_by_socket,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    KvmHarness h;
+    BOOST_TEST_REQUIRE(
+        (h.supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+    BOOST_TEST(h.launcher.logs[1].config.find(R"("shared":true)") != std::string::npos);
+    BOOST_TEST((h.supervisor.attach(1, KvmHarness::nic) == mb::Status::ok));
+    BOOST_TEST((h.supervisor.attach(1, KvmHarness::blk) == mb::Status::ok));
+    BOOST_TEST((h.launcher.logs[1].calls ==
+                std::vector<std::string>{
+                    "create",
+                    "grant /run/hull/boards/oar-net/function-2.sock",
+                    "user ak-s8-nic-f2 /run/hull/boards/oar-net/function-2.sock",
+                    "grant /run/hull/boards/oar-blk/function-0.sock",
+                    "user ak-s9-blk-f0 /run/hull/boards/oar-blk/function-0.sock",
+                    "boot",
+                }));
+    // Destroying the VM gives each socket back to root.
+    BOOST_TEST((h.supervisor.destroy({.vm_id = 1}) == mb::Status::ok));
+    const auto events = h.supervisor.take_events();
+    BOOST_TEST(events.size() == 2U);
+    const auto& calls = h.launcher.logs[1].calls;
+    BOOST_TEST((std::ranges::find(calls, "revoke /run/hull/boards/oar-net/function-2.sock") !=
+                calls.end()));
+    BOOST_TEST((std::ranges::find(calls, "revoke /run/hull/boards/oar-blk/function-0.sock") !=
+                calls.end()));
+}
+
+BOOST_AUTO_TEST_CASE(a_board_restart_replugs_its_functions,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    KvmHarness h;
+    BOOST_TEST_REQUIRE(
+        (h.supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+    BOOST_TEST_REQUIRE((h.supervisor.attach(1, KvmHarness::nic) == mb::Status::ok));
+    BOOST_TEST_REQUIRE((h.supervisor.attach(1, KvmHarness::blk) == mb::Status::ok));
+    auto& api = h.launcher.live[1]->fake_api();
+    h.launcher.logs[1].calls.clear();
+
+    // Only oar-net's function is touched.
+    BOOST_TEST(h.supervisor.replug_board(ak::proto::SoftwareBoard::oar_net) == 1U);
+    BOOST_TEST(h.supervisor.replug_board(ak::proto::SoftwareBoard::oar_net) == 0U);  // pending
+    BOOST_TEST(h.supervisor.has_pending_replugs());
+    BOOST_TEST((h.launcher.logs[1].calls == std::vector<std::string>{"remove ak-s8-nic-f2"}));
+    // The guest has not ejected it yet: nothing is added back.
+    BOOST_TEST(h.supervisor.poll_replugs() == 0U);
+    api.guest_ejects("ak-s8-nic-f2");
+    BOOST_TEST(h.supervisor.poll_replugs() == 1U);
+    BOOST_TEST(!h.supervisor.has_pending_replugs());
+    // The board's new socket is the VM's again before the VMM reconnects.
+    const auto& calls = h.launcher.logs[1].calls;
+    BOOST_TEST_REQUIRE(calls.size() >= 2U);
+    BOOST_TEST(calls[calls.size() - 2] == "grant /run/hull/boards/oar-net/function-2.sock");
+    BOOST_TEST(calls.back() == "user ak-s8-nic-f2 /run/hull/boards/oar-net/function-2.sock");
+    BOOST_TEST(h.supervisor.take_events().empty());  // the VM still holds it
+
+    // A re-add the VMM refuses releases the function so helm faults it.
+    BOOST_TEST(h.supervisor.replug_board(ak::proto::SoftwareBoard::oar_blk) == 1U);
+    api.guest_ejects("ak-s9-blk-f0");
+    api.fail_add = VmmApiError::refused;
+    BOOST_TEST(h.supervisor.poll_replugs() == 0U);
+    const auto events = h.supervisor.take_events();
+    BOOST_TEST_REQUIRE(events.size() == 1U);
+    BOOST_TEST((released(events[0]).device == KvmHarness::blk));
 }

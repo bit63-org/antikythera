@@ -368,6 +368,16 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
     if (!cfg.kvm && !have_mailbox) {
         return std::unexpected(ParseFailure{.line = 0, .reason = "no mailbox line"});
     }
+    if (cfg.kvm) {
+        for (const auto& b : cfg.kvm->boards) {
+            for (const auto& s : cfg.slots) {
+                if (s.slot == b.slot) {
+                    return std::unexpected(
+                        ParseFailure{.line = 0, .reason = "a board's slot is also a slot line's"});
+                }
+            }
+        }
+    }
     if (!have_server_id) {
         return std::unexpected(ParseFailure{.line = 0, .reason = "no server-id line"});
     }
@@ -656,8 +666,12 @@ auto isolated_group(const std::string& bdf, const fs::path& sysfs)
 auto format_inventory(const std::vector<InventoryEntry>& entries) -> std::string {
     std::ostringstream out;
     for (const auto& e : entries) {
-        out << unsigned{e.ref.slot} << ' ' << to_string(e.ref.type) << ' ' << e.ref.function << ' '
-            << e.bdf << ' ' << e.iommu_group << ' ' << (e.reset == ResetMethod::flr ? "flr" : "bus")
+        out << unsigned{e.ref.slot} << ' ' << to_string(e.ref.type) << ' ' << e.ref.function << ' ';
+        if (e.kind == FunctionKind::vfio_user) {
+            out << "vfio-user " << board_name(e.board) << ' ' << e.board_function << '\n';
+            continue;
+        }
+        out << e.bdf << ' ' << e.iommu_group << ' ' << (e.reset == ResetMethod::flr ? "flr" : "bus")
             << '\n';
     }
     return out.str();
@@ -675,24 +689,48 @@ auto parse_inventory(std::string_view text)
         [&](std::size_t n,
             const std::vector<std::string_view>& w) -> std::expected<void, ParseFailure> {
             if (w.size() != 6) {
-                return bad(n, "<slot> <type> <function> <bdf> <group> <reset>");
+                return bad(n,
+                           "<slot> <type> <function> <bdf> <group> <reset> | "
+                           "<slot> <type> <function> vfio-user <board> <n>");
             }
             const auto slot = decimal<unsigned>(w[0], 0xFE);
             const auto type = device_type(w[1]);
             const auto fn = decimal<unsigned>(w[2], 0xFFFF);
-            const auto group = decimal<std::uint32_t>(w[4], UINT32_MAX);
-            if (!slot || !type || !fn || !valid_bdf(w[3]) || !group ||
-                (w[5] != "bus" && w[5] != "flr")) {
+            if (!slot || !type || !fn) {
                 return bad(n, "bad field");
             }
-            InventoryEntry e{.ref = {.slot = static_cast<std::uint8_t>(*slot),
-                                     .type = *type,
-                                     .function = static_cast<std::uint16_t>(*fn)},
-                             .bdf = std::string{w[3]},
-                             .iommu_group = *group,
-                             .reset = w[5] == "flr" ? ResetMethod::flr : ResetMethod::bus};
+            InventoryEntry e;
+            e.ref = {.slot = static_cast<std::uint8_t>(*slot),
+                     .type = *type,
+                     .function = static_cast<std::uint16_t>(*fn)};
+            if (w[3] == "vfio-user") {
+                const auto board = w[4] == "oar-net" ? std::optional{proto::SoftwareBoard::oar_net}
+                                   : w[4] == "oar-blk"
+                                       ? std::optional{proto::SoftwareBoard::oar_blk}
+                                       : std::nullopt;
+                const auto bfn = decimal<unsigned>(w[5], 0xFFFF);
+                if (!board || !bfn) {
+                    return bad(n, "bad field");
+                }
+                e.kind = FunctionKind::vfio_user;
+                e.board = *board;
+                e.board_function = static_cast<std::uint16_t>(*bfn);
+            } else {
+                const auto group = decimal<std::uint32_t>(w[4], UINT32_MAX);
+                if (!valid_bdf(w[3]) || !group || (w[5] != "bus" && w[5] != "flr")) {
+                    return bad(n, "bad field");
+                }
+                e.bdf = std::string{w[3]};
+                e.iommu_group = *group;
+                e.reset = w[5] == "flr" ? ResetMethod::flr : ResetMethod::bus;
+            }
             for (const auto& x : out) {
-                if (x.bdf == e.bdf || x.iommu_group == e.iommu_group ||
+                const bool same_pci = e.kind == FunctionKind::pci && x.kind == FunctionKind::pci &&
+                                      (x.bdf == e.bdf || x.iommu_group == e.iommu_group);
+                const bool same_board_fn =
+                    e.kind == FunctionKind::vfio_user && x.kind == FunctionKind::vfio_user &&
+                    x.board == e.board && x.board_function == e.board_function;
+                if (same_pci || same_board_fn ||
                     (x.ref.slot == e.ref.slot && x.ref.function == e.ref.function)) {
                     return bad(n, "function, address or group listed twice");
                 }

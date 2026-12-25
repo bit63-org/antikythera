@@ -29,7 +29,7 @@ auto vm_config_json(const Allocation& allocation, const BootPayload& payload,
     j += std::to_string(allocation.memory_bytes());
     j += ",\"hugepages\":true,\"hugepage_size\":";
     j += std::to_string(hugepage_bytes);
-    j += ",\"shared\":false";
+    j += extras.shared_memory ? ",\"shared\":true" : ",\"shared\":false";
     if (extras.prefault) {
         j += ",\"prefault\":true";
     }

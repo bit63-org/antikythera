@@ -227,6 +227,17 @@ BOOST_AUTO_TEST_CASE(vm_info_reads_state_and_device_ids,
     BOOST_TEST((info->state == VmmState::running));
     BOOST_TEST((info->device_ids == std::vector<std::string>{"ak-s1-nic-f3", "ak-s2-blk-f0"}));
 
+    // vfio-user devices (helm-kvm-guests task 4) are listed with them.
+    const auto user = ak::hull::parse_vm_info(
+        R"({"config":{"devices":[{"id":"ak-s1-nic-f3"}],"user_devices":[{"socket":"/s",)"
+        R"("id":"ak-s8-nic-f0"}]},"state":"Running"})");
+    BOOST_TEST_REQUIRE(user.has_value());
+    BOOST_TEST((user->device_ids == std::vector<std::string>{"ak-s1-nic-f3", "ak-s8-nic-f0"}));
+    BOOST_TEST(!ak::hull::parse_vm_info(
+                    R"({"config":{"devices":[{"id":"a"}],"user_devices":[{"id":"a"}]},)"
+                    R"("state":"Running"})")
+                    .has_value());
+
     const auto none = ak::hull::parse_vm_info(R"({"config":{"devices":null},"state":"Created"})");
     BOOST_TEST_REQUIRE(none.has_value());
     BOOST_TEST((none->state == VmmState::created));

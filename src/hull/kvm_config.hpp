@@ -30,9 +30,14 @@
 //       the helm disk (boot slots, sealed store, image cache), passed
 //       through whole to the active guest only;
 //   board oar-net cpus <list> memory <MiB> uplink pci <bdf> driver vfio|xdp
-//   board oar-blk cpus <list> memory <MiB>
-//       a software board (task 4): its exclusive CPUs, its memory limit
-//       and, for oar-net, the uplink it drives;
+//         slot <n> functions <n> [args ARG...]
+//   board oar-blk cpus <list> memory <MiB> slot <n> functions <n> [args ARG...]
+//       a software board (task 4): its exclusive CPUs, its memory limit,
+//       for oar-net the uplink it drives, the backplane slot helm names
+//       its functions by (not a `slot` line's), how many vfio-user
+//       functions it serves (1 to 64; NICs for oar-net, disks for
+//       oar-blk), and any arguments of the role's own that hull passes
+//       after the sideband and function sockets;
 //   tpm-proxy <absolute device path> nv-range 0x<first>-0x<last>
 //       the host TPM helm keeps its keys in through hull's filtering proxy
 //       (task 6), and the NV indices helm may use. Without it helm's keys
@@ -54,6 +59,7 @@
 #include <vector>
 
 #include "hull/cpu_topology.hpp"
+#include "hull/device_inventory.hpp"
 #include "hull/resource_allocator.hpp"
 #include "proto/report.hpp"
 
@@ -66,6 +72,7 @@ struct HelmSeat {
     friend auto operator==(const HelmSeat&, const HelmSeat&) -> bool = default;
 };
 
+inline constexpr unsigned max_board_functions = 64;
 inline constexpr std::string_view default_helm_guest_image = "/.extra/helm-guest.img";
 inline constexpr std::string_view helm_guest_descriptor_suffix = ".akhi";
 // The largest memory a helm guest or board may be given, in MiB (1 TiB):
@@ -106,6 +113,9 @@ struct BoardRule {
     std::uint32_t memory_mib{0};
     std::string uplink_bdf;  // oar-net only
     UplinkDriver driver{UplinkDriver::vfio};
+    std::uint8_t slot{0};
+    std::uint16_t functions{0};
+    std::vector<std::string> args;
     friend auto operator==(const BoardRule&, const BoardRule&) -> bool = default;
 };
 
@@ -173,6 +183,11 @@ private:
 // whole pages. Software boards share tenant memory through memfd and are
 // limited by their cgroup, not given pages.
 [[nodiscard]] auto kvm_helm_hugepages(const KvmConfig& config) -> std::uint32_t;
+
+// The boards' vfio-user functions as inventory entries: oar-net's are
+// nic_vf, oar-blk's blk_fn, in the board's slot, function i being the
+// board's function i.
+[[nodiscard]] auto kvm_board_inventory(const KvmConfig& config) -> std::vector<InventoryEntry>;
 
 // The seats in id order: guest 1 is the active seat, guests 2 and 3 the
 // standbys'.

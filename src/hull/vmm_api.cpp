@@ -257,21 +257,25 @@ auto parse_vm_info(std::string_view body) -> std::expected<VmmInfo, VmmApiFailur
     if (config == nullptr || config->as_object() == nullptr) {
         return fail(VmmApiError::bad_body);
     }
-    const auto* devices = config->find("devices");
-    if (devices == nullptr || devices->is_null()) {
-        return info;
-    }
-    const auto* list = devices->as_array();
-    if (list == nullptr) {
-        return fail(VmmApiError::bad_body);
-    }
-    for (const auto& d : *list) {
-        const auto* id = d.find("id");
-        if (id == nullptr || id->as_string() == nullptr ||
-            std::ranges::find(info.device_ids, *id->as_string()) != info.device_ids.end()) {
+    // PCI passthrough devices and vfio-user devices (helm-kvm-guests
+    // task 4) share one ID space in the VMM, so they are one list here.
+    for (const char* key : {"devices", "user_devices"}) {
+        const auto* devices = config->find(key);
+        if (devices == nullptr || devices->is_null()) {
+            continue;
+        }
+        const auto* list = devices->as_array();
+        if (list == nullptr) {
             return fail(VmmApiError::bad_body);
         }
-        info.device_ids.push_back(*id->as_string());
+        for (const auto& d : *list) {
+            const auto* id = d.find("id");
+            if (id == nullptr || id->as_string() == nullptr ||
+                std::ranges::find(info.device_ids, *id->as_string()) != info.device_ids.end()) {
+                return fail(VmmApiError::bad_body);
+            }
+            info.device_ids.push_back(*id->as_string());
+        }
     }
     return info;
 }
@@ -379,6 +383,13 @@ auto ChApiClient::add_device(std::string_view id, const std::filesystem::path& p
     const auto body =
         "{\"id\":" + json::quote(id) + ",\"path\":" + json::quote(path.native()) + "}";
     return drop_body(call("PUT", "vm.add-device", body));
+}
+
+auto ChApiClient::add_user_device(std::string_view id, const std::filesystem::path& socket)
+    -> Result {
+    const auto body =
+        "{\"id\":" + json::quote(id) + ",\"socket\":" + json::quote(socket.native()) + "}";
+    return drop_body(call("PUT", "vm.add-user-device", body));
 }
 
 auto ChApiClient::remove_device(std::string_view id) -> Result {

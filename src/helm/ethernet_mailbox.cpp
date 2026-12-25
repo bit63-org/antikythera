@@ -102,6 +102,7 @@ auto EthernetMailbox::handle_locked(const mf::Frame& f) -> std::optional<Deliver
             return std::nullopt;
         }
         case mf::FrameKind::command:
+        case mf::FrameKind::heartbeat:
             break;
     }
     ++_stats.unexpected;

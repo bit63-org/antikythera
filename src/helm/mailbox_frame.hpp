@@ -18,7 +18,8 @@
 //                        a frame from another boot is dropped
 //   0x0A  doorbell  u32  command: helm's command doorbell; response and
 //                        event: the sender's count of that kind, from 1;
-//                        ack: the value acknowledged; hello: 0
+//                        ack: the value acknowledged; hello: 0;
+//                        heartbeat: helm's count of heartbeats, from 1
 //   0x0E  chunk     u16  0
 //   0x10  chunks    u16  1: a 256-byte slot fits one frame on any link
 //                        that carries Ethernet, so a slot is never split
@@ -28,6 +29,13 @@
 //   command, response, event  one whole slot (256 bytes)
 //   ack                       acked u8 (FrameKind acknowledged) | rsvd [3]
 //   hello                     none
+//   heartbeat                 none
+//
+// A heartbeat (helm-kvm-guests Requirement 10.3) goes from the active helm
+// guest to hull every 5 s, sent from helm's main loop so a hung helm whose
+// kernel still answers is caught; hull fences a guest that misses three.
+// It carries no slot and is never acknowledged, so the slot state machine
+// does not see it.
 //
 // Frames shorter than Ethernet's 46-byte minimum payload arrive padded, so
 // an ack or hello may be followed by zero bytes up to that length; any
@@ -59,11 +67,12 @@ inline constexpr std::size_t max_frame_size = data_frame_size;
 
 // Values are part of the frame: never renumber.
 enum class FrameKind : std::uint8_t {
-    command = 1,   // helm to hull: the command slot
-    response = 2,  // hull to helm: the response slot
-    event = 3,     // hull to helm: the event slot
-    ack = 4,       // either way: a frame of `acked` kind arrived
-    hello = 5,     // hull to helm at attach: forget anything pending
+    command = 1,    // helm to hull: the command slot
+    response = 2,   // hull to helm: the response slot
+    event = 3,      // hull to helm: the event slot
+    ack = 4,        // either way: a frame of `acked` kind arrived
+    hello = 5,      // hull to helm at attach: forget anything pending
+    heartbeat = 6,  // helm to hull, on `kvm`: helm's main loop still runs
 };
 
 [[nodiscard]] constexpr auto carries_slot(FrameKind k) noexcept -> bool {
@@ -71,7 +80,7 @@ enum class FrameKind : std::uint8_t {
 }
 
 [[nodiscard]] constexpr auto known(FrameKind k) noexcept -> bool {
-    return k >= FrameKind::command && k <= FrameKind::hello;
+    return k >= FrameKind::command && k <= FrameKind::heartbeat;
 }
 
 struct Frame {
@@ -174,8 +183,8 @@ namespace detail {
                                 [](std::byte b) { return b != std::byte{0}; })) {
             return std::unexpected(FrameError::reserved_not_zero);
         }
-    } else if (f.doorbell != 0) {
-        return std::unexpected(FrameError::reserved_not_zero);  // hello
+    } else if (f.kind == FrameKind::hello && f.doorbell != 0) {
+        return std::unexpected(FrameError::reserved_not_zero);
     }
     // Only a short frame may carry Ethernet's zero padding.
     const auto tail = rest.subspan(body);

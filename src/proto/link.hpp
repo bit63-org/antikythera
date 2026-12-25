@@ -103,6 +103,10 @@
 //                                      (host_lifecycle.hpp): stage the host
 //                                      firmware policy as a pending BIOS
 //                                      job, accepted only at enrollment
+//   helm_group    controller -> helm   a HelmGroup (helm_group.hpp): how
+//                                      many helm guests a `kvm` server runs
+//                                      and the standbys' image, relayed to
+//                                      hull as HELM_GROUP
 //
 //   security_policy controller -> helm a SecurityPolicy
 //                                      (security_policy.hpp), for the
@@ -116,7 +120,8 @@
 // fleet-scale-networking; the AZ cold start (.kiro/specs/cold-start/) owns
 // 23-24 and server provisioning (.kiro/specs/server-provisioning/) 21-22
 // and 25; the BlueField-2 control card (.kiro/specs/bluefield2-control-card/)
-// owns 26 and 28 (27 is reserved by .kiro/specs/helm-kvm-guests/).
+// owns 26 and 28, and helm on KVM guests (.kiro/specs/helm-kvm-guests/)
+// 27.
 // The known types are not one contiguous range.
 //
 // host_power, decommission and host_firmware_apply are signed with the
@@ -124,10 +129,10 @@
 // carry a sequence number from the envelope space; helm verifies them
 // itself, since helm is the one that acts on them.
 //
-// standing_set, power_policy, boot_image and card_placement are signed and
-// kept by helm in its sealed store across power loss; helm verifies them
-// itself (it acts on them with no controller), and hull verifies a
-// standing set again before it starts anything from it.
+// standing_set, power_policy, boot_image, card_placement and helm_group
+// are signed and kept by helm in its sealed store across power loss; helm
+// verifies them itself (it acts on them with no controller), and hull
+// verifies a standing set or a helm group again before it acts on one.
 //
 // The block volume records (.kiro/specs/block-volume-service/ task 12):
 // helm forwards replica_config, volume_op and lease_grant to its storage
@@ -197,6 +202,7 @@
 #include "proto/codec.hpp"
 #include "proto/der.hpp"
 #include "proto/envelope.hpp"
+#include "proto/helm_group.hpp"
 #include "proto/group_members.hpp"
 #include "proto/group_policy.hpp"
 #include "proto/host_lifecycle.hpp"
@@ -256,6 +262,7 @@ inline constexpr std::size_t max_record_payload =
               decommission_size,
               boot_image_size,
               card_placement_size,
+              helm_group_size,
               host_firmware_apply_size,
               max_security_policy_size,
               max_edge_mapping_size,
@@ -296,6 +303,7 @@ enum class RecordType : std::uint16_t {
     power_policy = 24,
     boot_image = 25,
     card_placement = 26,
+    helm_group = 27,
     host_firmware_apply = 28,
     vtep_credential = 30,
     credential_revocations = 31,
@@ -369,12 +377,11 @@ struct RoleCertificate {
 namespace detail {
 
 [[nodiscard]] constexpr auto known(RecordType t) noexcept -> bool {
-    return (t >= RecordType::envelope && t <= RecordType::card_placement) ||
+    return (t >= RecordType::envelope && t <= RecordType::host_firmware_apply) ||
            t == RecordType::vtep_credential || t == RecordType::credential_revocations ||
            t == RecordType::rotate_vtep_key || t == RecordType::cell_key_certificate ||
            t == RecordType::cell_key_revocations || t == RecordType::frame_notice ||
-           t == RecordType::vpc_stream || t == RecordType::edge_group ||
-           t == RecordType::host_firmware_apply;
+           t == RecordType::vpc_stream || t == RecordType::edge_group;
 }
 
 }  // namespace detail

@@ -113,6 +113,10 @@ enum class Type : std::uint16_t {
     standing_chunk = 0x0050,  // part of the standing set
     standing_start = 0x0051,  // start one instance of that set
     cell_key_chunk = 0x0052,  // part of a cell key certificate or revocation list
+    // helm's relays on `kvm` (.kiro/specs/helm-kvm-guests/): unsigned slots
+    // whose body is a controller-signed link record, see is_helm_command.
+    host_power = 0x0060,  // a proto::HostPower record: power the host off or cycle it
+    helm_group = 0x0061,  // a proto::HelmGroup record: grow, shrink or hand over the group
 
     // Responses (host agent -> control plane).
     response = 0x0100,
@@ -142,6 +146,16 @@ enum class Type : std::uint16_t {
 // controller may rotate its key while the host runs, and hull holds its
 // certified keys in memory only, so helm sends every one again after
 // HOST_FAULT agent_restarted.
+//
+// HOST_POWER and HELM_GROUP (helm-kvm-guests Requirements 9.2 and 11.1)
+// carry one whole controller-signed link record each, which hull verifies
+// under the record's own key ID and server ID; they are taken at any time.
+// helm relays the frame the controller sent it, unmodified, so the
+// controller's signature is what makes hull act and a compromised helm
+// guest can neither power the host down nor change the helm group by
+// itself. A host_power record's seq is in the server's envelope sequence
+// space, so hull's sequence floor refuses a replayed one; a helm_group
+// record is ordered by its group_version.
 [[nodiscard]] auto is_helm_command(Type t) noexcept -> bool;
 
 struct Header {
@@ -653,13 +667,31 @@ struct BootReleased {
     friend auto operator==(const BootReleased&, const BootReleased&) -> bool = default;
 };
 
+// HOST_POWER: one proto::HostPower frame, exactly proto::host_power_size
+// (0x60) bytes, signature included. HELM_GROUP: one proto::HelmGroup
+// frame, exactly proto::helm_group_size (0x80) bytes. Each must decode
+// strictly as its record; the signature is not checked here.
+inline constexpr std::size_t host_power_body_len = 0x60;
+inline constexpr std::size_t helm_group_body_len = 0x80;
+
+struct HostPowerRelay {
+    std::array<std::byte, host_power_body_len> frame{};
+    friend auto operator==(const HostPowerRelay&, const HostPowerRelay&) -> bool = default;
+};
+
+struct HelmGroupRelay {
+    std::array<std::byte, helm_group_body_len> frame{};
+    friend auto operator==(const HelmGroupRelay&, const HelmGroupRelay&) -> bool = default;
+};
+
 // ---- Any body -------------------------------------------------------------
 
-using Body = std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice,
-                          CreateVolume, DeleteVolume, AttachVolume, DetachVolume, RewrapVolume,
-                          WithdrawDetach, CreateNetwork, DeleteNetwork, Response, VmExited,
-                          DeviceReleased, HostFault, ScrubDone, BootReleased, ConvertVolume,
-                          StandingChunk, StandingStart, CellKeyChunk>;
+using Body =
+    std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice, CreateVolume,
+                 DeleteVolume, AttachVolume, DetachVolume, RewrapVolume, WithdrawDetach,
+                 CreateNetwork, DeleteNetwork, Response, VmExited, DeviceReleased, HostFault,
+                 ScrubDone, BootReleased, ConvertVolume, StandingChunk, StandingStart, CellKeyChunk,
+                 HostPowerRelay, HelmGroupRelay>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

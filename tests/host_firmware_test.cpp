@@ -153,7 +153,7 @@ BOOST_AUTO_TEST_CASE(numbers_are_pinned) {
     BOOST_TEST(static_cast<int>(proto::ReportKind::host_firmware_policy) == 42);
     BOOST_TEST(static_cast<int>(proto::FaultCode::host_firmware_policy) == 11);
     BOOST_TEST(proto::detail::known(proto::RecordType::host_firmware_apply));
-    BOOST_TEST(!proto::detail::known(static_cast<proto::RecordType>(27)));
+    BOOST_TEST(!proto::detail::known(static_cast<proto::RecordType>(29)));
     BOOST_TEST(proto::host_firmware_apply_size == 0x60U);
     BOOST_TEST(proto::host_firmware_apply_magic == 0x4648'4B41U);
 }

@@ -57,6 +57,7 @@ struct EthernetTransportStats {
     std::uint64_t unexpected{0};       // a kind hull does not receive
     std::uint64_t before_hello{0};     // a command before helm acknowledged hello
     std::uint64_t commands{0};         // new command doorbells taken
+    std::uint64_t heartbeats{0};       // from helm on `kvm` (helm-kvm-guests task 5 acts on them)
     std::uint64_t resends{0};          // responses, events and hellos sent again
     std::uint64_t dropped_unacked{0};  // pushed out of a full queue
     std::uint64_t send_failures{0};

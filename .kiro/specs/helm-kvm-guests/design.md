@@ -307,7 +307,7 @@ is the helm disk's promoted slot.
 ## Migration
 
 Within `kvm`, the helm group grows and shrinks live: `helm_group`
-(mailbox 0x0061, from the signed `helm_group` record, link 41) sets the
+(mailbox 0x0061, from the signed `helm_group` record, link 27) sets the
 standby count and their images, and hull starts or stops standbys.
 
 Between profiles, tenant functions are vfio-user sockets on one side and
@@ -356,19 +356,57 @@ L0 (workstation, reliant)
 
 ## Number reservations
 
-Checked against `main` and open drafts on 2026-12-01:
+Checked against `main` and open drafts on 2026-12-01, and again by task 1
+on 2026-12-25 (against `main` and the open `bluefield2-control-card` and
+hull image PRs):
 
 | Space | Numbers |
 |---|---|
 | Profiles | 5 `kvm` |
 | Host image kinds | 6 `helm_guest` (5 is `card`) |
-| Link records | 41 `helm_group` (40 is `card_placement`). Found taken on 2026-12-24 by `bluefield2-control-card` task 1: fleet-cells holds 40-49 (41 is `cell_key_revocations`) and `card_placement` became 26; task 1 here takes the next free number, 27 |
+| Link records | 27 `helm_group`. The 2026-12-01 pick, 41, was found taken on 2026-12-24 by `bluefield2-control-card` task 1: fleet-cells holds 40-49 (41 is `cell_key_revocations`), `card_placement` became 26 and `host_firmware_apply` 28 |
 | Report kinds | 41 `helm_group_status` (40 is `card_status`) |
 | Mailbox commands | 0x0060 `host_power`, 0x0061 `helm_group` |
 | Mailbox frame kinds | 6 `heartbeat` |
 | Trust levels (kythira metal) | `hosted-tpm`, `hosted-software` |
+| Decode errors | `bad_helm_group` |
 
-The first task re-checks them against `main`.
+### Formats (task 1)
+
+- `helm_group` (link 27, `proto/helm_group.hpp`): a fixed 0x80-byte
+  signed frame `'AKHG'` with `group_version`, `guests` (1-3, the active
+  guest included), a `handover` flag and `standby_image`, the digest of
+  the `helm_guest` image the standbys boot (zero: the active guest's).
+  The design asked for "count, images"; one standby image is enough,
+  because a handover leaves every guest on the new image, and a separate
+  `handover` flag makes the controller's intent explicit instead of
+  inferring it from a changed image. A handover needs `guests >= 2` and a
+  non-zero image.
+- The mailbox commands carry whole records. `HOST_POWER` (0x0060) and
+  `HELM_GROUP` (0x0061) are helm commands (unsigned slot, `key_id` 0, like
+  `STANDING_CHUNK`) whose body is exactly the controller-signed
+  `host_power` (link 21, 0x60 bytes) or `helm_group` frame helm received.
+  hull verifies the record's own signature and server ID, and refuses a
+  `host_power` whose `seq` is below its sequence floor (it is in the
+  envelope space). helm therefore relays what it already verifies and
+  keeps, and the controller signs each order once, not once per path.
+  Until tasks 5 and 11 hull answers both `unsupported`.
+- `helm_group_status` (report 41): `group_version` (0: hull.conf's group),
+  the active guest's epoch, failovers since boot, the active guest's id
+  (0 between a fence and a promotion), what the report follows
+  (`HelmGroupChange`), `measured_image` (the image in PCR 13), then one
+  entry per guest (id, `starting/standby/active/fenced`, restarts in
+  place, image) and per software board (oar-net, oar-blk, restarts).
+  Exactly the named guest is active.
+- `hardware_identity`: two of the fixed part's reserved bytes become
+  `key_custody` (`tpm` or `software`, non-zero exactly with profile `kvm`)
+  and `guest_flags` (bit 0 confidential guest, `kvm` only). Earlier
+  reports keep their encoding.
+- `heartbeat` frames carry helm's heartbeat count in the doorbell field,
+  no body, and are never acknowledged.
+- helm names the profile (`profile kvm`) but refuses it as unsupported
+  until its mailbox link, power and boot disk exist, and `boot_image`
+  refuses kind `helm_guest` until task 10 gives it the helm disk's slots.
 
 ## Open questions
 

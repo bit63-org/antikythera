@@ -66,6 +66,11 @@ enum class HostImageKind : std::uint8_t {
     // (.kiro/specs/bluefield2-control-card/ Requirement 4): helm writes it
     // to the card's inactive eMMC slot, never boots it on the host.
     card = 5,
+    // The helm guest image a `kvm` server's hull boots helm from
+    // (.kiro/specs/helm-kvm-guests/ Requirement 8): helm writes it beside
+    // the hull UKI in the inactive slot of the helm disk's ESP, and hull
+    // verifies it before it starts a helm guest from it.
+    helm_guest = 6,
 };
 
 struct HostImage {
@@ -116,7 +121,7 @@ inline auto set_host_image_signature(
 namespace detail {
 
 [[nodiscard]] constexpr auto known(HostImageKind k) noexcept -> bool {
-    return k >= HostImageKind::hull && k <= HostImageKind::card;
+    return k >= HostImageKind::hull && k <= HostImageKind::helm_guest;
 }
 
 [[nodiscard]] inline auto check_host_image(const HostImage& h) noexcept

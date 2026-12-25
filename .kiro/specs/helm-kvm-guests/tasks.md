@@ -7,10 +7,10 @@ cardless host; both need Clark's typed go. This spec builds on
 Ethernet mailbox frame codec and `FrameLink`) and on harbor's board
 processes.
 
-- [ ] 1. Numbers and formats
+- [x] 1. Numbers and formats
   - re-check the reservations in the design against `main`;
     `Profile::kvm = 5`; `HostImageKind::helm_guest = 6`; `helm_group`
-    record (link 41) and `helm_group_status` report (kind 41) codecs with
+    record (link 27) and `helm_group_status` report (kind 41) codecs with
     vectors and fuzz targets; mailbox commands `host_power` (0x0060) and
     `helm_group` (0x0061); frame kind `heartbeat = 6`; trust fields in
     `hardware_identity`

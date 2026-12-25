@@ -316,8 +316,9 @@ BOOST_AUTO_TEST_CASE(http_boot_directives_parse) {
 }
 
 BOOST_AUTO_TEST_CASE(profile_names_and_transports) {
-    for (const auto p : {proto::Profile::harbor, proto::Profile::backplane,
-                         proto::Profile::bluefield2, proto::Profile::bluefield3}) {
+    for (const auto p :
+         {proto::Profile::harbor, proto::Profile::backplane, proto::Profile::bluefield2,
+          proto::Profile::bluefield3, proto::Profile::kvm}) {
         BOOST_TEST((helm::parse_profile(helm::profile_name(p)) == p));
     }
     BOOST_TEST(!helm::parse_profile("").has_value());
@@ -328,6 +329,18 @@ BOOST_AUTO_TEST_CASE(profile_names_and_transports) {
          {proto::Profile::harbor, proto::Profile::backplane, proto::Profile::bluefield3}) {
         BOOST_TEST((helm::mailbox_transport(p) == proto::MailboxTransport::bar0));
     }
+}
+
+// helm-kvm-guests task 1: the profile has its name and number, but helm
+// refuses it until its mailbox link, power and boot disk exist (tasks 2,
+// 10 and 11), as dpu-profiles Requirement 1.1 asks.
+BOOST_AUTO_TEST_CASE(kvm_profile_is_named_but_refused) {
+    BOOST_TEST(static_cast<int>(proto::Profile::kvm) == 5);
+    BOOST_TEST((helm::parse_profile("kvm") == proto::Profile::kvm));
+    BOOST_TEST(!helm::profile_supported(proto::Profile::kvm));
+    BOOST_TEST(
+        contains(error_of(base + "profile kvm\n"), "profile kvm is not supported by this build"));
+    BOOST_TEST(contains(error_of(base + "profile kvm1\n"), "bluefield3 or kvm)"));
 }
 
 // server-provisioning Requirement 2: helm enrolls itself.

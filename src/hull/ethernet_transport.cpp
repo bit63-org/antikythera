@@ -105,6 +105,9 @@ auto EthernetTransport::handle(const mf::Frame& f) -> void {
                 return;
             }
             break;
+        case mf::FrameKind::heartbeat:
+            ++_stats.heartbeats;
+            return;
         case mf::FrameKind::response:
         case mf::FrameKind::event:
         case mf::FrameKind::hello:

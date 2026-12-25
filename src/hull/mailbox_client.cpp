@@ -39,7 +39,8 @@ auto known_command(std::uint16_t raw) -> std::optional<mb::Type> {
         create_vm,     destroy_vm,      list_vms,       vm_status,      attach_device,
         detach_device, create_volume,   delete_volume,  attach_volume,  detach_volume,
         rewrap_volume, withdraw_detach, convert_volume, create_network, delete_network,
-        gpu_vf_config, standing_chunk,  standing_start, cell_key_chunk};
+        gpu_vf_config, standing_chunk,  standing_start, cell_key_chunk, host_power,
+        helm_group};
     const auto* const it = std::ranges::find(commands, static_cast<mb::Type>(raw));
     if (it == commands.end()) {
         return std::nullopt;
@@ -176,6 +177,14 @@ auto MailboxClient::service_helm_command(const mb::Message& msg) -> void {
         }
         ++_stats.commands;
         reply(_cell_keys->chunk(*key_chunk));
+        return;
+    }
+    // The `kvm` relays wait for hull's helm supervisor and HullPower
+    // (helm-kvm-guests tasks 5 and 11); until then hull refuses them.
+    if (std::holds_alternative<mb::HostPowerRelay>(*body) ||
+        std::holds_alternative<mb::HelmGroupRelay>(*body)) {
+        ++_stats.unsupported;
+        reply(mb::Status::unsupported);
         return;
     }
     if (_standing == nullptr) {

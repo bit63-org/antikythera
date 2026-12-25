@@ -103,7 +103,9 @@ auto identity() -> proto::HardwareIdentity {
             .profile = proto::Profile::bluefield2,
             .slots = {},
             .drives = {},
-            .cards = {card(proto::CardUse::combined, "MT2133X00001")}};
+            .cards = {card(proto::CardUse::combined, "MT2133X00001")},
+            .key_custody = std::nullopt,
+            .guest_flags = 0};
 }
 
 // Vector 25's status.

@@ -202,6 +202,12 @@ public:
     // decoded but not verified; `frame` is its exact encoding.
     virtual auto on_host_firmware_apply(const proto::HostFirmwareApply& /*order*/,
                                         std::span<const std::byte> /*frame*/) -> void {}
+    // A helm_group record for this server (helm-kvm-guests Requirements
+    // 10.6 and 11.1), decoded but not verified; `frame` is its exact
+    // encoding, which helm verifies, keeps and relays to hull as the
+    // HELM_GROUP mailbox command's body.
+    virtual auto on_helm_group(const proto::HelmGroup& /*group*/,
+                               std::span<const std::byte> /*frame*/) -> void {}
     // Move one network role's tunnel key to a new epoch
     // (fleet-scale-networking Requirement 1).
     // A network role's VTEP credential, and a cell's revocation list

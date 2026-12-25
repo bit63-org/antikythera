@@ -154,6 +154,11 @@ struct RecordingSink final : helm::ControllerSink {
         -> void override {
         firmware_applies.emplace_back(a, std::vector<std::byte>{frame.begin(), frame.end()});
     }
+    std::vector<std::pair<proto::HelmGroup, std::vector<std::byte>>> helm_groups;
+    auto on_helm_group(const proto::HelmGroup& g, std::span<const std::byte> frame)
+        -> void override {
+        helm_groups.emplace_back(g, std::vector<std::byte>{frame.begin(), frame.end()});
+    }
     std::vector<proto::RotateVtepKey> rotations;
     auto on_rotate_vtep_key(const proto::RotateVtepKey& k) -> void override {
         rotations.push_back(k);
@@ -531,6 +536,20 @@ auto firmware_apply_record(std::uint64_t to) -> std::vector<std::byte> {
     auto f = proto::encode_host_firmware_apply(a);
     BOOST_REQUIRE(f.has_value());
     return framed(RecordType::host_firmware_apply, *f);
+}
+
+auto helm_group_record(std::uint64_t to) -> std::vector<std::byte> {
+    proto::HelmGroup g{.key_id = key,
+                       .server_id = to,
+                       .group_version = 6,
+                       .guests = 2,
+                       .flags = proto::helm_group_handover,
+                       .standby_image = {},
+                       .signature = {}};
+    g.standby_image.fill(std::byte{0xD6});
+    auto f = proto::encode_helm_group(g);
+    BOOST_REQUIRE(f.has_value());
+    return framed(RecordType::helm_group, *f);
 }
 
 auto rotate_record(std::uint64_t to) -> std::vector<std::byte> {
@@ -1014,6 +1033,31 @@ BOOST_FIXTURE_TEST_CASE(host_firmware_applies_reach_the_sink_unmodified, Fixture
     session.on_connected();
     auto bad = firmware_apply_record(server);
     bad[proto::record_header_size + 0x18] = std::byte{9};  // unknown model
+    res = session.on_bytes(bad);
+    BOOST_REQUIRE(!res.has_value());
+    BOOST_TEST((res.error() == SessionError::bad_record));
+}
+
+// helm-kvm-guests task 1: carried to the sink; helm keeps it and relays
+// it to hull in task 5.
+BOOST_FIXTURE_TEST_CASE(helm_groups_reach_the_sink_unmodified, Fixture) {
+    session.on_connected();
+    const auto group = helm_group_record(server);
+    BOOST_REQUIRE(session.on_bytes(group).has_value());
+    BOOST_REQUIRE(sink.helm_groups.size() == 1U);
+    BOOST_TEST(sink.helm_groups[0].first.group_version == 6U);
+    BOOST_TEST(sink.helm_groups[0].first.guests == 2U);
+    BOOST_TEST(std::ranges::equal(sink.helm_groups[0].second,
+                                  std::span{group}.subspan(proto::record_header_size)));
+    session.on_disconnected();
+    session.on_connected();
+    auto res = session.on_bytes(helm_group_record(other_server));
+    BOOST_REQUIRE(!res.has_value());
+    BOOST_TEST((res.error() == SessionError::wrong_server));
+    session.on_disconnected();
+    session.on_connected();
+    auto bad = helm_group_record(server);
+    bad[proto::record_header_size + 0x18] = std::byte{4};  // more than three guests
     res = session.on_bytes(bad);
     BOOST_REQUIRE(!res.has_value());
     BOOST_TEST((res.error() == SessionError::bad_record));

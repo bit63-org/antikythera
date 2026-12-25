@@ -10,6 +10,8 @@
 
 #include "common/wire.hpp"
 #include "helm/device_pool.hpp"
+#include "proto/helm_group.hpp"
+#include "proto/host_lifecycle.hpp"
 
 namespace ak::helm::mailbox {
 
@@ -21,6 +23,9 @@ static_assert(std::to_underlying(DeviceType::blk_fn) == std::to_underlying(Funct
 static_assert(std::to_underlying(DeviceType::gpu_whole) ==
               std::to_underlying(FunctionType::gpu_whole));
 static_assert(std::to_underlying(DeviceType::gpu_vf) == std::to_underlying(FunctionType::gpu_vf));
+static_assert(host_power_body_len == proto::host_power_size);
+static_assert(helm_group_body_len == proto::helm_group_size);
+static_assert(helm_group_body_len <= max_body);
 
 constexpr std::size_t create_vm_body_len = 16;
 constexpr std::size_t destroy_vm_body_len = 9;
@@ -68,6 +73,8 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::standing_chunk:
         case Type::standing_start:
         case Type::cell_key_chunk:
+        case Type::host_power:
+        case Type::helm_group:
         case Type::response:
         case Type::vm_exited:
         case Type::device_released:
@@ -559,6 +566,23 @@ auto decode_standing_start(const Message& msg) noexcept -> std::expected<Standin
     return out;
 }
 
+// HOST_POWER and HELM_GROUP: the body is one whole record, which must
+// decode strictly as that record.
+template<typename Relay, typename Decode>
+auto decode_relay(const Message& msg, Type type, Decode decode) noexcept
+    -> std::expected<Relay, BodyError> {
+    Relay out;
+    auto r = check_shape(msg, type, out.frame.size());
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    std::ranges::copy(msg.body_bytes(), out.frame.begin());
+    if (!decode(std::span<const std::byte>{out.frame})) {
+        return invalid();
+    }
+    return out;
+}
+
 // Widens expected<T> to expected<Body>.
 template<typename T>
 auto to_body(std::expected<T, BodyError> r) noexcept -> std::expected<Body, BodyError> {
@@ -579,7 +603,8 @@ auto is_command(Type t) noexcept -> bool {
 }
 
 auto is_helm_command(Type t) noexcept -> bool {
-    return t == Type::standing_chunk || t == Type::standing_start || t == Type::cell_key_chunk;
+    return t == Type::standing_chunk || t == Type::standing_start || t == Type::cell_key_chunk ||
+           t == Type::host_power || t == Type::helm_group;
 }
 
 auto to_string(DecodeError e) noexcept -> const char* {
@@ -783,6 +808,16 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
             return to_body(decode_standing_start(msg));
         case Type::cell_key_chunk:
             return to_body(decode_cell_key_chunk(msg));
+        case Type::host_power:
+            return to_body(decode_relay<HostPowerRelay>(
+                msg, Type::host_power, [](std::span<const std::byte> f) {
+                    return proto::decode_host_power(f).has_value();
+                }));
+        case Type::helm_group:
+            return to_body(decode_relay<HelmGroupRelay>(
+                msg, Type::helm_group, [](std::span<const std::byte> f) {
+                    return proto::decode_helm_group(f).has_value();
+                }));
         case Type::response:
             return to_body(decode_response(msg));
         case Type::vm_exited:
@@ -826,6 +861,8 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const StandingChunk&) { return Type::standing_chunk; },
                           [](const StandingStart&) { return Type::standing_start; },
                           [](const CellKeyChunk&) { return Type::cell_key_chunk; },
+                          [](const HostPowerRelay&) { return Type::host_power; },
+                          [](const HelmGroupRelay&) { return Type::helm_group; },
                       },
                       body);
 }
@@ -957,6 +994,8 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                        w.le16(b.index);
                        w.bytes(std::array<std::byte, 6>{});
                    },
+                   [&](const HostPowerRelay& b) { w.bytes(b.frame); },
+                   [&](const HelmGroupRelay& b) { w.bytes(b.frame); },
                },
                body);
     return out;

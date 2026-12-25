@@ -1,0 +1,90 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# The vfio-user side of the tree, which ci.yml builds with AK_VFIO_USER=OFF
+# (its jobs take libraries from the Ubuntu archive, which has no
+# libvfio-user). Builds libvfio-user as the overlay port does, with every
+# patch, runs upstream's unit tests on it, then builds the vfio-user
+# servers and runs the tests that need them: the mailbox smoke and the
+# storage VM's vsock transport and memory windows (storage-vm-nvme task 3).
+#
+# On a GitHub-hosted VM so it can load vsock_loopback (an ARC runner pod
+# cannot), and only when vfio-user code changes. A workflow of its own so
+# its hosted queue never holds ci.yml's concurrency group. Not a required
+# check.
+
+name: vfio-user
+
+on:
+  pull_request:
+    paths:
+      - "vcpkg-overlays/libvfio-user/**"
+      - "src/oar/vfu/**"
+      - "src/oar/testdev/**"
+      - "src/helm/mailbox_vfu*"
+      - "tests/vfu_*"
+      - "tests/mailbox_vfu*"
+      - "harbor/mailbox_smoke.py"
+      - ".github/scripts/build-libvfio-user.sh"
+      - ".github/workflows/vfio-user.yml"
+  push:
+    branches: [main]
+    paths:
+      - "vcpkg-overlays/libvfio-user/**"
+      - "src/oar/vfu/**"
+      - "src/oar/testdev/**"
+      - "src/helm/mailbox_vfu*"
+      - "tests/vfu_*"
+      - "tests/mailbox_vfu*"
+      - "harbor/mailbox_smoke.py"
+      - ".github/scripts/build-libvfio-user.sh"
+      - ".github/workflows/vfio-user.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vfio-user-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CMAKE_GENERATOR: Ninja
+
+jobs:
+  vfio-user:
+    name: vfio-user
+    runs-on: ubuntu-24.04
+    # The toolchain install alone has taken 17 minutes on a slow mirror.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            g++-14 cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config \
+            meson libjson-c-dev libcmocka-dev python3
+          # vsock loopback (CID 1) for the vsock transport's tests.
+          sudo modprobe vsock_loopback
+
+      - name: libvfio-user (overlay port's commit and patches)
+        run: .github/scripts/build-libvfio-user.sh "$RUNNER_TEMP/libvfio-user" --test
+
+      - name: Build
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DAK_COMPILER_LAUNCHER=none \
+            -DAK_VFIO_USER=ON \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user"
+          grep -q '^AK_HAS_VFU_WINDOWS:INTERNAL=1' build/CMakeCache.txt
+          cmake --build build --parallel "$(nproc)" --target \
+            ak-testdev ak-helm ak-oar-net ak-oar-blk mailbox_vfu_probe vfu_storage_test
+
+      - name: Test
+        env:
+          AK_REQUIRE_VSOCK_LOOPBACK: "1"
+        run: ctest --test-dir build --output-on-failure -R '^(mailbox_vfu_smoke|vfu_storage_test)$'

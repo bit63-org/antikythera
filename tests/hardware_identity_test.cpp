@@ -119,6 +119,37 @@ BOOST_AUTO_TEST_CASE(the_report_carries_helm_slots_and_storage_drives) {
     BOOST_TEST(with_host.cpu_count == 8U);
 }
 
+// helm-kvm-guests task 7: a helm guest reports where its keys are, which
+// the controller records as the host's trust level.
+BOOST_AUTO_TEST_CASE(a_helm_guest_reports_its_key_custody) {
+    auto h = helm_identity();
+    h.profile = proto::Profile::kvm;
+    helm::HardwareIdentityTracker software{server, h, nullptr};
+    const auto id = software.current();
+    BOOST_TEST((id.key_custody == std::optional{proto::KeyCustody::software}));
+    BOOST_TEST(id.guest_flags == 0U);
+    BOOST_TEST(
+        proto::encode_report({.server_id = server, .report_seq = 1, .body = id}).has_value());
+
+    h.key_custody = proto::KeyCustody::tpm;
+    h.guest_flags = proto::guest_confidential;
+    helm::HardwareIdentityTracker tpm{server, h, nullptr};
+    const auto with_tpm = tpm.current();
+    BOOST_TEST((with_tpm.key_custody == std::optional{proto::KeyCustody::tpm}));
+    BOOST_TEST(with_tpm.guest_flags == proto::guest_confidential);
+    BOOST_TEST(
+        proto::encode_report({.server_id = server, .report_seq = 1, .body = with_tpm}).has_value());
+
+    // Only kvm reports either: the report refuses them elsewhere.
+    h.profile = proto::Profile::harbor;
+    helm::HardwareIdentityTracker harbor{server, h, nullptr};
+    const auto plain = harbor.current();
+    BOOST_TEST(!plain.key_custody.has_value());
+    BOOST_TEST(plain.guest_flags == 0U);
+    BOOST_TEST(
+        proto::encode_report({.server_id = server, .report_seq = 1, .body = plain}).has_value());
+}
+
 BOOST_AUTO_TEST_CASE(a_report_is_sent_first_and_then_only_on_change) {
     helm::HardwareIdentityTracker t{server, helm_identity(), nullptr};
     t.set_slot(1, oar::Role::blk, board("BLK-1"));

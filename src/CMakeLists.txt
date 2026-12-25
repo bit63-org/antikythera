@@ -162,6 +162,7 @@ add_library(ak_helm
   helm/mailbox_device.cpp
   helm/ethernet_mailbox.cpp
   helm/frame_link.cpp
+  helm/vsock_link.cpp
   helm/mctp.cpp
   helm/oar_link.cpp
   helm/oar_protocol.cpp

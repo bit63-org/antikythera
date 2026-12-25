@@ -16,7 +16,7 @@ processes.
     `hardware_identity`
   - _Requirements: 1.1, 1.4, 2.6, 10.8_
 
-- [ ] 2. `VsockLink`
+- [x] 2. `VsockLink`
   - length-prefixed `FrameLink` over a Unix stream socket (host) and
     `AF_VSOCK` (guest); hull-side length check before the body; the
     existing Ethernet mailbox tests run over it; fuzz target for the

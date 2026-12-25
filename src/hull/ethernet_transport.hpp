@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <optional>
 
 #include "helm/frame_link.hpp"
 #include "helm/mailbox.hpp"
@@ -57,7 +58,7 @@ struct EthernetTransportStats {
     std::uint64_t unexpected{0};       // a kind hull does not receive
     std::uint64_t before_hello{0};     // a command before helm acknowledged hello
     std::uint64_t commands{0};         // new command doorbells taken
-    std::uint64_t heartbeats{0};       // from helm on `kvm` (helm-kvm-guests task 5 acts on them)
+    std::uint64_t heartbeats{0};       // from helm on `kvm`, this boot's epoch
     std::uint64_t resends{0};          // responses, events and hellos sent again
     std::uint64_t dropped_unacked{0};  // pushed out of a full queue
     std::uint64_t send_failures{0};
@@ -86,6 +87,13 @@ public:
 
     [[nodiscard]] auto fd() const noexcept -> int { return _link->fd(); }
     [[nodiscard]] auto hello_acknowledged() const noexcept -> bool { return _hello_acked; }
+    // When helm's last heartbeat arrived, and its number (helm-kvm-guests
+    // Requirement 10.3); nullopt before the first. hull's helm supervisor
+    // fences the active guest once three intervals pass without one.
+    [[nodiscard]] auto last_heartbeat() const noexcept -> std::optional<Clock::time_point> {
+        return _last_heartbeat;
+    }
+    [[nodiscard]] auto heartbeat_number() const noexcept -> std::uint32_t { return _heartbeat; }
     [[nodiscard]] auto stats() const noexcept -> const EthernetTransportStats& { return _stats; }
 
 private:
@@ -118,6 +126,8 @@ private:
     helm::mailbox::Slot _command{};
     Outbox _responses;
     Outbox _events;
+    std::optional<Clock::time_point> _last_heartbeat;
+    std::uint32_t _heartbeat{0};
     EthernetTransportStats _stats;
 };
 

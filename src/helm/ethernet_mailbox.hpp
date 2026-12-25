@@ -24,6 +24,12 @@
 // acted on; the router times it out) and restarts both counts, then
 // acknowledges the hello. hull takes no command before that acknowledgement.
 //
+// heartbeat (helm-kvm-guests Requirement 10.3): on `kvm`, where helm runs
+// in a guest hull may fence, enable_heartbeat() makes tick() send a
+// heartbeat frame every interval, numbered from 1. tick() runs on helm's
+// loop thread, so a helm whose loop hangs stops sending them even while
+// its guest kernel still answers on the link.
+//
 // The epoch is the low 32 bits of the boot epoch hull was given in its
 // provisioning frame; frames of another epoch are dropped, so nothing from
 // an earlier boot is taken for this one.
@@ -55,6 +61,7 @@ struct EthernetMailboxStats {
     std::uint64_t out_of_order{0};  // beyond a gap; hull resends
     std::uint64_t resends{0};       // command frames sent again
     std::uint64_t hellos{0};
+    std::uint64_t heartbeats{0};  // sent
     std::uint64_t send_failures{0};
 };
 
@@ -62,6 +69,8 @@ class EthernetMailbox final : public MailboxTransport {
 public:
     using Clock = std::chrono::steady_clock;
     static constexpr std::chrono::milliseconds default_resend{50};
+    // The design's interval; hull fences after three missed.
+    static constexpr std::chrono::milliseconds default_heartbeat{5000};
 
     // `link` outlives the transport. `clock` stands in for the steady clock
     // in tests.
@@ -80,8 +89,12 @@ public:
 
     // Handles every frame waiting on the link.
     auto pump() -> void;
-    // Resends the pending command if it has gone unacknowledged too long.
+    // Resends the pending command if it has gone unacknowledged too long,
+    // and sends a heartbeat when one is due.
     auto tick() -> void;
+
+    // Sends a heartbeat at every `interval` from the next tick() on.
+    auto enable_heartbeat(std::chrono::milliseconds interval = default_heartbeat) -> void;
 
     [[nodiscard]] auto fd() const noexcept -> int { return _link->fd(); }
     [[nodiscard]] auto stats() const -> EthernetMailboxStats;
@@ -114,6 +127,9 @@ private:
     std::optional<Pending> _pending;
     std::uint32_t _responses_seen{0};  // the last response number handed on
     std::uint32_t _events_seen{0};
+    std::optional<std::chrono::milliseconds> _heartbeat;
+    std::optional<Clock::time_point> _last_heartbeat;
+    std::uint32_t _heartbeat_count{0};
     EthernetMailboxStats _stats;
 };
 

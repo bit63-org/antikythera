@@ -10,7 +10,8 @@
 //      under UEFI, efivarfs (the root is the read-only erofs dm-verity set
 //      up from the kernel command line);
 //   2. read /etc/ak-card/init.conf (card/init_config.hpp) and create its
-//      cgroups with their limits;
+//      cgroups with their limits, then its links and addresses
+//      (card/net_setup.hpp; skipped with --no-mount);
 //   3. run each oneshot to completion, in order: the host restriction
 //      unit is one;
 //   4. start every service, and the console if the debug image has one,
@@ -64,6 +65,7 @@
 #include <vector>
 
 #include "card/init_config.hpp"
+#include "card/net_setup.hpp"
 #include "card/supervisor.hpp"
 #include "helm/card_placement.hpp"
 #include "helm/card_status.hpp"
@@ -469,6 +471,14 @@ auto main(int argc, char** argv) -> int {
     }
     if (auto ok = apply_budgets(options.cgroup_root, *config); !ok) {
         die(ok.error());
+    }
+    // The links and the out-of-band address before anything starts, so
+    // helm finds its interfaces by the names helm.conf uses. Failures are
+    // logged, not fatal: helm keeps the host parked until it is reachable.
+    if (options.mount) {
+        for (const auto& problem : configure_network(*config)) {
+            log("network: " + problem);
+        }
     }
     const auto part = card_part(options);
     log("running as a " + part + " card");

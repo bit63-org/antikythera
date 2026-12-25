@@ -371,6 +371,14 @@ add_test(NAME ethernet_mailbox_netns
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/ethernet_mailbox_netns.sh
                  $<TARGET_FILE:ethernet_mailbox_peer>)
 set_tests_properties(ethernet_mailbox_netns PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+# The card's links and out-of-band address (ak-card-init's link and
+# address lines) on a veth pair. Root only; CI runs tests/card_net_netns.sh
+# under sudo.
+add_executable(card_net_peer card_net_peer.cpp)
+target_link_libraries(card_net_peer PRIVATE ak::card ak::warnings)
+add_test(NAME card_net_netns
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/card_net_netns.sh $<TARGET_FILE:card_net_peer>)
+set_tests_properties(card_net_netns PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 # bluefield2-control-card task 9: the card sideband through AF_PACKET on a
 # veth pair. Root only; CI runs tests/sideband_ethernet_netns.sh under sudo.
 add_executable(sideband_ethernet_peer sideband_ethernet_peer.cpp)

@@ -239,6 +239,37 @@ BOOST_AUTO_TEST_CASE(roles_pick_the_services_of_a_part) {
     BOOST_TEST(!card::starts_in(none, "data", none.programs[0]));
 }
 
+// The links and the out-of-band address, set before anything starts.
+BOOST_AUTO_TEST_CASE(links_and_addresses_parse) {
+    const auto c = card::parse_init_config(
+        "link 52:54:BF:00:00:01 oob0\nlink 52:54:bf:00:00:10 pf0hpf\n"
+        "address oob0 10.0.2.15/24 via 10.0.2.2\naddress eth3 192.168.1.4/32\n");
+    BOOST_REQUIRE(c.has_value());
+    BOOST_REQUIRE(c->links.size() == 2U);
+    BOOST_TEST((c->links[0].mac == std::array<std::uint8_t, 6>{0x52, 0x54, 0xbf, 0, 0, 1}));
+    BOOST_TEST(c->links[1].name == "pf0hpf");
+    BOOST_REQUIRE(c->addresses.size() == 2U);
+    BOOST_TEST(c->addresses[0].interface == "oob0");
+    BOOST_TEST((c->addresses[0].address == std::array<std::uint8_t, 4>{10, 0, 2, 15}));
+    BOOST_TEST(c->addresses[0].prefix == 24U);
+    BOOST_TEST((*c->addresses[0].gateway == std::array<std::uint8_t, 4>{10, 0, 2, 2}));
+    BOOST_TEST(!c->addresses[1].gateway.has_value());
+
+    for (const auto* bad :
+         {"link 52:54:bf:00:00 oob0\n", "link 52:54:bf:00:00:0g oob0\n",
+          "link 52:54:bf:00:00:01 Oob0\n", "link 52:54:bf:00:00:01 sixteen-chars-xx\n",
+          "link 52:54:bf:00:00:01 a\nlink 52:54:bf:00:00:01 b\n",
+          "link 52:54:bf:00:00:01 a\nlink 52:54:bf:00:00:02 a\n", "address a 10.0.2.15\n",
+          "address a 10.0.2.15/0\n", "address a 10.0.2.15/33\n", "address a 10.0.2/24\n",
+          "address a 10.0.2.256/24\n", "address a 10.0.02.1/24\n",
+          "address a 10.0.2.1/24\naddress a 10.0.2.2/24\n", "address a 10.0.2.1/24 to 10.0.2.2\n",
+          "address a 10.0.2.1/24 via 10.0.2.2\naddress b 10.0.3.1/24 via 10.0.3.2\n"}) {
+        BOOST_TEST((error_of(bad).error == InitConfigError::bad_address), bad);
+    }
+    BOOST_TEST((error_of("link 52:54:bf:00:00:01\n").error == InitConfigError::missing_field));
+    BOOST_TEST((error_of("address a 10.0.2.1/24 via\n").error == InitConfigError::missing_field));
+}
+
 BOOST_AUTO_TEST_CASE(comments_blank_lines_and_crlf) {
     const auto c = card::parse_init_config("\n  # x\r\ncgroup a # trailing\r\n\t\n").value();
     BOOST_TEST(c.cgroups.size() == 1U);

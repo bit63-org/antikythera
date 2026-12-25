@@ -126,6 +126,25 @@
 //                               card-device
 //   card-use combined|control   what this card does (default combined; the
 //                               split placement's control card is control)
+//   card-efivars DIR            the card's UEFI variables (efivarfs,
+//                               /sys/firmware/efi/efivars): card_placement
+//                               records set this card's part for its next
+//                               boot there (bluefield2-control-card task 9).
+//                               Optional: without, a kept placement takes
+//                               effect only when set by hand
+//   card-slots ESP_DIR          update the card's own image (task 6): the
+//                               eMMC's partitions found by label under
+//                               /sys/class/block, the ESP mounted at
+//                               ESP_DIR to write a UKI. Requires
+//                               card-efivars and store. Optional: without,
+//                               card images are refused
+//   card-watchdog DEV           pet the card's watchdog (task 8; the SBSA
+//                               watchdog, /dev/watchdog0) from helm's loop
+//   card-status EMMC_DIR        report card_status (task 8): loads, roles,
+//                               temperatures and the eMMC's life from
+//                               EMMC_DIR (/sys/block/mmcblk0/device)
+//                               The four card- directives above need
+//                               card-device or card-facts
 //   bmc-redfish HOST:PORT       the host's BMC, over Redfish (HTTPS), or
 //   bmc-ipmi HOST:PORT          over IPMI with ipmitool: helm drives the
 //                               host's power through it (dpu-profiles
@@ -254,6 +273,10 @@ struct HelmConfig {
     std::optional<std::filesystem::path> card_facts;  // harbor's stand-in
     std::optional<std::filesystem::path> card_restriction;
     proto::CardUse card_use{proto::CardUse::combined};
+    std::optional<std::filesystem::path> card_efivars;
+    std::optional<std::filesystem::path> card_slots;  // the ESP's mount point
+    std::optional<std::filesystem::path> card_watchdog;
+    std::optional<std::filesystem::path> card_status;  // the eMMC's sysfs device
     // The host's BMC (bluefield2). nullopt: no BMC.
     enum class BmcProtocol : std::uint8_t {
         redfish,

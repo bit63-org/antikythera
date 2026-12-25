@@ -263,6 +263,11 @@ auto BlkRole::prepare_function(const oar::PrepareFunction& request) -> oar::Stat
     if (request.type != helm::FunctionType::blk_fn || cfg == nullptr) {
         return oar::Status::wrong_type;
     }
+    // This role's functions are virtio-blk; the other interfaces come from a
+    // storage VM's oar-blk (.kiro/specs/storage-vm-nvme/ tasks 9 and 17).
+    if (cfg->guest_interface() != proto::GuestBlockInterface::virtio_blk) {
+        return oar::Status::unsupported;
+    }
     if (s->active || slot_of_volume(cfg->volume_id) != nullptr || copying(cfg->volume_id)) {
         return oar::Status::busy;
     }

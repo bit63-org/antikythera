@@ -502,17 +502,28 @@ VM, and the native-lvol fast path.
 
 ## Number reservations
 
-Checked against `main` and open drafts on 2026-12-03:
+Checked against `main` and open drafts on 2026-12-03, and again in task 1
+on 2026-12-25 against `main` and `helm-kvm-guests` task 1 (which took
+`hardware_identity`'s `key_custody` and `guest_flags` bytes):
 
 | Space | Numbers |
 |---|---|
 | Host image kinds | 7 `storage_vm` (5 `card`, 6 `helm_guest` are reserved by earlier specs) |
-| Guest block interfaces (new, `hardware_identity` and `prepare_function`) | 1 `virtio_blk`, 2 `nvme`, 3 `nvme_tcp`, 4 `iscsi` |
+| Guest block interfaces (new `GuestBlockInterface`, `hardware_identity` and `prepare_function`) | 1 `virtio_blk`, 2 `nvme`, 3 `nvme_tcp`, 4 `iscsi` |
+| `hardware_identity` | `block_interfaces` u8 (bit n-1 per interface n; 0 from an older helm: virtio-blk only) and `storage_vms` u8, after `guest_flags`; `rsvd [2]` left |
+| Capacity report | the reserved byte after `slot` becomes `storage_vm` (0 or 1..8); a 20-byte storage VM part (state, vCPUs, IOPS and bandwidth budget) follows the header exactly when it is non-zero; each drive's first reserved byte becomes the NVMe SMART `critical_warning` |
+| `StorageVmState` | 1 `running`, 2 `recovering`, 3 `draining` |
+| `prepare_function` | blk_fn config's trailing reserved u32 becomes `interface u8` (0: none named, virtio-blk) + `rsvd [3]` |
+| Decode errors | `bad_storage_vm` |
+| Storage VMs per host | at most 8 |
 | Inventory function kinds | `vfio-user storage-vm <n>` |
 | `hull.conf` directives | `storage-vm`, `storage-vm-drive`, `storage-vm-net` |
-| oar-net | one reserved link-local service subnet for storage targets (picked in task 1 beside the instance metadata address) |
+| oar-net storage target | 169.254.169.252 and fd00:ec2::252 (beside the metadata address; .253 and .123 stay free for the meanings AWS gives them), NVMe/TCP port 4420, iSCSI port 3260 |
 
-The first task re-checks them against `main`.
+helm leaves `interface` unnamed until the controller chooses one per
+attachment (task 9), so a helm with this field still talks to an oar-blk
+without it. The controller's choice reaches helm with the attach command
+in task 9.
 
 ## Open questions
 

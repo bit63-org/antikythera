@@ -730,6 +730,28 @@ BOOST_AUTO_TEST_CASE(prepare_and_key_rules) {
                                      .type = ak::helm::FunctionType::nic_vf,
                                      .vm_id = vm_one,
                                      .config = oar::NicConfig{}}) == oar::Status::wrong_type));
+    // This role serves virtio-blk only; the other interfaces are a storage
+    // VM's (storage-vm-nvme tasks 9 and 17).
+    for (const auto i :
+         {ak::proto::GuestBlockInterface::nvme, ak::proto::GuestBlockInterface::nvme_tcp,
+          ak::proto::GuestBlockInterface::iscsi}) {
+        BOOST_TEST((rig.role->prepare_function(
+                        {.fn = fn0,
+                         .type = ak::helm::FunctionType::blk_fn,
+                         .vm_id = vm_one,
+                         .config = oar::BlkConfig{.volume_id = vol_one, .interface = i}}) ==
+                    oar::Status::unsupported));
+    }
+    BOOST_TEST(!rig.role->attached(fn0).has_value());
+    BOOST_TEST(
+        (rig.role->prepare_function(
+             {.fn = fn0,
+              .type = ak::helm::FunctionType::blk_fn,
+              .vm_id = vm_one,
+              .config = oar::BlkConfig{.volume_id = vol_one,
+                                       .interface = ak::proto::GuestBlockInterface::virtio_blk}}) ==
+         oar::Status::ok));
+    BOOST_TEST((rig.clean(fn0) == oar::Status::ok));
     // Not the owner, or no such volume: refused, nothing attached.
     BOOST_TEST((rig.prepare(fn0, vm_two, vol_one) == oar::Status::failed));
     BOOST_TEST((rig.prepare(fn0, vm_one, 0x999) == oar::Status::failed));

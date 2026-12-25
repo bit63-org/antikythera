@@ -482,7 +482,8 @@ BOOST_AUTO_TEST_CASE(belong_to_kvm_alone) {
     b[fixed_tail] = std::byte{0};  // no custody
     BOOST_TEST((decoded_error(b) == DecodeError::unknown_value));
     b = good;
-    b[fixed_tail + 2] = std::byte{1};
+    // storage-vm-nvme took the next two bytes (block_interfaces, storage_vms).
+    b[fixed_tail + 4] = std::byte{1};
     BOOST_TEST((decoded_error(b) == DecodeError::reserved_not_zero));
 }
 

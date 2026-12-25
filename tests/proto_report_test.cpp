@@ -1603,7 +1603,8 @@ BOOST_AUTO_TEST_CASE(khold_rules_are_enforced_both_ways) {
     b[body + proto::group_status_fixed_size + 52] = std::byte{1};
     BOOST_TEST((proto::decode_report(b).error() == DecodeError::reserved_not_zero));
     b = encoded(make_report(sample_capacity()));
-    b[body + proto::capacity_fixed_size + 2] = std::byte{1};
+    // Byte 2 of a drive is its SMART critical warning (storage-vm-nvme).
+    b[body + proto::capacity_fixed_size + 3] = std::byte{1};
     BOOST_TEST((proto::decode_report(b).error() == DecodeError::reserved_not_zero));
     b = encoded(make_report(sample_group_fault()));
     b[body + 47] = std::byte{1};

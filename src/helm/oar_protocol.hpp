@@ -19,10 +19,13 @@
 //                       8  vm_id u64 | 16 per-type config:
 //                         nic_vf: nic_id u64 | vni u32 | mac [6] | reserved u16  (20 bytes)
 //                         blk_fn: volume_id u64 | attachment_id u64 | generation u32
-//                                 | reserved u32                               (24 bytes)
+//                                 | interface u8 | reserved [3]                (24 bytes)
 //                                 (attachment_id and generation zero for a local or
 //                                 image volume; both non-zero for a network volume,
-//                                 whose ReplicaConfig the role already has)
+//                                 whose ReplicaConfig the role already has;
+//                                 interface is the GuestBlockInterface the guest sees,
+//                                 storage-vm-nvme Requirement 6.2, or 0 for none named,
+//                                 as from a helm that predates it: virtio_blk)
 //                         gpu_whole, gpu_vf: nothing
 //   clean_function      0  fn u16 | 2  action u8 (CleaningAction) | 3  reserved u8
 //   deliver_key         0  fn u16 | 2  reserved u16 | 4  reserved u32 | 8  volume_id u64
@@ -695,8 +698,16 @@ struct BlkConfig {
     // zero for a volume on the role's own media.
     std::uint64_t attachment_id{0};
     std::uint32_t generation{0};
+    // How the guest sees the volume; nullopt (0 on the wire) for none named,
+    // which is virtio-blk. A role serves only the interfaces its placement
+    // offers (hardware_identity's block_interfaces) and refuses the rest
+    // with Status::unsupported.
+    std::optional<proto::GuestBlockInterface> interface{};
 
     [[nodiscard]] auto network() const noexcept -> bool { return attachment_id != 0; }
+    [[nodiscard]] auto guest_interface() const noexcept -> proto::GuestBlockInterface {
+        return interface.value_or(proto::GuestBlockInterface::virtio_blk);
+    }
 
     friend auto operator==(const BlkConfig&, const BlkConfig&) -> bool = default;
 };

@@ -19,11 +19,20 @@ oar-blk's block layer.
     codec vectors and fuzz targets for every changed record
   - _Requirements: 1.3, 1.5, 6.2, 6.4, 9.4_
 
-- [ ] 2. Cloud Hypervisor checks and patches (paper first, then overlay)
+- [x] 2. Cloud Hypervisor checks and patches (paper first, then overlay)
   - confirm the release with a hot-pluggable ivshmem (shared-memory)
     device and file-backed memory zones; if missing, carry a patch; write
     down the phase 2 notify BAR patch (`ioeventfd` slots with supplied
     fds) for upstream
+  - built: v54.0 has file-backed zones but one cold-plugged ivshmem device
+    behind a feature the release leaves out. Two carried patches
+    (`hull/cloud-hypervisor/patches/`: several windows with hot-add and
+    remove; VFIO DMA into windows), a pinned reproducible build
+    (`build.sh`), a KVM check (`window-check.sh`, CI workflow
+    `storage-vm-cloud-hypervisor`) and the notify BAR on paper, in
+    `docs/storage-vm-cloud-hypervisor.md`. Task 5 must split tenant RAM
+    into power-of-two zones (one window each) and cold-plug the storage
+    VM's drives before any window.
   - _Requirements: 4.2, 4.5_
 
 - [ ] 3. SPDK and libvfio-user overlay ports

@@ -247,8 +247,8 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
         [&](std::size_t n,
             const std::vector<std::string_view>& w) -> std::expected<void, ParseFailure> {
             if (w[0] == "mailbox") {
-                if (w.size() != 2) {
-                    return bad(n, "mailbox takes one <vendor>:<device>");
+                if (w.size() != 2 && (w.size() != 3 || w[2] != "packet")) {
+                    return bad(n, "mailbox takes one <vendor>:<device>, then optionally packet");
                 }
                 if (have_mailbox) {
                     return bad(n, "second mailbox line");
@@ -258,6 +258,7 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
                     return bad(n, "bad PCI ID");
                 }
                 cfg.mailbox = *id;
+                cfg.mailbox_packet = w.size() == 3;
                 have_mailbox = true;
                 return {};
             }
@@ -559,6 +560,49 @@ auto bound_to_vfio(const std::string& bdf, const fs::path& sysfs) -> bool {
     std::error_code ec;
     const auto target = fs::read_symlink(sysfs / "bus" / "pci" / "devices" / bdf / "driver", ec);
     return !ec && target.filename() == "vfio-pci";
+}
+
+auto bind_to_kernel(const std::string& bdf, const fs::path& sysfs)
+    -> std::expected<void, SetupFailure> {
+    if (!valid_bdf(bdf)) {
+        return fail("bind", bdf, EINVAL);
+    }
+    const auto dir = sysfs / "bus" / "pci" / "devices" / bdf;
+    // A newline clears the override (an empty write is refused).
+    if (const int err = write_attr(dir / "driver_override", "\n"); err != 0) {
+        return fail("bind", (dir / "driver_override").string(), err);
+    }
+    if (bound_to_vfio(bdf, sysfs)) {
+        if (const int err = write_attr(dir / "driver" / "unbind", bdf); err != 0) {
+            return fail("unbind", bdf, err);
+        }
+    }
+    if (!fs::is_symlink(dir / "driver")) {
+        if (const int err = write_attr(sysfs / "bus" / "pci" / "drivers_probe", bdf); err != 0) {
+            return fail("probe", bdf, err);
+        }
+    }
+    return {};
+}
+
+auto netdev_of(const std::string& bdf, const fs::path& sysfs)
+    -> std::expected<std::string, SetupFailure> {
+    if (!valid_bdf(bdf)) {
+        return fail("netdev", bdf, EINVAL);
+    }
+    std::error_code ec;
+    std::vector<std::string> names;
+    for (const auto& e :
+         fs::directory_iterator(sysfs / "bus" / "pci" / "devices" / bdf / "net", ec)) {
+        names.push_back(e.path().filename().string());
+    }
+    if (ec || names.empty()) {
+        return fail("netdev", bdf + ": no network interface");
+    }
+    if (names.size() != 1) {
+        return fail("netdev", bdf + ": " + std::to_string(names.size()) + " network interfaces");
+    }
+    return names.front();
 }
 
 auto isolated_group(const std::string& bdf, const fs::path& sysfs)

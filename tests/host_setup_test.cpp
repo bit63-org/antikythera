@@ -171,6 +171,20 @@ BOOST_AUTO_TEST_CASE(parses_the_allow_list) {
     BOOST_TEST(parse_host_config("\tmailbox\t1af4:10ff  \n\n# x\nserver-id cmdline").has_value());
 }
 
+// dpu-profiles Requirement 2, fallback: the host port under its kernel
+// driver as the mailbox.
+BOOST_AUTO_TEST_CASE(parses_a_packet_mailbox) {
+    const auto c = parse_host_config("mailbox 15b3:a2d6 packet\nserver-id cmdline\n");
+    BOOST_TEST_REQUIRE(c.has_value());
+    BOOST_TEST((c->mailbox == PciId{.vendor = 0x15b3, .device = 0xa2d6}));
+    BOOST_TEST(c->mailbox_packet);
+    BOOST_TEST(!parse_host_config(good_config)->mailbox_packet);
+    BOOST_TEST(reason("mailbox 15b3:a2d6 kernel\n") ==
+               "mailbox takes one <vendor>:<device>, then optionally packet");
+    BOOST_TEST(reason("mailbox 15b3:a2d6 packet x\n") ==
+               "mailbox takes one <vendor>:<device>, then optionally packet");
+}
+
 BOOST_AUTO_TEST_CASE(rejects_a_bad_allow_list) {
     BOOST_TEST(reason("") == "no mailbox line");
     BOOST_TEST(reason("mailbox 1af4:10ff\n") == "no server-id line");
@@ -182,7 +196,7 @@ BOOST_AUTO_TEST_CASE(rejects_a_bad_allow_list) {
     BOOST_TEST(reason("mailbox 1af4:10f\nserver-id cmdline\n") == "bad PCI ID");
     BOOST_TEST(reason("mailbox 1af4\nserver-id cmdline\n") == "bad PCI ID");
     BOOST_TEST(reason("mailbox 1af4:10ff x\nserver-id cmdline\n") ==
-               "mailbox takes one <vendor>:<device>");
+               "mailbox takes one <vendor>:<device>, then optionally packet");
     BOOST_TEST(reason(head + "slot 255 port 0000:00:01.0 type nic_vf id 8086:1889\n") ==
                "bad slot number");
     BOOST_TEST(reason(head + "slot 01 port 0000:00:01.0 type nic_vf id 8086:1889\n") ==
@@ -474,6 +488,45 @@ BOOST_AUTO_TEST_CASE(binds_to_vfio_pci) {
     BOOST_TEST(gone.error().sys_errno == ENOENT);
 }
 
+BOOST_AUTO_TEST_CASE(binds_to_the_kernel_driver) {
+    // vfio-pci's: the override is cleared, it is unbound and probed again.
+    FakeSysfs sys;
+    sys.touch("bus/pci/drivers/vfio-pci/unbind");
+    sys.device("0000:00:05.0", {}, "15b3:a2d6", 3, false, "vfio-pci");
+    std::ofstream{sys.root() / "bus/pci/devices/0000:00:05.0/driver_override"} << "vfio-pci";
+    BOOST_TEST_REQUIRE(bind_to_kernel("0000:00:05.0", sys.root()).has_value());
+    BOOST_TEST(slurp(sys.root() / "bus/pci/devices/0000:00:05.0/driver_override") == "\n");
+    BOOST_TEST(slurp(sys.root() / "bus/pci/drivers/vfio-pci/unbind") == "0000:00:05.0");
+
+    // No driver at all: only probed.
+    FakeSysfs bare;
+    bare.device("0000:00:05.0", {}, "15b3:a2d6", 3);
+    BOOST_TEST_REQUIRE(bind_to_kernel("0000:00:05.0", bare.root()).has_value());
+    BOOST_TEST(slurp(bare.root() / "bus/pci/drivers_probe") == "0000:00:05.0");
+
+    // Already its driver's: nothing but the override.
+    FakeSysfs kept;
+    kept.device("0000:00:05.0", {}, "15b3:a2d6", 3, false, "ixgbevf");
+    BOOST_TEST_REQUIRE(bind_to_kernel("0000:00:05.0", kept.root()).has_value());
+    BOOST_TEST(slurp(kept.root() / "bus/pci/drivers_probe").empty());
+    BOOST_TEST(slurp(kept.root() / "bus/pci/drivers/ixgbevf/unbind").empty());
+
+    BOOST_TEST(bind_to_kernel("../../x", sys.root()).error().step == "bind");
+}
+
+BOOST_AUTO_TEST_CASE(finds_the_network_interface) {
+    FakeSysfs sys;
+    sys.device("0000:00:05.0", {}, "15b3:a2d6", 3, false, "ixgbevf");
+    const auto none = netdev_of("0000:00:05.0", sys.root());
+    BOOST_TEST_REQUIRE(!none.has_value());
+    BOOST_TEST(none.error().step == "netdev");
+    sys.touch("devices/pci0000:00/0000:00:05.0/net/enp0s5f0np0/ifindex");
+    BOOST_TEST(netdev_of("0000:00:05.0", sys.root()).value() == "enp0s5f0np0");
+    sys.touch("devices/pci0000:00/0000:00:05.0/net/other/ifindex");
+    BOOST_TEST(!netdev_of("0000:00:05.0", sys.root()).has_value());
+    BOOST_TEST(!netdev_of("../x", sys.root()).has_value());
+}
+
 BOOST_AUTO_TEST_CASE(requires_a_function_alone_in_its_group) {
     FakeSysfs sys;
     sys.device("0000:00:05.0", {}, "8086:1889", 11);
@@ -681,6 +734,18 @@ BOOST_AUTO_TEST_CASE(creates_vfs_before_looking_for_them) {
     BOOST_TEST(slurp(sys.root() / "init/run/inventory") ==
                "0 nic_vf 0 0000:01:01.0 4 flr\n0 nic_vf 1 0000:01:01.1 5 flr\n1 blk_fn 0 "
                "0000:02:00.0 7 bus\n");
+}
+
+// A packet mailbox whose driver makes no interface fails closed, and is
+// never handed to vfio-pci.
+BOOST_AUTO_TEST_CASE(a_packet_mailbox_without_an_interface_fails_closed) {
+    FakeSysfs sys;
+    sys.standard_host();
+    std::string config{good_config};
+    config.replace(config.find("mailbox 1af4:10ff"), 17, "mailbox 1af4:10ff packet");
+    BOOST_TEST(run_init(sys, config, "hull.server_id=9\n") == 1);
+    BOOST_TEST(slurp(sys.root() / "bus/pci/devices/0000:00:1f.0/driver_override") == "\n");
+    BOOST_TEST(!fs::exists(sys.root() / "init/args"));
 }
 
 BOOST_AUTO_TEST_CASE(fails_closed) {

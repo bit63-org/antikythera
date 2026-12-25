@@ -14,7 +14,10 @@
 //     or, with --mailbox-transport ethernet (a BlueField-2, dpu-profiles
 //     task 3), the virtio-net function under hull's userspace driver, its
 //     rings the only memory the function can reach, carrying the Ethernet
-//     mailbox numbered with this boot's epoch.
+//     mailbox numbered with this boot's epoch; or, with
+//     --mailbox-transport packet, the same frames on an AF_PACKET socket
+//     bound to --mailbox-interface, the host port hull-init left to its
+//     kernel driver (the fallback without the emulation).
 // Then it drops every capability it does not need (capabilities.hpp,
 // Requirement 9.1), tells helm it (re)started with HOST_FAULT
 // agent_restarted (followed by BOOT_RELEASED when hull-init read its
@@ -26,7 +29,8 @@
 //   - send the events those produced, after the responses they follow.
 //
 // Usage:
-//   hull-agent --mailbox <bdf> [--mailbox-transport bar0|ethernet]
+//   hull-agent --mailbox <bdf> [--mailbox-transport bar0|ethernet|packet]
+//              [--mailbox-interface <name>]
 //              --inventory <file> --server-id <n>
 //              [--boot-epoch <n>] [--sequence-floor <n>] [--boot-function <bdf>]
 //              [--cloud-hypervisor <path>] (--firmware <path> |
@@ -89,6 +93,8 @@ namespace {
 struct Options {
     std::string mailbox;
     bool ethernet{false};  // --mailbox-transport ethernet
+    bool packet{false};    // --mailbox-transport packet
+    std::string mailbox_interface;
     fs::path inventory;
     mb::ServerId server_id{mb::no_server_id};
     // From helm's provisioning file (.kiro/specs/cold-start/ Requirement 6):
@@ -140,10 +146,13 @@ auto parse_args(int argc, char** argv) -> Options {
             o.mailbox = value();
         } else if (a == "--mailbox-transport") {
             const auto t = value();
-            if (t != "bar0" && t != "ethernet") {
-                die("--mailbox-transport is bar0 or ethernet");
+            if (t != "bar0" && t != "ethernet" && t != "packet") {
+                die("--mailbox-transport is bar0, ethernet or packet");
             }
             o.ethernet = t == "ethernet";
+            o.packet = t == "packet";
+        } else if (a == "--mailbox-interface") {
+            o.mailbox_interface = value();
         } else if (a == "--inventory") {
             o.inventory = value();
         } else if (a == "--server-id") {
@@ -189,6 +198,9 @@ auto parse_args(int argc, char** argv) -> Options {
     }
     if (!valid_bdf(o.mailbox) || o.inventory.empty() || o.server_id == mb::no_server_id) {
         die("--mailbox, --inventory and --server-id are required");
+    }
+    if (o.packet == o.mailbox_interface.empty()) {
+        die("--mailbox-interface goes with --mailbox-transport packet, and only with it");
     }
     if (o.payload.firmware.empty() == o.payload.kernel.empty()) {
         die("exactly one of --firmware and --kernel");
@@ -270,10 +282,20 @@ auto main(int argc, char** argv) -> int {
     std::optional<MmioTransport> mmio;
     std::unique_ptr<VfioPciFunction> function;
     std::unique_ptr<VirtioNetDriver> driver;
+    std::unique_ptr<ak::helm::PacketLink> packet;
     std::optional<EthernetTransport> ethernet;
     MailboxTransport* transport = nullptr;
     int mailbox_fd = -1;
-    if (opt.ethernet) {
+    if (opt.packet) {
+        auto opened = ak::helm::PacketLink::open(opt.mailbox_interface);
+        if (!opened) {
+            die("mailbox " + opt.mailbox_interface + ": " + ak::helm::to_string(opened.error()));
+        }
+        packet = std::move(*opened);
+        ethernet.emplace(*packet, opt.boot_epoch);
+        transport = &*ethernet;
+        mailbox_fd = packet->fd();
+    } else if (opt.ethernet) {
         auto opened = VfioPciFunction::open(opt.mailbox, opt.sysfs.string());
         if (!opened) {
             die("mailbox " + opt.mailbox + ": " + to_string(opened.error()));

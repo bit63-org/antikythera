@@ -236,6 +236,7 @@ add_library(ak_hull
   hull/cpu_topology.cpp
   hull/device_inventory.cpp
   hull/host_setup.cpp
+  hull/packet_port.cpp
   hull/jail.cpp
   hull/json.cpp
   hull/mailbox_client.cpp

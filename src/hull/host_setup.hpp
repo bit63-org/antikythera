@@ -10,8 +10,14 @@
 // (/etc/hull/hull.conf), so it is part of the image Secure Boot checked,
 // not something a running system can change. It names:
 //
-//   mailbox <vendor>:<device>
-//       the control mailbox function (exactly one line);
+//   mailbox <vendor>:<device> [packet]
+//       the control mailbox function (exactly one line). With `packet`
+//       it is a NIC the kernel drives (a BlueField-2's ConnectX host port
+//       when the card has no virtio-net emulation): init leaves it to its
+//       kernel driver, gives it no address, and the agent reaches helm
+//       over AF_PACKET on its interface (dpu-profiles Requirement 2,
+//       design "Ethernet mailbox", fallback). Needs the hull-packet
+//       kernel, which carries IPv4 code but no IPv6;
 //   slot <n> port <bdf> type <type> id <vendor>:<device>
 //       one backplane slot: the PCIe downstream port it sits behind, the
 //       kind of function it carries (nic_vf, blk_fn, gpu_whole, gpu_vf),
@@ -99,6 +105,7 @@ enum class ServerIdSource : std::uint8_t {
 
 struct HostConfig {
     PciId mailbox;
+    bool mailbox_packet{false};  // `packet`: the kernel's NIC, not vfio-pci's
     std::vector<SlotRule> slots;
     std::vector<SriovRule> sriov;
     ServerIdSource server_id_source{ServerIdSource::cmdline};
@@ -174,6 +181,15 @@ struct SetupFailure {
 // Whether `bdf`'s driver link names vfio-pci.
 [[nodiscard]] auto bound_to_vfio(const std::string& bdf, const std::filesystem::path& sysfs)
     -> bool;
+
+// Clears driver_override, takes `bdf` from vfio-pci if it has it, and asks
+// the PCI core to probe it again, so its own kernel driver binds.
+[[nodiscard]] auto bind_to_kernel(const std::string& bdf, const std::filesystem::path& sysfs)
+    -> std::expected<void, SetupFailure>;
+// The network interface `bdf`'s driver made (<sysfs>/bus/pci/devices/
+// <bdf>/net/<name>); refuses none or more than one.
+[[nodiscard]] auto netdev_of(const std::string& bdf, const std::filesystem::path& sysfs)
+    -> std::expected<std::string, SetupFailure>;
 
 // `bdf`'s IOMMU group, which must hold `bdf` and nothing else
 // (Requirement 5.2).

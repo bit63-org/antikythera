@@ -12,7 +12,8 @@
 //      each SR-IOV board bind its PF to vfio-pci and set its VF count
 //      (Requirement 5.3), so the VFs exist before step 3 looks for them;
 //   3. find the mailbox and every slot's functions, bind each to vfio-pci
-//      and check the binding took;
+//      and check the binding took; a `packet` mailbox goes to its own
+//      kernel driver instead, its interface up with no address;
 //   4. check every one is alone in its IOMMU group;
 //   5. read the server ID from where the allow-list says; from helm's boot
 //      function, then unbind that function (measured_boot.hpp);
@@ -23,7 +24,7 @@
 // the kernel, so a host that cannot be set up safely does not run guests.
 //
 // For harbor and tests, --no-mount skips step 1 and the paths can be moved
-// with --sysfs, --config, --cmdline, --dev (where the provisioning
+// with --sysfs, --procfs, --config, --cmdline, --dev (where the provisioning
 // partition's device node is), --tpm (the TPM, default /dev/tpmrm0),
 // --run-dir and --agent; arguments after "--" go to the agent unchanged.
 
@@ -46,6 +47,7 @@
 #include "hull/cell_keys.hpp"
 #include "hull/host_setup.hpp"
 #include "hull/measured_boot.hpp"
+#include "hull/packet_port.hpp"
 
 namespace fs = std::filesystem;
 using namespace ak::hull;
@@ -55,6 +57,7 @@ namespace {
 struct Options {
     bool mount{true};
     fs::path sysfs{"/sys"};
+    fs::path procfs{"/proc"};
     fs::path config{"/etc/hull/hull.conf"};
     fs::path cmdline{"/proc/cmdline"};
     fs::path dev{"/dev"};
@@ -118,6 +121,8 @@ auto parse_args(int argc, char** argv) -> Options {
             o.mount = false;
         } else if (a == "--sysfs") {
             o.sysfs = value();
+        } else if (a == "--procfs") {
+            o.procfs = value();
         } else if (a == "--config") {
             o.config = value();
         } else if (a == "--cmdline") {
@@ -180,7 +185,13 @@ auto main(int argc, char** argv) -> int {
         die(found.error().step + ": " + found.error().detail);
     }
 
-    std::vector<std::string> all{found->mailbox_bdf};
+    // A `packet` mailbox is the host port under its own kernel driver
+    // (dpu-profiles Requirement 2, fallback): not vfio-pci's, and not in
+    // the inventory, so its IOMMU group is the kernel's business.
+    std::vector<std::string> all;
+    if (!config->mailbox_packet) {
+        all.push_back(found->mailbox_bdf);
+    }
     for (const auto& f : found->functions) {
         all.push_back(f.bdf);
     }
@@ -200,7 +211,28 @@ auto main(int argc, char** argv) -> int {
         }
         f.iommu_group = *g;
     }
-    if (auto g = isolated_group(found->mailbox_bdf, opt.sysfs); !g) {
+    std::string mailbox_interface;
+    if (config->mailbox_packet) {
+        if (auto b = bind_to_kernel(found->mailbox_bdf, opt.sysfs); !b) {
+            die(b.error().step + " " + b.error().detail + ": " +
+                std::strerror(b.error().sys_errno));
+        }
+        // The driver makes its interface asynchronously after the probe.
+        auto name = netdev_of(found->mailbox_bdf, opt.sysfs);
+        for (int i = 0; !name && i < 100; ++i) {
+            ::usleep(50'000);
+            name = netdev_of(found->mailbox_bdf, opt.sysfs);
+        }
+        if (!name) {
+            die(name.error().step + ": " + name.error().detail);
+        }
+        if (auto p = ak::hull::prepare_packet_port(*name, opt.procfs); !p) {
+            die("mailbox " + *name + ": " + p.error().step + " " + p.error().detail +
+                (p.error().sys_errno != 0 ? std::string{": "} + std::strerror(p.error().sys_errno)
+                                          : std::string{}));
+        }
+        mailbox_interface = std::move(*name);
+    } else if (auto g = isolated_group(found->mailbox_bdf, opt.sysfs); !g) {
         die(g.error().detail);
     }
 
@@ -250,8 +282,12 @@ auto main(int argc, char** argv) -> int {
     // host configuration's mailbox ID names the function either way: the
     // BAR0 mailbox, or on a BlueField-2 the virtio-net function the
     // Ethernet mailbox runs on (task 3); both are vfio-pci's by now.
-    const char* const transport =
-        provisioning->mailbox == ak::proto::MailboxTransport::ethernet ? "ethernet" : "bar0";
+    // A `packet` mailbox carries the same frames over the kernel's NIC.
+    const bool frames = provisioning->mailbox == ak::proto::MailboxTransport::ethernet;
+    if (config->mailbox_packet && !frames) {
+        die("mailbox " + found->mailbox_bdf + " is a packet port, but helm's mailbox is BAR0");
+    }
+    const char* const transport = config->mailbox_packet ? "packet" : frames ? "ethernet" : "bar0";
     const auto server_id = provisioning->server_id;
 
     std::error_code ec;
@@ -287,6 +323,9 @@ auto main(int argc, char** argv) -> int {
                                   std::to_string(provisioning->boot_epoch),
                                   "--sequence-floor",
                                   std::to_string(provisioning->sequence_floor)};
+    if (!mailbox_interface.empty()) {
+        args.insert(args.end(), {"--mailbox-interface", mailbox_interface});
+    }
     if (!boot_function.empty()) {
         args.insert(args.end(), {"--boot-function", boot_function});
     }

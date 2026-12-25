@@ -236,6 +236,7 @@ auto valid_bdf(std::string_view bdf) noexcept -> bool {
 
 auto parse_host_config(std::string_view text) -> std::expected<HostConfig, ParseFailure> {
     HostConfig cfg;
+    KvmConfigParser kvm;
     bool have_mailbox = false;
     bool have_server_id = false;
     auto bad = [](std::size_t n, std::string why) {
@@ -342,12 +343,29 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
                 have_server_id = true;
                 return {};
             }
+            if (auto k = kvm.line(w)) {
+                if (!*k) {
+                    return bad(n, std::move(k->error()));
+                }
+                return {};
+            }
             return bad(n, "unknown keyword");
         });
     if (!r) {
         return std::unexpected(r.error());
     }
-    if (!have_mailbox) {
+    auto k = kvm.finish();
+    if (!k) {
+        return std::unexpected(ParseFailure{.line = 0, .reason = std::move(k.error())});
+    }
+    cfg.kvm = std::move(*k);
+    // On kvm helm is a guest of this host and the mailbox is its vsock
+    // (helm-kvm-guests task 3), so there is no function to name.
+    if (cfg.kvm && have_mailbox) {
+        return std::unexpected(
+            ParseFailure{.line = 0, .reason = "profile kvm has no mailbox line"});
+    }
+    if (!cfg.kvm && !have_mailbox) {
         return std::unexpected(ParseFailure{.line = 0, .reason = "no mailbox line"});
     }
     if (!have_server_id) {

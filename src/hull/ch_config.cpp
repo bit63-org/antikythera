@@ -8,6 +8,11 @@
 namespace ak::hull {
 
 auto vm_config_json(const Allocation& allocation, const BootPayload& payload) -> std::string {
+    return vm_config_json(allocation, payload, VmExtras{});
+}
+
+auto vm_config_json(const Allocation& allocation, const BootPayload& payload,
+                    const VmExtras& extras) -> std::string {
     std::string j = "{\"cpus\":{\"boot_vcpus\":";
     j += std::to_string(allocation.vcpus);
     j += ",\"max_vcpus\":";
@@ -24,7 +29,11 @@ auto vm_config_json(const Allocation& allocation, const BootPayload& payload) ->
     j += std::to_string(allocation.memory_bytes());
     j += ",\"hugepages\":true,\"hugepage_size\":";
     j += std::to_string(hugepage_bytes);
-    j += ",\"shared\":false},\"payload\":{";
+    j += ",\"shared\":false";
+    if (extras.prefault) {
+        j += ",\"prefault\":true";
+    }
+    j += "},\"payload\":{";
     if (!payload.firmware.empty()) {
         j += "\"firmware\":" + json::quote(payload.firmware.native());
     } else {
@@ -36,7 +45,12 @@ auto vm_config_json(const Allocation& allocation, const BootPayload& payload) ->
             j += ",\"initramfs\":" + json::quote(payload.initramfs.native());
         }
     }
-    j += "},\"serial\":{\"mode\":\"Off\"},\"console\":{\"mode\":\"Off\"}}";
+    j += "},\"serial\":{\"mode\":\"Off\"},\"console\":{\"mode\":\"Off\"}";
+    if (extras.vsock) {
+        j += ",\"vsock\":{\"cid\":" + std::to_string(extras.vsock->cid) +
+             ",\"socket\":" + json::quote(extras.vsock->socket.native()) + "}";
+    }
+    j += "}";
     return j;
 }
 

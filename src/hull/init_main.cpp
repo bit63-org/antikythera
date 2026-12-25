@@ -159,6 +159,12 @@ auto main(int argc, char** argv) -> int {
         die(opt.config.string() + ":" + std::to_string(config.error().line) + ": " +
             config.error().reason);
     }
+    if (config->kvm) {
+        // The helm supervisor (hull/helm_supervisor.hpp) joins hull-init
+        // with failover (helm-kvm-guests task 5); until then a kvm image
+        // stops here rather than looking for a mailbox it does not have.
+        die("profile kvm: this hull-init does not start the helm group yet");
+    }
 
     for (const auto& rule : config->sriov) {
         const auto pf = find_sriov_pf(rule, opt.sysfs);

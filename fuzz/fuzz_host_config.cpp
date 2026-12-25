@@ -6,7 +6,7 @@
 // the controller key list. None may crash; an accepted inventory must
 // survive a format/parse round trip unchanged; an accepted config must
 // name valid ports, no slot or SR-IOV port twice, and no SR-IOV PF a
-// slot could hand out.
+// slot could hand out; a kvm config must hold its CPUs apart.
 
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +37,35 @@ extern "C" auto LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t siz
                 if (s.port == r.port && s.id == r.pf) {
                     std::abort();
                 }
+            }
+        }
+        // helm-kvm-guests task 3: a kvm config has no mailbox line, between
+        // one and three seats, no CPU in two places, and no tenant CPU among
+        // the ones it holds back.
+        if (c->kvm) {
+            const auto& k = *c->kvm;
+            const auto seats = kvm_seats(k);
+            if (seats.empty() || seats.size() > ak::proto::max_helm_group_guests ||
+                c->mailbox != PciId{}) {
+                std::abort();
+            }
+            std::size_t listed = 0;
+            for (const auto& s : seats) {
+                listed += s.cpus.size();
+                if (s.cpus.empty() || s.memory_mib == 0) {
+                    std::abort();
+                }
+            }
+            for (const auto& b : k.boards) {
+                listed += b.cpus.size();
+            }
+            const auto reserved = kvm_reserved_cpus(k);
+            if (reserved.size() != listed) {
+                std::abort();
+            }
+            for (const auto t : kvm_tenant_cpus(reserved, k)) {
+                static_cast<void>(t);
+                std::abort();
             }
         }
     }

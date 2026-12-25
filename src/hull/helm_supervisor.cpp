@@ -1,0 +1,381 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#include "hull/helm_supervisor.hpp"
+
+#include <poll.h>
+
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <iterator>
+
+#include "hull/device_inventory.hpp"
+#include "hull/measured_boot.hpp"
+
+namespace ak::hull {
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// Reads at most `limit` bytes; nullopt if the file is unreadable or longer.
+auto read_bounded(const fs::path& p, std::uint64_t limit) -> std::optional<std::vector<std::byte>> {
+    std::ifstream in{p, std::ios::binary};
+    if (!in) {
+        return std::nullopt;
+    }
+    std::vector<std::byte> out;
+    std::array<char, 64 * 1024> buf{};
+    while (in) {
+        in.read(buf.data(), buf.size());
+        const auto n = static_cast<std::size_t>(in.gcount());
+        if (out.size() + n > limit) {
+            return std::nullopt;
+        }
+        const auto* first = reinterpret_cast<const std::byte*>(buf.data());
+        out.insert(out.end(), first, first + n);
+    }
+    if (in.bad()) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+class JailedHelmGuest final : public HelmGuestVm {
+public:
+    JailedHelmGuest(std::unique_ptr<VmmHandle> vmm, fs::path socket)
+        : _vmm{std::move(vmm)}, _socket{std::move(socket)} {}
+
+    [[nodiscard]] auto pidfd() const noexcept -> int override { return _vmm->pidfd(); }
+
+    [[nodiscard]] auto booted() -> bool override {
+        const auto info = _vmm->api().info();
+        return info && info->state == VmmState::running;
+    }
+
+    [[nodiscard]] auto attach(const HelmFunction& f) -> bool override {
+        if (!_vmm->grant_group(f.iommu_group)) {
+            return false;
+        }
+        if (!_vmm->api().add_device(f.device_id, pci_device_path("/sys", f.bdf))) {
+            (void)_vmm->revoke_group(f.iommu_group);
+            return false;
+        }
+        return true;
+    }
+
+    auto revoke(const HelmFunction& f) -> void override { (void)_vmm->revoke_group(f.iommu_group); }
+
+    [[nodiscard]] auto vsock_socket() const -> fs::path override { return _socket; }
+
+    auto kill() -> void override { _vmm->kill(); }
+
+    [[nodiscard]] auto wait() -> std::expected<int, int> override { return _vmm->wait(); }
+
+private:
+    std::unique_ptr<VmmHandle> _vmm;
+    fs::path _socket;
+};
+
+}  // namespace
+
+auto to_string(HelmImageError e) noexcept -> const char* {
+    switch (e) {
+        case HelmImageError::unreadable:
+            return "unreadable";
+        case HelmImageError::undecodable:
+            return "undecodable";
+        case HelmImageError::wrong_kind:
+            return "wrong_kind";
+        case HelmImageError::unknown_key:
+            return "unknown_key";
+        case HelmImageError::bad_signature:
+            return "bad_signature";
+        case HelmImageError::wrong_size:
+            return "wrong_size";
+        case HelmImageError::wrong_digest:
+            return "wrong_digest";
+    }
+    return "unknown";
+}
+
+auto verify_helm_guest_image(std::span<const std::byte> descriptor,
+                             std::span<const std::byte> image, const SignatureVerifier& image_keys)
+    -> std::expected<proto::HostImage, HelmImageError> {
+    const auto d = proto::decode_host_image(descriptor);
+    if (!d) {
+        return std::unexpected(HelmImageError::undecodable);
+    }
+    if (d->kind != proto::HostImageKind::helm_guest) {
+        return std::unexpected(HelmImageError::wrong_kind);
+    }
+    if (auto ok = image_keys.verify(proto::host_image_signed_bytes(descriptor),
+                                    Signature{d->signature}, d->key_id);
+        !ok) {
+        return std::unexpected(ok.error() == VerifyError::unknown_key
+                                   ? HelmImageError::unknown_key
+                                   : HelmImageError::bad_signature);
+    }
+    if (image.size() != d->size) {
+        return std::unexpected(HelmImageError::wrong_size);
+    }
+    const auto digest = sha256(image);
+    if (!digest || !std::ranges::equal(*digest, d->digest)) {
+        return std::unexpected(HelmImageError::wrong_digest);
+    }
+    return *d;
+}
+
+auto load_helm_guest_image(const fs::path& image, const SignatureVerifier& image_keys)
+    -> std::expected<proto::HostImage, HelmImageError> {
+    auto descriptor_path = image;
+    descriptor_path += helm_guest_descriptor_suffix;
+    const auto descriptor = read_bounded(descriptor_path, proto::host_image_size);
+    const auto bytes = read_bounded(image, proto::max_host_image_size);
+    if (!descriptor || !bytes) {
+        return std::unexpected(HelmImageError::unreadable);
+    }
+    return verify_helm_guest_image(*descriptor, *bytes, image_keys);
+}
+
+auto helm_seat_allocation(std::uint8_t guest, const HelmSeat& seat) -> Allocation {
+    return Allocation{.vm_id = helm_guest_vm_id(guest),
+                      .vcpus = static_cast<std::uint16_t>(seat.cpus.size()),
+                      .cpus = seat.cpus,
+                      .hugepages = (seat.memory_mib + mib_per_hugepage - 1) / mib_per_hugepage};
+}
+
+auto JailedHelmGuestLauncher::launch(std::uint8_t guest, const HelmSeat& seat)
+    -> std::expected<std::unique_ptr<HelmGuestVm>, LaunchFailure> {
+    const auto allocation = helm_seat_allocation(guest, seat);
+    auto vmm = _vmm->launch(allocation);
+    if (!vmm) {
+        return std::unexpected(vmm.error());
+    }
+    // Beside the API socket, in the one directory the jail lets the VMM
+    // create sockets in.
+    auto socket = _run_dir / ("vm-" + std::to_string(allocation.vm_id)) / "vsock";
+    const VmExtras extras{.vsock = VsockDevice{.cid = helm_guest_cid, .socket = socket},
+                          .prefault = true};
+    auto& api = (*vmm)->api();
+    if (auto r = api.create(vm_config_json(allocation, _payload, extras)); !r) {
+        return std::unexpected(
+            LaunchFailure{.error = LaunchError::exited, .detail = "vm.create", .sys_errno = 0});
+    }
+    if (auto r = api.boot(); !r) {
+        return std::unexpected(
+            LaunchFailure{.error = LaunchError::exited, .detail = "vm.boot", .sys_errno = 0});
+    }
+    return std::make_unique<JailedHelmGuest>(std::move(*vmm), std::move(socket));
+}
+
+HelmSupervisor::HelmSupervisor(HelmSupervisorConfig config, HelmGuestLauncher& launcher)
+    : _config{std::move(config)}, _launcher{&launcher}, _guests(_config.seats.size()) {}
+
+auto HelmSupervisor::active() const noexcept -> std::optional<std::uint8_t> {
+    for (std::size_t i = 0; i < _guests.size(); ++i) {
+        if (_guests[i].state == proto::HelmGuestState::active && _guests[i].vm) {
+            return static_cast<std::uint8_t>(i + 1);
+        }
+    }
+    return std::nullopt;
+}
+
+auto HelmSupervisor::state(std::uint8_t guest) const noexcept
+    -> std::optional<proto::HelmGuestState> {
+    if (guest == 0 || guest > _guests.size() || !_guests[guest - 1U].used) {
+        return std::nullopt;
+    }
+    return _guests[guest - 1U].state;
+}
+
+auto HelmSupervisor::running() const noexcept -> std::size_t {
+    return static_cast<std::size_t>(
+        std::ranges::count_if(_guests, [](const Guest& g) { return g.vm != nullptr; }));
+}
+
+auto HelmSupervisor::exit_fds() const -> std::vector<int> {
+    std::vector<int> fds;
+    for (const auto& g : _guests) {
+        if (g.vm) {
+            fds.push_back(g.vm->pidfd());
+        }
+    }
+    return fds;
+}
+
+auto HelmSupervisor::take_events() -> std::vector<HelmEvent> {
+    std::vector<HelmEvent> out{std::make_move_iterator(_events.begin()),
+                               std::make_move_iterator(_events.end())};
+    _events.clear();
+    return out;
+}
+
+auto HelmSupervisor::reap(std::uint8_t guest, Guest& g) -> void {
+    const bool was_active = g.state == proto::HelmGuestState::active;
+    g.vm->kill();
+    (void)g.vm->wait();
+    // The VMM is gone: only now do its functions go back to root, and only
+    // then may another guest be granted them.
+    for (const auto* f : g.held) {
+        g.vm->revoke(*f);
+    }
+    g.held.clear();
+    g.vm.reset();
+    g.state = proto::HelmGuestState::fenced;
+    ++_stats.fenced;
+    if (was_active) {
+        ++_failovers;
+        // With a guest still running, the next active is a standby that
+        // took over; with none, the seat restarts in place.
+        _next_change =
+            running() == 0 ? proto::HelmGroupChange::restart : proto::HelmGroupChange::failover;
+    }
+    _events.emplace_back(HelmFenced{.guest = guest, .was_active = was_active});
+}
+
+auto HelmSupervisor::fence(std::uint8_t guest) -> bool {
+    if (guest == 0 || guest > _guests.size() || !_guests[guest - 1U].vm) {
+        return false;
+    }
+    reap(guest, _guests[guest - 1U]);
+    return true;
+}
+
+auto HelmSupervisor::resize(std::uint8_t size) -> bool {
+    if (size == 0 || size > _guests.size()) {
+        return false;
+    }
+    _size = size;
+    for (std::size_t i = _guests.size(); i-- > 0 && running() > _size;) {
+        auto& g = _guests[i];
+        if (g.vm && g.state != proto::HelmGuestState::active) {
+            reap(static_cast<std::uint8_t>(i + 1), g);
+        }
+    }
+    return true;
+}
+
+auto HelmSupervisor::promote(std::uint8_t guest, Guest& g) -> bool {
+    // The grants are free: no guest is active and every one that was has
+    // been reaped (reap() clears `held` only after the VMM is gone).
+    for (const auto& other : _guests) {
+        if (!other.held.empty() || (other.vm && other.state == proto::HelmGuestState::active)) {
+            return false;
+        }
+    }
+    for (const auto& f : _config.functions) {
+        if (!g.vm->attach(f)) {
+            // A guest that cannot take its devices is no use as helm:
+            // fence it (which gives back what it took) and let the group
+            // start another.
+            ++_stats.grant_failures;
+            g.held.push_back(&f);  // reap() revokes even a half-done grant
+            reap(guest, g);
+            return true;
+        }
+        g.held.push_back(&f);
+    }
+    g.state = proto::HelmGuestState::active;
+    _change = _stats.promotions == 0 ? proto::HelmGroupChange::boot : _next_change;
+    ++_epoch;
+    ++_stats.promotions;
+    _events.emplace_back(
+        HelmPromoted{.guest = guest, .epoch = _epoch, .vsock_socket = g.vm->vsock_socket()});
+    return true;
+}
+
+auto HelmSupervisor::fill() -> bool {
+    if (running() >= _size) {
+        return false;
+    }
+    const auto now = _now();
+    if (_retry_at && now < *_retry_at) {
+        return false;
+    }
+    for (std::size_t i = 0; i < _guests.size(); ++i) {
+        auto& g = _guests[i];
+        if (g.vm) {
+            continue;
+        }
+        const auto id = static_cast<std::uint8_t>(i + 1);
+        auto vm = _launcher->launch(id, _config.seats[i]);
+        if (!vm) {
+            ++_stats.launch_failures;
+            _retry_at = now + _config.retry;
+            return false;
+        }
+        _retry_at.reset();
+        if (g.used) {
+            ++g.restarts;
+        }
+        g.used = true;
+        g.vm = std::move(*vm);
+        g.state = proto::HelmGuestState::starting;
+        ++_stats.launched;
+        return true;
+    }
+    return false;
+}
+
+auto HelmSupervisor::poll() -> bool {
+    bool changed = false;
+    // 1. Exits: a VMM whose pidfd is readable has exited.
+    for (std::size_t i = 0; i < _guests.size(); ++i) {
+        auto& g = _guests[i];
+        if (!g.vm) {
+            continue;
+        }
+        struct pollfd p{.fd = g.vm->pidfd(), .events = POLLIN, .revents = 0};
+        if (p.fd >= 0 && ::poll(&p, 1, 0) == 1) {
+            reap(static_cast<std::uint8_t>(i + 1), g);
+            changed = true;
+        }
+    }
+    // 2. Booted guests become standbys.
+    for (auto& g : _guests) {
+        if (g.vm && g.state == proto::HelmGuestState::starting && g.vm->booted()) {
+            g.state = proto::HelmGuestState::standby;
+            changed = true;
+        }
+    }
+    // 3. A standby takes over when no guest is active: the lowest seat.
+    if (!active()) {
+        for (std::size_t i = 0; i < _guests.size(); ++i) {
+            auto& g = _guests[i];
+            if (g.vm && g.state == proto::HelmGuestState::standby) {
+                changed = promote(static_cast<std::uint8_t>(i + 1), g) || changed;
+                break;
+            }
+        }
+    }
+    // 4. Fill free seats up to the group's size.
+    while (fill()) {
+        changed = true;
+    }
+    return changed;
+}
+
+auto HelmSupervisor::status() const -> proto::HelmGroupStatus {
+    proto::HelmGroupStatus s;
+    s.group_version = 0;
+    s.epoch = _epoch;
+    s.failovers = _failovers;
+    s.active = active().value_or(0);
+    s.change = _change;
+    s.measured_image = _config.measured_image;
+    for (std::size_t i = 0; i < _guests.size(); ++i) {
+        const auto& g = _guests[i];
+        if (!g.used) {
+            continue;
+        }
+        s.guests.push_back(proto::HelmGuest{.id = static_cast<std::uint8_t>(i + 1),
+                                            .state = g.state,
+                                            .restarts = g.restarts,
+                                            .image = _config.measured_image});
+    }
+    return s;
+}
+
+}  // namespace ak::hull

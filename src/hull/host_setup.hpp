@@ -42,6 +42,10 @@
 //       init measures into the TPM before reading (measured_boot.hpp;
 //       .kiro/specs/server-provisioning/ Requirement 4), the production
 //       source;
+//   profile kvm, helm-guest, helm-control-port, helm-disk, board,
+//   tpm-proxy
+//       a server with no helm card that runs helm in its own guests
+//       (hull/kvm_config.hpp); it has no mailbox line;
 //
 // `#` starts a comment; blank lines are ignored; anything else is an
 // error. The parser is strict and fuzzed (fuzz/fuzz_host_config.cpp).
@@ -72,6 +76,7 @@
 #include "helm/mailbox.hpp"
 #include "proto/provisioning.hpp"
 #include "hull/device_inventory.hpp"
+#include "hull/kvm_config.hpp"
 #include "hull/signature_verifier.hpp"
 
 namespace ak::hull {
@@ -110,6 +115,7 @@ struct HostConfig {
     std::vector<SriovRule> sriov;
     ServerIdSource server_id_source{ServerIdSource::cmdline};
     std::filesystem::path server_id_file;  // for ServerIdSource::file
+    std::optional<KvmConfig> kvm;          // `profile kvm`; `mailbox` is then unset
     friend auto operator==(const HostConfig&, const HostConfig&) -> bool = default;
 };
 

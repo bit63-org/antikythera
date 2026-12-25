@@ -65,7 +65,21 @@ auto EthernetMailbox::set_epoch(std::uint32_t epoch) -> void {
     restart_locked();
 }
 
+auto EthernetMailbox::set_provisioning(std::vector<std::byte> frame) -> void {
+    const std::scoped_lock lock{_mutex};
+    _provisioning = std::move(frame);
+}
+
 auto EthernetMailbox::handle_locked(const mf::Frame& f) -> std::optional<Delivery> {
+    if (f.kind == mf::FrameKind::provision_request) {
+        // Before the epoch: answered whatever this boot's epoch is, with
+        // the request's own number.
+        ++_stats.provision_requests;
+        (void)send_locked({.kind = mf::FrameKind::provision,
+                           .doorbell = f.doorbell,
+                           .provisioning = _provisioning});
+        return std::nullopt;
+    }
     if (f.epoch != _epoch) {
         ++_stats.wrong_epoch;
         return std::nullopt;
@@ -103,6 +117,8 @@ auto EthernetMailbox::handle_locked(const mf::Frame& f) -> std::optional<Deliver
         }
         case mf::FrameKind::command:
         case mf::FrameKind::heartbeat:
+        case mf::FrameKind::provision:
+        case mf::FrameKind::provision_request:
             break;
     }
     ++_stats.unexpected;

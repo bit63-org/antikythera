@@ -48,8 +48,9 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
   - _Requirements: 4.1-4.3_
   - Done: the server, DHCP and the writer (#217); ak-helm serves it on
     `http-boot`, giving the representor 10.255.255.1/30 itself. Open:
-    OVMF HTTP Boot in harbor's bluefield2 VM mode, and the provisioning
-    carrier with its PCR 15 test (the note on #217).
+    OVMF HTTP Boot in harbor's bluefield2 VM mode with the hull UKI
+    (after #265). The provisioning carrier is built: frames 7 and 8 over
+    the mailbox link, PCR 15 before decoding (design "HTTP boot").
 
 - [ ] 6. Software secure element on the card
   - eMMC paths, permissions and Secure Boot notes for `bluefield2`;

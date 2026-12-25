@@ -775,6 +775,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
                                  fetch_stats.chunks, fetch_stats.chunk_retries,
                                  fetch_stats.bad_releases, fetch_stats.bad_manifests);
                 }
+                if (ethernet_mailbox) {
+                    ethernet_mailbox->set_provisioning({});  // never the last boot's
+                }
                 if (!b) {
                     std::println(stderr, "{}: boot function: {}; the host stays held", log_name,
                                  helm::to_string(b.error().error));
@@ -788,6 +791,11 @@ auto run(const helm::HelmConfig& cfg) -> int {
                 // nothing from the previous boot's hull is taken for this
                 // one's (dpu-profiles task 3).
                 if (ethernet_mailbox) {
+                    // An HTTP-booted hull-init asks for this boot's frame
+                    // on the link before it knows the epoch.
+                    if (auto frame = ak::proto::encode_provisioning(b->provisioning)) {
+                        ethernet_mailbox->set_provisioning(std::move(*frame));
+                    }
                     ethernet_mailbox->set_epoch(
                         static_cast<std::uint32_t>(b->provisioning.boot_epoch));
                 }

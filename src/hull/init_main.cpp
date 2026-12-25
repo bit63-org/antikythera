@@ -26,17 +26,22 @@
 // For harbor and tests, --no-mount skips step 1 and the paths can be moved
 // with --sysfs, --procfs, --config, --cmdline, --dev (where the provisioning
 // partition's device node is), --tpm (the TPM, default /dev/tpmrm0),
-// --run-dir and --agent; arguments after "--" go to the agent unchanged.
+// --run-dir and --agent; --provision-timeout-ms (default 30000) bounds the
+// wait for helm's answer with `server-id mailbox`; arguments after "--" go
+// to the agent unchanged.
 
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -44,10 +49,15 @@
 #include <string_view>
 #include <vector>
 
+#include "helm/frame_link.hpp"
+#include "helm/mailbox_frame.hpp"
 #include "hull/cell_keys.hpp"
 #include "hull/host_setup.hpp"
 #include "hull/measured_boot.hpp"
 #include "hull/packet_port.hpp"
+#include "hull/provision_fetch.hpp"
+#include "hull/vfio_pci_function.hpp"
+#include "hull/virtio_net_driver.hpp"
 
 namespace fs = std::filesystem;
 using namespace ak::hull;
@@ -64,6 +74,9 @@ struct Options {
     fs::path tpm{"/dev/tpmrm0"};
     fs::path run_dir{"/run/hull"};
     fs::path agent{"/usr/bin/hull-agent"};
+    // server-id mailbox: how long helm has to answer (it answers once it
+    // has chosen this boot's image, before releasing the host).
+    std::chrono::milliseconds provision_timeout{30'000};
     std::vector<std::string> agent_args;
 };
 
@@ -135,6 +148,14 @@ auto parse_args(int argc, char** argv) -> Options {
             o.run_dir = value();
         } else if (a == "--agent") {
             o.agent = value();
+        } else if (a == "--provision-timeout-ms") {
+            const std::string v = value();
+            unsigned ms = 0;
+            const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), ms);
+            if (ec != std::errc{} || end != v.data() + v.size() || ms == 0) {
+                die("--provision-timeout-ms takes a positive number");
+            }
+            o.provision_timeout = std::chrono::milliseconds{ms};
         } else if (a == "--") {
             for (++i; i < argc; ++i) {
                 o.agent_args.emplace_back(argv[i]);
@@ -147,6 +168,40 @@ auto parse_args(int argc, char** argv) -> Options {
 }
 
 }  // namespace
+
+// The provisioning frame from helm, over the mailbox link: AF_PACKET on
+// the host port's interface, or hull's virtio-net driver on the mailbox
+// function (closed again before the agent opens it).
+auto ask_helm_for_provisioning(const std::string& bdf, const std::string& interface,
+                               const Options& opt) -> std::vector<std::byte> {
+    std::unique_ptr<ak::helm::FrameLink> link;
+    std::unique_ptr<VfioPciFunction> function;
+    if (!interface.empty()) {
+        auto opened = ak::helm::PacketLink::open(interface);
+        if (!opened) {
+            die("mailbox " + interface + ": " + ak::helm::to_string(opened.error()));
+        }
+        link = std::move(*opened);
+    } else {
+        auto opened = VfioPciFunction::open(bdf, opt.sysfs.string());
+        if (!opened) {
+            die("mailbox " + bdf + ": " + to_string(opened.error()));
+        }
+        function = std::move(*opened);
+        auto created = VirtioNetDriver::create(*function, ak::helm::mailbox_frame::ethertype);
+        if (!created) {
+            die("mailbox " + bdf + ": virtio-net: " + to_string(created.error()));
+        }
+        link = std::move(*created);
+    }
+    auto frame = fetch_provisioning(*link, opt.provision_timeout);
+    if (!frame) {
+        die(frame.error());
+    }
+    std::printf("hull-init: provisioning frame from helm over the mailbox (%zu bytes)\n",
+                frame->size());
+    return std::move(*frame);
+}
 
 auto main(int argc, char** argv) -> int {
     const auto opt = parse_args(argc, argv);
@@ -277,6 +332,21 @@ auto main(int argc, char** argv) -> int {
                                           : std::string{}));
         }
         boot_function = *fn;
+    } else if (config->server_id_source == ServerIdSource::mailbox) {
+        // HTTP Boot fetched only the UKI: ask helm on the link the agent
+        // will use, then measure the answer into the TPM before reading
+        // it, as for the partition (Clark's choice, 2026-12-25).
+        auto frame = ask_helm_for_provisioning(found->mailbox_bdf, mailbox_interface, opt);
+        auto p = measure_provisioning(frame, opt.tpm);
+        if (!p) {
+            die(p.error().step + ": " + p.error().detail +
+                (p.error().sys_errno != 0 ? std::string{": "} + std::strerror(p.error().sys_errno)
+                                          : std::string{}));
+        }
+        if (p->mailbox != ak::proto::MailboxTransport::ethernet) {
+            die("helm's provisioning frame names a BAR0 mailbox, but it came over frames");
+        }
+        provisioning = *p;
     } else {
         const auto text = slurp(config->server_id_file);
         provisioning = provisioning_from_file(std::as_bytes(std::span{text}));

@@ -113,6 +113,8 @@ auto EthernetTransport::handle(const mf::Frame& f) -> void {
         case mf::FrameKind::response:
         case mf::FrameKind::event:
         case mf::FrameKind::hello:
+        case mf::FrameKind::provision_request:
+        case mf::FrameKind::provision:  // hull-init's, before the agent
             break;
     }
     ++_stats.unexpected;

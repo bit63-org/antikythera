@@ -135,6 +135,37 @@ BOOST_AUTO_TEST_CASE(refuses_bad_frames) {
     BOOST_TEST(mf::to_string(FrameError::bad_chunking) == std::string_view{"bad_chunking"});
 }
 
+// The provisioning frame for an HTTP-booted host, asked for before the
+// boot epoch is known (Clark's choice, 2026-12-25).
+BOOST_AUTO_TEST_CASE(provision_frames_go_before_the_epoch) {
+    const mf::Frame request{.kind = FrameKind::provision_request, .doorbell = 3};
+    BOOST_TEST((mf::decode(mf::encode(request)) == request));
+    std::vector<std::byte> frame(0x28, std::byte{0x5A});
+    const mf::Frame answer{.kind = FrameKind::provision, .doorbell = 3, .provisioning = frame};
+    const auto wire = mf::encode(answer);
+    BOOST_TEST(wire.size() == mf::header_size + mf::provision_body_size);
+    BOOST_TEST((wire[mf::header_size] == std::byte{0x28}));
+    BOOST_TEST((mf::decode(wire) == answer));
+    const mf::Frame none{.kind = FrameKind::provision, .doorbell = 1};
+    BOOST_TEST((mf::decode(mf::encode(none)) == none));
+
+    // An epoch, given or not, is never sent; one received is refused.
+    auto withepoch = mf::encode({.kind = FrameKind::provision_request, .epoch = 9, .doorbell = 1});
+    BOOST_TEST((withepoch[0x06] == std::byte{0}));
+    withepoch[0x06] = std::byte{9};
+    BOOST_TEST((error(withepoch) == FrameError::reserved_not_zero));
+    auto b = wire;
+    b[mf::header_size] = std::byte{65};  // longer than the body holds
+    BOOST_TEST((error(b) == FrameError::reserved_not_zero));
+    b = wire;
+    b[mf::header_size + 2] = std::byte{1};  // rsvd
+    BOOST_TEST((error(b) == FrameError::reserved_not_zero));
+    b = wire;
+    b.back() = std::byte{1};  // past the frame's length
+    BOOST_TEST((error(b) == FrameError::reserved_not_zero));
+    BOOST_TEST((error({wire.begin(), wire.end() - 1}) == FrameError::truncated));
+}
+
 BOOST_AUTO_TEST_CASE(counts_compare_with_wraparound) {
     BOOST_TEST(mf::after(2, 1));
     BOOST_TEST(!mf::after(1, 1));

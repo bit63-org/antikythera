@@ -30,12 +30,27 @@
 //   ack                       acked u8 (FrameKind acknowledged) | rsvd [3]
 //   hello                     none
 //   heartbeat                 none
+//   provision_request         none
+//   provision                 length u16 | rsvd u16 | bytes [64], the
+//                             provisioning frame in the first `length`
+//                             (0: helm has none for this boot yet), the
+//                             rest zero
 //
 // A heartbeat (helm-kvm-guests Requirement 10.3) goes from the active helm
 // guest to hull every 5 s, sent from helm's main loop so a hung helm whose
 // kernel still answers is caught; hull fences a guest that misses three.
 // It carries no slot and is never acknowledged, so the slot state machine
 // does not see it.
+//
+// provision_request and provision carry the provisioning frame to a host
+// that HTTP-booted (dpu-profiles Requirement 4; Clark 2026-12-25): UEFI
+// HTTP Boot fetches only the UKI, so hull-init asks helm for the frame on
+// the mailbox link before it knows the boot epoch. Both go with epoch 0;
+// the request's doorbell is hull-init's request number, which helm's
+// answer repeats, so a late answer to an earlier request is recognised.
+// hull-init extends PCR 15 with the frame's SHA-256 before decoding it,
+// as it does for the boot function's partition. Neither is acked: hull
+// asks again until it has an answer.
 //
 // Frames shorter than Ethernet's 46-byte minimum payload arrive padded, so
 // an ack or hello may be followed by zero bytes up to that length; any
@@ -60,19 +75,24 @@ inline constexpr std::uint16_t ethertype = 0x88B5;
 inline constexpr std::uint8_t version = 1;
 inline constexpr std::size_t header_size = 0x12;
 inline constexpr std::size_t ack_body_size = 4;
+inline constexpr std::size_t provision_capacity = 64;
+inline constexpr std::size_t provision_body_size = 4 + provision_capacity;
 // Ethernet's minimum payload; shorter frames are padded up to it.
 inline constexpr std::size_t min_payload = 46;
 inline constexpr std::size_t data_frame_size = header_size + mailbox::slot_size;
 inline constexpr std::size_t max_frame_size = data_frame_size;
+static_assert(header_size + provision_body_size <= max_frame_size);
 
 // Values are part of the frame: never renumber.
 enum class FrameKind : std::uint8_t {
-    command = 1,    // helm to hull: the command slot
-    response = 2,   // hull to helm: the response slot
-    event = 3,      // hull to helm: the event slot
-    ack = 4,        // either way: a frame of `acked` kind arrived
-    hello = 5,      // hull to helm at attach: forget anything pending
-    heartbeat = 6,  // helm to hull, on `kvm`: helm's main loop still runs
+    command = 1,            // helm to hull: the command slot
+    response = 2,           // hull to helm: the response slot
+    event = 3,              // hull to helm: the event slot
+    ack = 4,                // either way: a frame of `acked` kind arrived
+    hello = 5,              // hull to helm at attach: forget anything pending
+    heartbeat = 6,          // helm to hull, on `kvm`: helm's main loop still runs
+    provision_request = 7,  // hull-init to helm, before the epoch: the provisioning frame?
+    provision = 8,          // helm to hull-init: the provisioning frame
 };
 
 [[nodiscard]] constexpr auto carries_slot(FrameKind k) noexcept -> bool {
@@ -80,15 +100,21 @@ enum class FrameKind : std::uint8_t {
 }
 
 [[nodiscard]] constexpr auto known(FrameKind k) noexcept -> bool {
-    return k >= FrameKind::command && k <= FrameKind::heartbeat;
+    return k >= FrameKind::command && k <= FrameKind::provision;
+}
+
+// Sent before the boot epoch is known: epoch 0 on the wire.
+[[nodiscard]] constexpr auto pre_epoch(FrameKind k) noexcept -> bool {
+    return k == FrameKind::provision_request || k == FrameKind::provision;
 }
 
 struct Frame {
     FrameKind kind{FrameKind::command};
     std::uint32_t epoch{0};
     std::uint32_t doorbell{0};
-    FrameKind acked{FrameKind::command};  // ack only
-    mailbox::Slot slot{};                 // command, response and event only
+    FrameKind acked{FrameKind::command};    // ack only
+    mailbox::Slot slot{};                   // command, response and event only
+    std::vector<std::byte> provisioning{};  // provision only, at most provision_capacity
     friend auto operator==(const Frame&, const Frame&) -> bool = default;
 };
 
@@ -127,6 +153,9 @@ namespace detail {
 [[nodiscard]] constexpr auto body_size(FrameKind k) noexcept -> std::size_t {
     if (carries_slot(k)) {
         return mailbox::slot_size;
+    }
+    if (k == FrameKind::provision) {
+        return provision_body_size;
     }
     return k == FrameKind::ack ? ack_body_size : 0;
 }
@@ -183,7 +212,22 @@ namespace detail {
                                 [](std::byte b) { return b != std::byte{0}; })) {
             return std::unexpected(FrameError::reserved_not_zero);
         }
+    } else if (f.kind == FrameKind::provision) {
+        wire::Reader b{rest.first(provision_body_size)};
+        const auto length = *b.le16();
+        if (*b.le16() != 0 || length > provision_capacity) {
+            return std::unexpected(FrameError::reserved_not_zero);
+        }
+        const auto data = rest.subspan(4, provision_capacity);
+        if (std::ranges::any_of(data.subspan(length),
+                                [](std::byte x) { return x != std::byte{0}; })) {
+            return std::unexpected(FrameError::reserved_not_zero);
+        }
+        f.provisioning.assign(data.begin(), data.begin() + length);
     } else if (f.kind == FrameKind::hello && f.doorbell != 0) {
+        return std::unexpected(FrameError::reserved_not_zero);
+    }
+    if (pre_epoch(f.kind) && f.epoch != 0) {
         return std::unexpected(FrameError::reserved_not_zero);
     }
     // Only a short frame may carry Ethernet's zero padding.
@@ -203,7 +247,7 @@ namespace detail {
     w.le32(mailbox::magic);
     w.u8(version);
     w.u8(static_cast<std::uint8_t>(f.kind));
-    w.le32(f.epoch);
+    w.le32(pre_epoch(f.kind) ? 0 : f.epoch);
     w.le32(f.kind == FrameKind::hello ? 0 : f.doorbell);
     w.le16(0);
     w.le16(1);
@@ -212,6 +256,13 @@ namespace detail {
     } else if (f.kind == FrameKind::ack) {
         w.u8(static_cast<std::uint8_t>(f.acked));
         w.bytes(std::array<std::byte, ack_body_size - 1>{});
+    } else if (f.kind == FrameKind::provision) {
+        const auto n = std::min(f.provisioning.size(), provision_capacity);
+        w.le16(static_cast<std::uint16_t>(n));
+        w.le16(0);
+        w.bytes(std::span{f.provisioning}.first(n));
+        std::array<std::byte, provision_capacity> zeros{};
+        w.bytes(std::span{zeros}.first(provision_capacity - n));
     }
     return out;
 }

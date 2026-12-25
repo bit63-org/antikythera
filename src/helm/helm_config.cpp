@@ -446,7 +446,7 @@ private:
             const auto p = parse_profile(value);
             if (!p) {
                 return fail("unknown profile '" + std::string{value} +
-                            "' (harbor, backplane, bluefield2 or bluefield3)");
+                            "' (harbor, backplane, bluefield2, bluefield3 or kvm)");
             }
             if (!profile_supported(*p)) {
                 return fail("profile " + std::string{value} + " is not supported by this build");

@@ -216,7 +216,10 @@
 //     reported bits 0-1, which are zero without it) | slot_count u8
 //     drive_count u16 | profile u8 (Profile; dpu-profiles Requirement 1.3)
 //     card_count u8 (bluefield2-control-card Requirement 1.3; 0 on a
-//     server with no BlueField card) | rsvd [6]
+//     server with no BlueField card)
+//     key_custody u8 (KeyCustody; helm-kvm-guests Requirement 2.6:
+//     non-zero exactly with profile kvm) | guest_flags u8 (kvm only, else
+//     0; bit 0: helm runs as a confidential guest) | rsvd [4]
 //     slots   slot_count x 72, strictly increasing slot, at most
 //             max_identity_slots:
 //       slot u8 | kind u8 (SlotKind) | rsvd [6] | serial [32] (text,
@@ -316,8 +319,31 @@
 //       degree Celsius)
 //     loads    core_count x 2: load u16 (per mille of the last interval,
 //       0..1000), core 0 first
-//   Kinds 32-39 are left for the specs that claimed 29-31's neighbours;
-//   41 is helm-kvm-guests'.
+//   Kinds 32-39 are left for the specs that claimed 29-31's neighbours.
+//
+// The helm group (.kiro/specs/helm-kvm-guests/ Requirement 10.8), from hull
+// on a `kvm` server, relayed by the active helm guest, whenever the active
+// guest, the standbys or a software board's restarts change:
+//   helm_group_status  -- kind 41
+//     group_version u64 (the helm_group record hull applied last; 0: none
+//     this boot, so hull.conf's group)
+//     epoch u32 (the mailbox epoch the active guest holds) | failovers u32
+//     (active guests replaced since the host booted, handovers included)
+//     active u8 (id of the active guest; 0 while none is) | change u8
+//     (HelmGroupChange: what this report follows) | guest_count u8
+//     (1..max_helm_guests) | board_count u8 (<= max_helm_boards) | rsvd [4]
+//     measured_image [32] (the helm guest image the host booted from its
+//     helm disk, measured into PCR 13; never zero. A guest on any other
+//     image was started by a handover and is outside the boot
+//     measurements until the next power cycle.)
+//     guests  guest_count x 40, strictly increasing id:
+//       id u8 (non-zero) | state u8 (HelmGuestState) | rsvd [2]
+//       restarts u32 (of this guest in place) | image [32] (never zero)
+//     boards  board_count x 8, strictly increasing board:
+//       board u8 (SoftwareBoard) | rsvd [3] | restarts u32 (since the host
+//       booted)
+//   Exactly the guest named by `active` is in state active, and none is
+//   while `active` is 0 (between a fence and a promotion).
 //
 // The host firmware policy (bluefield2-control-card Requirement 3.2), from
 // helm on a BlueField card at every card boot and after a staged apply:
@@ -519,6 +545,18 @@ inline constexpr std::size_t max_card_status_size =
 inline constexpr std::uint16_t max_core_load = 1000;
 inline constexpr std::uint8_t max_emmc_life = 11;
 inline constexpr std::uint8_t max_emmc_pre_eol = 3;
+inline constexpr std::uint8_t guest_confidential = 0x01;
+inline constexpr std::uint8_t known_guest_flags = guest_confidential;
+inline constexpr std::size_t helm_group_status_fixed_size = 24 + image_digest_size;
+inline constexpr std::size_t helm_group_guest_size = 8 + image_digest_size;
+inline constexpr std::size_t helm_group_board_size = 8;
+// The compiled maximum of helm guests (helm_group.hpp's max_helm_guests)
+// and the software boards hull runs on `kvm`: oar-net and oar-blk.
+inline constexpr std::size_t max_helm_group_guests = 3;
+inline constexpr std::size_t max_helm_boards = 2;
+inline constexpr std::size_t max_helm_group_status_size =
+    helm_group_status_fixed_size + (max_helm_group_guests * helm_group_guest_size) +
+    (max_helm_boards * helm_group_board_size);
 inline constexpr std::size_t decommission_progress_size = 8 + identity_text_size;
 inline constexpr std::size_t host_firmware_fixed_size = 8;
 inline constexpr std::size_t max_firmware_attributes = 32;
@@ -566,7 +604,7 @@ inline constexpr std::size_t max_report_size =
     std::max({max_inventory_size, max_group_usage_size, max_security_usage_size,
               max_replica_status_size, max_group_status_size, max_hardware_identity_size,
               max_edge_usage_size, max_stream_status_size, max_card_status_size,
-              max_host_firmware_size});
+              max_host_firmware_size, max_helm_group_status_size});
 
 // Values are part of the wire protocol: never renumber.
 enum class ReportKind : std::uint16_t {
@@ -601,6 +639,7 @@ enum class ReportKind : std::uint16_t {
     stream_status = 30,
     credential_request = 31,
     card_status = 40,
+    helm_group_status = 41,
     host_firmware_policy = 42,
 };
 
@@ -623,6 +662,47 @@ enum class Profile : std::uint8_t {
     backplane = 2,   // the custom backplane: BAR0 mailbox, PERST# and power lines
     bluefield2 = 3,  // a BlueField-2 DPU: Ethernet mailbox, BMC power, HTTP boot
     bluefield3 = 4,  // a BlueField-3 DPU
+    // No helm card: hull runs helm in KVM guests and oar-net and oar-blk as
+    // software boards beside them (.kiro/specs/helm-kvm-guests/)
+    kvm = 5,
+};
+
+// Where a `kvm` server's helm keeps its master, attestation and TLS keys
+// (helm-kvm-guests Requirement 2.6), from which the controller records
+// the server's trust level. Only `kvm` reports it: on a card the keys are
+// wherever the card keeps them, and the profile says so.
+enum class KeyCustody : std::uint8_t {
+    tpm = 1,       // the host's TPM 2.0 through hull's proxy: trust hosted-tpm
+    software = 2,  // files in the sealed store: trust hosted-software
+};
+
+// The helm group (helm-kvm-guests Requirement 10, report helm_group_status).
+//
+// A helm guest's state in hull's supervisor (design "hull's helm
+// supervisor"). Grants move only to an active guest, and only after the
+// previous one is fenced.
+enum class HelmGuestState : std::uint8_t {
+    starting = 1,  // its Cloud Hypervisor runs; helm has not come up yet
+    standby = 2,   // booted, holding no key, disk or connected port
+    active = 3,    // holds the mailbox, sidebands, control port and helm disk
+    fenced = 4,    // its Cloud Hypervisor was killed; its devices are free
+};
+
+// What a helm_group_status report follows.
+enum class HelmGroupChange : std::uint8_t {
+    boot = 1,           // the first active guest came up after the host booted
+    failover = 2,       // the active guest failed and a standby took over
+    restart = 3,        // the active guest failed with no standby and restarted in place
+    handover = 4,       // a planned handover to a standby (image update in place)
+    group = 5,          // a helm_group record grew, shrank or re-imaged the standbys
+    standby = 6,        // a standby failed or was replaced
+    board_restart = 7,  // a software board exited and was restarted
+};
+
+// A data-plane process hull runs beside the helm group on `kvm`.
+enum class SoftwareBoard : std::uint8_t {
+    oar_net = 1,
+    oar_blk = 2,
 };
 
 // The BlueField card enums (.kiro/specs/bluefield2-control-card/; report
@@ -1316,9 +1396,11 @@ struct HardwareIdentity {
     std::uint32_t cpu_count{0};
     std::uint8_t flags{0};  // identity_* bits
     Profile profile{Profile::harbor};
-    std::vector<IdentitySlot> slots;    // strictly increasing slot
-    std::vector<IdentityDrive> drives;  // strictly increasing (slot, serial)
-    std::vector<IdentityCard> cards;    // strictly increasing serial
+    std::vector<IdentitySlot> slots;        // strictly increasing slot
+    std::vector<IdentityDrive> drives;      // strictly increasing (slot, serial)
+    std::vector<IdentityCard> cards;        // strictly increasing serial
+    std::optional<KeyCustody> key_custody;  // exactly with profile kvm
+    std::uint8_t guest_flags{0};            // guest_* bits; kvm only
     friend auto operator==(const HardwareIdentity&, const HardwareIdentity&) -> bool = default;
 };
 
@@ -1489,6 +1571,33 @@ struct CardStatus {
     friend auto operator==(const CardStatus&, const CardStatus&) -> bool = default;
 };
 
+struct HelmGuest {
+    std::uint8_t id{0};  // non-zero, hull's number for the guest
+    HelmGuestState state{HelmGuestState::starting};
+    std::uint32_t restarts{0};
+    ImageDigest image{};  // the helm guest image it runs; never zero
+    friend auto operator==(const HelmGuest&, const HelmGuest&) -> bool = default;
+};
+
+struct SoftwareBoardStatus {
+    SoftwareBoard board{SoftwareBoard::oar_net};
+    std::uint32_t restarts{0};
+    friend auto operator==(const SoftwareBoardStatus&, const SoftwareBoardStatus&)
+        -> bool = default;
+};
+
+struct HelmGroupStatus {
+    std::uint64_t group_version{0};  // 0: no helm_group record this boot
+    std::uint32_t epoch{0};
+    std::uint32_t failovers{0};
+    std::uint8_t active{0};  // the active guest's id; 0: none
+    HelmGroupChange change{HelmGroupChange::boot};
+    ImageDigest measured_image{};             // never zero
+    std::vector<HelmGuest> guests;            // strictly increasing id
+    std::vector<SoftwareBoardStatus> boards;  // strictly increasing board
+    friend auto operator==(const HelmGroupStatus&, const HelmGroupStatus&) -> bool = default;
+};
+
 struct HostFirmwareReport {
     HostFirmwareModel model{HostFirmwareModel::r640};
     HostFirmwareState state{HostFirmwareState::matches};
@@ -1503,7 +1612,7 @@ using ReportBody =
                  GroupMembership, GroupStatus, Capacity, GroupFault, ConversionProgress, ColdStart,
                  BootCache, HardwareIdentity, DecommissionProgress, CredentialRequest,
                  SecurityUsage, EdgeApplied, EdgeUsage, NatUsage, StreamStatus, CardStatus,
-                 HostFirmwareReport>;
+                 HostFirmwareReport, HelmGroupStatus>;
 
 struct Report {
     std::uint64_t server_id{0};
@@ -1521,7 +1630,8 @@ inline constexpr std::array report_kinds_after_contiguous{
     ReportKind::credential_request, ReportKind::security_usage,
     ReportKind::edge_applied,       ReportKind::edge_usage,
     ReportKind::nat_usage,          ReportKind::stream_status,
-    ReportKind::card_status,        ReportKind::host_firmware_policy};
+    ReportKind::card_status,        ReportKind::host_firmware_policy,
+    ReportKind::helm_group_status};
 [[nodiscard]] inline auto report_kind(const ReportBody& body) noexcept -> ReportKind {
     constexpr auto contiguous = static_cast<std::size_t>(ReportKind::conversion_progress);
     if (body.index() < contiguous) {
@@ -1988,7 +2098,19 @@ namespace detail {
     return k >= SlotKind::network && k <= SlotKind::control;
 }
 [[nodiscard]] constexpr auto known(Profile p) noexcept -> bool {
-    return p >= Profile::harbor && p <= Profile::bluefield3;
+    return p >= Profile::harbor && p <= Profile::kvm;
+}
+[[nodiscard]] constexpr auto known(KeyCustody k) noexcept -> bool {
+    return k == KeyCustody::tpm || k == KeyCustody::software;
+}
+[[nodiscard]] constexpr auto known(HelmGuestState s) noexcept -> bool {
+    return s >= HelmGuestState::starting && s <= HelmGuestState::fenced;
+}
+[[nodiscard]] constexpr auto known(HelmGroupChange c) noexcept -> bool {
+    return c >= HelmGroupChange::boot && c <= HelmGroupChange::board_restart;
+}
+[[nodiscard]] constexpr auto known(SoftwareBoard b) noexcept -> bool {
+    return b == SoftwareBoard::oar_net || b == SoftwareBoard::oar_blk;
 }
 [[nodiscard]] constexpr auto known(CardUse u) noexcept -> bool {
     return u >= CardUse::combined && u <= CardUse::data;
@@ -2098,6 +2220,12 @@ namespace detail {
         !known(h.profile)) {
         return std::unexpected(DecodeError::unknown_value);
     }
+    // The trust facts belong to kvm alone (helm-kvm-guests Requirement 2.6).
+    const bool kvm = h.profile == Profile::kvm;
+    if (h.key_custody.has_value() != kvm || (h.key_custody && !known(*h.key_custody)) ||
+        (h.guest_flags & ~known_guest_flags) != 0 || (!kvm && h.guest_flags != 0)) {
+        return std::unexpected(DecodeError::unknown_value);
+    }
     if (h.slots.size() > max_identity_slots || h.drives.size() > max_identity_drives) {
         return std::unexpected(DecodeError::too_many_entries);
     }
@@ -2160,6 +2288,53 @@ namespace detail {
             return std::unexpected(DecodeError::unknown_value);
         }
         if (i > 0 && c.temperatures[i - 1].sensor >= c.temperatures[i].sensor) {
+            return std::unexpected(DecodeError::not_ascending);
+        }
+    }
+    return {};
+}
+
+[[nodiscard]] inline auto check_body(const HelmGroupStatus& g) noexcept
+    -> std::expected<void, DecodeError> {
+    if (!known(g.change)) {
+        return std::unexpected(DecodeError::unknown_value);
+    }
+    if (g.guests.empty() || g.guests.size() > max_helm_group_guests ||
+        g.boards.size() > max_helm_boards) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    if (all_zero(g.measured_image)) {
+        return std::unexpected(DecodeError::bad_helm_group);
+    }
+    std::size_t active = 0;
+    for (std::size_t i = 0; i < g.guests.size(); ++i) {
+        const auto& guest = g.guests[i];
+        if (!known(guest.state)) {
+            return std::unexpected(DecodeError::unknown_value);
+        }
+        if (guest.id == 0 || all_zero(guest.image)) {
+            return std::unexpected(DecodeError::bad_helm_group);
+        }
+        if (i > 0 && g.guests[i - 1].id >= guest.id) {
+            return std::unexpected(DecodeError::not_ascending);
+        }
+        if (guest.state == HelmGuestState::active) {
+            if (guest.id != g.active) {
+                return std::unexpected(DecodeError::bad_helm_group);
+            }
+            ++active;
+        }
+    }
+    // Exactly the named guest is active, or none is between a fence and a
+    // promotion.
+    if (active != (g.active == 0 ? 0U : 1U)) {
+        return std::unexpected(DecodeError::bad_helm_group);
+    }
+    for (std::size_t i = 0; i < g.boards.size(); ++i) {
+        if (!known(g.boards[i].board)) {
+            return std::unexpected(DecodeError::unknown_value);
+        }
+        if (i > 0 && g.boards[i - 1].board >= g.boards[i].board) {
             return std::unexpected(DecodeError::not_ascending);
         }
     }
@@ -3660,7 +3835,11 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
     const std::size_t drives = in.le16();
     h.profile = static_cast<Profile>(in.u8());
     const std::size_t cards = in.u8();
-    bool zero = in.zeros(6);
+    if (const auto custody = in.u8(); custody != 0) {
+        h.key_custody = static_cast<KeyCustody>(custody);
+    }
+    h.guest_flags = in.u8();
+    bool zero = in.zeros(4);
     if (!in.ok) {
         return std::unexpected(DecodeError::truncated);
     }
@@ -3781,6 +3960,58 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
     return c;
 }
 
+[[nodiscard]] inline auto decode_helm_group_status(std::span<const std::byte> body)
+    -> std::expected<HelmGroupStatus, DecodeError> {
+    BodyReader in{.r = wire::Reader{body}};
+    HelmGroupStatus g{};
+    g.group_version = in.le64();
+    g.epoch = in.le32();
+    g.failovers = in.le32();
+    g.active = in.u8();
+    g.change = static_cast<HelmGroupChange>(in.u8());
+    const std::size_t guests = in.u8();
+    const std::size_t boards = in.u8();
+    bool zero = in.zeros(4);
+    in.bytes(g.measured_image);
+    if (!in.ok) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (guests > max_helm_group_guests || boards > max_helm_boards) {
+        return std::unexpected(DecodeError::too_many_entries);
+    }
+    const auto size = helm_group_status_fixed_size + (guests * helm_group_guest_size) +
+                      (boards * helm_group_board_size);
+    if (body.size() < size) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (body.size() > size) {
+        return std::unexpected(DecodeError::trailing_bytes);
+    }
+    g.guests.reserve(guests);
+    for (std::size_t i = 0; i < guests; ++i) {
+        auto& guest = g.guests.emplace_back();
+        guest.id = in.u8();
+        guest.state = static_cast<HelmGuestState>(in.u8());
+        zero = in.zeros(2) && zero;
+        guest.restarts = in.le32();
+        in.bytes(guest.image);
+    }
+    g.boards.reserve(boards);
+    for (std::size_t i = 0; i < boards; ++i) {
+        auto& b = g.boards.emplace_back();
+        b.board = static_cast<SoftwareBoard>(in.u8());
+        zero = in.zeros(3) && zero;
+        b.restarts = in.le32();
+    }
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = check_body(g); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return g;
+}
+
 [[nodiscard]] inline auto decode_host_firmware(std::span<const std::byte> body)
     -> std::expected<HostFirmwareReport, DecodeError> {
     BodyReader in{.r = wire::Reader{body}};
@@ -3852,7 +4083,9 @@ inline auto write_provisioning_body(wire::Writer& w, const HardwareIdentity& h) 
     w.le16(static_cast<std::uint16_t>(h.drives.size()));
     w.u8(static_cast<std::uint8_t>(h.profile));
     w.u8(static_cast<std::uint8_t>(h.cards.size()));
-    w.bytes(std::array<std::byte, 6>{});
+    w.u8(h.key_custody ? static_cast<std::uint8_t>(*h.key_custody) : std::uint8_t{0});
+    w.u8(h.guest_flags);
+    w.bytes(std::array<std::byte, 4>{});
     for (const auto& s : h.slots) {
         w.u8(s.slot);
         w.u8(static_cast<std::uint8_t>(s.kind));
@@ -3910,6 +4143,30 @@ inline auto write_card_status(wire::Writer& w, const CardStatus& c) -> void {
     }
     for (const auto l : c.core_loads) {
         w.le16(l);
+    }
+}
+
+inline auto write_helm_group_status(wire::Writer& w, const HelmGroupStatus& g) -> void {
+    w.le64(g.group_version);
+    w.le32(g.epoch);
+    w.le32(g.failovers);
+    w.u8(g.active);
+    w.u8(static_cast<std::uint8_t>(g.change));
+    w.u8(static_cast<std::uint8_t>(g.guests.size()));
+    w.u8(static_cast<std::uint8_t>(g.boards.size()));
+    w.le32(0);
+    w.bytes(g.measured_image);
+    for (const auto& guest : g.guests) {
+        w.u8(guest.id);
+        w.u8(static_cast<std::uint8_t>(guest.state));
+        w.le16(0);
+        w.le32(guest.restarts);
+        w.bytes(guest.image);
+    }
+    for (const auto& b : g.boards) {
+        w.u8(static_cast<std::uint8_t>(b.board));
+        w.bytes(std::array<std::byte, 3>{});
+        w.le32(b.restarts);
     }
 }
 
@@ -4046,6 +4303,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
                 write_card_status(w, b);
             } else if constexpr (std::is_same_v<T, HostFirmwareReport>) {
                 write_host_firmware(w, b);
+            } else if constexpr (std::is_same_v<T, HelmGroupStatus>) {
+                write_helm_group_status(w, b);
             } else if constexpr (volume_event_size<T> != 0) {
                 write_volume_event(w, b);
             } else if constexpr (std::is_same_v<T, Enrollment>) {
@@ -4191,6 +4450,8 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
             return wrap(detail::decode_card_status(body));
         case ReportKind::host_firmware_policy:
             return wrap(detail::decode_host_firmware(body));
+        case ReportKind::helm_group_status:
+            return wrap(detail::decode_helm_group_status(body));
     }
     return std::unexpected(DecodeError::unknown_value);
 }

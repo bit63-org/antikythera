@@ -471,6 +471,45 @@ inline constexpr std::string_view report_hardware_identity26 =
     "342e322e3000000000000000000000000000000000000000000000000000000076697274696f2d6e65742d63"
     "6f6e74726f6c6c657220312e3600000000000000";
 
+// Vector 27: a HelmGroup (.kiro/specs/helm-kvm-guests/, link type 27)
+// for server 7, group_version 3: two guests, handover to a standby on
+// helm guest image 0xD6 x 32, signed with key 1 (key_id 1).
+inline constexpr std::uint64_t helm_group27_server_id = 7;
+inline constexpr std::uint16_t helm_group27_key_id = 1;
+inline constexpr std::uint64_t helm_group27_version = 3;
+inline constexpr std::string_view helm_group27 =
+    "414b484701000100070000000000000003000000000000000201000000000000d6d6d6d6d6d6d6d6d6d6d6d6"
+    "d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6a1dcbc5004fa083d51d97ac53c7079962588ab22bfe14ceb"
+    "43e9e60869bc48c017ebf9d085dbff299dcad5b14fb40d0641596402ecf6506abcdf178f07da2b04";
+inline constexpr std::string_view helm_group27_signature =
+    "a1dcbc5004fa083d51d97ac53c7079962588ab22bfe14ceb43e9e60869bc48c017ebf9d085dbff299dcad5b1"
+    "4fb40d0641596402ecf6506abcdf178f07da2b04";
+
+// Vector 28: an unsigned helm_group_status report (format v2, kind 41)
+// from server 7, report_seq 8, after vector 27's handover: group_version
+// 3, epoch 0x2A, one failover, guest 2 active, change handover, measured
+// image 0xA1 x 32; guest 1 fenced on 0xA1 x 32, guest 2 active on 0xD6 x
+// 32 (one restart), guest 3 standby on 0xD6 x 32; oar-net restarted
+// twice, oar-blk never.
+inline constexpr std::string_view report_helm_group_status28 =
+    "414b52500200290007000000000000000800000000000000c00000000000000003000000000000002a000000"
+    "010000000204030200000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    "0104000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a102030000"
+    "01000000d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d60302000000000000"
+    "d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6010000000200000002000000"
+    "00000000";
+
+// Vector 29: an unsigned hardware_identity report (format v2) from server
+// 7, report_seq 9, of a `kvm` server: EK hash 0xE9 x 32, board
+// "R640-9QK1", firmware "helm 1.6.0", 384 GiB, 96 CPUs, hull reported
+// Secure Boot and IOMMU on, profile kvm, no slots, drives or cards, keys
+// in the host TPM, not a confidential guest.
+inline constexpr std::string_view report_hardware_identity29 =
+    "414b525002001900070000000000000009000000000000007800000000000000e9e9e9e9e9e9e9e9e9e9e9e9"
+    "e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9523634302d39514b31000000000000000000000000000000"
+    "000000000000000068656c6d20312e362e300000000000000000000000000000000000000000000000000000"
+    "6000000060000000070000000500010000000000";
+
 // Vector 30: a TunnelPeers (format v2) for server 7, VTEP fd00::1,
 // peers_version 3, signed with key 1 (key_id 1): fd00::2 (WireGuard, key
 // 0x22 x 32) and the edge VTEP fd00::e1 (WireGuard, key 0x33 x 32, edge).

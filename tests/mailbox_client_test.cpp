@@ -24,8 +24,11 @@
 #include "helm/mailbox.hpp"
 #include "helm/mailbox_device.hpp"
 #include "hull/mailbox_client.hpp"
+#include "proto/helm_group.hpp"
+#include "proto/host_lifecycle.hpp"
 #include "test_support.hpp"
 
+namespace proto = ak::proto;
 namespace mb = ak::helm::mailbox;
 using ak::helm::HostSlotKind;
 using ak::helm::MailboxDevice;
@@ -350,6 +353,46 @@ BOOST_AUTO_TEST_CASE(bad_body_and_reserved_type, *boost::unit_test::timeout(unit
     BOOST_TEST((rsp.status == mb::Status::unsupported));
     BOOST_TEST(handler.seen.empty());
     BOOST_TEST(client.stats().unsupported == 1U);
+}
+
+// helm-kvm-guests task 1: hull knows the `kvm` relays and refuses them
+// until its helm supervisor and HullPower act on them (tasks 5 and 11).
+BOOST_AUTO_TEST_CASE(kvm_relays_are_unsupported_for_now,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    auto power = proto::encode_host_power({.key_id = controller,
+                                           .server_id = this_server,
+                                           .seq = 9,
+                                           .action = proto::HostPowerAction::off,
+                                           .force = false,
+                                           .signature = {}});
+    BOOST_REQUIRE(power.has_value());
+    auto group = proto::encode_helm_group({.key_id = controller,
+                                           .server_id = this_server,
+                                           .group_version = 1,
+                                           .guests = 2,
+                                           .flags = 0,
+                                           .standby_image = {},
+                                           .signature = {}});
+    BOOST_REQUIRE(group.has_value());
+    const std::array<std::byte, mb::signature_size> unsigned_sig{};
+    std::uint64_t seq = 1;
+    for (const auto& [type, frame] :
+         {std::pair{mb::Type::host_power, *power}, std::pair{mb::Type::helm_group, *group}}) {
+        const auto slot = mb::encode({.type = type,
+                                      .seq = seq++,
+                                      .body_len = static_cast<std::uint16_t>(frame.size()),
+                                      .key_id = mb::no_key_id,
+                                      .server_id = this_server},
+                                     frame, unsigned_sig);
+        BOOST_REQUIRE(slot.has_value());
+        BOOST_TEST(exchange(*slot));
+        const auto [msg, rsp] = take_response();
+        BOOST_TEST((rsp.command == type));
+        BOOST_TEST((rsp.status == mb::Status::unsupported));
+    }
+    BOOST_TEST(client.stats().unsupported == 2U);
+    BOOST_TEST(handler.seen.empty());
+    BOOST_TEST(sequence.last_accepted() == 0U);
 }
 
 BOOST_AUTO_TEST_CASE(payload_rules, *boost::unit_test::timeout(unit_timeout_seconds)) {

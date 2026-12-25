@@ -1508,6 +1508,7 @@ constexpr std::array kind_names{
     std::pair{"stream_status", proto::ReportKind::stream_status},
     std::pair{"card_status", proto::ReportKind::card_status},
     std::pair{"host_firmware_policy", proto::ReportKind::host_firmware_policy},
+    std::pair{"helm_group_status", proto::ReportKind::helm_group_status},
 };
 
 template<typename T, std::size_t N>
@@ -2132,6 +2133,10 @@ auto to_string(const proto::Report& report) -> std::string {
                    << " profile=" << static_cast<int>(b.profile) << " flags=" << int{b.flags}
                    << " cpus=" << b.cpu_count << " memory=" << b.memory_bytes
                    << " slots=" << b.slots.size() << " drives=" << b.drives.size();
+                if (b.key_custody) {
+                    os << " key_custody=" << static_cast<int>(*b.key_custody)
+                       << " guest_flags=" << int{b.guest_flags};
+                }
                 for (const auto& c : b.cards) {
                     os << " card=" << proto::identity_text_view(c.serial)
                        << ":use=" << static_cast<int>(c.use)
@@ -2145,6 +2150,17 @@ auto to_string(const proto::Report& report) -> std::string {
                    << " state=" << static_cast<int>(b.state);
                 for (const auto& n : b.names) {
                     os << " attribute=" << proto::identity_text_view(n);
+                }
+            } else if constexpr (std::is_same_v<T, proto::HelmGroupStatus>) {
+                os << " group_version=" << b.group_version << " epoch=" << b.epoch
+                   << " failovers=" << b.failovers << " active=" << int{b.active}
+                   << " change=" << static_cast<int>(b.change);
+                for (const auto& g : b.guests) {
+                    os << " guest=" << int{g.id} << ":state=" << static_cast<int>(g.state)
+                       << ",restarts=" << g.restarts;
+                }
+                for (const auto& r : b.boards) {
+                    os << " board=" << static_cast<int>(r.board) << ":restarts=" << r.restarts;
                 }
             } else if constexpr (std::is_same_v<T, proto::CardStatus>) {
                 os << " running=" << static_cast<int>(b.running_slot)
@@ -2316,6 +2332,7 @@ auto TestController::handle(const proto::Record& rec)
         case proto::RecordType::boot_image:
         case proto::RecordType::card_placement:
         case proto::RecordType::host_firmware_apply:
+        case proto::RecordType::helm_group:
         case proto::RecordType::vtep_credential:
         case proto::RecordType::credential_revocations:
         case proto::RecordType::rotate_vtep_key:

@@ -29,14 +29,17 @@ namespace ak::helm {
             return "bluefield2";
         case proto::Profile::bluefield3:
             return "bluefield3";
+        case proto::Profile::kvm:
+            return "kvm";
     }
     return "unknown";
 }
 
 [[nodiscard]] constexpr auto parse_profile(std::string_view name) noexcept
     -> std::optional<proto::Profile> {
-    for (const auto p : {proto::Profile::harbor, proto::Profile::backplane,
-                         proto::Profile::bluefield2, proto::Profile::bluefield3}) {
+    for (const auto p :
+         {proto::Profile::harbor, proto::Profile::backplane, proto::Profile::bluefield2,
+          proto::Profile::bluefield3, proto::Profile::kvm}) {
         if (profile_name(p) == name) {
             return p;
         }
@@ -47,9 +50,13 @@ namespace ak::helm {
 // Whether this build has every interface the profile needs (Requirement
 // 1.1). bluefield2 has its Ethernet mailbox, BMC power and HTTP Boot
 // (dpu-profiles tasks 3-5); bluefield3 waits for its paper checks (task
-// 9), so helm refuses it rather than starting with pieces missing.
+// 9) and kvm for its vsock mailbox, power and helm disk
+// (.kiro/specs/helm-kvm-guests/ tasks 2, 10 and 11), so helm refuses them
+// rather than starting with pieces missing. An allow-list, so a profile
+// added later is refused until it is built.
 [[nodiscard]] constexpr auto profile_supported(proto::Profile p) noexcept -> bool {
-    return p != proto::Profile::bluefield3;
+    return p == proto::Profile::harbor || p == proto::Profile::backplane ||
+           p == proto::Profile::bluefield2;
 }
 
 // How hull reaches the mailbox on this profile, written into every boot's

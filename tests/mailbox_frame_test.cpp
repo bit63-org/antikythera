@@ -109,7 +109,7 @@ BOOST_AUTO_TEST_CASE(refuses_bad_frames) {
     b = good;
     b[4] = std::byte{2};
     BOOST_TEST((error(b) == FrameError::bad_version));
-    for (const int k : {0, 6, 255}) {
+    for (const int k : {0, 200, 255}) {
         b = good;
         b[5] = static_cast<std::byte>(k);
         BOOST_TEST((error(b) == FrameError::unknown_kind));

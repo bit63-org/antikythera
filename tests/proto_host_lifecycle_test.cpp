@@ -95,7 +95,9 @@ auto identity() -> proto::HardwareIdentity {
                        .firmware = identity_text("hold 3.1")}},
             .drives = {{.slot = 2, .size_bytes = 3840ULL << 30, .serial = identity_text("NVA")},
                        {.slot = 2, .size_bytes = 3840ULL << 30, .serial = identity_text("NVB")}},
-            .cards = {}};
+            .cards = {},
+            .key_custody = std::nullopt,
+            .guest_flags = 0};
 }
 
 auto progress(proto::DecommissionStep step, std::optional<proto::SanitizeResult> result = {},

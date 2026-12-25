@@ -213,6 +213,7 @@ ak_add_test(proto_host_image_test SOURCES proto_host_image_test.cpp LIBS ak::pro
 ak_add_test(proto_host_release_test SOURCES proto_host_release_test.cpp LIBS ak::proto ak::hull)
 ak_add_test(proto_boot_image_test SOURCES proto_boot_image_test.cpp LIBS ak::proto ak::hull)
 ak_add_test(proto_card_test SOURCES proto_card_test.cpp LIBS ak::proto ak::helm ak::hull)
+ak_add_test(proto_helm_kvm_test SOURCES proto_helm_kvm_test.cpp LIBS ak::proto ak::helm ak::hull)
 ak_add_test(proto_card_image_test SOURCES proto_card_image_test.cpp LIBS ak::proto)
 ak_add_test(card_init_test SOURCES card_init_test.cpp LIBS ak::card ak::proto
   ARGS -- --init $<TARGET_FILE:ak-card-init> --pack $<TARGET_FILE:ak-card-pack>)

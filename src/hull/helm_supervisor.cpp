@@ -9,6 +9,7 @@
 #include <array>
 #include <fstream>
 #include <iterator>
+#include <utility>
 
 #include "hull/device_inventory.hpp"
 #include "hull/measured_boot.hpp"
@@ -44,8 +45,8 @@ auto read_bounded(const fs::path& p, std::uint64_t limit) -> std::optional<std::
 
 class JailedHelmGuest final : public HelmGuestVm {
 public:
-    JailedHelmGuest(std::unique_ptr<VmmHandle> vmm, fs::path socket)
-        : _vmm{std::move(vmm)}, _socket{std::move(socket)} {}
+    JailedHelmGuest(std::unique_ptr<VmmHandle> vmm, fs::path socket, std::unique_ptr<TpmProxy> tpm)
+        : _vmm{std::move(vmm)}, _socket{std::move(socket)}, _tpm{std::move(tpm)} {}
 
     [[nodiscard]] auto pidfd() const noexcept -> int override { return _vmm->pidfd(); }
 
@@ -73,9 +74,13 @@ public:
 
     [[nodiscard]] auto wait() -> std::expected<int, int> override { return _vmm->wait(); }
 
+    [[nodiscard]] auto tpm() noexcept -> TpmProxy* override { return _tpm.get(); }
+    [[nodiscard]] auto tpm() const noexcept -> const TpmProxy* override { return _tpm.get(); }
+
 private:
     std::unique_ptr<VmmHandle> _vmm;
     fs::path _socket;
+    std::unique_ptr<TpmProxy> _tpm;
 };
 
 }  // namespace
@@ -155,9 +160,24 @@ auto JailedHelmGuestLauncher::launch(std::uint8_t guest, const HelmSeat& seat)
     }
     // Beside the API socket, in the one directory the jail lets the VMM
     // create sockets in.
-    auto socket = _run_dir / ("vm-" + std::to_string(allocation.vm_id)) / "vsock";
-    const VmExtras extras{.vsock = VsockDevice{.cid = helm_guest_cid, .socket = socket},
-                          .prefault = true};
+    const auto dir = _run_dir / ("vm-" + std::to_string(allocation.vm_id));
+    auto socket = dir / "vsock";
+    VmExtras extras{.vsock = VsockDevice{.cid = helm_guest_cid, .socket = socket},
+                    .prefault = true};
+    // The TPM proxy listens before the VM is created: the VMM connects to
+    // it while it builds the device.
+    std::unique_ptr<TpmProxy> tpm;
+    if (_tpm) {
+        auto proxy = TpmProxy::listen(dir / "tpm", _tpm->policy,
+                                      [device = _tpm->device] { return open_tpm_backend(device); });
+        if (!proxy || !(*vmm)->grant_socket((*proxy)->socket())) {
+            return std::unexpected(LaunchFailure{.error = LaunchError::exited,
+                                                 .detail = "tpm proxy",
+                                                 .sys_errno = proxy ? 0 : proxy.error()});
+        }
+        tpm = std::move(*proxy);
+        extras.tpm = tpm->socket();
+    }
     auto& api = (*vmm)->api();
     if (auto r = api.create(vm_config_json(allocation, _payload, extras)); !r) {
         return std::unexpected(
@@ -167,7 +187,7 @@ auto JailedHelmGuestLauncher::launch(std::uint8_t guest, const HelmSeat& seat)
         return std::unexpected(
             LaunchFailure{.error = LaunchError::exited, .detail = "vm.boot", .sys_errno = 0});
     }
-    return std::make_unique<JailedHelmGuest>(std::move(*vmm), std::move(socket));
+    return std::make_unique<JailedHelmGuest>(std::move(*vmm), std::move(socket), std::move(tpm));
 }
 
 HelmSupervisor::HelmSupervisor(HelmSupervisorConfig config, HelmGuestLauncher& launcher)
@@ -203,6 +223,33 @@ auto HelmSupervisor::exit_fds() const -> std::vector<int> {
         }
     }
     return fds;
+}
+
+auto helm_tpm(const KvmConfig& config) -> std::optional<HelmTpm> {
+    if (!config.tpm) {
+        return std::nullopt;
+    }
+    return HelmTpm{.device = config.tpm->device,
+                   .policy = {.nv_first = config.tpm->nv_first, .nv_last = config.tpm->nv_last}};
+}
+
+auto HelmSupervisor::tpm_fds() const -> std::vector<int> {
+    std::vector<int> fds;
+    for (const auto& g : _guests) {
+        if (const auto* t = g.vm ? std::as_const(*g.vm).tpm() : nullptr; t != nullptr) {
+            const auto more = t->fds();
+            fds.insert(fds.end(), more.begin(), more.end());
+        }
+    }
+    return fds;
+}
+
+auto HelmSupervisor::pump_tpm() -> void {
+    for (auto& g : _guests) {
+        if (auto* t = g.vm ? g.vm->tpm() : nullptr; t != nullptr) {
+            t->pump();
+        }
+    }
 }
 
 auto HelmSupervisor::take_events() -> std::vector<HelmEvent> {

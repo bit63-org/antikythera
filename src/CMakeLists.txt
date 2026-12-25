@@ -251,6 +251,8 @@ add_library(ak_hull
   hull/sequence_tracker.cpp
   hull/cell_keys.cpp
   hull/sideband_relay.cpp
+  hull/tpm_filter.cpp
+  hull/tpm_proxy.cpp
   hull/signature_verifier.cpp
   hull/software_board.cpp
   hull/standing_starts.cpp

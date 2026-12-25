@@ -148,6 +148,7 @@ ak_add_test(host_setup_test   SOURCES host_setup_test.cpp   LIBS ak::hull)
 ak_add_test(hull_kvm_test SOURCES hull_kvm_test.cpp LIBS ak::hull)
 # helm-kvm-guests task 4: software boards under hull, the sideband relay.
 ak_add_test(hull_boards_test SOURCES hull_boards_test.cpp LIBS ak::hull)
+ak_add_test(hull_tpm_proxy_test SOURCES hull_tpm_proxy_test.cpp LIBS ak::hull)
 target_compile_definitions(host_setup_test PRIVATE HULL_INIT_PATH="$<TARGET_FILE:hull-init>")
 add_dependencies(host_setup_test hull-init)
 ak_add_test(capabilities_test SOURCES capabilities_test.cpp LIBS ak::hull)

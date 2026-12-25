@@ -72,6 +72,7 @@
 #include "hull/kvm_config.hpp"
 #include "hull/mailbox_client.hpp"
 #include "hull/signature_verifier.hpp"
+#include "hull/tpm_proxy.hpp"
 #include "hull/vmm_launcher.hpp"
 #include "proto/host_image.hpp"
 #include "proto/report.hpp"
@@ -151,6 +152,9 @@ public:
     virtual auto kill() -> void = 0;
     // Blocks until the VMM exits and reaps it. Call once.
     [[nodiscard]] virtual auto wait() -> std::expected<int, int> = 0;
+    // Its virtual TPM's proxy (task 6), when the host has a TPM.
+    [[nodiscard]] virtual auto tpm() noexcept -> TpmProxy* { return nullptr; }
+    [[nodiscard]] virtual auto tpm() const noexcept -> const TpmProxy* { return nullptr; }
 };
 
 class HelmGuestLauncher {
@@ -171,10 +175,26 @@ public:
 // the verified helm guest image as a kernel), given the guest's
 // configuration and booted. `run_dir` is that launcher's run directory, in
 // whose vm-<id> subdirectory the vsock socket goes.
+// hull.conf's `tpm-proxy` line: every helm guest gets a virtual TPM whose
+// backend is `device` through the filter, with `policy`'s NV range. Every
+// guest, not only the active one: a vTPM cannot be hot-plugged, and a
+// standby must unseal the moment it is promoted.
+struct HelmTpm {
+    std::filesystem::path device{"/dev/tpmrm0"};
+    TpmPolicy policy;
+};
+
+// The kvm config's tpm-proxy line, if it has one.
+[[nodiscard]] auto helm_tpm(const KvmConfig& config) -> std::optional<HelmTpm>;
+
 class JailedHelmGuestLauncher final : public HelmGuestLauncher {
 public:
-    JailedHelmGuestLauncher(VmmLauncher& vmm, BootPayload payload, std::filesystem::path run_dir)
-        : _vmm{&vmm}, _payload{std::move(payload)}, _run_dir{std::move(run_dir)} {}
+    JailedHelmGuestLauncher(VmmLauncher& vmm, BootPayload payload, std::filesystem::path run_dir,
+                            std::optional<HelmTpm> tpm = std::nullopt)
+        : _vmm{&vmm},
+          _payload{std::move(payload)},
+          _run_dir{std::move(run_dir)},
+          _tpm{std::move(tpm)} {}
 
     [[nodiscard]] auto launch(std::uint8_t guest, const HelmSeat& seat)
         -> std::expected<std::unique_ptr<HelmGuestVm>, LaunchFailure> override;
@@ -183,6 +203,7 @@ private:
     VmmLauncher* _vmm;
     BootPayload _payload;
     std::filesystem::path _run_dir;
+    std::optional<HelmTpm> _tpm;
 };
 
 // What a seat's guest is given: its allocation, in the form the jailed
@@ -260,6 +281,9 @@ public:
 
     // The running guests' pidfds, for the agent's poll set.
     [[nodiscard]] auto exit_fds() const -> std::vector<int>;
+    // Their TPM proxies' descriptors, and serving what is waiting on them.
+    [[nodiscard]] auto tpm_fds() const -> std::vector<int>;
+    auto pump_tpm() -> void;
     [[nodiscard]] auto take_events() -> std::vector<HelmEvent>;
 
     // The group as a helm_group_status report gives it, with the software

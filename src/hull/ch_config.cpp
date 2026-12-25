@@ -46,6 +46,9 @@ auto vm_config_json(const Allocation& allocation, const BootPayload& payload,
         }
     }
     j += "},\"serial\":{\"mode\":\"Off\"},\"console\":{\"mode\":\"Off\"}";
+    if (extras.tpm) {
+        j += ",\"tpm\":{\"socket\":" + json::quote(extras.tpm->native()) + "}";
+    }
     if (extras.vsock) {
         j += ",\"vsock\":{\"cid\":" + std::to_string(extras.vsock->cid) +
              ",\"socket\":" + json::quote(extras.vsock->socket.native()) + "}";

@@ -33,17 +33,30 @@ trap cleanup EXIT
 
 ip netns add "$ns" || skip_test "cannot create a network namespace"
 ip -n "$ns" link add akmb-helm type veth peer name akmb-hull
-if [[ -d /proc/sys/net/ipv6 ]]; then
-    ip netns exec "$ns" sysctl -q -w net.ipv6.conf.akmb-hull.disable_ipv6=1
-fi
 ip -n "$ns" link set akmb-helm up
-ip -n "$ns" link set akmb-hull up
+# hull's end is left down: the peer prepares it as hull-init prepares a
+# packet mailbox (up, IPv6 off, ARP ignored), and refuses one with an
+# address.
+ip -n "$ns" addr add 192.0.2.1/32 dev akmb-hull
+if ip netns exec "$ns" "$peer_bin" akmb-helm akmb-hull 2>"/tmp/akmb-$$.err"; then
+    echo "FAIL: a hull end with an address was accepted"
+    exit 1
+fi
+grep -q "has an IPv4 address" "/tmp/akmb-$$.err" || { cat "/tmp/akmb-$$.err"; exit 1; }
+rm -f "/tmp/akmb-$$.err"
+ip -n "$ns" addr flush dev akmb-hull
 
+ip netns exec "$ns" "$peer_bin" akmb-helm akmb-hull
+ip -n "$ns" -o link show akmb-hull | grep -q '[<,]UP[,>]' || { echo "FAIL: akmb-hull is not up"; exit 1; }
+[[ $(ip netns exec "$ns" cat /proc/sys/net/ipv4/conf/akmb-hull/arp_ignore) == 8 ]] ||
+    { echo "FAIL: akmb-hull answers ARP"; exit 1; }
+if [[ -d /proc/sys/net/ipv6 ]]; then
+    [[ $(ip netns exec "$ns" cat /proc/sys/net/ipv6/conf/akmb-hull/disable_ipv6) == 1 ]] ||
+        { echo "FAIL: akmb-hull has IPv6"; exit 1; }
+fi
 # hull's end must carry no address at all.
 if ip -n "$ns" addr show dev akmb-hull | grep -q 'inet'; then
     echo "FAIL: akmb-hull has an address"
     exit 1
 fi
-
-ip netns exec "$ns" "$peer_bin" akmb-helm akmb-hull
 echo "PASS: ethernet mailbox on a veth pair"

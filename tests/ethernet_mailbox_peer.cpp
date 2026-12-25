@@ -12,6 +12,8 @@
 // Checks: hull's hello is acknowledged; two signed commands are each taken
 // once and answered; an event reaches helm; a frame of another ethertype
 // sent to hull's interface never reaches hull's link (Requirement 2.3).
+// hull's end is first prepared with prepare_packet_port, as hull-init
+// prepares a packet mailbox, which refuses an interface with an address.
 
 #include <arpa/inet.h>
 #include <chrono>
@@ -36,6 +38,7 @@
 #include "helm/mailbox_transport.hpp"
 #include "hull/ethernet_transport.hpp"
 #include "hull/mailbox_client.hpp"
+#include "hull/packet_port.hpp"
 
 namespace mb = ak::helm::mailbox;
 using namespace std::chrono_literals;
@@ -91,6 +94,12 @@ auto main(int argc, char** argv) -> int {
     }
     const std::string helm_if = argv[1];
     const std::string hull_if = argv[2];
+    // hull's end as hull-init leaves a packet mailbox (the fallback): up,
+    // no address, no IPv6, no ARP.
+    if (auto prepared = ak::hull::prepare_packet_port(hull_if); !prepared) {
+        return fail("prepare " + hull_if + ": " + prepared.error().step + " " +
+                    prepared.error().detail);
+    }
     auto helm_link = ak::helm::PacketLink::open(helm_if);
     auto hull_link = ak::helm::PacketLink::open(hull_if);
     if (!helm_link || !hull_link) {

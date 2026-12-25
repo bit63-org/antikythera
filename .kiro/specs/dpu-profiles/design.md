@@ -70,6 +70,17 @@ to helm).
   its nftables ruleset drops every IP frame. That is weaker than "no IP
   stack" and is recorded as such. The frame format is the same, so helm
   does not care which one hull uses.
+- Built (task 3): hull.conf's `mailbox <vendor>:<device> packet` names
+  the host port; hull-init leaves it to its kernel driver, finds its
+  interface and prepares it (`hull/packet_port`: up, no IPv4 address or
+  refused, `disable_ipv6`, `arp_ignore 8`), and the agent runs
+  `EthernetTransport` over a `PacketLink` on it
+  (`--mailbox-transport packet`). The kernel is the `hull-packet`
+  variant (`harbor/kernel/hull-packet.config`): IPv4 code, AF_PACKET and
+  mlx5, with IPv6, netfilter, bridges and tunnels left out. Instead of an
+  nftables ruleset, which needs netfilter and an `nft` in the image, the
+  IP code is left with nothing to deliver to: no address, no IPv6, no
+  ARP answers, no forwarding.
 - Boot (below) always uses the ConnectX host port, because a server's
   own UEFI has a driver for it (the card's option ROM) and none for
   virtio-net.

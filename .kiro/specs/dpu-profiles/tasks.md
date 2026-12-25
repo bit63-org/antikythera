@@ -24,7 +24,9 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
   - Done: codec, vectors and fuzz target, helm on a representor, hull
     over VFIO, and a netns test on a veth pair (#210, #213, #214).
     ak-helm runs the `bluefield2` profile with it (`mailbox-link`, now
-    required there). Open: hull on `AF_PACKET` and the harbor case.
+    required there), and hull runs on `AF_PACKET` (`mailbox ... packet`
+    in hull.conf, the `hull-packet` kernel; the veth test prepares hull's
+    end the same way). Open: the harbor case.
 
 - [ ] 4. Host power through the BMC
   - `HostPower` interface; `RedfishPower` and `IpmiPower`; BMC

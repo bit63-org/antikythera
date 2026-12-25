@@ -5,7 +5,7 @@ The host kernel is `allnoconfig` plus committed fragments
 
 | File | Purpose |
 |---|---|
-| `hull.config` | strict, arch-neutral: KVM, IOMMU (strict by default), VFIO + vfio-pci with SR-IOV, PCIe ports with AER and DPC, AF_UNIX, jail primitives; no IP, NICs, USB, sound, GPU, pciehp, block layer or modules |
+| `hull.config` | strict, arch-neutral: KVM, IOMMU (strict by default), VFIO + vfio-pci with SR-IOV, PCIe ports with AER and DPC, AF_UNIX, jail primitives, TPM (CRB and TIS), lockdown forced to confidentiality; no IP, NICs, USB, sound, GPU, pciehp, block layer or modules |
 | `x86_64.config` | x86_64 symbols: KVM Intel/AMD, Intel/AMD IOMMU with interrupt remapping (Intel on by default), EFI stub, 8250 console, NUMA and machine checks |
 | `l1-debug.config` | permissive overlay for harbor L1 only: IPv4, virtio disks and NIC, ext4, script interpreter, what systemd needs. Never ships |
 | `build.sh` | resolves a variant against a Linux tree with `KCONFIG_ALLCONFIG` + `allnoconfig`, runs the checker, optionally builds |
@@ -25,7 +25,8 @@ otherwise; the source tree is not modified.
 
 The command line half of Requirement 2.4 (`intel_iommu=on iommu.strict=1
 pci=noats`, 1 GiB page reservation, isolated guest cores) depends on the
-machine and is part of the UKI (hull task 10). Without it the kernel
+machine and is part of the UKI (hull task 10, `hull/build-image.sh`,
+[docs/hull-image.md](../../docs/hull-image.md)). Without it the kernel
 still boots with the Intel IOMMU on and in strict mode, from the
 `CONFIG_INTEL_IOMMU_DEFAULT_ON` and `CONFIG_IOMMU_DEFAULT_DMA_STRICT`
 defaults; `pci=noats` has no Kconfig equivalent.

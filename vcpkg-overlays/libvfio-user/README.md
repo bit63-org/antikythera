@@ -31,6 +31,20 @@ upstream at tag `v0.8` (commit `37491ed9af828fc161238dacd82e83ea35a09f87`).
   advertises none, which Linux reads as isolated. Drop it once upstream
   supports ACS.
 
+- **Patch `0003`:** a vsock transport, `VFU_TRANS_VSOCK` (the path is
+  the port to listen on). Same stream protocol as the Unix socket; vsock
+  passes no file descriptors, so replies go without them. The storage VM
+  (storage-vm-nvme task 3) serves its emulated NVMe controllers this way,
+  behind hull's relay.
+- **Patch `0004`:** memory windows. `vfu_setup_dma_windows()` makes a
+  context accept only DMA maps that name a window it registered with
+  `vfu_add_dma_window()` (flag `VFIO_USER_F_DMA_REGION_WINDOW`, then
+  `struct vfio_user_dma_map_window`) and lie inside it, with no fd; the
+  region points into the window's existing mapping, so nothing is
+  `mmap`ed. The relay rewrites tenants' DMA maps into this form.
+  `vfu_setup_device_dma()` and SPDK need nothing else. antikythera's
+  `tests/vfu_storage_test.cpp` covers both patches.
+
 This is third-party content, so per the copyright-header rules the portfile
 carries no antikythera copyright notice.
 

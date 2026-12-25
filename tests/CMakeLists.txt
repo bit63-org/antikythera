@@ -427,6 +427,12 @@ if(AK_HAS_LIBVFIO_USER)
               ${PROJECT_SOURCE_DIR}/harbor/mailbox_smoke.py)
     set_tests_properties(mailbox_vfu_smoke PROPERTIES TIMEOUT 60)
   endif()
+
+  # storage-vm-nvme task 3: the vsock transport and memory window patches.
+  if(AK_HAS_VFU_WINDOWS)
+    ak_add_test(vfu_storage_test SOURCES vfu_storage_test.cpp LIBS ak_libvfio_user ak::common)
+    target_compile_options(vfu_storage_test PRIVATE -Wno-pedantic)
+  endif()
 endif()
 
 # vpc-security-groups task 10: the SecurityEngine's cost in one VSwitch.

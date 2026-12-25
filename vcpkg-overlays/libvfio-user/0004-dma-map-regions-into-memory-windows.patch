@@ -1,0 +1,434 @@
+dma: map DMA regions into server-mapped memory windows
+
+In the storage VM, each tenant's RAM is a PCI BAR (a "memory window")
+that the server has already mapped; the host relay rewrites each DMA map
+from (fd, offset) to (window, offset), since vsock carries no fds. This
+adds a memory window mode:
+
+- vfu_setup_dma_windows() puts the context in window mode: every DMA map
+  must set VFIO_USER_F_DMA_REGION_WINDOW (bit 31, outside the protocol's
+  range), carry no fd, and be followed by struct vfio_user_dma_map_window
+  { window, reserved = 0 } inside argsz. Anything else is refused with
+  EINVAL, so the server never maps a file the client chose.
+- vfu_add_dma_window(id, base, len) and vfu_remove_dma_window(id) keep
+  the table per context, so a controller resolves only its own tenant's
+  windows. Removal is EBUSY while a region lies in the window.
+- A region must lie inside its window (size > 0, offset + size <= len,
+  checked without overflow). It gets REGION_ACCESS_MODE_WINDOW, whose
+  vaddr points into the window: vfu_sgl_get() and direct sgl reads and
+  writes treat it as mapped, and removal neither munmaps nor closes
+  anything. Re-adding the same region must name the same window.
+
+dma_controller_add_region() keeps its signature (upstream's unit tests
+mock it); handle_dma_map_window() points the new region at the window
+before the register callback runs. Not upstream.
+
+diff --git a/include/libvfio-user.h b/include/libvfio-user.h
+index 32bf07e..dcaf6e3 100644
+--- a/include/libvfio-user.h
++++ b/include/libvfio-user.h
+@@ -564,6 +564,39 @@ vfu_setup_device_dma(vfu_ctx_t *vfu_ctx, size_t max_regions,
+  */
+ #define LIBVFIO_USER_MAX_DMA_REGIONS (1000 * 1000)
+ 
++/**
++ * Puts the context in memory window mode: every DMA map message must name a
++ * window registered with vfu_add_dma_window() (VFIO_USER_F_DMA_REGION_WINDOW)
++ * and carry no file descriptor, and its region must lie inside the window.
++ * Any other DMA map is refused with EINVAL, so the server never maps a file
++ * the client chose. Regions in windows are mapped for vfu_sgl_get() without
++ * an mmap(). Call after vfu_setup_device_dma() and before vfu_realize_ctx().
++ *
++ * @vfu_ctx: the libvfio-user context
++ *
++ * @returns 0 on success, -1 on error. Sets errno.
++ */
++int
++vfu_setup_dma_windows(vfu_ctx_t *vfu_ctx);
++
++/**
++ * Registers memory window @id: @len bytes this process has mapped at @base.
++ * DMA maps naming @id then resolve inside it. EEXIST if @id is registered.
++ *
++ * @returns 0 on success, -1 on error. Sets errno.
++ */
++int
++vfu_add_dma_window(vfu_ctx_t *vfu_ctx, uint32_t id, void *base, size_t len);
++
++/**
++ * Forgets memory window @id. EBUSY while a DMA region lies in it (the client
++ * must unmap them first), ENOENT if @id is not registered.
++ *
++ * @returns 0 on success, -1 on error. Sets errno.
++ */
++int
++vfu_remove_dma_window(vfu_ctx_t *vfu_ctx, uint32_t id);
++
+ enum vfu_dev_irq_type {
+     VFU_DEV_INTX_IRQ,
+     VFU_DEV_MSI_IRQ,
+diff --git a/include/vfio-user.h b/include/vfio-user.h
+index eb1b141..7e40c49 100644
+--- a/include/vfio-user.h
++++ b/include/vfio-user.h
+@@ -124,12 +124,25 @@ struct vfio_user_dma_map {
+ #define VFIO_USER_F_DMA_REGION_WRITE    (1 << 1)
+ #define VFIO_USER_F_DMA_REGION_MMAP     (1 << 2)
+ #define VFIO_USER_F_DMA_REGION_FILE_IO  (1 << 3)
++/*
++ * Not in the vfio-user protocol: the region lies in a memory window the
++ * server already has mapped (vfu_add_dma_window()). A struct
++ * vfio_user_dma_map_window follows the struct, argsz covers both, no file
++ * descriptor is passed, and offset is the offset in the window.
++ */
++#define VFIO_USER_F_DMA_REGION_WINDOW   (1U << 31)
+     uint32_t flags;
+     uint64_t offset;
+     uint64_t addr;
+     uint64_t size;
+ } __attribute__((packed));
+ 
++/* Follows struct vfio_user_dma_map when VFIO_USER_F_DMA_REGION_WINDOW is set. */
++struct vfio_user_dma_map_window {
++    uint32_t window;
++    uint32_t reserved;          /* must be 0 */
++} __attribute__((packed));
++
+ /* based on struct vfio_iommu_type1_dma_unmap */
+ struct vfio_user_dma_unmap {
+     uint32_t argsz;
+diff --git a/lib/dma.c b/lib/dma.c
+index 9ced775..fc5ee3f 100644
+--- a/lib/dma.c
++++ b/lib/dma.c
+@@ -52,7 +52,8 @@ dma_sg_size(void)
+ 
+ bool
+ dma_sg_is_mappable(const dma_sg_t *sg) {
+-    return sg->region->access_mode == REGION_ACCESS_MODE_MMAP;
++    return sg->region->access_mode == REGION_ACCESS_MODE_MMAP ||
++           sg->region->access_mode == REGION_ACCESS_MODE_WINDOW;
+ }
+ 
+ static inline ssize_t
+@@ -178,6 +179,8 @@ dma_controller_destroy_region(dma_controller_t *dma, dma_memory_region_t *region
+ 
+     switch (region->access_mode) {
+         case REGION_ACCESS_MODE_MSG:
++        case REGION_ACCESS_MODE_WINDOW:
++            /* A window's mapping belongs to the server, not the region. */
+             assert(region->fd == -1);
+             break;
+         case REGION_ACCESS_MODE_MMAP:
+@@ -247,6 +250,26 @@ MOCK_DEFINE(dma_controller_remove_region)(dma_controller_t *dma,
+     return 0;
+ }
+ 
++bool
++dma_controller_window_in_use(dma_controller_t *dma, uint32_t window)
++{
++    dma_memory_region_t *region;
++    btree_iter_t iter;
++
++    if (dma == NULL) {
++        return false;
++    }
++    for (btree_iter_init(&dma->regions, 0, &iter);
++         (region = btree_iter_get(&iter, NULL)) != NULL;
++         btree_iter_next(&iter)) {
++        if (region->access_mode == REGION_ACCESS_MODE_WINDOW &&
++            region->window == window) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ void
+ dma_controller_remove_all_regions(dma_controller_t *dma,
+                                   vfu_dma_unregister_cb_t *dma_unregister,
+@@ -395,6 +418,8 @@ MOCK_DEFINE(dma_controller_add_region)(dma_controller_t *dma,
+ 
+     switch (access_mode) {
+         case REGION_ACCESS_MODE_MSG:
++        case REGION_ACCESS_MODE_WINDOW:
++            /* handle_dma_map() points a window region at the window. */
+             assert(*fd == -1);
+             break;
+         case REGION_ACCESS_MODE_MMAP:
+diff --git a/lib/dma.h b/lib/dma.h
+index 890143f..54c0dd8 100644
+--- a/lib/dma.h
++++ b/lib/dma.h
+@@ -93,11 +93,14 @@ enum region_access_mode {
+     REGION_ACCESS_MODE_MMAP,
+     /* pread()/pwrite() on provided file descriptor */
+     REGION_ACCESS_MODE_FILE_IO,
++    /* inside a memory window the server mapped itself; no fd */
++    REGION_ACCESS_MODE_WINDOW,
+ };
+ 
+ typedef struct {
+     vfu_dma_info_t info;
+     enum region_access_mode access_mode;
++    uint32_t window;            // Window id (REGION_ACCESS_MODE_WINDOW)
+     int fd;                     // File descriptor for direct access
+     off_t offset;               // File offset
+     uint8_t *dirty_bitmap;         // Dirty page bitmap
+@@ -141,6 +144,10 @@ MOCK_DECLARE(dma_memory_region_t *, dma_controller_add_region,
+              int *fd, off_t offset, uint32_t prot,
+              enum region_access_mode access_mode);
+ 
++/* Whether any region lies in memory window @window. */
++bool
++dma_controller_window_in_use(dma_controller_t *dma, uint32_t window);
++
+ MOCK_DECLARE(int, dma_controller_remove_region, dma_controller_t *dma,
+              vfu_dma_addr_t dma_addr, size_t size,
+              vfu_dma_unregister_cb_t *dma_unregister, void *data);
+@@ -306,7 +313,8 @@ dma_sgl_get(dma_controller_t *dma, dma_sg_t *sgl, struct iovec *iov, size_t cnt)
+             return ERROR_INT(EINVAL);
+         }
+ 
+-        if (sg->region->access_mode != REGION_ACCESS_MODE_MMAP) {
++        if (sg->region->access_mode != REGION_ACCESS_MODE_MMAP &&
++            sg->region->access_mode != REGION_ACCESS_MODE_WINDOW) {
+             return ERROR_INT(EFAULT);
+         }
+         assert(sg->region->info.vaddr != NULL);
+diff --git a/lib/libvfio-user.c b/lib/libvfio-user.c
+index 0b3c073..3d11cba 100644
+--- a/lib/libvfio-user.c
++++ b/lib/libvfio-user.c
+@@ -672,6 +672,118 @@ consume_fd(int *fds, size_t nr_fds, size_t index)
+    return fd;
+ }
+ 
++static struct vfu_dma_window *
++find_dma_window(vfu_ctx_t *vfu_ctx, uint32_t id)
++{
++    size_t i;
++
++    for (i = 0; i < vfu_ctx->nr_windows; i++) {
++        if (vfu_ctx->windows[i].id == id) {
++            return &vfu_ctx->windows[i];
++        }
++    }
++    return NULL;
++}
++
++/*
++ * A DMA map in a context in memory window mode: the region must name a
++ * registered window, carry no fd and lie inside the window. It is pointed
++ * at the window's own mapping; nothing is mmap()ed.
++ */
++static int
++handle_dma_map_window(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg,
++                      struct vfio_user_dma_map *dma_map, const char *rstr)
++{
++    const size_t need = sizeof(*dma_map) + sizeof(struct vfio_user_dma_map_window);
++    struct vfio_user_dma_map_window *win;
++    struct vfu_dma_window *w;
++    dma_memory_region_t *region;
++    uint32_t flags = dma_map->flags;
++    uint32_t prot = 0;
++    int fd = -1;
++
++    if (!vfu_ctx->dma_windows) {
++        vfu_log(vfu_ctx, LOG_ERR, "DMA region %s names a window, but this "
++                "context has none", rstr);
++        return ERROR_INT(EINVAL);
++    }
++    if (!(flags & VFIO_USER_F_DMA_REGION_WINDOW)) {
++        vfu_log(vfu_ctx, LOG_ERR, "DMA region %s names no window", rstr);
++        return ERROR_INT(EINVAL);
++    }
++    if (msg->in.nr_fds > 0) {
++        vfu_log(vfu_ctx, LOG_ERR, "DMA region %s in a window came with %zu fds",
++                rstr, msg->in.nr_fds);
++        return ERROR_INT(EINVAL);
++    }
++    if (msg->in.iov.iov_len < need || dma_map->argsz < need) {
++        vfu_log(vfu_ctx, LOG_ERR, "bad window DMA map size=%zu argsz=%u",
++                msg->in.iov.iov_len, dma_map->argsz);
++        return ERROR_INT(EINVAL);
++    }
++    win = (void *)((char *)dma_map + sizeof(*dma_map));
++    if (win->reserved != 0) {
++        vfu_log(vfu_ctx, LOG_ERR, "DMA region %s: reserved=%#x", rstr,
++                win->reserved);
++        return ERROR_INT(EINVAL);
++    }
++
++    if (flags & VFIO_USER_F_DMA_REGION_READ) {
++        prot |= PROT_READ;
++    }
++    if (flags & VFIO_USER_F_DMA_REGION_WRITE) {
++        prot |= PROT_WRITE;
++    }
++    flags &= ~(VFIO_USER_F_DMA_REGION_READ | VFIO_USER_F_DMA_REGION_WRITE |
++               VFIO_USER_F_DMA_REGION_WINDOW);
++    if (flags != 0) {
++        vfu_log(vfu_ctx, LOG_ERR, "bad flags=%#x", dma_map->flags);
++        return ERROR_INT(EINVAL);
++    }
++
++    w = find_dma_window(vfu_ctx, win->window);
++    if (w == NULL) {
++        vfu_log(vfu_ctx, LOG_ERR, "DMA region %s: no window %u", rstr,
++                win->window);
++        return ERROR_INT(EINVAL);
++    }
++    if (dma_map->size == 0 || dma_map->offset > w->len ||
++        dma_map->size > w->len - dma_map->offset) {
++        vfu_log(vfu_ctx, LOG_ERR, "DMA region %s is outside window %u "
++                "(%zu bytes)", rstr, w->id, w->len);
++        return ERROR_INT(EINVAL);
++    }
++
++    region = dma_controller_add_region(
++        vfu_ctx->dma, (vfu_dma_addr_t)(uintptr_t)dma_map->addr, dma_map->size,
++        &fd, dma_map->offset, prot, REGION_ACCESS_MODE_WINDOW);
++    if (region == NULL) {
++        vfu_log(vfu_ctx, LOG_ERR, "failed to add DMA region %s: %m", rstr);
++        return -1;
++    }
++    if (region->info.vaddr != NULL) {
++        /* The same region again: it must be in the same window. */
++        if (region->access_mode != REGION_ACCESS_MODE_WINDOW ||
++            region->window != w->id) {
++            vfu_log(vfu_ctx, LOG_ERR, "DMA region %s exists in another window",
++                    rstr);
++            return ERROR_INT(EINVAL);
++        }
++        return 0;
++    }
++    region->window = w->id;
++    region->info.vaddr = (char *)w->base + dma_map->offset;
++    region->info.mapping.iov_base = region->info.vaddr;
++    region->info.mapping.iov_len = dma_map->size;
++
++    if (vfu_ctx->dma_register != NULL) {
++        vfu_ctx->in_cb = CB_DMA_REGISTER;
++        vfu_ctx->dma_register(vfu_ctx, &region->info);
++        vfu_ctx->in_cb = CB_NONE;
++    }
++    return 0;
++}
++
+ int
+ handle_dma_map(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg,
+                struct vfio_user_dma_map *dma_map)
+@@ -700,6 +812,10 @@ handle_dma_map(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg,
+ 
+     vfu_log(vfu_ctx, LOG_DEBUG, "adding DMA region %s", rstr);
+ 
++    if (vfu_ctx->dma_windows || (dma_map->flags & VFIO_USER_F_DMA_REGION_WINDOW)) {
++        return handle_dma_map_window(vfu_ctx, msg, dma_map, rstr);
++    }
++
+     if (msg->in.nr_fds > 0) {
+         fd = consume_fd(msg->in.fds, msg->in.nr_fds, 0);
+         if (fd < 0) {
+@@ -1895,6 +2011,7 @@ vfu_destroy_ctx(vfu_ctx_t *vfu_ctx)
+     free_regions(vfu_ctx);
+     free(vfu_ctx->migration);
+     free(vfu_ctx->irqs);
++    free(vfu_ctx->windows);
+     free(vfu_ctx->uuid);
+     free(vfu_ctx);
+ }
+@@ -2276,6 +2393,63 @@ vfu_setup_device_dma(vfu_ctx_t *vfu_ctx, size_t max_regions,
+     return 0;
+ }
+ 
++EXPORT int
++vfu_setup_dma_windows(vfu_ctx_t *vfu_ctx)
++{
++    assert(vfu_ctx != NULL);
++
++    if (vfu_ctx->dma == NULL || vfu_ctx->realized) {
++        return ERROR_INT(EINVAL);
++    }
++    vfu_ctx->dma_windows = true;
++    return 0;
++}
++
++EXPORT int
++vfu_add_dma_window(vfu_ctx_t *vfu_ctx, uint32_t id, void *base, size_t len)
++{
++    struct vfu_dma_window *windows;
++
++    assert(vfu_ctx != NULL);
++
++    if (!vfu_ctx->dma_windows || base == NULL || len == 0) {
++        return ERROR_INT(EINVAL);
++    }
++    if (find_dma_window(vfu_ctx, id) != NULL) {
++        return ERROR_INT(EEXIST);
++    }
++    windows = realloc(vfu_ctx->windows,
++                      (vfu_ctx->nr_windows + 1) * sizeof(*windows));
++    if (windows == NULL) {
++        return ERROR_INT(ENOMEM);
++    }
++    windows[vfu_ctx->nr_windows] = (struct vfu_dma_window) {
++        .id = id, .base = base, .len = len
++    };
++    vfu_ctx->windows = windows;
++    vfu_ctx->nr_windows++;
++    return 0;
++}
++
++EXPORT int
++vfu_remove_dma_window(vfu_ctx_t *vfu_ctx, uint32_t id)
++{
++    struct vfu_dma_window *w;
++
++    assert(vfu_ctx != NULL);
++
++    w = find_dma_window(vfu_ctx, id);
++    if (w == NULL) {
++        return ERROR_INT(ENOENT);
++    }
++    if (dma_controller_window_in_use(vfu_ctx->dma, id)) {
++        return ERROR_INT(EBUSY);
++    }
++    *w = vfu_ctx->windows[vfu_ctx->nr_windows - 1];
++    vfu_ctx->nr_windows--;
++    return 0;
++}
++
+ EXPORT int
+ vfu_setup_device_nr_irqs(vfu_ctx_t *vfu_ctx, enum vfu_dev_irq_type type,
+                          uint32_t count)
+@@ -2430,7 +2604,8 @@ vfu_dma_transfer(vfu_ctx_t *vfu_ctx, enum vfio_user_command cmd,
+     }
+ 
+     if (flags & VFU_SGL_DIRECT_ACCESS) {
+-        if (sg->region->access_mode == REGION_ACCESS_MODE_MMAP) {
++        if (sg->region->access_mode == REGION_ACCESS_MODE_MMAP ||
++            sg->region->access_mode == REGION_ACCESS_MODE_WINDOW) {
+             void *target, *src, *dst;
+             assert(sg->region->info.vaddr != NULL);
+             target = sg->region->info.vaddr + sg->offset;
+diff --git a/lib/private.h b/lib/private.h
+index 966b4f3..3d9e2ed 100644
+--- a/lib/private.h
++++ b/lib/private.h
+@@ -171,6 +171,15 @@ struct vfu_ctx {
+     vfu_dma_register_cb_t   *dma_register;
+     vfu_dma_unregister_cb_t *dma_unregister;
+ 
++    /* memory windows (vfu_setup_dma_windows()) */
++    bool                    dma_windows;
++    struct vfu_dma_window {
++        uint32_t            id;
++        void                *base;
++        size_t              len;
++    }                       *windows;
++    size_t                  nr_windows;
++
+     int                     client_max_fds;
+     size_t                  client_max_data_xfer_size;
+ 

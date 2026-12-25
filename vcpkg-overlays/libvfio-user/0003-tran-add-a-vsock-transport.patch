@@ -1,0 +1,215 @@
+tran: add a vsock transport
+
+The storage VM (antikythera .kiro/specs/storage-vm-nvme/) runs SPDK's
+vfio-user NVMe target inside a VM, and the tenant's vfio-user client
+reaches it through a host relay over vsock. This adds VFU_TRANS_VSOCK:
+the same stream protocol as VFU_TRANS_SOCK, but the context listens on
+an AF_VSOCK port (the path is the port in decimal, any CID) instead of
+a Unix socket path.
+
+vsock cannot pass file descriptors. Replies that would carry some
+(region info for mmap-able regions, IO fds, the twin socket) are sent
+without them and the fds stay owned by the context, as after a Unix
+send; the relay supplies its own. Incoming messages carry none, so a DMA
+map over vsock can only name a memory window (the next patch).
+
+The Python tests' VFU_TRANS_MAX moves to 3. Not upstream.
+
+diff --git a/include/libvfio-user.h b/include/libvfio-user.h
+index c1bccf5..32bf07e 100644
+--- a/include/libvfio-user.h
++++ b/include/libvfio-user.h
+@@ -92,6 +92,13 @@ typedef enum {
+     VFU_TRANS_SOCK,
+     // For internal testing only
+     VFU_TRANS_PIPE,
++    /*
++     * AF_VSOCK stream: @path is the port, in decimal, to listen on (any CID).
++     * vsock carries no file descriptors, so replies that would carry some
++     * (region info, IO fds, twin socket) are sent without them, and DMA
++     * regions can only be given by other means (see vfu_setup_dma_windows()).
++     */
++    VFU_TRANS_VSOCK,
+     VFU_TRANS_MAX
+ } vfu_trans_t;
+ 
+diff --git a/lib/libvfio-user.c b/lib/libvfio-user.c
+index 7f083a1..0b3c073 100644
+--- a/lib/libvfio-user.c
++++ b/lib/libvfio-user.c
+@@ -1920,11 +1920,12 @@ vfu_create_ctx(vfu_trans_t trans, const char *path, int flags, void *pvt,
+     }
+ 
+ #ifdef WITH_TRAN_PIPE
+-    if (trans != VFU_TRANS_SOCK && trans != VFU_TRANS_PIPE) {
++    if (trans != VFU_TRANS_SOCK && trans != VFU_TRANS_PIPE &&
++        trans != VFU_TRANS_VSOCK) {
+         return ERROR_PTR(ENOTSUP);
+     }
+ #else
+-    if (trans != VFU_TRANS_SOCK) {
++    if (trans != VFU_TRANS_SOCK && trans != VFU_TRANS_VSOCK) {
+         return ERROR_PTR(ENOTSUP);
+     }
+ #endif
+@@ -1941,6 +1942,8 @@ vfu_create_ctx(vfu_trans_t trans, const char *path, int flags, void *pvt,
+     vfu_ctx->dev_type = dev_type;
+     if (trans == VFU_TRANS_SOCK) {
+         vfu_ctx->tran = &tran_sock_ops;
++    } else if (trans == VFU_TRANS_VSOCK) {
++        vfu_ctx->tran = &tran_vsock_ops;
+     } else {
+ #ifdef WITH_TRAN_PIPE
+         vfu_ctx->tran = &tran_pipe_ops;
+diff --git a/lib/tran_sock.c b/lib/tran_sock.c
+index 5673a73..15ef0f1 100644
+--- a/lib/tran_sock.c
++++ b/lib/tran_sock.c
+@@ -41,6 +41,8 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ 
++#include <linux/vm_sockets.h>
++
+ #include "tran_sock.h"
+ 
+ typedef struct {
+@@ -697,4 +699,112 @@ struct transport_ops tran_sock_ops = {
+     .fini = tran_sock_fini
+ };
+ 
++/*
++ * vsock: the same stream protocol as the Unix socket, listening on an
++ * AF_VSOCK port instead of a path. vsock cannot pass file descriptors, so
++ * replies go without them.
++ */
++static int
++tran_vsock_init(vfu_ctx_t *vfu_ctx)
++{
++    struct sockaddr_vm addr = {
++        .svm_family = AF_VSOCK,
++        .svm_cid = VMADDR_CID_ANY,
++    };
++    tran_sock_t *ts = NULL;
++    unsigned long port;
++    char *end = NULL;
++    int ret = 0;
++
++    assert(vfu_ctx != NULL);
++
++    errno = 0;
++    port = strtoul(vfu_ctx->uuid, &end, 10);
++    if (errno != 0 || end == vfu_ctx->uuid || *end != '\0' ||
++        port > UINT32_MAX - 1) {
++        vfu_log(vfu_ctx, LOG_ERR, "bad vsock port \"%s\"", vfu_ctx->uuid);
++        return ERROR_INT(EINVAL);
++    }
++    addr.svm_port = (unsigned int)port;
++
++    ts = calloc(1, sizeof(tran_sock_t));
++    if (ts == NULL) {
++        return -1;
++    }
++    ts->listen_fd = -1;
++    ts->conn_fd = -1;
++    ts->client_cmd_socket_fd = -1;
++
++    if ((ts->listen_fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0)) == -1) {
++        ret = errno;
++        goto out;
++    }
++
++    if (vfu_ctx->flags & LIBVFIO_USER_FLAG_ATTACH_NB) {
++        ret = fcntl(ts->listen_fd, F_SETFL,
++                    fcntl(ts->listen_fd, F_GETFL, 0) | O_NONBLOCK);
++        if (ret < 0) {
++            ret = errno;
++            goto out;
++        }
++    }
++
++    if (bind(ts->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
++        listen(ts->listen_fd, 0) < 0) {
++        ret = errno;
++        goto out;
++    }
++
++out:
++    if (ret != 0) {
++        close_safely(&ts->listen_fd);
++        free(ts);
++        return ERROR_INT(ret);
++    }
++
++    vfu_ctx->tran_data = ts;
++    return 0;
++}
++
++static int
++tran_vsock_reply(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg, int err)
++{
++    if (msg->out.nr_fds > 0) {
++        vfu_log(vfu_ctx, LOG_DEBUG, "msg%#hx: %zu fds not sent over vsock",
++                msg->hdr.msg_id, msg->out.nr_fds);
++        /* The fds stay owned by the context, as after a Unix send. */
++        msg->out.nr_fds = 0;
++    }
++    return tran_sock_reply(vfu_ctx, msg, err);
++}
++
++static void
++tran_vsock_fini(vfu_ctx_t *vfu_ctx)
++{
++    tran_sock_t *ts;
++
++    assert(vfu_ctx != NULL);
++
++    ts = vfu_ctx->tran_data;
++    if (ts != NULL) {
++        close_safely(&ts->listen_fd);
++    }
++
++    free(vfu_ctx->tran_data);
++    vfu_ctx->tran_data = NULL;
++}
++
++struct transport_ops tran_vsock_ops = {
++    .init = tran_vsock_init,
++    .get_poll_fd = tran_sock_get_poll_fd,
++    .attach = tran_sock_attach,
++    .get_request_header = tran_sock_get_request_header,
++    .recv_body = tran_sock_recv_body,
++    .reply = tran_vsock_reply,
++    .recv_msg = tran_sock_recv_msg,
++    .send_msg = tran_sock_send_msg,
++    .detach = tran_sock_detach,
++    .fini = tran_vsock_fini
++};
++
+ /* ex: set tabstop=4 shiftwidth=4 softtabstop=4 expandtab: */
+diff --git a/lib/tran_sock.h b/lib/tran_sock.h
+index 084c0a6..4a931fd 100644
+--- a/lib/tran_sock.h
++++ b/lib/tran_sock.h
+@@ -37,6 +37,7 @@
+ #include "tran.h"
+ 
+ extern struct transport_ops tran_sock_ops;
++extern struct transport_ops tran_vsock_ops;
+ 
+ /*
+  * These are not public routines, but for convenience, they are used by the
+diff --git a/test/py/libvfio_user.py b/test/py/libvfio_user.py
+index 7bddb3d..1ac7168 100644
+--- a/test/py/libvfio_user.py
++++ b/test/py/libvfio_user.py
+@@ -146,7 +146,8 @@ VFIO_DMA_UNMAP_FLAG_ALL = (1 << 1)
+ 
+ VFU_TRANS_SOCK = 0
+ VFU_TRANS_PIPE = 1
+-VFU_TRANS_MAX = 2
++VFU_TRANS_VSOCK = 2
++VFU_TRANS_MAX = 3
+ 
+ LIBVFIO_USER_FLAG_ATTACH_NB = (1 << 0)
+ VFU_DEV_TYPE_PCI = 0

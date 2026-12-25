@@ -7,11 +7,14 @@ vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL https://github.com/nutanix/libvfio-user.git
     REF 37491ed9af828fc161238dacd82e83ea35a09f87
-    # Range unmaps as VFIO type1 does them, and the ACS extended
-    # capability; see each patch's header.
+    # Range unmaps as VFIO type1 does them, the ACS extended capability,
+    # and the storage VM's vsock transport and memory window DMA; see
+    # each patch's header.
     PATCHES
         0001-dma-unmap-ranges-like-vfio-type1.patch
         0002-add-the-acs-extended-capability.patch
+        0003-tran-add-a-vsock-transport.patch
+        0004-dma-map-regions-into-memory-windows.patch
 )
 
 # cmocka is declared unconditionally by upstream's meson.build even though

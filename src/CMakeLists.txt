@@ -561,6 +561,26 @@ if(LIBVFIO_USER_FOUND)
   target_compile_options(ak-testdev PRIVATE -Wno-pedantic)
   install(TARGETS ak-testdev RUNTIME DESTINATION bin)
 
+  # The storage VM's patches (vcpkg-overlays/libvfio-user/0003, 0004:
+  # vsock transport, memory windows). The overlay port always has them; a
+  # plain upstream build does not, and only the storage VM needs them.
+  # Only the header is checked (compiled, not linked), so this works for
+  # both ways of finding the library above.
+  include(CheckSymbolExists)
+  set(CMAKE_REQUIRED_INCLUDES ${LIBVFIO_USER_INCLUDE_DIRS} ${LIBVFIO_USER_INCLUDE_DIR})
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+  # As oar/vfu/libvfio_user.hpp does: the headers are C11.
+  set(CMAKE_REQUIRED_DEFINITIONS -D_Static_assert=static_assert)
+  check_symbol_exists(vfu_add_dma_window "stddef.h;linux/pci_regs.h;libvfio-user.h"
+                      AK_HAS_VFU_WINDOWS)
+  unset(CMAKE_REQUIRED_DEFINITIONS)
+  unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+  unset(CMAKE_REQUIRED_INCLUDES)
+  if(NOT AK_HAS_VFU_WINDOWS)
+    message(STATUS "libvfio-user lacks the storage VM's patches (vsock, memory windows): "
+                   "vfu_storage_test not built")
+  endif()
+
   # The harbor transport for every virtio device: a PciFunction served over
   # vfio-user (oar/vfu/virtio_binding.hpp).
   add_library(ak_vfu_virtio oar/vfu/virtio_binding.cpp)

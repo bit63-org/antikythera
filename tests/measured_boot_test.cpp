@@ -368,4 +368,26 @@ BOOST_AUTO_TEST_CASE(releases_the_function_from_its_driver) {
     BOOST_TEST(!hull::release_boot_function(sys, "0000:02:00.0").has_value());  // no such device
 }
 
+// hull task 10: the UKI's PCR 11 as the kernel shows it, which hull-init
+// prints for hull/boot-smoke.sh to compare with the build's prediction.
+BOOST_AUTO_TEST_CASE(reads_a_pcr_from_sysfs) {
+    const TempDir tmp;
+    const auto sys = tmp.path() / "sys";
+    const auto bank = sys / "class/tpm/tpm0/pcr-sha256";
+    fs::create_directories(bank);
+
+    BOOST_TEST(!hull::read_pcr_sha256(sys, hull::uki_pcr).has_value());  // no TPM
+
+    const std::string upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    write_text(bank / "11", upper + "\n");
+    const auto pcr = hull::read_pcr_sha256(sys, hull::uki_pcr);
+    BOOST_REQUIRE(pcr.has_value());
+    BOOST_TEST(*pcr == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+
+    write_text(bank / "12", upper.substr(1) + "\n");  // too short
+    BOOST_TEST(!hull::read_pcr_sha256(sys, 12).has_value());
+    write_text(bank / "13", "G" + upper.substr(1) + "\n");  // not hex
+    BOOST_TEST(!hull::read_pcr_sha256(sys, 13).has_value());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

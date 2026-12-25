@@ -7,7 +7,7 @@
 //
 //   1. mount /proc, /sys, /dev, /run, /dev/hugepages (1 GiB pages) and the
 //      cgroup v2 hierarchy, and enable the controllers the per-VM cgroups
-//      use at its root;
+//      use at its root; print PCR 11, the UKI's measurement (task 10);
 //   2. read the allow-list (/etc/hull/hull.conf, host_setup.hpp), and for
 //      each SR-IOV board bind its PF to vfio-pci and set its VF count
 //      (Requirement 5.3), so the VFs exist before step 3 looks for them;
@@ -208,6 +208,14 @@ auto main(int argc, char** argv) -> int {
     if (opt.mount) {
         mount_all();
     }
+    // The UKI's measurement (hull task 10), for the boot log: what the
+    // stub put in PCR 11, to compare with the build's pcr11 file.
+    if (const auto pcr = read_pcr_sha256(opt.sysfs, uki_pcr)) {
+        std::printf("hull-init: PCR %u sha256 %s\n", unsigned{uki_pcr}, pcr->c_str());
+    } else {
+        std::printf("hull-init: no TPM: the boot is not measured\n");
+    }
+    std::fflush(stdout);
 
     const auto config = parse_host_config(slurp(opt.config));
     if (!config) {

@@ -70,6 +70,7 @@
 
 #include "hull/ch_config.hpp"
 #include "hull/kvm_config.hpp"
+#include "hull/mailbox_client.hpp"
 #include "hull/signature_verifier.hpp"
 #include "hull/vmm_launcher.hpp"
 #include "proto/host_image.hpp"
@@ -195,6 +196,13 @@ struct HelmSupervisorConfig {
     std::vector<HelmFunction> functions;  // the grants that are PCI functions
     proto::ImageDigest measured_image{};  // the boot image's digest, for reports
     std::chrono::milliseconds retry{std::chrono::seconds{1}};  // between failed launches
+    // Heartbeats (Requirement 10.3, task 5): the active guest sends one
+    // every `heartbeat`; `misses` in a row without one fence it. A guest
+    // just promoted has `heartbeat_grace` to open its disk, unseal and send
+    // its first.
+    std::chrono::milliseconds heartbeat{std::chrono::seconds{5}};
+    std::uint32_t misses{3};
+    std::chrono::milliseconds heartbeat_grace{std::chrono::seconds{60}};
 };
 
 // What the agent acts on, in order.
@@ -215,9 +223,11 @@ struct HelmSupervisorStats {
     std::uint64_t promotions{0};
     std::uint64_t grant_failures{0};  // a function would not attach: the guest is fenced
     std::uint64_t fenced{0};
+    std::uint64_t heartbeat_fences{0};  // fenced for missed heartbeats
+    std::uint64_t groups_applied{0};
 };
 
-class HelmSupervisor {
+class HelmSupervisor final : public HelmGroupHandler {
 public:
     using Clock = std::chrono::steady_clock;
 
@@ -226,7 +236,7 @@ public:
     auto operator=(const HelmSupervisor&) -> HelmSupervisor& = delete;
     HelmSupervisor(HelmSupervisor&&) = delete;
     auto operator=(HelmSupervisor&&) -> HelmSupervisor& = delete;
-    ~HelmSupervisor() = default;
+    ~HelmSupervisor() override = default;
 
     // One step: reaps every guest whose VMM exited (fenced), moves booted
     // guests to standby, promotes a standby when none is active, and starts
@@ -252,8 +262,28 @@ public:
     [[nodiscard]] auto exit_fds() const -> std::vector<int>;
     [[nodiscard]] auto take_events() -> std::vector<HelmEvent>;
 
-    // The group as a helm_group_status report gives it.
-    [[nodiscard]] auto status() const -> proto::HelmGroupStatus;
+    // The group as a helm_group_status report gives it, with the software
+    // boards' restarts (BoardSupervisor::status()).
+    [[nodiscard]] auto status(std::vector<proto::SoftwareBoardStatus> boards = {}) const
+        -> proto::HelmGroupStatus;
+
+    // A heartbeat frame arrived on the active guest's mailbox.
+    auto note_heartbeat() -> void;
+    // Fences the active guest if it has missed `misses` heartbeats (past
+    // its grace). True if it did; the next poll() promotes a standby or
+    // restarts the seat.
+    auto check_heartbeats() -> bool;
+    // When the active guest must next be heard from, for the agent's timer.
+    [[nodiscard]] auto heartbeat_deadline() const -> std::optional<Clock::time_point>;
+
+    // HELM_GROUP (Requirement 10.4, 10.6; MailboxClient has verified the
+    // record): `stale_sequence` for a version not above the last applied,
+    // `insufficient_resources` for more guests than hull.conf has seats,
+    // `unsupported` for a standby image other than the boot image or a
+    // handover, which need the image streamed from the active guest
+    // (planned handover, not built yet); otherwise the group is resized
+    // and `ok`.
+    [[nodiscard]] auto apply_group(const proto::HelmGroup& group) -> helm::mailbox::Status override;
 
     // The active guest relayed something the controller signed.
     auto note_controller_signed() noexcept -> void { _signed = true; }
@@ -289,6 +319,8 @@ private:
     proto::HelmGroupChange _change{proto::HelmGroupChange::boot};
     proto::HelmGroupChange _next_change{proto::HelmGroupChange::failover};
     bool _signed{false};
+    std::uint64_t _group_version{0};
+    Clock::time_point _heard{};  // the last heartbeat, or the promotion plus grace
     std::optional<Clock::time_point> _retry_at;
     std::deque<HelmEvent> _events;
     HelmSupervisorStats _stats;

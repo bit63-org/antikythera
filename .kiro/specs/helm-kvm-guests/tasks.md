@@ -63,6 +63,17 @@ processes.
     planned handover with the image streamed from the active guest;
     `helm_group_status` reports
   - _Requirements: 10.1-10.9, 11.1_
+  - Built so far (5a): heartbeat loss (`HelmSupervisor::note_heartbeat`,
+    `check_heartbeats`, 3 x 5 s after a 60 s grace from promotion), CH
+    exit, fence, promotion of a standby or restart in place, replacement
+    standbys, and HELM_GROUP verified by `MailboxClient` (server, then
+    controller signature) and applied as a resize within the seats.
+    Left (5b): standby images and the planned handover with the image
+    streamed from the active guest, the `helm_group_status` event to
+    helm, and the hull-init / hull-agent wiring (vsock mailbox with a
+    hello per promotion, sideband relays, board supervisor, tenant start
+    gate), which waits for the BlueField-2 hull PRs that change those
+    files.
 
 - [ ] 6. Host TPM proxy
   - TPM 2.0 command filter (allow-list from the design; NV index range;

@@ -356,7 +356,8 @@ BOOST_AUTO_TEST_CASE(bad_body_and_reserved_type, *boost::unit_test::timeout(unit
 }
 
 // helm-kvm-guests task 1: hull knows the `kvm` relays and refuses them
-// until its helm supervisor and HullPower act on them (tasks 5 and 11).
+// until something acts on them: the helm supervisor (task 5, below) and
+// HullPower (task 11).
 BOOST_AUTO_TEST_CASE(kvm_relays_are_unsupported_for_now,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     auto power = proto::encode_host_power({.key_id = controller,
@@ -393,6 +394,58 @@ BOOST_AUTO_TEST_CASE(kvm_relays_are_unsupported_for_now,
     BOOST_TEST(client.stats().unsupported == 2U);
     BOOST_TEST(handler.seen.empty());
     BOOST_TEST(sequence.last_accepted() == 0U);
+}
+
+// helm-kvm-guests task 5: a HELM_GROUP relay reaches the handler only once
+// the record inside names this server and verifies under a controller key.
+BOOST_AUTO_TEST_CASE(helm_group_relays_are_verified,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    struct Groups final : ak::hull::HelmGroupHandler {
+        std::vector<proto::HelmGroup> seen;
+        auto apply_group(const proto::HelmGroup& g) -> mb::Status override {
+            seen.push_back(g);
+            return mb::Status::ok;
+        }
+    } groups;
+    client.set_helm_group(&groups);
+    auto relay = [&](std::uint64_t seq, std::uint64_t server, bool sign, bool flip) {
+        auto frame = proto::encode_helm_group({.key_id = controller,
+                                               .server_id = server,
+                                               .group_version = seq,
+                                               .guests = 2,
+                                               .flags = 0,
+                                               .standby_image = {},
+                                               .signature = {}})
+                         .value();
+        if (sign) {
+            const auto sig = signer.sign(proto::helm_group_signed_bytes(frame));
+            std::ranges::copy(sig, frame.begin() + proto::helm_group_signed_size);
+        }
+        if (flip) {
+            frame[0x18] = std::byte{3};  // guests, after signing
+        }
+        const std::array<std::byte, mb::signature_size> unsigned_sig{};
+        const auto slot = mb::encode({.type = mb::Type::helm_group,
+                                      .seq = seq,
+                                      .body_len = static_cast<std::uint16_t>(frame.size()),
+                                      .key_id = mb::no_key_id,
+                                      .server_id = this_server},
+                                     frame, unsigned_sig);
+        BOOST_REQUIRE(slot.has_value());
+        BOOST_TEST(exchange(*slot));
+        return take_response().second.status;
+    };
+    BOOST_TEST((relay(1, this_server, true, false) == mb::Status::ok));
+    BOOST_TEST_REQUIRE(groups.seen.size() == 1U);
+    BOOST_TEST(groups.seen[0].guests == 2);
+    BOOST_TEST((relay(2, this_server, false, false) == mb::Status::bad_signature));
+    BOOST_TEST((relay(3, this_server, true, true) == mb::Status::bad_signature));
+    BOOST_TEST((relay(4, this_server + 1, true, false) == mb::Status::wrong_server));
+    BOOST_TEST(groups.seen.size() == 1U);
+    // A relay is a helm command: it takes no controller sequence number
+    // and is not a signed command for the tenant gate.
+    BOOST_TEST(sequence.last_accepted() == 0U);
+    BOOST_TEST(client.stats().signed_accepted == 0U);
 }
 
 BOOST_AUTO_TEST_CASE(payload_rules, *boost::unit_test::timeout(unit_timeout_seconds)) {

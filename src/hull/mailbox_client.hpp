@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "helm/mailbox.hpp"
+#include "proto/helm_group.hpp"
 #include "hull/command_auth.hpp"
 #include "hull/mailbox_transport.hpp"
 #include "hull/sequence_tracker.hpp"
@@ -74,6 +75,23 @@ public:
     // `accepted` and report completion later with MailboxClient::send_event.
     virtual auto handle(const helm::mailbox::Message& msg, const helm::mailbox::Body& body)
         -> CommandOutcome = 0;
+};
+
+// Where a verified helm_group record goes on `kvm` (helm-kvm-guests
+// task 5): HelmSupervisor. The client has checked that the relayed frame
+// names this server and that its signature verifies under a controller
+// key; the handler decides the rest (version, size, images).
+class HelmGroupHandler {
+public:
+    HelmGroupHandler() = default;
+    HelmGroupHandler(const HelmGroupHandler&) = delete;
+    auto operator=(const HelmGroupHandler&) -> HelmGroupHandler& = delete;
+    HelmGroupHandler(HelmGroupHandler&&) = delete;
+    auto operator=(HelmGroupHandler&&) -> HelmGroupHandler& = delete;
+    virtual ~HelmGroupHandler() = default;
+
+    [[nodiscard]] virtual auto apply_group(const proto::HelmGroup& group)
+        -> helm::mailbox::Status = 0;
 };
 
 struct MailboxClientStats {
@@ -129,6 +147,10 @@ public:
     // Requirement 5). With none it is answered `unsupported`.
     auto set_cell_keys(CellKeyReceiver* cell_keys) noexcept -> void { _cell_keys = cell_keys; }
 
+    // Where helm's HELM_GROUP relays go (not owned; helm-kvm-guests task
+    // 5). With none they are answered `unsupported`.
+    auto set_helm_group(HelmGroupHandler* handler) noexcept -> void { _helm_group = handler; }
+
     // Checks the transport (on BAR0, MAGIC and VERSION) and takes the
     // doorbell baseline.
     [[nodiscard]] auto attach() -> std::expected<void, AttachError>;
@@ -158,6 +180,7 @@ private:
     CommandHandler* _handler;
     StandingStarts* _standing{nullptr};
     CellKeyReceiver* _cell_keys{nullptr};
+    HelmGroupHandler* _helm_group{nullptr};
     std::uint32_t _last_doorbell{0};
     std::uint64_t _next_seq{1};  // header seq of hull's responses and events
     MailboxClientStats _stats;

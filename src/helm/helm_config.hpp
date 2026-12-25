@@ -211,9 +211,10 @@
 //   check-interval-ms N         how often lost links are looked for
 //
 // Required: server-id, controller, ca, cert, key, audit-log, master-key and
-// at least one slot. Each directive appears once, except slot (once per
-// slot number). The parser checks syntax and ranges; whether the files
-// exist is found when they are opened.
+// at least one slot (none on profile bluefield2: a card may have no
+// data-plane board of its own). Each directive appears once, except slot
+// (once per slot number). The parser checks syntax and ranges; whether
+// the files exist is found when they are opened.
 
 #include <array>
 #include <chrono>

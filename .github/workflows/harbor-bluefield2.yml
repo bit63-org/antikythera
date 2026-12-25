@@ -71,7 +71,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             linux-source-6.8.0 flex bison bc libelf-dev libssl-dev bzip2 build-essential \
             erofs-utils cryptsetup-bin systemd-ukify sbsigntool systemd-boot-efi \
-            dosfstools mtools cpio gdisk ovmf python3-virt-firmware qemu-system-x86 \
+            dosfstools e2fsprogs mtools cpio gdisk ovmf python3-virt-firmware qemu-system-x86 \
             ${{ matrix.arch == 'arm64' && 'qemu-system-arm qemu-efi-aarch64 gcc-aarch64-linux-gnu' || '' }}
           mkdir -p "$RUNNER_TEMP/linux"
           tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
@@ -107,7 +107,7 @@ jobs:
         run: |
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" prepare --arch "${{ matrix.arch }}" \
             --image-dir "$RUNNER_TEMP/bf2/image" --installer "$RUNNER_TEMP/bf2/installer/installer.efi" \
-            --cert "$RUNNER_TEMP/bf2/db.crt"
+            --cert "$RUNNER_TEMP/bf2/db.crt" --pki "$RUNNER_TEMP/bf2/pki"
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" smoke
 
       - name: Stop

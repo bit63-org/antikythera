@@ -111,7 +111,12 @@ class VmCmdlineTest(unittest.TestCase):
 
     def test_the_oob_port_uses_the_bridge_or_user_networking(self):
         self.assertIn("bridge,id=oob,br=br-dc", self.cmdline("card"))
-        self.assertIn("user,id=oob", self.cmdline("card", BF2_OOB_BRIDGE=""))
+        user = self.value_of(self.cmdline("card", BF2_OOB_BRIDGE=""), "-netdev", "user,id=oob")
+        self.assertEqual(len(user), 1)
+        # User networking forwards the card's BMC and controller addresses.
+        self.assertTrue(user[0].startswith("user,id=oob,"))
+        self.assertIn("guestfwd=tcp:10.0.2.100:443-cmd:", user[0])
+        self.assertIn("guestfwd=tcp:10.0.2.101:7443-cmd:", user[0])
 
     def test_an_arm64_card_uses_virt_and_tcg(self):
         args = self.cmdline("card", BF2_ARCH="arm64", BF2_CARD_ACCEL="tcg")

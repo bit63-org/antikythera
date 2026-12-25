@@ -77,7 +77,11 @@ private:
 class FileFlash final : public Flash {
 public:
     // Opens `path`, creating it (0600, `size` bytes of zeros, sparse) if it
-    // does not exist. An existing file must be exactly `size` bytes.
+    // does not exist. An existing file must be exactly `size` bytes. A
+    // block device (the card's ak-store partition) is used as it is: its
+    // first `size` bytes, so it must hold at least that many. `path` is
+    // never followed as a symlink, except one that resolves to a block
+    // device (ak-card-init's /dev/disk/by-partlabel links).
     [[nodiscard]] static auto open(const std::filesystem::path& path, std::uint64_t size)
         -> std::expected<std::unique_ptr<FileFlash>, FlashError>;
 

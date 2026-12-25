@@ -289,7 +289,7 @@ host goes off, and on a host restart keeps the card running or resets it
 harbor/bf2/build.sh --arch x86_64 --bin-dir build/src --linux-src ~/linux \
     --out /tmp/bf2                         # kernels, signed image, installer
 harbor/bluefield2.sh prepare --image-dir /tmp/bf2/image \
-    --installer /tmp/bf2/installer/installer.efi --cert /tmp/bf2/db.crt
+    --installer /tmp/bf2/installer/installer.efi --cert /tmp/bf2/db.crt --pki /tmp/bf2/pki
 harbor/bluefield2.sh smoke                 # the per-change check
 harbor/bluefield2.sh install && harbor/bluefield2.sh up && harbor/bluefield2.sh power on
 harbor/bluefield2.sh bmc '{"op":"ac","present":false}'
@@ -298,9 +298,12 @@ harbor/bluefield2.sh down
 ```
 
 `smoke` installs the card from its signed installer, powers the server
-on, and checks four things:
+on, and checks five things:
 
 - the card boots its eMMC to helm under Secure Boot;
+- helm on the `bluefield2` profile seals the BMC credentials the install
+  left in `ak-state`, reaches ak-bmc-sim, and serves the mailbox and
+  HTTP Boot on the representors;
 - the host network-boots from the host port;
 - a guest NIC plugs in and unplugs;
 - a warm reset leaves the card alone, and power off stops both VMs.
@@ -314,9 +317,13 @@ labelled `harbor`, but only once the repository variable
 - `x86_64` on pull requests;
 - the real `arm64` image under TCG nightly.
 
-What the card's helm does with the functions (the mailbox, HTTP boot,
-guests) needs ak-helm's `bluefield2` profile (dpu-profiles tasks 3-5).
-Until then the card's helm runs the harbor profile.
+The card's helm.conf (written by `bf2/build.sh`) reaches ak-bmc-sim at
+10.0.2.100:443 and a controller at 10.0.2.101:7443 through QEMU's user
+network, forwarded to L0 by `bf2/fwd.py`; set `BF2_CONTROLLER_PORT` to
+the port an `ak-test-controller` listens on (default 7443). With none
+listening, helm keeps the host parked and retries its link. The host
+fetching hull from helm's HTTP Boot waits on the provisioning carrier
+(the note on #217).
 
 ## Layout
 
@@ -336,6 +343,6 @@ Until then the card's helm runs the harbor profile.
 | `helm.conf.example` | sample `ak-helm` configuration (ctest parses it) |
 | `oar_net_smoke.py` | drives a running `ak-oar-net` over vfio-user without QEMU (see below) |
 | `mailbox_smoke.py` | drives helm's mailbox function (`tests/mailbox_vfu_probe`) over vfio-user; runs in ctest when libvfio-user is built |
-| `bluefield2.sh`, `bf2/vm.sh`, `bf2/qmp.py`, `bf2/build.sh` | bluefield2 mode: prepare, install, power, hot-plug, smoke; the two VMs' QEMU; QMP; the image and installer build |
+| `bluefield2.sh`, `bf2/vm.sh`, `bf2/qmp.py`, `bf2/fwd.py`, `bf2/build.sh` | bluefield2 mode: prepare, install, power, hot-plug, smoke; the two VMs' QEMU; QMP; the image and installer build |
 | `bmc_sim.py` | ak-bmc-sim, the bluefield2 mode's BMC (Redfish power, BIOS jobs, AC recovery, coupled card power) |
 | `kernel/` | hull kernel fragments (strict `hull.config`, per-arch, `l1-debug.config`), resolver and checker; see [`kernel/README.md`](kernel/README.md) |

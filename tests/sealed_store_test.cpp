@@ -16,6 +16,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -480,6 +481,46 @@ BOOST_AUTO_TEST_CASE(file_flash_keeps_a_store_across_reopen) {
     BOOST_TEST((get(s, "lkg") == fill(5000, 0xAB)));
     std::array<std::byte, 4> out{};
     BOOST_TEST(((*f)->read(small_flash - 2, out).error() == FlashError::out_of_range));
+}
+
+// The card's store is the ak-store partition, reached through
+// ak-card-init's /dev/disk/by-partlabel link. A symlink to anything but a
+// block device is still refused.
+BOOST_AUTO_TEST_CASE(file_flash_follows_a_link_only_to_a_block_device) {
+    TempDir dir;
+    const auto file = dir.path / "file";
+    BOOST_REQUIRE(helm::FileFlash::open(file, small_flash).has_value());
+    std::filesystem::create_symlink(file, dir.path / "link");
+    BOOST_TEST((helm::FileFlash::open(dir.path / "link", small_flash).error() == FlashError::io));
+
+    // A loop device stands in for the partition (root only).
+    if (::geteuid() != 0 || std::system("command -v losetup >/dev/null 2>&1") != 0) {
+        BOOST_TEST_MESSAGE("not root or no losetup: the block device case is skipped");
+        return;
+    }
+    const auto backing = dir.path / "partition";
+    std::filesystem::resize_file((std::ofstream{backing}, backing), small_flash * 4);
+    const auto out = dir.path / "loop";
+    if (std::system(("losetup --find --show " + backing.string() + " >" + out.string()).c_str()) !=
+        0) {
+        BOOST_TEST_MESSAGE("no free loop device: the block device case is skipped");
+        return;
+    }
+    std::string loop;
+    std::ifstream{out} >> loop;
+    std::filesystem::create_symlink(loop, dir.path / "by-partlabel");
+    {
+        auto anchor = helm::SoftwareStoreAnchor::open(dir.path / "anchor");
+        BOOST_REQUIRE(anchor.has_value());
+        auto f = helm::FileFlash::open(dir.path / "by-partlabel", small_flash);
+        BOOST_REQUIRE(f.has_value());
+        auto st = open(**f, **anchor);
+        put(st, "lkg", fill(100, 0x5A));
+        BOOST_TEST(
+            (helm::FileFlash::open(loop, small_flash * 8).error() == FlashError::wrong_size));
+    }
+    BOOST_TEST(std::filesystem::file_size(backing) == small_flash * 4);  // not truncated
+    (void)std::system(("losetup -d " + loop).c_str());
 }
 
 BOOST_AUTO_TEST_CASE(fault_injection_cuts_one_write_in_half) {

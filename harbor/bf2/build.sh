@@ -7,9 +7,14 @@
 #
 #   OUT/db.key, db.crt    a throwaway Secure Boot key: the mode enrolls the
 #                         certificate as PK, KEK and db, so nothing else boots
+#   OUT/pki/              throwaway certificates: a CA, helm's (server 7)
+#                         and the controller's under it, and ak-bmc-sim's
+#                         (IP 10.0.2.100, pinned by helm), plus the BMC
+#                         credentials file the install writes to ak-state
 #   OUT/kernel-card/      harbor/kernel/build.sh --variant card --build
 #   OUT/kernel-installer/ the card-installer variant
-#   OUT/image/            card/build-image.sh, signed with OUT/db.key
+#   OUT/image/            card/build-image.sh, signed with OUT/db.key, with
+#                         a helm.conf on the bluefield2 profile (below)
 #   OUT/installer/        card/build-installer.sh; the installer writes
 #                         /dev/vda, which is the card VM's eMMC
 #
@@ -58,17 +63,88 @@ for variant in card card-installer; do
     "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --variant "${variant}" --arch "${arch}" \
         --out "${out}/kernel-${variant#card-}" --build -j "${jobs}"
 done
-# The card's helm starts on the harbor profile until ak-helm has the
-# bluefield2 profile (dpu-profiles tasks 3-5).
-printf 'profile harbor\n' >"${out}/helm.conf"
+# --- the card's helm --------------------------------------------------------
+# Throwaway PKI. The card VM reaches ak-bmc-sim at 10.0.2.100:443 and a
+# controller at 10.0.2.101:7443: vm.sh forwards both from QEMU's user
+# network to L0 (harbor/bf2/fwd.py).
+pki="${out}/pki"
+mkdir -p "${pki}"
+if [[ ! -f "${pki}/ca.pem" ]]; then
+    ec=(-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30)
+    openssl req -x509 "${ec[@]}" -subj "/CN=harbor bluefield2 CA" \
+        -keyout "${pki}/ca.key" -out "${pki}/ca.pem" 2>/dev/null
+    for who in server-7 controller; do
+        openssl req "${ec[@]}" -subj "/CN=${who}" -keyout "${pki}/${who}.key" \
+            -out "${pki}/${who}.csr" 2>/dev/null
+        openssl x509 -req -in "${pki}/${who}.csr" -CA "${pki}/ca.pem" -CAkey "${pki}/ca.key" \
+            -CAcreateserial -days 30 -out "${pki}/${who}.pem" \
+            -extfile <(printf 'subjectAltName=IP:10.0.2.101,DNS:%s\n' "${who}") 2>/dev/null
+        rm -f "${pki}/${who}.csr"
+    done
+    openssl req -x509 "${ec[@]}" -subj /CN=ak-bmc-sim \
+        -addext subjectAltName=IP:10.0.2.100,IP:127.0.0.1 \
+        -keyout "${pki}/bmc.key" -out "${pki}/bmc.crt" 2>/dev/null
+    printf 'admin\nharbor-bmc\n' >"${pki}/bmc.credentials"
+    chmod 0600 "${pki}"/*.key "${pki}/bmc.credentials"
+fi
+pin="sha256:$(openssl x509 -in "${pki}/bmc.crt" -outform der | sha256sum | cut -d' ' -f1)"
+
+# What the image carries beyond the card's own files: the certificates,
+# and the card facts that stand in for the mst device (Requirement 9.4).
+overlay="${out}/overlay"
+rm -rf "${overlay}"
+mkdir -p "${overlay}/etc/ak"
+install -m 0644 "${pki}/ca.pem" "${pki}/server-7.pem" "${overlay}/etc/ak/"
+install -m 0600 "${pki}/server-7.key" "${overlay}/etc/ak/"
+printf 'mode dpu\ncrypto yes\nsecure_boot yes\nmodel MBF2H332A-AEEOT\nserial HARBOR-BF2-0\n' \
+    >"${overlay}/etc/ak/card.facts"
+printf 'restricted\n' >"${overlay}/etc/ak/card.restriction"
+
+# The card VM's NICs by their MACs (harbor/bf2/vm.sh): the out-of-band
+# port on QEMU's user network, the host port's and the mailbox's
+# representors.
+cat >"${out}/init-extra.conf" <<'CONF'
+link 52:54:bf:00:ff:00 oob0
+link 52:54:bf:00:00:00 pf0hpf
+link 52:54:bf:00:00:01 pf0mb
+address oob0 10.0.2.15/24 via 10.0.2.2
+CONF
+
+# The host port's MAC on the host side (vm.sh mac 0 1).
+cat >"${out}/helm.conf" <<CONF
+server-id 7
+profile bluefield2
+controller 10.0.2.101:7443
+controller-name controller
+ca /etc/ak/ca.pem
+cert /etc/ak/server-7.pem
+key /etc/ak/server-7.key
+audit-log /var/lib/ak/audit.log
+master-key /var/lib/ak/master.key
+store /dev/disk/by-partlabel/ak-store
+store-anchor /var/lib/ak/store.anchor
+power-on-policy skip
+mailbox-link pf0mb
+http-boot pf0hpf
+http-boot-mac 52:54:bf:01:00:00
+card-facts /etc/ak/card.facts
+card-restriction /etc/ak/card.restriction
+card-efivars /sys/firmware/efi/efivars
+card-slots /run/ak-esp
+card-status /sys/block/vda/device
+bmc-redfish 10.0.2.100:443
+bmc-pin ${pin}
+bmc-credentials /var/lib/ak/bmc.credentials
+CONF
 pack_args=()
 [[ -n "${pack}" ]] && pack_args=(--pack "${pack}")
 "${REPO_DIR}/card/build-image.sh" --arch "${arch}" --bin-dir "${bin_dir}" --sysroot "${sysroot}" \
     --out "${out}/image" --kernel "${out}/kernel-card/${image}" --helm-conf "${out}/helm.conf" \
+    --init-extra "${out}/init-extra.conf" --overlay "${overlay}" \
     --key "${out}/db.key" --cert "${out}/db.crt" "${pack_args[@]+"${pack_args[@]}"}"
 "${REPO_DIR}/card/build-installer.sh" --arch "${arch}" --bin-dir "${bin_dir}" --sysroot "${sysroot}" \
     --image-dir "${out}/image" --kernel "${out}/kernel-installer/${image}" --out "${out}/installer" \
     --key "${out}/db.key" --cert "${out}/db.crt" -- --disk /dev/vda
 log "built; prepare with:"
-printf '  harbor/bluefield2.sh prepare --arch %s --image-dir %s --installer %s --cert %s\n' \
-    "${arch}" "${out}/image" "${out}/installer/installer.efi" "${out}/db.crt"
+printf '  harbor/bluefield2.sh prepare --arch %s --image-dir %s --installer %s --cert %s --pki %s\n' \
+    "${arch}" "${out}/image" "${out}/installer/installer.efi" "${out}/db.crt" "${pki}"

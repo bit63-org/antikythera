@@ -184,7 +184,10 @@ public:
                 return std::unexpected(std::string{"missing "} + required);
             }
         }
-        if (_config.slots.empty()) {
+        // A BlueField-2 card may have no data-plane board of its own: the
+        // split placement's control card, and any card until oar-net and
+        // oar-blk run there (dpu-profiles tasks 7 and 8).
+        if (_config.slots.empty() && _config.profile != proto::Profile::bluefield2) {
             return std::unexpected("missing slot");
         }
         if (_config.store.has_value() != _seen.contains("store-anchor")) {

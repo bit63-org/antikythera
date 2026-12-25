@@ -576,6 +576,15 @@ BOOST_AUTO_TEST_CASE(bmc_directives_parse) {
     BOOST_TEST(contains(without("card-device /dev/mst/x\n"),
                         "profile bluefield2 without card-device or card-facts"));
     BOOST_TEST(contains(without("bmc-redfish 10.0.0.2:443\n"), "bmc-ca without bmc-redfish"));
+
+    // A card with no data-plane board of its own (the split placement's
+    // control card) needs no slot; every other profile still does.
+    std::string slotless = base + bf2 + redfish;
+    const auto slot = slotless.find("slot 1 ");
+    slotless.erase(slot, slotless.find('\n', slot) + 1 - slot);
+    const auto card = helm::parse_helm_config(slotless);
+    BOOST_REQUIRE_MESSAGE(card.has_value(), (card ? std::string{} : card.error()));
+    BOOST_TEST(card->slots.empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -35,6 +35,20 @@ CH_BIN_SHA256="4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b"
 CH_REMOTE_SHA256="acd5be240d5c73373effbe818908fc03e313ec8486237904bff11d93b71b1c83"  # ch-remote-static
 CH_DIR="${PREFIX}/cloud-hypervisor-${CH_PIN_VERSION}"
 
+# Cloud Hypervisor with the storage VM's patches (.kiro/specs/storage-vm-nvme/
+# task 2, hull/cloud-hypervisor/): built from the release's vendored source
+# archive, which needs no network to build, with the toolchain and target
+# of the upstream static release and the ivshmem feature on.
+CH_SRC_URL="${CH_URL_BASE}/cloud-hypervisor-${CH_PIN_VERSION}.tar.xz"
+CH_SRC_SHA256="72681ec9c85fe7a456f21eb9e716c690ff1e16a154e396fb8d0cc42e89b3db7f"
+CH_RUST_TOOLCHAIN="1.89.0"
+CH_TARGET="x86_64-unknown-linux-musl"
+CH_AK_DIR="${PREFIX}/cloud-hypervisor-${CH_PIN_VERSION}-ak"
+# What that build gives, byte for byte, on Ubuntu 24.04 (musl-tools 1.2.4).
+# A patch change moves both: build.sh prints the new values to put here.
+CH_AK_BIN_SHA256="5e314cba61baf14f0a06f7652afdf1ad31ba88917f750064a7e0379e28ebc11c"  # cloud-hypervisor
+CH_AK_REMOTE_SHA256="dbb01e62d92af080a77015ed3a8d23672861017450dcbc323e34118c69decd7e"  # ch-remote
+
 # vfio-user test device identity (src/oar/testdev/main.cpp).
 TESTDEV_VENDOR="1de5"
 TESTDEV_DEVICE="a001"

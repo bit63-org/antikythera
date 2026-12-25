@@ -200,6 +200,35 @@ then emit a completion event.
 - harbor: phase 2 (passthrough of the test device to an L2 guest), then
   full lifecycle loops; measure host overhead.
 
+## The image (Requirement 1, task 10)
+
+As built (`docs/hull-image.md`):
+
+- One UKI per host build: systemd's EFI stub (v255), the strict kernel,
+  a zstd cpio initramfs and the command line, signed with a fleet db key
+  by sbsign. The initramfs is written by `hull/mkcpio.py` rather than
+  `cpio`, so the build needs no root (it adds `/dev/console`, which the
+  kernel needs before devtmpfs is mounted) and the same inputs give the
+  same bytes: every entry 0:0, mtime `SOURCE_DATE_EPOCH`, sorted.
+- The fixed command line is `intel_iommu=on iommu.strict=1 pci=noats
+  hugepagesz=1G`; without `hugepagesz=1G` x86 registers no 1 GiB hstate
+  and hull-init cannot mount `/dev/hugepages`. Per-machine words
+  (`hugepages=N`, isolated cores, `hull.server_id=`) come from the
+  build. The agent's `--firmware` reaches it through the command line's
+  `--` (kernel to init) and hull-init's own `--` (init to agent).
+- Lockdown is `CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY`, not a
+  command line word, so an unsigned command line (Secure Boot off) cannot
+  lower it either. Nothing hull does needs what it blocks: VFIO maps BARs
+  through the device fd, not sysfs `resource` files, and
+  `vfio_pci.enable_sriov` is an ordinary parameter.
+- Measured boot: firmware PCRs 4 and 7, the stub's PCR 11 (UKI
+  sections), hull-init's PCR 15 (provisioning frame). hull runs no
+  systemd, so PCR 11 is the stub's alone; `hull/pcr11.py` predicts it and
+  hull-init prints the TPM's value first thing, for the boot log.
+- Open: the provisioning frame on a server that boots over UEFI HTTP
+  Boot. hull-init reads it from helm's boot function as a block device,
+  but `CONFIG_BLOCK` is forbidden in the strict kernel.
+
 ## Service VMs (Requirement 11)
 
 Added 2026-12-08 for kythira metal-host-lifecycle Requirement 17. A

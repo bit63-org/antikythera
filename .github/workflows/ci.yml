@@ -36,6 +36,10 @@
 #                      against a real kernel tree, checks the result and
 #                      builds the strict kernel (about two minutes; not
 #                      yet a required check)
+#   hull-image         builds the strict kernel, hull-init and hull-agent,
+#                      the signed hull UKI, and boots it in QEMU under
+#                      Secure Boot with a software TPM (hull task 10;
+#                      not required)
 #   harbor-host        shellcheck over harbor/ and harbor/check-host.sh
 #                      in report-only mode, on a hosted runner (not
 #                      required)
@@ -357,6 +361,58 @@ jobs:
       # The factory installer's kernel: the card's plus an initramfs.
       - name: card-installer (arm64)
         run: harbor/kernel/build.sh --src "$RUNNER_TEMP/linux" --variant card-installer --arch arm64
+
+  hull-image:
+    name: hull-image
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AK_SELF_HOSTED_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CPU budget
+        run: |
+          jobs="$(.github/scripts/cpu-jobs.sh)"
+          echo "AK_JOBS=${jobs}" >> "$GITHUB_ENV"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=${jobs}" >> "$GITHUB_ENV"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            linux-source-6.8.0 flex bison bc libelf-dev libssl-dev bzip2 build-essential \
+            g++-14 cmake ninja-build libboost-test-dev libbpf-dev pkg-config \
+            systemd-ukify systemd-boot-efi sbsigntool zstd curl ca-certificates \
+            qemu-system-x86 ovmf swtpm swtpm-tools python3-virt-firmware dosfstools mtools \
+            binutils openssl
+          mkdir -p "$RUNNER_TEMP/linux"
+          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+            -C "$RUNNER_TEMP/linux" --strip-components=1
+
+      - name: Kernel, hull-init, hull-agent, Cloud Hypervisor
+        run: |
+          harbor/kernel/build.sh --src "$RUNNER_TEMP/linux" --variant hull --build -j "$AK_JOBS"
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=Release \
+            -DAK_COMPILER_LAUNCHER=none -DAK_VFIO_USER=OFF
+          cmake --build build --target hull-init hull-agent
+          harbor/deps.sh ch
+
+      # Throwaway keys: the smoke test enrolls the signing certificate in
+      # the VM's firmware itself. The guest firmware is a stand-in, since
+      # the VM has no mailbox and hull-init stops before the agent runs.
+      - name: Build and boot the signed image
+        run: |
+          keys="$RUNNER_TEMP/hull-keys"
+          mkdir -p "$keys"
+          openssl req -quiet -newkey rsa:2048 -nodes -keyout "$keys/db.key" -new -x509 \
+            -sha256 -days 1 -subj "/CN=hull CI db/" -out "$keys/db.crt"
+          printf 'mailbox 1af4:1110\nserver-id cmdline\n' >"$keys/hull.conf"
+          head -c 4096 /dev/zero >"$keys/guest-firmware"
+          hull/build-image.sh --bin-dir build/src \
+            --kernel harbor/.run/kernel/hull/arch/x86/boot/bzImage \
+            --hull-conf "$keys/hull.conf" --guest-firmware "$keys/guest-firmware" \
+            --key "$keys/db.key" --cert "$keys/db.crt" \
+            --cmdline-extra "hugepages=1 hull.server_id=7" --out "$RUNNER_TEMP/hull-image"
+          hull/boot-smoke.sh --image-dir "$RUNNER_TEMP/hull-image" --cert "$keys/db.crt"
 
   harbor-host:
     name: harbor-host

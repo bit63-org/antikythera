@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# Builds hull's host image (.kiro/specs/hull-host-agent/ Requirement 1,
+# task 10): one signed Unified Kernel Image holding the strict kernel, the
+# initramfs that is the host's whole read-only root, and the command line.
+#
+#   1. stage the root: hull-init as /init, hull-agent, Cloud Hypervisor
+#      (checked against the pinned v54.0 digest), the tenant guest
+#      firmware, the allow-list as /etc/hull/hull.conf and the shared
+#      libraries the binaries need. No shell, no sshd, no package
+#      manager (Requirement 1.4): the build fails if one is staged;
+#   2. a reproducible cpio of it (hull/mkcpio.py), zstd-compressed;
+#   3. the UKI (ukify): kernel, initramfs, command line, os-release,
+#      signed for Secure Boot with --key/--cert (sbsign);
+#   4. pcr11: the PCR 11 value systemd's stub will leave in the TPM
+#      (hull/pcr11.py), which hull-init prints at boot.
+#
+# The command line is the fixed part of Requirement 2.4 (strict IOMMU,
+# no ATS, 1 GiB pages) plus --cmdline-extra for what depends on the
+# machine (hugepages=N, isolated guest cores, hull.server_id=). Under Secure Boot
+# the stub ignores any command line the boot loader passes, so this is
+# the whole of it. Arguments after the kernel's `--` reach hull-init,
+# which hands its own after `--` to the agent: that is how the agent
+# learns where the guest firmware is.
+#
+# Usage: hull/build-image.sh --bin-dir DIR --kernel BZIMAGE --hull-conf FILE
+#            --guest-firmware FILE --out DIR
+#            (--key KEY --cert CERT | --unsigned)
+#            [--cloud-hypervisor FILE] [--cmdline-extra TEXT]
+#            [--console DEV] [--stub EFI_STUB] [--sysroot DIR]
+#   --bin-dir          the build tree's src/ (hull-init, hull-agent)
+#   --kernel           harbor/kernel/build.sh --variant hull --build's
+#                      arch/x86/boot/bzImage (or hull-packet's)
+#   --hull-conf        the allow-list (src/hull/host_setup.hpp)
+#   --guest-firmware   the firmware Cloud Hypervisor boots tenants with,
+#                      passed to the agent as --firmware
+#   --cloud-hypervisor default harbor/.prefix's (harbor/deps.sh ch)
+#   --unsigned         for tests only: Secure Boot refuses the image
+#
+# Output in --out: hull.efi (the image), initramfs.cpio.zst, cmdline,
+# pcr11 and SHA256SUMS. Same inputs and SOURCE_DATE_EPOCH give the same
+# initramfs, the same unsigned UKI and so the same PCR 11; only the
+# signature differs between builds (sbsign's PKCS#7 carries a signing
+# time), and the stub does not measure it.
+
+set -euo pipefail
+
+hull_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "${hull_dir}/.." && pwd)"
+# shellcheck source=harbor/lib.sh
+source "${repo}/harbor/lib.sh"
+# shellcheck source=card/lib.sh
+source "${repo}/card/lib.sh"
+# After harbor/lib.sh, whose own die/log/warn these replace.
+die() {
+    printf 'hull-image: error: %s\n' "$*" >&2
+    exit 1
+}
+log() { printf 'hull-image: %s\n' "$*"; }
+warn() { printf 'hull-image: warning: %s\n' "$*" >&2; }
+
+bin_dir=""
+kernel=""
+hull_conf=""
+guest_firmware=""
+out=""
+key=""
+cert=""
+unsigned=0
+cloud_hypervisor="${CH_DIR}/cloud-hypervisor"
+cmdline_extra=""
+console="ttyS0,115200"
+stub="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
+# Read by card/lib.sh's install_bin and copy_libs.
+# shellcheck disable=SC2034
+sysroot="/" triple=x86_64-linux-gnu arch=x86_64 elf_machine="X86-64"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --bin-dir) bin_dir="$2"; shift 2 ;;
+        --kernel) kernel="$2"; shift 2 ;;
+        --hull-conf) hull_conf="$2"; shift 2 ;;
+        --guest-firmware) guest_firmware="$2"; shift 2 ;;
+        --out) out="$2"; shift 2 ;;
+        --key) key="$2"; shift 2 ;;
+        --cert) cert="$2"; shift 2 ;;
+        --unsigned) unsigned=1; shift ;;
+        --cloud-hypervisor) cloud_hypervisor="$2"; shift 2 ;;
+        --cmdline-extra) cmdline_extra="$2"; shift 2 ;;
+        --console) console="$2"; shift 2 ;;
+        --stub) stub="$2"; shift 2 ;;
+        --sysroot) sysroot="$2"; shift 2 ;;
+        -h | --help)
+            # The comment block after the copyright notice, matched by
+            # content rather than by line numbers.
+            awk '/^# Builds hull.s host image/{p=1} p&&/^#/{sub(/^# ?/,""); print; next} p{exit}' \
+                "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+
+[[ -n "${bin_dir}" && -d "${bin_dir}" ]] || die "--bin-dir DIR is required"
+[[ -f "${kernel}" ]] || die "--kernel BZIMAGE is required"
+[[ -f "${hull_conf}" ]] || die "--hull-conf FILE is required"
+[[ -f "${guest_firmware}" ]] || die "--guest-firmware FILE is required"
+[[ -n "${out}" ]] || die "--out DIR is required"
+if [[ "${unsigned}" -eq 0 ]]; then
+    [[ -f "${key}" && -f "${cert}" ]] || die "--key and --cert are required (or --unsigned)"
+fi
+[[ -f "${stub}" ]] || die "EFI stub not found: ${stub} (systemd-boot-efi)"
+[[ -f "${cloud_hypervisor}" ]] || die "Cloud Hypervisor not found: ${cloud_hypervisor} (harbor/deps.sh ch)"
+for tool in ukify zstd readelf sha256sum python3; do
+    command -v "${tool}" >/dev/null || die "${tool} not found (DEPENDENCIES.md, hull image)"
+done
+[[ "${unsigned}" -eq 1 ]] || command -v sbsign >/dev/null || die "sbsign not found (sbsigntool)"
+case "${cmdline_extra}" in
+    *--*) die "--cmdline-extra may not contain '--': the agent's arguments are fixed" ;;
+esac
+
+mkdir -p "${out}"
+out="$(cd "${out}" && pwd)"
+root="${out}/rootfs"
+rm -rf "${root}"
+mkdir -p "${root}"/{proc,sys,dev,run,etc/hull,usr/bin,usr/lib/hull}
+
+# --- 1. the root ------------------------------------------------------------
+for b in hull-init hull-agent; do
+    [[ -f "${bin_dir}/${b}" ]] || die "${bin_dir}/${b} not built"
+done
+install_bin "${bin_dir}/hull-init" /init
+install_bin "${bin_dir}/hull-agent" /usr/bin/hull-agent
+
+ch_sum="$(sha256sum "${cloud_hypervisor}" | cut -d' ' -f1)"
+[[ "${ch_sum}" == "${CH_BIN_SHA256}" ]] ||
+    die "${cloud_hypervisor}: SHA-256 ${ch_sum}, not Cloud Hypervisor ${CH_PIN_VERSION}'s ${CH_BIN_SHA256}"
+install -m 0755 "${cloud_hypervisor}" "${root}/usr/bin/cloud-hypervisor"
+readelf -l "${root}/usr/bin/cloud-hypervisor" | grep -q "program interpreter" &&
+    die "${cloud_hypervisor} is not the static build"
+install -m 0644 "${guest_firmware}" "${root}/usr/lib/hull/guest-firmware"
+install -m 0644 "${hull_conf}" "${root}/etc/hull/hull.conf"
+
+# Requirement 1.4, checked rather than trusted: nothing a shell, remote
+# login or package manager would need made it in.
+for forbidden in bin/sh bin/bash usr/bin/sh usr/bin/bash bin/busybox usr/bin/busybox \
+    usr/sbin/sshd usr/bin/apt usr/bin/dpkg usr/bin/rpm; do
+    [[ ! -e "${root}/${forbidden}" ]] || die "/${forbidden} is in the root (Requirement 1.4)"
+done
+
+# --- 2. the initramfs -------------------------------------------------------
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
+cpio="${out}/initramfs.cpio"
+python3 -I "${hull_dir}/mkcpio.py" --root "${root}" --out "${cpio}" \
+    --node dev/console:0600:c:5:1 --node dev/null:0666:c:1:3
+rm -f "${cpio}.zst"
+zstd -q -19 --rm "${cpio}" -o "${cpio}.zst"
+log "initramfs ${cpio}.zst: $(stat -c %s "${cpio}.zst") bytes"
+
+# --- 3. the UKI -------------------------------------------------------------
+# hugepagesz=1G: without it x86 has no 1 GiB hstate and hull-init cannot
+# mount /dev/hugepages; the page count (hugepages=N) is per machine.
+cmdline="console=${console} panic=10 intel_iommu=on iommu.strict=1 pci=noats hugepagesz=1G"
+[[ -n "${cmdline_extra}" ]] && cmdline+=" ${cmdline_extra}"
+cmdline+=" -- -- --firmware /usr/lib/hull/guest-firmware"
+printf '%s' "${cmdline}" >"${out}/cmdline"
+os_release="${out}/os-release"
+printf 'ID=antikythera-hull\nNAME="Antikythera hull"\nVERSION_ID=%s\n' \
+    "$(git -C "${repo}" describe --always --dirty 2>/dev/null || echo unknown)" >"${os_release}"
+sign_args=()
+if [[ "${unsigned}" -eq 0 ]]; then
+    sign_args=(--signtool=sbsign --secureboot-private-key="${key}" --secureboot-certificate="${cert}")
+else
+    warn "--unsigned: Secure Boot will refuse this image; for tests only"
+fi
+uki="${out}/hull.efi"
+rm -f "${uki}"
+ukify build --linux="${kernel}" --initrd="${cpio}.zst" --stub="${stub}" --efi-arch=x64 \
+    --cmdline="${cmdline}" --os-release="@${os_release}" \
+    "${sign_args[@]}" --output="${uki}" >/dev/null
+[[ -f "${uki}" ]] || die "ukify wrote no image"
+
+# --- 4. the measurement -----------------------------------------------------
+python3 -I "${hull_dir}/pcr11.py" "${uki}" >"${out}/pcr11"
+(cd "${out}" && sha256sum hull.efi initramfs.cpio.zst cmdline pcr11 >SHA256SUMS)
+log "UKI ${uki}, PCR 11 $(cat "${out}/pcr11")"

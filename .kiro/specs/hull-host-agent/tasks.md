@@ -132,8 +132,20 @@
   `DetachPolicy::wait` (block-volume task 13) gets no deadline: helm
   relays it only after the guest let go, so the agent releases the
   function whenever the eject completes and never forces it.
-- [ ] 10. UKI build, Secure Boot signing and measured boot in harbor (OVMF
+- [x] 10. UKI build, Secure Boot signing and measured boot in harbor (OVMF
   with Secure Boot at L0). _Requirements: 1_
+  As built: `hull/build-image.sh` stages hull-init as `/init`, the
+  agent, Cloud Hypervisor (pinned digest) and the allow-list, writes a
+  reproducible cpio (`hull/mkcpio.py`) and a signed UKI (ukify +
+  sbsign), and predicts PCR 11 (`hull/pcr11.py`); the kernel gains the
+  TPM drivers and forced lockdown in confidentiality mode; hull-init
+  prints PCR 11 at boot. `hull/boot-smoke.sh` boots it in QEMU with
+  OVMF's Secure Boot build and swtpm (CI job `hull-image`): signed
+  boots and its PCR 11 matches the prediction, tampered and
+  foreign-signed images are refused. Left open: how the provisioning
+  frame reaches hull-init over UEFI HTTP Boot (the strict kernel has no
+  block layer), and with it a PCR 15 boot test; a run as harbor's L1 on
+  reliant. See `docs/hull-image.md`.
 - [ ] 11. Host overhead measurement and documentation. _Requirements: 8.2_
 - [ ] 12. Service VMs: `service-vm` provisioning lines matched against
   the allow-list; `HostImageKind::service_vm = 8`; start before the

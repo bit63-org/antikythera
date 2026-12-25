@@ -178,6 +178,23 @@ build also works against system packages. See
   Boot keys) and `mtools` (the installer's boot media). `openssl` makes
   the throwaway keys.
 
+### hull image tools — the host UKI
+- **Status**: Optional, needed only to build and boot-test hull's host
+  image (`hull/build-image.sh`, `hull/boot-smoke.sh`, hull task 10); not
+  a build dependency of the C++ tree. Ubuntu 24.04 packages:
+  - `systemd-ukify` with `systemd-boot-efi` (the x86_64 EFI stub,
+    systemd 255) and `sbsigntool` (`sbsign`) for the signed UKI; `zstd`
+    for the initramfs. `hull/pcr11.py` follows the stub's PCR 11 order
+    of v255; a newer stub that measures another section changes it, and
+    `hull/boot-smoke.sh` is what notices;
+  - `qemu-system-x86`, `ovmf` (`OVMF_CODE_4M.secboot.fd`), `swtpm` and
+    `swtpm-tools`, `python3-virt-firmware` (`virt-fw-vars`, to enroll
+    test keys), `dosfstools` and `mtools` (the ESP) for the boot test;
+  - Cloud Hypervisor's static binary goes into the image, checked
+    against the v54.0 pin below.
+- The kernel is the hull (or hull-packet) variant of
+  `harbor/kernel/build.sh --build` (see "hull kernel source").
+
 ### NVIDIA virtio-net controller — vendored into the card image
 - **Status**: not yet vendored. `card/vendor.manifest` lists vendored
   files by SHA-256, source name and destination; it is empty until

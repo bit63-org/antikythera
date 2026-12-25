@@ -299,4 +299,23 @@ auto release_boot_function(const fs::path& sysfs, const std::string& bdf)
     return {};
 }
 
+auto read_pcr_sha256(const fs::path& sysfs, std::uint32_t pcr) -> std::optional<std::string> {
+    std::ifstream in{sysfs / "class/tpm/tpm0/pcr-sha256" / std::to_string(pcr)};
+    std::string text;
+    if (!in || !std::getline(in, text)) {
+        return std::nullopt;
+    }
+    if (text.size() != 64) {
+        return std::nullopt;
+    }
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'F') {
+            c = static_cast<char>(c - 'A' + 'a');
+        } else if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) {
+            return std::nullopt;
+        }
+    }
+    return text;
+}
+
 }  // namespace ak::hull

@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -98,5 +99,19 @@ using Sha256Digest = std::array<std::byte, 32>;
 // then checks it has none.
 [[nodiscard]] auto release_boot_function(const std::filesystem::path& sysfs, const std::string& bdf)
     -> std::expected<void, SetupFailure>;
+
+// The UKI's measurement (hull task 10, Requirement 1.1). systemd's EFI
+// stub extends PCR 11 with the UKI's sections before the kernel starts,
+// and nothing else extends it, so its value names the image. hull-init
+// prints it on the console, where hull/boot-smoke.sh (and anyone reading a
+// host's boot log) compares it with the value hull/build-image.sh
+// predicted at build time.
+inline constexpr std::uint32_t uki_pcr = 11;
+
+// The SHA-256 bank value of `pcr` as the kernel shows it in
+// <sysfs>/class/tpm/tpm0/pcr-sha256/<pcr>, in lower case; nullopt when
+// there is no TPM (or no SHA-256 bank) or the file is not 64 hex digits.
+[[nodiscard]] auto read_pcr_sha256(const std::filesystem::path& sysfs, std::uint32_t pcr)
+    -> std::optional<std::string>;
 
 }  // namespace ak::hull

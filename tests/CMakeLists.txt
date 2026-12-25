@@ -310,6 +310,11 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME bench_bf2_run1_test
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench_bf2_run1_test.py -v)
   set_tests_properties(bench_bf2_run1_test PROPERTIES TIMEOUT 120)
+  # hull's image tools: the initramfs writer and the PCR 11 predictor
+  # (hull task 10).
+  add_test(NAME hull_image_test
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/hull_image_test.py -v)
+  set_tests_properties(hull_image_test PROPERTIES TIMEOUT 60)
 endif()
 
 # Kernel Geneve interop (oar-net task 4): the codec against the Linux geneve

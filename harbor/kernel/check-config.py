@@ -52,6 +52,15 @@ REQUIRED = [
     "CONFIG_UNIX",
     "CONFIG_HUGETLBFS",
     "CONFIG_BLK_DEV_INITRD",
+    # Requirement 1 (hull task 10): the TPM the UKI's measurements and
+    # hull-init's PCR 15 extend go to, and lockdown in confidentiality
+    # mode fixed at build time.
+    "CONFIG_TCG_TPM",
+    "CONFIG_TCG_CRB",
+    "CONFIG_TCG_TIS",
+    "CONFIG_SECURITY_LOCKDOWN_LSM",
+    "CONFIG_SECURITY_LOCKDOWN_LSM_EARLY",
+    "CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY",
 ]
 REQUIRED_ARCH = {
     "x86_64": [

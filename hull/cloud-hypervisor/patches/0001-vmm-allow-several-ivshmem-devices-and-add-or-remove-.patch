@@ -1,0 +1,751 @@
+From 16b3aeb6909cf934f6a8274587d03ed8840600bc Mon Sep 17 00:00:00 2001
+From: Clark Rawlins <clark@bit63.org>
+Date: Fri, 25 Dec 2026 23:13:12 +0000
+Subject: [PATCH 1/2] vmm: allow several ivshmem devices and add or remove them
+ at run time
+
+A VM could have one ivshmem device, given at boot. A storage VM that
+serves other guests' memory needs one per guest memory file, added
+when the first device that uses it is attached and removed after the
+last, so:
+
+- VmConfig.ivshmem is a list and --ivshmem may be given more than
+  once. Devices without an id are named _ivshmem<N>.
+- vm.add-ivshmem (and ch-remote add-ivshmem) hot-plugs one. Its
+  configuration is validated like a boot-time one and kept for reboot.
+- The device tree holds a PciDeviceHandle::Ivshmem, so
+  vm.remove-device ejects it: the shared memory is removed from the
+  guest first, then the BARs are freed as for other PCI devices, and
+  the configuration entry goes with it.
+
+Signed-off-by: Clark Rawlins <clark@bit63.org>
+---
+ cloud-hypervisor/src/bin/ch-remote.rs | 38 +++++++++++
+ cloud-hypervisor/src/main.rs          |  3 +-
+ devices/src/ivshmem.rs                | 35 +++++++++-
+ fuzz/fuzz_targets/http_api.rs         |  5 ++
+ vmm/src/api/http/http_endpoint.rs     |  4 ++
+ vmm/src/api/http/mod.rs               |  7 ++
+ vmm/src/api/mod.rs                    | 49 ++++++++++++++
+ vmm/src/config.rs                     | 74 ++++++++++++++++++---
+ vmm/src/device_manager.rs             | 95 ++++++++++++++++++++-------
+ vmm/src/lib.rs                        | 35 ++++++++++
+ vmm/src/vm.rs                         | 27 ++++++++
+ vmm/src/vm_config.rs                  |  2 +-
+ 12 files changed, 337 insertions(+), 37 deletions(-)
+
+diff --git a/cloud-hypervisor/src/bin/ch-remote.rs b/cloud-hypervisor/src/bin/ch-remote.rs
+index 00749fc..edcf221 100644
+--- a/cloud-hypervisor/src/bin/ch-remote.rs
++++ b/cloud-hypervisor/src/bin/ch-remote.rs
+@@ -24,6 +24,8 @@
+ use thiserror::Error;
+ use vmm::api;
+ use vmm::config::{self, RestoreConfig};
++#[cfg(feature = "ivshmem")]
++use vmm::vm_config::IvshmemConfig;
+ use vmm::vm_config::{
+     DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig, NetConfig, PmemConfig,
+     UserDeviceConfig, VdpaConfig, VsockConfig,
+@@ -60,6 +62,12 @@ enum Error {
+     AddNetConfig(#[source] config::Error),
+     #[error("Error parsing user device syntax")]
+     AddUserDeviceConfig(#[source] config::Error),
++    #[cfg(feature = "ivshmem")]
++    #[error("Error parsing ivshmem syntax")]
++    AddIvshmemConfig(#[source] config::Error),
++    #[cfg(all(feature = "ivshmem", feature = "dbus_api"))]
++    #[error("{0} is not offered over D-Bus")]
++    NotOverDbus(&'static str),
+     #[error("Error parsing vDPA device syntax")]
+     AddVdpaConfig(#[source] config::Error),
+     #[error("Error parsing vsock syntax")]
+@@ -479,6 +487,18 @@ fn rest_api_do_command(matches: &ArgMatches, socket: &mut UnixStream) -> ApiResu
+             simple_api_command(socket, "PUT", "add-user-device", Some(&device_config))
+                 .map_err(Error::HttpApiClient)
+         }
++        #[cfg(feature = "ivshmem")]
++        Some("add-ivshmem") => {
++            let ivshmem_config = add_ivshmem_config(
++                matches
++                    .subcommand_matches("add-ivshmem")
++                    .unwrap()
++                    .get_one::<String>("ivshmem_config")
++                    .unwrap(),
++            )?;
++            simple_api_command(socket, "PUT", "add-ivshmem", Some(&ivshmem_config))
++                .map_err(Error::HttpApiClient)
++        }
+         Some("add-vdpa") => {
+             let vdpa_config = add_vdpa_config(
+                 matches
+@@ -708,6 +728,8 @@ fn dbus_api_do_command(matches: &ArgMatches, proxy: &DBusApi1ProxyBlocking<'_>)
+             )?;
+             proxy.api_vm_add_user_device(&device_config)
+         }
++        #[cfg(feature = "ivshmem")]
++        Some("add-ivshmem") => Err(Error::NotOverDbus("add-ivshmem")),
+         Some("add-vdpa") => {
+             let vdpa_config = add_vdpa_config(
+                 matches
+@@ -880,6 +902,14 @@ fn add_user_device_config(config: &str) -> Result<String, Error> {
+     Ok(device_config)
+ }
+ 
++#[cfg(feature = "ivshmem")]
++fn add_ivshmem_config(config: &str) -> Result<String, Error> {
++    let ivshmem_config = IvshmemConfig::parse(config).map_err(Error::AddIvshmemConfig)?;
++    let ivshmem_config = serde_json::to_string(&ivshmem_config).unwrap();
++
++    Ok(ivshmem_config)
++}
++
+ fn remove_device_config(id: &str) -> String {
+     let remove_device_data = api::VmRemoveDeviceData { id: id.to_owned() };
+ 
+@@ -1078,6 +1108,14 @@ fn get_cli_commands_sorted() -> Box<[Command]> {
+         Command::new("add-pmem")
+             .about("Add persistent memory device")
+             .arg(Arg::new("pmem_config").index(1).help(PmemConfig::SYNTAX)),
++        #[cfg(feature = "ivshmem")]
++        Command::new("add-ivshmem")
++            .about("Add an ivshmem (shared memory) device")
++            .arg(
++                Arg::new("ivshmem_config")
++                    .index(1)
++                    .help(IvshmemConfig::SYNTAX),
++            ),
+         Command::new("add-user-device")
+             .about("Add userspace device")
+             .arg(
+diff --git a/cloud-hypervisor/src/main.rs b/cloud-hypervisor/src/main.rs
+index 65eb8cc..fd3d9ef 100644
+--- a/cloud-hypervisor/src/main.rs
++++ b/cloud-hypervisor/src/main.rs
+@@ -368,7 +368,8 @@ fn get_cli_options_sorted(
+         Arg::new("ivshmem")
+             .long("ivshmem")
+             .help(IvshmemConfig::SYNTAX)
+-            .num_args(1)
++            .num_args(1..)
++            .action(ArgAction::Append)
+             .group("vm-config"),
+         Arg::new("kernel")
+             .long("kernel")
+diff --git a/devices/src/ivshmem.rs b/devices/src/ivshmem.rs
+index 6947f61..0ff0d28 100644
+--- a/devices/src/ivshmem.rs
++++ b/devices/src/ivshmem.rs
+@@ -191,6 +191,24 @@ pub fn set_region(&mut self, region: Arc<MmapRegion>, userspace_mapping: Userspa
+         self.userspace_mapping = Some(userspace_mapping);
+     }
+ 
++    /// The shared memory region and where the guest sees it, while mapped.
++    pub fn region(&self) -> Option<(Arc<MmapRegion>, GuestAddress)> {
++        Some((
++            Arc::clone(self.region.as_ref()?),
++            self.userspace_mapping.as_ref()?.addr,
++        ))
++    }
++
++    /// Removes the shared memory from the guest before the device is
++    /// unplugged, so the backing file is no longer reachable from it.
++    pub fn release_region(&mut self) -> Result<(), IvshmemError> {
++        if let Some(mapping) = self.userspace_mapping.take() {
++            self.ivshmem_ops.lock().unwrap().unmap_ram_region(mapping)?;
++        }
++        self.region = None;
++        Ok(())
++    }
++
+     fn state(&self) -> IvshmemDeviceState {
+         IvshmemDeviceState {
+             interrupt_mask: self._interrupt_mask,
+@@ -297,10 +315,21 @@ fn allocate_bars(
+     fn free_bars(
+         &mut self,
+         _allocator: &mut SystemAllocator,
+-        _mmio32_allocator: &mut AddressAllocator,
+-        _mmio64_allocator: &mut AddressAllocator,
++        mmio32_allocator: &mut AddressAllocator,
++        mmio64_allocator: &mut AddressAllocator,
+     ) -> result::Result<(), PciDeviceError> {
+-        unimplemented!("Device hotplug  and remove are not supported for ivshmem");
++        for bar in self.bar_regions.drain(..) {
++            match bar.region_type() {
++                PciBarRegionType::Memory32BitRegion => {
++                    mmio32_allocator.free(GuestAddress(bar.addr()), bar.size());
++                }
++                PciBarRegionType::Memory64BitRegion => {
++                    mmio64_allocator.free(GuestAddress(bar.addr()), bar.size());
++                }
++                _ => error!("Unexpected PCI bar type"),
++            }
++        }
++        Ok(())
+     }
+ 
+     fn write_config_register(
+diff --git a/fuzz/fuzz_targets/http_api.rs b/fuzz/fuzz_targets/http_api.rs
+index 8aa3a00..c11993d 100644
+--- a/fuzz/fuzz_targets/http_api.rs
++++ b/fuzz/fuzz_targets/http_api.rs
+@@ -263,6 +263,11 @@ fn vm_add_user_device(&mut self, _: UserDeviceConfig) -> Result<Option<Vec<u8>>,
+         Ok(None)
+     }
+ 
++    #[cfg(feature = "ivshmem")]
++    fn vm_add_ivshmem(&mut self, _: IvshmemConfig) -> Result<Option<Vec<u8>>, VmError> {
++        Ok(None)
++    }
++
+     fn vm_remove_device(&mut self, _: String) -> Result<(), VmError> {
+         Ok(())
+     }
+diff --git a/vmm/src/api/http/http_endpoint.rs b/vmm/src/api/http/http_endpoint.rs
+index ba8e7e0..f91ad05 100644
+--- a/vmm/src/api/http/http_endpoint.rs
++++ b/vmm/src/api/http/http_endpoint.rs
+@@ -44,6 +44,8 @@
+ use vmm_sys_util::eventfd::EventFd;
+ 
+ use crate::api;
++#[cfg(feature = "ivshmem")]
++use crate::api::VmAddIvshmem;
+ #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
+ use crate::api::VmCoredump;
+ use crate::api::http::http_endpoint::fds_helper::{attach_fds_to_cfg, attach_fds_to_cfgs};
+@@ -481,6 +483,8 @@ impl GetHandler for $action {}
+ vm_action_put_handler_body!(VmAddVdpa);
+ vm_action_put_handler_body!(VmAddVsock);
+ vm_action_put_handler_body!(VmAddUserDevice);
++#[cfg(feature = "ivshmem")]
++vm_action_put_handler_body!(VmAddIvshmem);
+ vm_action_put_handler_body!(VmRemoveDevice);
+ vm_action_put_handler_body!(VmResizeDisk);
+ vm_action_put_handler_body!(VmResizeZone);
+diff --git a/vmm/src/api/http/mod.rs b/vmm/src/api/http/mod.rs
+index 3f7cbe9..1476398 100644
+--- a/vmm/src/api/http/mod.rs
++++ b/vmm/src/api/http/mod.rs
+@@ -26,6 +26,8 @@
+ use self::http_endpoint::{
+     VmActionHandler, VmBalloonStats, VmCreate, VmInfo, VmmPing, VmmShutdown,
+ };
++#[cfg(feature = "ivshmem")]
++use crate::api::VmAddIvshmem;
+ #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
+ use crate::api::VmCoredump;
+ use crate::api::{
+@@ -238,6 +240,11 @@ macro_rules! endpoint {
+         endpoint!("/vm.add-user-device"),
+         Box::new(VmActionHandler::new(&VmAddUserDevice)),
+     );
++    #[cfg(feature = "ivshmem")]
++    r.routes.insert(
++        endpoint!("/vm.add-ivshmem"),
++        Box::new(VmActionHandler::new(&VmAddIvshmem)),
++    );
+     r.routes.insert(
+         endpoint!("/vm.add-disk"),
+         Box::new(VmActionHandler::new(&AddDisk)),
+diff --git a/vmm/src/api/mod.rs b/vmm/src/api/mod.rs
+index ec91551..844262a 100644
+--- a/vmm/src/api/mod.rs
++++ b/vmm/src/api/mod.rs
+@@ -62,6 +62,8 @@
+     MAX_MIGRATION_CONNECTIONS, TcpAddressParseError, tcp_address_to_server_name,
+ };
+ use crate::vm::{Error as VmError, VmState};
++#[cfg(feature = "ivshmem")]
++use crate::vm_config::IvshmemConfig;
+ use crate::vm_config::{
+     DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig, NetConfig, PmemConfig,
+     UserDeviceConfig, VdpaConfig, VmConfig, VsockConfig,
+@@ -158,6 +160,11 @@ pub enum ApiError {
+     #[error("The user device could not be added to the VM")]
+     VmAddUserDevice(#[source] VmError),
+ 
++    /// The ivshmem device could not be added to the VM.
++    #[cfg(feature = "ivshmem")]
++    #[error("The ivshmem device could not be added to the VM")]
++    VmAddIvshmem(#[source] VmError),
++
+     /// The device could not be removed from the VM.
+     #[error("The device could not be removed from the VM")]
+     VmRemoveDevice(#[source] VmError),
+@@ -931,6 +938,9 @@ fn vm_add_user_device(
+         device_cfg: UserDeviceConfig,
+     ) -> Result<Option<Vec<u8>>, VmError>;
+ 
++    #[cfg(feature = "ivshmem")]
++    fn vm_add_ivshmem(&mut self, ivshmem_cfg: IvshmemConfig) -> Result<Option<Vec<u8>>, VmError>;
++
+     fn vm_remove_device(&mut self, id: String) -> Result<(), VmError>;
+ 
+     fn vm_add_disk(&mut self, disk_cfg: DiskConfig) -> Result<Option<Vec<u8>>, VmError>;
+@@ -1365,6 +1375,45 @@ fn send(
+     }
+ }
+ 
++#[cfg(feature = "ivshmem")]
++pub struct VmAddIvshmem;
++
++#[cfg(feature = "ivshmem")]
++impl ApiAction for VmAddIvshmem {
++    type RequestBody = IvshmemConfig;
++    type ResponseBody = Option<Body>;
++
++    fn request(
++        &self,
++        config: Self::RequestBody,
++        response_sender: Sender<ApiResponse>,
++    ) -> ApiRequest {
++        Box::new(move |vmm| {
++            info!("API request event: VmAddIvshmem {config:?}");
++
++            let response = vmm
++                .vm_add_ivshmem(config)
++                .map_err(ApiError::VmAddIvshmem)
++                .map(ApiResponsePayload::VmAction);
++
++            response_sender
++                .send(response)
++                .map_err(VmmError::ApiResponseSend)?;
++
++            Ok(false)
++        })
++    }
++
++    fn send(
++        &self,
++        api_evt: EventFd,
++        api_sender: Sender<ApiRequest>,
++        data: Self::RequestBody,
++    ) -> ApiResult<Self::ResponseBody> {
++        get_response_body(self, api_evt, api_sender, data)
++    }
++}
++
+ pub struct VmBoot;
+ 
+ impl ApiAction for VmBoot {
+diff --git a/vmm/src/config.rs b/vmm/src/config.rs
+index e1654de..0391f32 100644
+--- a/vmm/src/config.rs
++++ b/vmm/src/config.rs
+@@ -559,7 +559,7 @@ pub struct VmParams<'a> {
+     #[cfg(feature = "fw_cfg")]
+     pub fw_cfg_config: Option<&'a str>,
+     #[cfg(feature = "ivshmem")]
+-    pub ivshmem: Option<&'a str>,
++    pub ivshmem: Option<Vec<&'a str>>,
+ }
+ 
+ impl<'a> VmParams<'a> {
+@@ -635,7 +635,9 @@ pub fn from_arg_matches(args: &'a ArgMatches) -> Self {
+         let fw_cfg_config: Option<&str> =
+             args.get_one::<String>("fw-cfg-config").map(|x| x as &str);
+         #[cfg(feature = "ivshmem")]
+-        let ivshmem: Option<&str> = args.get_one::<String>("ivshmem").map(|x| x as &str);
++        let ivshmem: Option<Vec<&str>> = args
++            .get_many::<String>("ivshmem")
++            .map(|x| x.map(|y| y as &str).collect());
+         VmParams {
+             cpus,
+             memory,
+@@ -3868,9 +3870,11 @@ pub fn validate(&mut self) -> ValidationResult<BTreeSet<String>> {
+             }
+         }
+         #[cfg(feature = "ivshmem")]
+-        if let Some(ivshmem_config) = &self.ivshmem {
+-            ivshmem_config.validate(self)?;
+-            Self::validate_identifier(&mut id_list, &ivshmem_config.pci_common.id)?;
++        if let Some(ivshmem_list) = &self.ivshmem {
++            for ivshmem_config in ivshmem_list {
++                ivshmem_config.validate(self)?;
++                Self::validate_identifier(&mut id_list, &ivshmem_config.pci_common.id)?;
++            }
+         }
+ 
+         Ok(id_list)
+@@ -4070,11 +4074,14 @@ pub fn parse(vm_params: VmParams) -> Result<Self> {
+         }
+ 
+         #[cfg(feature = "ivshmem")]
+-        let mut ivshmem: Option<IvshmemConfig> = None;
++        let mut ivshmem: Option<Vec<IvshmemConfig>> = None;
+         #[cfg(feature = "ivshmem")]
+-        if let Some(iv) = vm_params.ivshmem {
+-            let ivshmem_conf = IvshmemConfig::parse(iv)?;
+-            ivshmem = Some(ivshmem_conf);
++        if let Some(ivshmem_list) = &vm_params.ivshmem {
++            let mut ivshmem_config_list = Vec::new();
++            for item in ivshmem_list.iter() {
++                ivshmem_config_list.push(IvshmemConfig::parse(item)?);
++            }
++            ivshmem = Some(ivshmem_config_list);
+         }
+ 
+         let mut config = VmConfig {
+@@ -4129,6 +4136,14 @@ pub fn remove_device(&mut self, id: &str) -> bool {
+             removed |= devices.len() != len;
+         }
+ 
++        // Remove if ivshmem device
++        #[cfg(feature = "ivshmem")]
++        if let Some(ivshmem) = self.ivshmem.as_mut() {
++            let len = ivshmem.len();
++            ivshmem.retain(|dev| dev.pci_common.id.as_ref().map(|id| id.as_ref()) != Some(id));
++            removed |= ivshmem.len() != len;
++        }
++
+         // Remove if VFIO user device
+         if let Some(user_devices) = self.user_devices.as_mut() {
+             let len = user_devices.len();
+@@ -4974,6 +4989,22 @@ fn test_parse_ivshmem() -> Result<()> {
+         Ok(())
+     }
+ 
++    #[test]
++    #[cfg(feature = "ivshmem")]
++    fn test_parse_several_ivshmem_devices() -> Result<()> {
++        let windows = [
++            "path=/tmp/window-a,size=2M,id=window_a",
++            "path=/tmp/window-b,size=4M",
++        ]
++        .iter()
++        .map(|w| IvshmemConfig::parse(w))
++        .collect::<Result<Vec<_>>>()?;
++        assert_eq!(windows[0].pci_common.id.as_deref(), Some("window_a"));
++        assert_eq!(windows[1].size, 4 << 20);
++        assert_eq!(windows[1].pci_common.id, None);
++        Ok(())
++    }
++
+     fn fs_fixture() -> FsConfig {
+         FsConfig {
+             pci_common: PciDeviceCommonConfig::default(),
+@@ -6180,6 +6211,31 @@ fn test_config_validation() {
+ 
+         valid_config.validate().unwrap();
+ 
++        #[cfg(feature = "ivshmem")]
++        {
++            // Several ivshmem devices, each with its own identifier, and
++            // vm.remove-device finds one by it.
++            let dir = tempfile::tempdir().unwrap();
++            let path = dir.path().join("window");
++            fs::File::create(&path).unwrap().set_len(2 << 20).unwrap();
++            let window = |id: &str| IvshmemConfig {
++                pci_common: PciDeviceCommonConfig {
++                    id: Some(id.to_owned()),
++                    ..Default::default()
++                },
++                path: path.clone(),
++                size: 2 << 20,
++            };
++            let mut config = valid_config.clone();
++            config.ivshmem = Some(vec![window("window_a"), window("window_b")]);
++            config.validate().unwrap();
++            assert!(config.remove_device("window_a"));
++            assert_eq!(config.ivshmem.as_ref().unwrap().len(), 1);
++            assert!(!config.remove_device("window_a"));
++            config.ivshmem = Some(vec![window("window_a"), window("window_a")]);
++            config.validate().unwrap_err();
++        }
++
+         let mut invalid_config = valid_config.clone();
+         invalid_config.disks = Some(vec![DiskConfig {
+             image_type: ImageType::Unknown,
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index b594e17..50520c4 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -191,7 +191,7 @@
+ const CONSOLE_DEVICE_NAME: &str = "__console";
+ const PVPANIC_DEVICE_NAME: &str = "__pvpanic";
+ #[cfg(feature = "ivshmem")]
+-const IVSHMEM_DEVICE_NAME: &str = "__ivshmem";
++const IVSHMEM_DEVICE_NAME_PREFIX: &str = "_ivshmem";
+ 
+ // Devices that the user may name and for which we generate
+ // identifiers if the user doesn't give one
+@@ -646,6 +646,11 @@ pub enum DeviceManagerError {
+     #[error("Cannot create a PvPanic device")]
+     PvPanicCreate(#[source] pvpanic::PvPanicError),
+ 
++    #[cfg(feature = "ivshmem")]
++    /// Cannot remove the shared memory of an ivshmem device
++    #[error("Cannot remove the shared memory of an ivshmem device")]
++    IvshmemRemove(#[source] IvshmemError),
++
+     #[cfg(feature = "ivshmem")]
+     /// Cannot create a ivshmem device
+     #[error("Cannot create a ivshmem device: {0}")]
+@@ -887,6 +892,8 @@ pub enum PciDeviceHandle {
+     Vfio(Arc<Mutex<VfioPciDevice>>),
+     Virtio(Arc<Mutex<VirtioPciDevice>>),
+     VfioUser(Arc<Mutex<VfioUserPciDevice>>),
++    #[cfg(feature = "ivshmem")]
++    Ivshmem(Arc<Mutex<devices::IvshmemDevice>>),
+ }
+ 
+ #[derive(Clone)]
+@@ -1126,8 +1133,8 @@ pub struct DeviceManager {
+     fw_cfg: Option<Arc<Mutex<FwCfg>>>,
+ 
+     #[cfg(feature = "ivshmem")]
+-    // ivshmem device
+-    ivshmem_device: Option<Arc<Mutex<devices::IvshmemDevice>>>,
++    // ivshmem devices
++    ivshmem_devices: Vec<Arc<Mutex<devices::IvshmemDevice>>>,
+ }
+ 
+ // Claims the part of [base, end) that falls inside the allocator.
+@@ -1455,7 +1462,7 @@ pub fn new(
+             #[cfg(feature = "fw_cfg")]
+             fw_cfg: None,
+             #[cfg(feature = "ivshmem")]
+-            ivshmem_device: None,
++            ivshmem_devices: Vec::new(),
+             _acpi_cpu_hotplug_controller: acpi_cpu_hotplug_controller,
+         };
+ 
+@@ -1580,10 +1587,14 @@ pub fn create_devices(
+ 
+         #[cfg(feature = "ivshmem")]
+         {
+-            let mut ivshmem = self.config.lock().unwrap().ivshmem.clone();
+-            if let Some(ivshmem) = &mut ivshmem {
+-                self.ivshmem_device = self.add_ivshmem_device(ivshmem, snapshot)?;
++            let mut ivshmem = self.config.lock().unwrap().ivshmem.take();
++            if let Some(ivshmem_list) = &mut ivshmem {
++                for ivshmem_cfg in ivshmem_list.iter_mut() {
++                    self.add_ivshmem_device(ivshmem_cfg, snapshot)?;
++                }
+             }
++            // Update the list of devices with the identifiers they were given.
++            self.config.lock().unwrap().ivshmem = ivshmem;
+         }
+ 
+         Ok(())
+@@ -5107,14 +5118,13 @@ fn add_ivshmem_device(
+         &mut self,
+         ivshmem_cfg: &mut IvshmemConfig,
+         snapshot: Option<&Snapshot>,
+-    ) -> DeviceManagerResult<Option<Arc<Mutex<devices::IvshmemDevice>>>> {
+-        let id = match ivshmem_cfg.pci_common.id.as_ref() {
+-            Some(id) => id.clone(),
+-            None => ivshmem_cfg
+-                .pci_common
+-                .id
+-                .insert(IVSHMEM_DEVICE_NAME.to_string())
+-                .clone(),
++    ) -> DeviceManagerResult<(PciBdf, String)> {
++        let id = if let Some(id) = &ivshmem_cfg.pci_common.id {
++            id.clone()
++        } else {
++            let id = self.next_device_name(IVSHMEM_DEVICE_NAME_PREFIX)?;
++            ivshmem_cfg.pci_common.id = Some(id.clone());
++            id
+         };
+         info!("Creating ivshmem device {id}");
+ 
+@@ -5159,8 +5169,8 @@ fn add_ivshmem_device(
+         let mut node = device_node!(id, ivshmem_device);
+         node.resources = new_resources;
+         node.pci_bdf = Some(pci_device_bdf);
+-        node.pci_device_handle = None;
+-        self.device_tree.lock().unwrap().insert(id, node);
++        node.pci_device_handle = Some(PciDeviceHandle::Ivshmem(Arc::clone(&ivshmem_device)));
++        self.device_tree.lock().unwrap().insert(id.clone(), node);
+ 
+         self.commit_pci_device(
+             Arc::clone(&ivshmem_device) as Arc<dyn BusDeviceSync>,
+@@ -5170,7 +5180,25 @@ fn add_ivshmem_device(
+             bars,
+         )?;
+ 
+-        Ok(Some(ivshmem_device))
++        self.ivshmem_devices.push(ivshmem_device);
++
++        Ok((pci_device_bdf, id))
++    }
++
++    #[cfg(feature = "ivshmem")]
++    pub fn add_ivshmem(
++        &mut self,
++        ivshmem_cfg: &mut IvshmemConfig,
++    ) -> DeviceManagerResult<PciDeviceInfo> {
++        self.validate_identifier(&ivshmem_cfg.pci_common.id)?;
++
++        let (bdf, id) = self.add_ivshmem_device(ivshmem_cfg, None)?;
++
++        // Update the PCIU bitmap
++        self.pci_segments[ivshmem_cfg.pci_common.pci_segment as usize].pci_devices_up |=
++            1 << bdf.device();
++
++        Ok(PciDeviceInfo { id, bdf })
+     }
+ 
+     fn reserve_explicit_device_ids(&self) -> DeviceManagerResult<()> {
+@@ -5202,11 +5230,13 @@ fn reserve_explicit_device_ids(&self) -> DeviceManagerResult<()> {
+         }
+ 
+         #[cfg(feature = "ivshmem")]
+-        if let Some(ivshmem_cfg) = &config.ivshmem
+-            && let Some(device_id) = ivshmem_cfg.pci_common.pci_device_id
+-        {
+-            self.pci_segments[ivshmem_cfg.pci_common.pci_segment as usize]
+-                .reserve_device_id(device_id)?;
++        if let Some(ivshmem_list) = &config.ivshmem {
++            for ivshmem_cfg in ivshmem_list {
++                if let Some(device_id) = ivshmem_cfg.pci_common.pci_device_id {
++                    self.pci_segments[ivshmem_cfg.pci_common.pci_segment as usize]
++                        .reserve_device_id(device_id)?;
++                }
++            }
+         }
+ 
+         Ok(())
+@@ -5717,6 +5747,25 @@ pub fn eject_device(&mut self, pci_segment_id: u16, device_id: u8) -> DeviceMana
+                     true,
+                 )
+             }
++            #[cfg(feature = "ivshmem")]
++            PciDeviceHandle::Ivshmem(ivshmem_device) => {
++                // Take the shared memory away from the guest first, so the
++                // backing file is unreachable once the device is gone.
++                ivshmem_device
++                    .lock()
++                    .unwrap()
++                    .release_region()
++                    .map_err(DeviceManagerError::IvshmemRemove)?;
++                self.ivshmem_devices
++                    .retain(|dev| !Arc::ptr_eq(dev, &ivshmem_device));
++
++                (
++                    Arc::clone(&ivshmem_device) as Arc<Mutex<dyn PciDevice>>,
++                    Arc::clone(&ivshmem_device) as Arc<dyn BusDeviceSync>,
++                    None as Option<Arc<Mutex<dyn virtio_devices::VirtioDevice>>>,
++                    false,
++                )
++            }
+         };
+ 
+         if let Some(iommu) = &self.iommu_device {
+diff --git a/vmm/src/lib.rs b/vmm/src/lib.rs
+index 2df211c..d016a8f 100644
+--- a/vmm/src/lib.rs
++++ b/vmm/src/lib.rs
+@@ -71,6 +71,8 @@
+ use crate::seccomp_filters::{Thread, get_seccomp_filter};
+ use crate::util::flatten_error_chain_to_string;
+ use crate::vm::{Error as VmError, Vm, VmState};
++#[cfg(feature = "ivshmem")]
++use crate::vm_config::IvshmemConfig;
+ use crate::vm_config::{
+     DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig, NetConfig, PmemConfig,
+     UserDeviceConfig, VdpaConfig, VmConfig, VsockConfig,
+@@ -3078,6 +3080,39 @@ fn vm_add_user_device(
+         }
+     }
+ 
++    #[cfg(feature = "ivshmem")]
++    fn vm_add_ivshmem(
++        &mut self,
++        ivshmem_cfg: IvshmemConfig,
++    ) -> result::Result<Option<Vec<u8>>, VmError> {
++        self.vm_config.as_ref().ok_or(VmError::VmNotCreated)?;
++
++        {
++            // Validate the configuration change in a cloned configuration
++            let mut config = self.vm_config.as_ref().unwrap().lock().unwrap().clone();
++            add_to_config(&mut config.ivshmem, ivshmem_cfg.clone());
++            config.validate().map_err(VmError::ConfigValidation)?;
++        }
++
++        match self.vm {
++            VmOwnership::Owned(ref mut vm) => {
++                let info = vm.add_ivshmem(ivshmem_cfg).inspect_err(|e| {
++                    error!("Error when adding new ivshmem device to the VM: {e:?}");
++                })?;
++                serde_json::to_vec(&info)
++                    .map(Some)
++                    .map_err(VmError::SerializeJson)
++            }
++            VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
++            VmOwnership::None => {
++                // Update VmConfig by adding the new device.
++                let mut config = self.vm_config.as_ref().unwrap().lock().unwrap();
++                add_to_config(&mut config.ivshmem, ivshmem_cfg);
++                Ok(None)
++            }
++        }
++    }
++
+     fn vm_remove_device(&mut self, id: String) -> result::Result<(), VmError> {
+         match self.vm {
+             VmOwnership::Owned(ref mut vm) => {
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index d2696f2..5444c11 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -112,6 +112,8 @@
+ use crate::sev::MeasuredBootInfo;
+ #[cfg(feature = "fw_cfg")]
+ use crate::vm_config::FwCfgConfig;
++#[cfg(feature = "ivshmem")]
++use crate::vm_config::IvshmemConfig;
+ use crate::vm_config::{
+     DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig, HotplugMethod, NetConfig,
+     NumaConfig, PayloadConfig, PmemConfig, UserDeviceConfig, VdpaConfig, VmConfig, VsockConfig,
+@@ -2253,6 +2255,31 @@ pub fn add_user_device(&mut self, mut device_cfg: UserDeviceConfig) -> Result<Pc
+         Ok(pci_device_info)
+     }
+ 
++    #[cfg(feature = "ivshmem")]
++    pub fn add_ivshmem(&mut self, mut ivshmem_cfg: IvshmemConfig) -> Result<PciDeviceInfo> {
++        let pci_device_info = self
++            .device_manager
++            .lock()
++            .unwrap()
++            .add_ivshmem(&mut ivshmem_cfg)
++            .map_err(Error::DeviceManager)?;
++
++        // Update VmConfig by adding the new device. This is important to
++        // ensure the device would be created in case of a reboot.
++        {
++            let mut config = self.config.lock().unwrap();
++            add_to_config(&mut config.ivshmem, ivshmem_cfg);
++        }
++
++        self.device_manager
++            .lock()
++            .unwrap()
++            .notify_hotplug(AcpiNotificationFlags::PCI_DEVICES_CHANGED)
++            .map_err(Error::DeviceManager)?;
++
++        Ok(pci_device_info)
++    }
++
+     pub fn remove_device(&mut self, id: &str) -> Result<()> {
+         self.device_manager
+             .lock()
+diff --git a/vmm/src/vm_config.rs b/vmm/src/vm_config.rs
+index d45495a..3d79853 100644
+--- a/vmm/src/vm_config.rs
++++ b/vmm/src/vm_config.rs
+@@ -1285,7 +1285,7 @@ pub struct VmConfig {
+     pub landlock_enable: bool,
+     pub landlock_rules: Option<Box<[LandlockConfig]>>,
+     #[cfg(feature = "ivshmem")]
+-    pub ivshmem: Option<IvshmemConfig>,
++    pub ivshmem: Option<Vec<IvshmemConfig>>,
+ }
+ 
+ impl VmConfig {
+-- 
+2.43.0
+

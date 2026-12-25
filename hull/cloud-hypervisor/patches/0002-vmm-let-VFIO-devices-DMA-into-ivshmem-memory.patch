@@ -1,0 +1,106 @@
+From a0f592a4bdd0894ba30f59347a443a1c89b6c337 Mon Sep 17 00:00:00 2001
+From: Clark Rawlins <clark@bit63.org>
+Date: Fri, 25 Dec 2026 23:14:27 +0000
+Subject: [PATCH 2/2] vmm: let VFIO devices DMA into ivshmem memory
+
+A storage VM drives its NVMe drives by VFIO and moves guest data
+between them and the ivshmem windows holding the guests' memory. The
+drives could only reach guest RAM: the windows were in KVM's memory
+slots but not in the VFIO container's IOMMU mappings.
+
+The ivshmem handler now maps the shared memory into the VFIO
+container shared by VFIO devices not behind a virtual IOMMU, at the
+guest address of the data BAR, before the KVM slot is created, and
+unmaps it before the slot is removed: on hot-plug, BAR moves and
+unplug alike. A failed KVM slot undoes the DMA mapping.
+
+VFIO devices added after an ivshmem device do not get its memory;
+the storage VM's drives are present at boot and its windows come
+later. VFIO pins the mapped pages, so the shared memory is fully
+allocated while it is mapped.
+
+Signed-off-by: Clark Rawlins <clark@bit63.org>
+---
+ vmm/src/device_manager.rs | 38 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index 50520c4..d3932da 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -5137,6 +5137,7 @@ fn add_ivshmem_device(
+ 
+         let ivshmem_ops = Arc::new(Mutex::new(IvshmemHandler {
+             memory_manager: Arc::clone(&self.memory_manager),
++            vfio_ops: self.vfio_ops.clone(),
+         }));
+         let ivshmem_device = Arc::new(Mutex::new(
+             devices::IvshmemDevice::new(
+@@ -6244,6 +6245,12 @@ fn create_sev_snp_shared_page_tracker(
+ #[cfg(feature = "ivshmem")]
+ struct IvshmemHandler {
+     memory_manager: Arc<Mutex<MemoryManager>>,
++    // The VFIO container shared by the guest's VFIO devices that are not
++    // behind a virtual IOMMU, when there was one as the device was added.
++    // The shared memory is mapped into it at the guest address of the BAR,
++    // so those devices can DMA into it as into guest RAM. VFIO devices
++    // added after the ivshmem device do not get it.
++    vfio_ops: Option<Arc<dyn VfioOps>>,
+ }
+ 
+ #[cfg(feature = "ivshmem")]
+@@ -6279,6 +6286,18 @@ fn create_userspace_mapping(
+         start_addr: u64,
+         region: Arc<MmapRegion<AtomicBitmap>>,
+     ) -> Result<UserspaceMapping, IvshmemError> {
++        if let Some(vfio_ops) = &self.vfio_ops {
++            // SAFETY: the region stays mapped until unmap_ram_region(),
++            // which removes this DMA mapping first, or until the error
++            // path below removes it.
++            unsafe { vfio_ops.vfio_dma_map(start_addr, region.len(), region.as_ptr()) }.map_err(
++                |e| {
++                    IvshmemError::CreateUserspaceMapping(anyhow!(
++                        "VFIO DMA map at 0x{start_addr:x}: {e:?}"
++                    ))
++                },
++            )?;
++        }
+         let mem_slot = {
+             let mut manager = self.memory_manager.lock().unwrap();
+             // SAFETY: guaranteed by MmapRegion invariants
+@@ -6294,7 +6313,14 @@ fn create_userspace_mapping(
+                 )
+             }
+         }
+-        .map_err(|e| IvshmemError::CreateUserspaceMapping(e.into()))?;
++        .map_err(|e| {
++            if let Some(vfio_ops) = &self.vfio_ops
++                && let Err(unmap) = vfio_ops.vfio_dma_unmap(start_addr, region.len())
++            {
++                error!("VFIO DMA unmap at 0x{start_addr:x} after a failed mapping: {unmap:?}");
++            }
++            IvshmemError::CreateUserspaceMapping(e.into())
++        })?;
+         Ok(UserspaceMapping {
+             mapping: region,
+             mem_slot,
+@@ -6304,6 +6330,16 @@ fn create_userspace_mapping(
+     }
+ 
+     fn unmap_ram_region(&mut self, mapping: UserspaceMapping) -> Result<(), IvshmemError> {
++        if let Some(vfio_ops) = &self.vfio_ops {
++            vfio_ops
++                .vfio_dma_unmap(mapping.addr.raw_value(), mapping.mapping.len())
++                .map_err(|e| {
++                    IvshmemError::RemoveUserspaceMapping(anyhow!(
++                        "VFIO DMA unmap at 0x{:x}: {e:?}",
++                        mapping.addr.raw_value()
++                    ))
++                })?;
++        }
+         let mut manager = self.memory_manager.lock().unwrap();
+         // SAFETY: UserspaceMapping is valid due to other code being correct
+         unsafe {
+-- 
+2.43.0
+

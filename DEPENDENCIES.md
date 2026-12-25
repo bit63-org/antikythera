@@ -262,6 +262,28 @@ dependencies. `harbor/check-host.sh` checks them all.
   `zstd`, which `harbor/l1/l2-image.sh` uses to build the L2 initramfs
   from L1's own kernel and modules.
 
+### Cloud Hypervisor for the storage VM
+- **Status**: needed only to build and check the storage VM's VMM
+  (`.kiro/specs/storage-vm-nvme/` task 2); not a build dependency of the
+  C++ tree. See `docs/storage-vm-cloud-hypervisor.md`.
+- **Version**: **v54.0** from its release source archive
+  `cloud-hypervisor-v54.0.tar.xz` (SHA-256
+  `72681ec9c85fe7a456f21eb9e716c690ff1e16a154e396fb8d0cc42e89b3db7f`,
+  every crate vendored, so the build is offline), with the patches in
+  `hull/cloud-hypervisor/patches/` and the `ivshmem` cargo feature, which
+  the upstream release binaries leave out.
+- **Why patched**: v54.0's ivshmem device is one per VM and cold-plug
+  only, and passed-through devices cannot DMA into it. The patches allow
+  several, add and remove them at runtime, and map them into the VFIO
+  container; both are meant for upstream.
+- **Prerequisites**: `rustup` (`build.sh` installs Rust **1.89.0** and the
+  `x86_64-unknown-linux-musl` target, the release's own), `musl-tools`, `binutils`,
+  `curl`, `xz`, `patch`. The output is pinned by `CH_AK_BIN_SHA256` and
+  `CH_AK_REMOTE_SHA256` in `harbor/lib.sh` (built on Ubuntu 24.04).
+- **Check**: `hull/cloud-hypervisor/window-check.sh` needs `/dev/kvm`,
+  `busybox-static`, `cpio`, `zstd` (to unpack Ubuntu's kernel) and Python
+  3. CI runs both in `.github/workflows/storage-vm-cloud-hypervisor.yml`.
+
 ### hull kernel source
 - **Status**: needed only to resolve or build the hull kernel
   (`harbor/kernel/build.sh`); not a build dependency of the C++ tree.

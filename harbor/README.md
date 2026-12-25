@@ -257,6 +257,67 @@ board. The host needs `ak-helm`, `ak-oar-net`,
 adds network namespaces, each topology runs one server, and every VTEP is
 `::1` on a port of its own.
 
+## bluefield2 mode: the card as a VM
+
+For the BlueField-2 control card
+([`.kiro/specs/bluefield2-control-card/`](../.kiro/specs/bluefield2-control-card/),
+task 10): the card is a VM, the server's host is an L1 VM, and `bmc_sim.py`
+(ak-bmc-sim) is the server's BMC. A BlueField-2 takes its power from the
+slot, so ak-bmc-sim starts the card VM with the host, stops it when the
+host goes off, and on a host restart keeps the card running or resets it
+(`--warm-reset keep|reset`).
+
+- **card VM:** UEFI Secure Boot with a throwaway key enrolled as PK, KEK
+  and db; its eMMC as a 16 GiB virtio disk that the factory installer
+  partitions; the out-of-band port on `br-dc` (user networking without
+  one); 8 vCPUs and 16 GiB unless told otherwise.
+- **host L1:** q35 with an emulated IOMMU, OVMF, the host port first in
+  boot order (helm's UEFI HTTP Boot), and every function on a root port of
+  its own.
+- **functions:** the host port, the mailbox and the guest NICs are NIC
+  pairs over unix sockets in the run directory. The card's end listens and
+  the host's reconnects, so either VM can restart alone. A guest NIC
+  hot-plug is a QMP `device_add` on a spare host root port, wired to one
+  of the card's spare NICs. A real card makes its representors in
+  software, so the card VM needs no PCI hot-plug.
+- **ak-bmc-sim:** Redfish power, boot override, `Bios` and
+  `Bios/Settings` (a staged job lands at the next boot), and iDRAC's AC
+  recovery attributes. A control socket injects faults: AC loss, BIOS
+  drift, an unreachable BMC, a card reboot.
+
+```bash
+harbor/bf2/build.sh --arch x86_64 --bin-dir build/src --linux-src ~/linux \
+    --out /tmp/bf2                         # kernels, signed image, installer
+harbor/bluefield2.sh prepare --image-dir /tmp/bf2/image \
+    --installer /tmp/bf2/installer/installer.efi --cert /tmp/bf2/db.crt
+harbor/bluefield2.sh smoke                 # the per-change check
+harbor/bluefield2.sh install && harbor/bluefield2.sh up && harbor/bluefield2.sh power on
+harbor/bluefield2.sh bmc '{"op":"ac","present":false}'
+harbor/bluefield2.sh nic add g2
+harbor/bluefield2.sh down
+```
+
+`smoke` installs the card from its signed installer, powers the server
+on, and checks four things:
+
+- the card boots its eMMC to helm under Secure Boot;
+- the host network-boots from the host port;
+- a guest NIC plugs in and unplugs;
+- a warm reset leaves the card alone, and power off stops both VMs.
+
+Under KVM it takes a few minutes. Under TCG, with no `/dev/kvm`, the
+installer and the card's boot take about four minutes each.
+`.github/workflows/harbor-bluefield2.yml` runs it on a self-hosted runner
+labelled `harbor`, but only once the repository variable
+`AK_HARBOR_RUNNER` is `true`:
+
+- `x86_64` on pull requests;
+- the real `arm64` image under TCG nightly.
+
+What the card's helm does with the functions (the mailbox, HTTP boot,
+guests) needs ak-helm's `bluefield2` profile (dpu-profiles tasks 3-5).
+Until then the card's helm runs the harbor profile.
+
 ## Layout
 
 | Path | Purpose |
@@ -275,4 +336,6 @@ adds network namespaces, each topology runs one server, and every VTEP is
 | `helm.conf.example` | sample `ak-helm` configuration (ctest parses it) |
 | `oar_net_smoke.py` | drives a running `ak-oar-net` over vfio-user without QEMU (see below) |
 | `mailbox_smoke.py` | drives helm's mailbox function (`tests/mailbox_vfu_probe`) over vfio-user; runs in ctest when libvfio-user is built |
+| `bluefield2.sh`, `bf2/vm.sh`, `bf2/qmp.py`, `bf2/build.sh` | bluefield2 mode: prepare, install, power, hot-plug, smoke; the two VMs' QEMU; QMP; the image and installer build |
+| `bmc_sim.py` | ak-bmc-sim, the bluefield2 mode's BMC (Redfish power, BIOS jobs, AC recovery, coupled card power) |
 | `kernel/` | hull kernel fragments (strict `hull.config`, per-arch, `l1-debug.config`), resolver and checker; see [`kernel/README.md`](kernel/README.md) |

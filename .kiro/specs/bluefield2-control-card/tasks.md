@@ -87,13 +87,15 @@ because its answers decide details in them.
     from helm's card checks), with the data roles' card modes
   - _Requirements: 7.1-7.6_
 
-- [ ] 10. harbor `bluefield2` mode
+- [x] 10. harbor `bluefield2` mode
   - card VM (native KVM and aarch64 TCG), eMMC image, OOB on `br-dc`,
     host port, mailbox function and guest functions as socket-backed
     NIC pairs with QMP hot-plug on both VMs; `ak-bmc-sim` (Redfish
     subset, BIOS attributes, AC recovery, coupled power,
     `--warm-reset=keep|reset`); per-change job on the nested-KVM runner
     (harbor task 9), scheduled aarch64 job
+  - the jobs wait for a `harbor` runner and `AK_HARBOR_RUNNER=true`;
+    the card's helm runs the harbor profile until dpu-profiles 3-5
   - _Requirements: 9.1-9.4_
 
 - [ ] 11. harbor scenarios and faults

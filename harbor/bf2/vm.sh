@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# Starts, stops and resets one of the two VMs of harbor's bluefield2 mode
+# (.kiro/specs/bluefield2-control-card/ Requirement 9.1, task 10). ak-bmc-
+# sim (harbor/bmc_sim.py) runs it as its --card-cmd and --host-cmd, so the
+# card's power follows the host's the way a slot-powered BlueField-2's
+# does; harbor/bluefield2.sh runs it for the install and for `cmdline`.
+#
+#   card  QEMU, 8 vCPU and 16 GiB by default, UEFI Secure Boot (OVMF, or
+#         AAVMF for arm64), its eMMC as a virtio disk with the real layout,
+#         the out-of-band port on br-dc (user networking when there is no
+#         br-dc), and one NIC per host-side function, each standing in for
+#         the function's representor
+#   host  the server's L1: q35 with an emulated IOMMU, OVMF, the host port
+#         first in boot order (helm's UEFI HTTP Boot), the mailbox function
+#         on a root port of its own so hull can bind it to vfio-pci, and the
+#         guest NIC functions
+#
+# Each function is a NIC pair over a unix socket in the run directory: the
+# card's end listens, the host's end connects and reconnects, so either VM
+# can restart alone. A guest NIC hot-plug (harbor/bluefield2.sh nic add)
+# is a QMP device_add on a spare root port of the host, connected to one of
+# the card's spare NICs, which listen from boot.
+#
+# Usage: harbor/bf2/vm.sh RUN_DIR card|host start|stop|restart|cmdline
+#   RUN_DIR  written by `harbor/bluefield2.sh prepare` (its bf2.env)
+#   start    run QEMU in the background (no-op when it is running)
+#   stop     quit QEMU (no-op when it is not running)
+#   restart  a system reset through QMP: the VM reboots, its sockets stay
+#   cmdline  print the QEMU command line, one argument per line
+# The install (bluefield2.sh install) passes BF2_CARD_EXTRA_DISK, a disk
+# the card boots once ahead of its eMMC.
+
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=harbor/lib.sh
+source "${here}/../lib.sh"
+
+[[ $# -eq 3 ]] || { usage_from_header "${BASH_SOURCE[0]}" >&2; exit 2; }
+run="$1" vm="$2" action="$3"
+[[ -f "${run}/bf2.env" ]] || die "${run}/bf2.env missing (harbor/bluefield2.sh prepare)"
+# shellcheck source=/dev/null
+source "${run}/bf2.env"
+[[ "${vm}" == card || "${vm}" == host ]] || die "unknown VM: ${vm}"
+
+pidfile="${run}/${vm}.pid"
+qmp="${run}/${vm}.qmp"
+console="${run}/${vm}-console.log"
+
+# MAC of function $1 (0 host port, 1 mailbox, 2+ guest NICs) on side $2
+# (0 card, 1 host): locally administered, stable across runs.
+mac() { printf '52:54:bf:%02x:%02x:%02x\n' "$2" "$(($1 / 256))" "$(($1 % 256))"; }
+
+# The function names, in order: host port, mailbox, then the guest NICs
+# present at boot.
+functions() {
+    printf 'hostport\nmailbox\n'
+    local i
+    for ((i = 0; i < BF2_GUEST_NICS; i++)); do printf 'guest%d\n' "${i}"; done
+}
+
+# QEMU 9.2 renamed the stream netdev's reconnect (seconds) to reconnect-ms.
+reconnect_opt() {
+    local v major minor
+    v="$("${BF2_HOST_QEMU}" --version | sed -n 's/.*version \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')"
+    read -r major minor <<<"${v}"
+    if ((major > 9 || (major == 9 && minor >= 2))); then
+        printf 'reconnect-ms=1000\n'
+    else
+        printf 'reconnect=1\n'
+    fi
+}
+
+# Spare PCIe root ports for hot-plug, then one per function present at
+# boot. $1 is the bus prefix.
+root_ports() {
+    local i
+    for ((i = 0; i < BF2_ROOT_PORTS; i++)); do
+        printf -- '-device\npcie-root-port,id=%s%d,chassis=%d,slot=%d\n' "$1" "${i}" "$((i + 1))" "$((i + 1))"
+    done
+}
+
+card_args() {
+    local accel="tcg" i=0 name
+    [[ "${BF2_CARD_ACCEL}" == kvm ]] && accel="kvm"
+    if [[ "${BF2_ARCH}" == x86_64 ]]; then
+        printf '%s\n' "${BF2_CARD_QEMU}" -machine "q35,smm=on,accel=${accel}" \
+            -global driver=cfi.pflash01,property=secure,value=on
+        [[ "${accel}" == kvm ]] && printf '%s\n' -cpu host
+    else
+        printf '%s\n' "${BF2_CARD_QEMU}" -machine "virt,gic-version=3,accel=${accel}" -cpu max
+    fi
+    printf '%s\n' -name "ak-card" -smp "${BF2_CARD_CPUS}" -m "${BF2_CARD_MEM}" \
+        -drive "if=pflash,format=raw,unit=0,readonly=on,file=${BF2_FW_CODE}" \
+        -drive "if=pflash,format=raw,unit=1,file=${run}/card-vars.fd" \
+        -display none -serial "file:${console}" -no-user-config -nodefaults \
+        -qmp "unix:${qmp},server=on,wait=off" -pidfile "${pidfile}" \
+        -device virtio-rng-pci
+    # The representors of NICs hot-plugged later: one spare NIC per spare
+    # root port, listening from boot. A real card makes its representors in
+    # software, so the card needs no PCI hot-plug; only the host does.
+    root_ports cp
+    for ((i = 0; i < BF2_ROOT_PORTS; i++)); do
+        printf '%s\n' -netdev "stream,id=spare${i},server=on,addr.type=unix,addr.path=${run}/spare${i}.sock" \
+            -device "virtio-net-pci,netdev=spare${i},id=spare${i},bus=cp${i},disable-legacy=on,mac=$(mac "$((2 + BF2_GUEST_NICS + i))" 0)"
+    done
+    i=0
+    # The eMMC first, so the card's kernel names it /dev/vda whether or not
+    # install media follows (the installer is built with --disk /dev/vda).
+    printf '%s\n' -drive "file=${run}/emmc.img,format=raw,if=none,id=emmc" \
+        -device "virtio-blk-pci,drive=emmc,bootindex=1"
+    if [[ -n "${BF2_CARD_EXTRA_DISK:-}" ]]; then
+        printf '%s\n' -drive "file=${BF2_CARD_EXTRA_DISK},format=raw,if=none,id=install" \
+            -device "virtio-blk-pci,drive=install,bootindex=0"
+    fi
+    # The out-of-band port: harbor's datacenter bridge when there is one.
+    if [[ -n "${BF2_OOB_BRIDGE}" ]]; then
+        printf '%s\n' -netdev "bridge,id=oob,br=${BF2_OOB_BRIDGE}"
+    else
+        printf '%s\n' -netdev "user,id=oob"
+    fi
+    printf '%s\n' -device "virtio-net-pci,netdev=oob,mac=52:54:bf:00:ff:00"
+    while read -r name; do
+        printf '%s\n' -device "pcie-root-port,id=cf${i},chassis=$((64 + i)),slot=$((64 + i))" \
+            -netdev "stream,id=${name},server=on,addr.type=unix,addr.path=${run}/${name}.sock" \
+            -device "virtio-net-pci,netdev=${name},id=${name},bus=cf${i},disable-legacy=on,mac=$(mac "${i}" 0)"
+        i=$((i + 1))
+    done < <(functions)
+}
+
+host_args() {
+    local accel="tcg" i=0 name boot reconnect
+    [[ "${BF2_HOST_ACCEL}" == kvm ]] && accel="kvm"
+    reconnect="$(reconnect_opt)"
+    printf '%s\n' "${BF2_HOST_QEMU}" -machine "q35,accel=${accel},kernel-irqchip=split" \
+        -name "ak-host" -smp "${BF2_HOST_CPUS}" -m "${BF2_HOST_MEM}" \
+        -device "intel-iommu,intremap=on,caching-mode=on,device-iotlb=off" \
+        -drive "if=pflash,format=raw,unit=0,readonly=on,file=${BF2_HOST_FW_CODE}" \
+        -drive "if=pflash,format=raw,unit=1,file=${run}/host-vars.fd" \
+        -display none -serial "file:${console}" -no-user-config -nodefaults \
+        -qmp "unix:${qmp},server=on,wait=off" -pidfile "${pidfile}"
+    [[ "${accel}" == kvm ]] && printf '%s\n' -cpu host
+    root_ports hp
+    if [[ -n "${BF2_HOST_DISK}" ]]; then
+        printf '%s\n' -drive "file=${BF2_HOST_DISK},if=none,id=hostdisk" \
+            -device "virtio-blk-pci,drive=hostdisk,bootindex=2"
+    fi
+    while read -r name; do
+        boot=""
+        # The host port is first in boot order: helm's UEFI HTTP Boot.
+        [[ "${name}" == hostport ]] && boot=",bootindex=1"
+        # A root port each: every function is alone in its IOMMU group, and
+        # the mailbox can go to vfio-pci without the others.
+        printf '%s\n' -device "pcie-root-port,id=hf${i},chassis=$((64 + i)),slot=$((64 + i))" \
+            -netdev "stream,id=${name},server=off,${reconnect},addr.type=unix,addr.path=${run}/${name}.sock" \
+            -device "virtio-net-pci,netdev=${name},id=${name},bus=hf${i},disable-legacy=on,iommu_platform=on,ats=off,mac=$(mac "${i}" 1)${boot}"
+        i=$((i + 1))
+    done < <(functions)
+}
+
+args() {
+    if [[ "${vm}" == card ]]; then card_args; else host_args; fi
+}
+
+running() { [[ -f "${pidfile}" ]] && kill -0 "$(cat "${pidfile}")" 2>/dev/null; }
+
+qmp_cmd() { python3 -I "${here}/qmp.py" "${qmp}" "$@" >/dev/null; }
+
+case "${action}" in
+    cmdline) args ;;
+    start)
+        running && exit 0
+        mapfile -t argv < <(args)
+        printf '%q ' "${argv[@]}" >"${run}/${vm}.cmdline"
+        "${argv[@]}" -daemonize
+        log "${vm} VM started (console ${console})"
+        ;;
+    stop)
+        running || exit 0
+        qmp_cmd quit || kill "$(cat "${pidfile}")" 2>/dev/null || true
+        for _ in $(seq 1 50); do running || break; sleep 0.1; done
+        running && kill -9 "$(cat "${pidfile}")" 2>/dev/null
+        rm -f "${pidfile}"
+        log "${vm} VM stopped"
+        ;;
+    restart)
+        running || die "${vm} VM is not running"
+        qmp_cmd system_reset
+        log "${vm} VM reset"
+        ;;
+    *) die "unknown action: ${action}" ;;
+esac

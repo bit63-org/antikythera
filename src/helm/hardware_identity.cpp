@@ -108,6 +108,12 @@ auto HardwareIdentityTracker::current() const -> proto::HardwareIdentity {
     id.board_serial = _helm.board_serial;
     id.firmware = _helm.firmware;
     id.profile = _helm.profile;
+    // The report requires key custody exactly with kvm, and guest flags
+    // only there.
+    if (_helm.profile == proto::Profile::kvm) {
+        id.key_custody = _helm.key_custody.value_or(proto::KeyCustody::software);
+        id.guest_flags = _helm.guest_flags;
+    }
     if (_host) {
         id.memory_bytes = _host->memory_bytes;
         id.cpu_count = _host->cpu_count;

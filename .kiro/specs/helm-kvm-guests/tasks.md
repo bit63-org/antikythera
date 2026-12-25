@@ -104,6 +104,17 @@ processes.
     recorded; kythira metal placement can require card-backed servers
     (a kythira-side note or PR as needed)
   - _Requirements: 2.6, 7.4_
+  - Built so far (7a): helm's hardware identity reports `key_custody`
+    (software unless helm's secure element is the TPM) and `guest_flags`
+    on profile `kvm`, and only there. The kythira side is kythira PR
+    #1338: metal-host-lifecycle Requirement 6.7-6.9 add trust levels
+    `hosted_tpm` and `hosted_software`, the window endpoints
+    `POST /v1/enroll/window` and `/v1/enroll/renew/window`, and a
+    placement requirement `trust: tpm` (kythira metal task 21).
+    Left (7b): helm's window enrollment client for those endpoints,
+    once kythira builds them, and helm.conf on `kvm` requiring `store`
+    (the secure element's files on the helm disk) when helm's `kvm`
+    profile is turned on.
 
 - [ ] 8. Uplinks
   - `UplinkPort` interface in oar-net; `VfioVirtioUplink` (userspace

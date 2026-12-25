@@ -54,6 +54,11 @@ struct HelmIdentity {
     proto::IdentityText board_serial{};
     proto::IdentityText firmware{};
     proto::Profile profile{proto::Profile::harbor};  // from the `profile` directive
+    // Profile kvm only (helm-kvm-guests Requirement 2.6): where helm's keys
+    // live, which the controller records as its trust level. Left unset
+    // on kvm it is reported as `software`.
+    std::optional<proto::KeyCustody> key_custody{};
+    std::uint8_t guest_flags{0};  // proto::guest_* bits, kvm only
 };
 
 struct HostIdentity {

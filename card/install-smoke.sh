@@ -9,12 +9,12 @@
 #   1. the installer (direct kernel boot of the card-installer kernel and
 #      card/build-installer.sh's initramfs) partitions a blank 16 GiB
 #      virtio disk, writes both slots and powers off;
-#   2. the table has the five partitions, and both roots hold the
-#      image's root byte for byte;
+#   2. the table has the six partitions, both roots hold the image's
+#      root byte for byte, and ak-state is ext4;
 #   3. the card kernel with slot B's command line boots the installed
-#      disk to helm;
-#   4. a reinstall with --keep-store leaves the sealed store's bytes, and
-#      one without wipes them.
+#      disk to helm, with ak-state mounted;
+#   4. a reinstall with --keep-store leaves the sealed store and ak-state
+#      as they were, and one without wipes them.
 #
 # No UEFI (TCG, no firmware), so the boot entries are not written here;
 # card_installer_test covers them.
@@ -71,7 +71,7 @@ part() {
 install
 log "installer finished"
 names="$(sgdisk -p "${disk}" | awk '/^ +[0-9]/ {print $NF}' | tr '\n' ' ')"
-[[ "${names}" == "ak-esp ak-root-a ak-root-b ak-store ak-cache " ]] ||
+[[ "${names}" == "ak-esp ak-root-a ak-root-b ak-store ak-state ak-cache " ]] ||
     die "unexpected partitions: ${names}"
 size="$(stat -c %s "${image_dir}/root.img")"
 for n in 2 3; do
@@ -79,21 +79,36 @@ for n in 2 3; do
     cmp -n "${size}" <(tail -c +"$((off + 1))" "${disk}" | head -c "${size}") "${image_dir}/root.img" ||
         die "partition ${n} does not hold the root"
 done
-log "table and both roots verified"
+# The ext4 superblock's magic, 0xEF53 little-endian at byte 1080.
+ext4_magic() {
+    local off
+    read -r off _ < <(part 5)
+    dd if="${disk}" bs=1 skip="$((off + 1080))" count=2 status=none | od -An -tx1 | tr -d ' '
+}
+[[ "$(ext4_magic)" == 53ef ]] || die "ak-state is not ext4"
+log "table, both roots and ak-state verified"
 
 cmdline="$(objcopy -O binary --only-section=.cmdline "${image_dir}/uki-b.efi" /dev/stdout | tr -d '\0')"
 timeout 150 qemu-system-x86_64 -m 3072 -smp 8 -nographic -no-reboot -kernel "${kernel}" \
     -append "${cmdline}" -drive "file=${disk},format=raw,if=virtio" >"${work}/boot.log" 2>&1 || true
 grep -q "ak-card-init: started helm" "${work}/boot.log" ||
     { cat "${work}/boot.log"; die "slot B did not boot to helm"; }
+! grep -q "ak-card-init: ak-state:\|ak-card-init: partitions:" "${work}/boot.log" ||
+    { cat "${work}/boot.log"; die "ak-state was not mounted"; }
 log "slot B boots to helm"
 
 read -r store _ < <(part 4)
+read -r state _ < <(part 5)
+# A mark in the store, and one in ak-state's first (unused) kilobyte, which
+# mke2fs leaves alone only when it is not run.
 printf 'AKSTORE-MARK' | dd of="${disk}" bs=1 seek="${store}" conv=notrunc status=none
+printf 'AKSTATE-MARK' | dd of="${disk}" bs=1 seek="${state}" conv=notrunc status=none
+mark_at() { dd if="${disk}" bs=1 skip="$1" count=12 status=none | tr -d '\0'; }
 install --keep-store
-[[ "$(dd if="${disk}" bs=1 skip="${store}" count=12 status=none | tr -d '\0')" == AKSTORE-MARK ]] ||
-    die "--keep-store wiped the store"
+[[ "$(mark_at "${store}")" == AKSTORE-MARK ]] || die "--keep-store wiped the store"
+[[ "$(mark_at "${state}")" == AKSTATE-MARK ]] || die "--keep-store wiped ak-state"
+[[ "$(ext4_magic)" == 53ef ]] || die "--keep-store lost ak-state's filesystem"
 install
-[[ "$(dd if="${disk}" bs=1 skip="${store}" count=12 status=none | tr -d '\0')" != AKSTORE-MARK ]] ||
-    die "a reinstall without --keep-store left the store"
-log "the store is kept only with --keep-store"
+[[ "$(mark_at "${store}")" != AKSTORE-MARK ]] || die "a reinstall without --keep-store left the store"
+[[ "$(mark_at "${state}")" != AKSTATE-MARK ]] || die "a reinstall without --keep-store left ak-state"
+log "the store and ak-state are kept only with --keep-store"

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "card/init_config.hpp"
+#include "card/partitions.hpp"
 #include "card/supervisor.hpp"
 #include "proto/card_image.hpp"
 #include "test_support.hpp"
@@ -274,6 +275,46 @@ BOOST_AUTO_TEST_CASE(comments_blank_lines_and_crlf) {
     const auto c = card::parse_init_config("\n  # x\r\ncgroup a # trailing\r\n\t\n").value();
     BOOST_TEST(c.cgroups.size() == 1U);
     BOOST_TEST(c.programs.empty());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(partitions, *boost::unit_test::timeout(unit_timeout_seconds))
+
+// The card has no udev: init links the partitions by GPT name itself.
+BOOST_AUTO_TEST_CASE(partitions_are_linked_by_name) {
+    Scratch s;
+    auto add = [&](const std::string& dev, std::string_view uevent) {
+        fs::create_directories(s.dir / "sys" / dev);
+        std::ofstream{s.dir / "sys" / dev / "uevent"} << uevent;
+    };
+    add("vda", "DEVNAME=vda\nDEVTYPE=disk\n");
+    add("vda4", "MAJOR=253\nDEVNAME=vda4\nDEVTYPE=partition\nPARTNAME=ak-store\n");
+    add("vda5", "DEVNAME=vda5\nPARTNAME=ak-state\n");
+    add("vdb1", "DEVNAME=vdb1\nPARTNAME=../evil\n");
+    add("sda1", "DEVNAME=sda1\nPARTNAME=ak-cache\n");
+    add("sdb1", "DEVNAME=sdb1\nPARTNAME=ak-cache\n");
+    const auto parts = card::list_partitions(s.dir / "sys");
+    BOOST_TEST(parts.size() == 4U);  // not the disk, not the unsafe name
+
+    const auto dev = s.dir / "dev";
+    const auto problems = card::link_partitions(parts, dev);
+    BOOST_REQUIRE(problems.size() == 2U);  // ak-cache twice
+    BOOST_TEST(problems[0].find("ak-cache is on two devices") != std::string::npos);
+    const auto by = dev / "disk" / "by-partlabel";
+    BOOST_TEST(fs::read_symlink(by / "ak-store") == fs::path{"../../vda4"});
+    BOOST_TEST(!fs::exists(fs::symlink_status(by / "ak-cache")));
+    // Again: the links are already right, and a wrong one is replaced.
+    fs::remove(by / "ak-state");
+    fs::create_symlink("../../sda1", by / "ak-state");
+    BOOST_TEST(card::link_partitions(parts, dev).size() == 2U);
+    BOOST_TEST(fs::read_symlink(by / "ak-state") == fs::path{"../../vda5"});
+
+    BOOST_TEST(card::find_partition(parts, "ak-state", "/dev").value() == fs::path{"/dev/vda5"});
+    BOOST_TEST(!card::find_partition(parts, "ak-cache", "/dev").has_value());
+    BOOST_TEST(!card::find_partition(parts, "ak-esp", "/dev").has_value());
+    BOOST_TEST(card::mount_state({}, s.dir / "state", dev).value().find("not on exactly one") !=
+               std::string::npos);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

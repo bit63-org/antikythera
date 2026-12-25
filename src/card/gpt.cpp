@@ -195,10 +195,9 @@ auto plan_card_layout(std::uint64_t disk_bytes, const CardLayoutSizes& sizes,
     const std::uint64_t last_usable = l.disk_sectors - gpt_primary_sectors;
     std::uint64_t next = gpt_alignment;
     const std::pair<std::string_view, std::uint64_t> fixed[] = {
-        {helm::card_esp_label, sizes.esp},
-        {helm::card_root_label_a, sizes.root},
-        {helm::card_root_label_b, sizes.root},
-        {helm::card_store_label, sizes.store},
+        {helm::card_esp_label, sizes.esp},     {helm::card_root_label_a, sizes.root},
+        {helm::card_root_label_b, sizes.root}, {helm::card_store_label, sizes.store},
+        {helm::card_state_label, sizes.state},
     };
     for (const auto& [name, bytes] : fixed) {
         const auto sectors = align_up(bytes / sector_size);

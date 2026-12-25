@@ -8,7 +8,9 @@
 //
 //   1. mount /proc, /sys, /dev, /run, /tmp, the cgroup v2 hierarchy and,
 //      under UEFI, efivarfs (the root is the read-only erofs dm-verity set
-//      up from the kernel command line);
+//      up from the kernel command line), then link the partitions by
+//      name under /dev/disk/by-partlabel and mount ak-state at
+//      /var/lib/ak (card/partitions.hpp);
 //   2. read /etc/ak-card/init.conf (card/init_config.hpp) and create its
 //      cgroups with their limits, then its links and addresses
 //      (card/net_setup.hpp; skipped with --no-mount);
@@ -66,6 +68,7 @@
 
 #include "card/init_config.hpp"
 #include "card/net_setup.hpp"
+#include "card/partitions.hpp"
 #include "card/supervisor.hpp"
 #include "helm/card_placement.hpp"
 #include "helm/card_status.hpp"
@@ -462,6 +465,15 @@ auto main(int argc, char** argv) -> int {
     }
     if (options.mount) {
         mount_all();
+        // The partitions by name, and helm's files. Logged, not fatal: a
+        // helm without them says so and stops, and the console shows why.
+        const auto parts = list_partitions();
+        for (const auto& problem : link_partitions(parts)) {
+            log("partitions: " + problem);
+        }
+        if (const auto problem = mount_state(parts)) {
+            log("ak-state: " + *problem);
+        }
     }
     const auto text = slurp(options.config);
     const auto config = parse_init_config(text);

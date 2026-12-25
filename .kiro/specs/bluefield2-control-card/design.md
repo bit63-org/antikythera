@@ -181,6 +181,7 @@ eMMC (64 GB class)
 ├── slot A        erofs root + dm-verity tree (roothash in UKI A's cmdline)
 ├── slot B        same, for the other image
 ├── store         helm sealed store (>= 2 GiB, cold-start Req 1)
+├── state         ext4, 64 MiB: helm's master key, store anchor, audit log
 └── cache         image cache (hull UKIs, card images, AKIMAGE chunks)
 ```
 
@@ -255,7 +256,7 @@ never reaches the controller falls back by the boot counter.
 Task 6 built this in `helm/card_slots` and `helm/efi_vars`.
 
 - Layout: GPT names `ak-esp`, `ak-root-a`, `ak-root-b`, `ak-store`
-  (at least 2 GiB) and `ak-cache`, found from sysfs `PARTNAME=` because
+  (at least 2 GiB), `ak-state` and `ak-cache`, found from sysfs `PARTNAME=` because
   the card has no udev. Only the store and cache are written in normal
   running; the ESP is mounted (vfat) only while a UKI is written.
 - The boot counter is UEFI `BootNext`, not a three-try counter: helm
@@ -287,6 +288,45 @@ Task 6 built this in `helm/card_slots` and `helm/efi_vars`.
 - ak-helm builds the updater with `card-slots ESP_DIR` (and
   `card-efivars`): the layout is found by label at start, and a card
   whose eMMC lacks a partition runs on with card images refused.
+
+### helm's files: `ak-state`
+
+The sealed store is a raw partition, and the root is read-only, so the
+software secure element's files (dpu-profiles Requirement 5.1) need a
+place of their own. `ak-state` is a 64 MiB ext4 partition after the
+store, chosen over raw fixed records so helm's existing file code runs
+unchanged (coordinator's choice 2026-12-25, open to Clark while no card
+is deployed):
+
+- The installer formats it (`mke2fs -t ext4`, lazy init off, so nothing
+  is still writing when the slot loses power) unless `--keep-store`,
+  which keeps it with the store's extent and GUID: the store is sealed
+  under the keys it holds, so neither is any use alone.
+- ak-card-init links every partition under `/dev/disk/by-partlabel`
+  (the card has no udev) and mounts `ak-state` at `/var/lib/ak`,
+  `nosuid,nodev,noexec`, `errors=remount-ro`, its root 0700 root:root.
+  helm.conf names `store /dev/disk/by-partlabel/ak-store` and its files
+  under `/var/lib/ak`, the same on the eMMC and in harbor's card VM.
+- A label found on two devices is neither linked nor mounted.
+
+**The master key at rest.** It is a plain 32-byte file (0600, in the
+0700 mount) on the eMMC: not encrypted, because a card with no TPM has
+nothing to seal it to. What protects it:
+
+- only our signed image boots (UEFI Secure Boot with our keys enrolled,
+  Requirement 5.3), its root is dm-verity, and the production image has
+  no shell or login;
+- the host cannot reach the card's console, flash or eMMC (rshim and
+  the other host paths are locked out and read back every boot,
+  Requirement 2), so a compromised host OS cannot read it;
+- nothing but helm, which runs as root on the card, reads `/var/lib/ak`.
+
+It is not protected from someone with the card in hand who can read
+the eMMC (the chip is soldered, but its contents are readable with the
+right equipment), nor from a
+debug image, which is why debug images enroll only in a `bench` cell.
+That is the "no hardware root of trust" placement flag kythira metal
+already records for a host with no TPM (dpu-profiles Requirement 5.2-5.3).
 
 ### Factory install and recovery
 

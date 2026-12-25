@@ -102,21 +102,42 @@ auto to_string(KeepStoreError e) noexcept -> const char* {
             return "the old table has no ak-store";
         case KeepStoreError::moved:
             return "the new ak-store would move";
+        case KeepStoreError::no_state:
+            return "the old table has no ak-state";
+        case KeepStoreError::state_moved:
+            return "the new ak-state would move";
     }
     return "unknown";
 }
 
 auto keep_store(GptLayout& plan, const GptLayout& old) -> std::expected<void, KeepStoreError> {
-    const auto* was = old.find(helm::card_store_label);
-    if (was == nullptr) {
-        return std::unexpected(KeepStoreError::no_store);
+    struct Kept {
+        std::string_view label;
+        KeepStoreError missing;
+        KeepStoreError moved;
+    };
+    // Both are checked before either GUID is taken, so a refusal leaves
+    // the plan as it was.
+    const Kept kept[] = {
+        {helm::card_store_label, KeepStoreError::no_store, KeepStoreError::moved},
+        {helm::card_state_label, KeepStoreError::no_state, KeepStoreError::state_moved},
+    };
+    std::vector<std::pair<GptPartition*, Guid>> take;
+    for (const auto& k : kept) {
+        const auto* was = old.find(k.label);
+        if (was == nullptr) {
+            return std::unexpected(k.missing);
+        }
+        auto it = std::ranges::find(plan.partitions, k.label, &GptPartition::name);
+        if (it == plan.partitions.end() || it->first_lba != was->first_lba ||
+            it->last_lba != was->last_lba || plan.disk_sectors != old.disk_sectors) {
+            return std::unexpected(k.moved);
+        }
+        take.emplace_back(&*it, was->unique);
     }
-    auto it = std::ranges::find(plan.partitions, helm::card_store_label, &GptPartition::name);
-    if (it == plan.partitions.end() || it->first_lba != was->first_lba ||
-        it->last_lba != was->last_lba || plan.disk_sectors != old.disk_sectors) {
-        return std::unexpected(KeepStoreError::moved);
+    for (auto& [p, guid] : take) {
+        p->unique = guid;
     }
-    it->unique = was->unique;
     return {};
 }
 

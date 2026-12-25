@@ -1475,6 +1475,9 @@ auto HelmDaemon::handle(Item& item) -> void {
         if (kept && _config.time_floor != nullptr) {
             (void)_config.time_floor->observe(power->policy.time_floor);
         }
+        if (kept && _config.on_power_policy) {
+            _config.on_power_policy(power->policy);
+        }
         // keep_image promotes an image helm holds to LKG (Requirement
         // 2.3); the controller sends it only after the server booted that
         // image and passed its checks. Re-sending the LKG's digest is a

@@ -12,6 +12,7 @@
 
 #include <net/if.h>
 
+#include "helm/host_power.hpp"
 #include "helm/mctp.hpp"
 #include "helm/profile.hpp"
 #include "helm/sealed_store.hpp"
@@ -265,6 +266,9 @@ public:
                                        " (its mailbox is BAR0)");
             }
         }
+        if (auto bmc = check_bmc(); !bmc) {
+            return std::unexpected(bmc.error());
+        }
         if (_config.controller_name.empty()) {
             _config.controller_name = _config.controller_host;
         }
@@ -292,6 +296,62 @@ public:
     }
 
 private:
+    // The BMC and the bluefield2 profile (dpu-profiles Requirements 2-4):
+    // a BlueField-2's host has no process to release, its power is the
+    // BMC's, its mailbox is frames and its boot is HTTP Boot from helm.
+    [[nodiscard]] auto check_bmc() const -> std::expected<void, std::string> {
+        const bool bf2 = _config.profile == proto::Profile::bluefield2;
+        if (!_config.bmc_protocol) {
+            for (const auto* needs :
+                 {"bmc-ca", "bmc-pin", "bmc-system", "bmc-credentials", "bmc-timeout-ms",
+                  "host-firmware-http", "host-firmware-boot"}) {
+                if (_seen.contains(needs)) {
+                    return std::unexpected(std::string{needs} + " without bmc-redfish or bmc-ipmi");
+                }
+            }
+            if (bf2) {
+                return std::unexpected("profile bluefield2 without bmc-redfish or bmc-ipmi");
+            }
+            return {};
+        }
+        if (!bf2) {
+            return std::unexpected("a BMC with profile " +
+                                   std::string{profile_name(_config.profile)} +
+                                   " (it is a BlueField-2's)");
+        }
+        if (!_config.store) {
+            return std::unexpected("a BMC without store (its credentials are sealed there)");
+        }
+        if (!_config.host_argv.empty()) {
+            return std::unexpected("host and a BMC together (the BMC powers the host)");
+        }
+        const bool redfish = *_config.bmc_protocol == HelmConfig::BmcProtocol::redfish;
+        if (redfish && !_config.bmc_ca && !_config.bmc_pin) {
+            return std::unexpected("bmc-redfish without bmc-ca or bmc-pin");
+        }
+        if (!redfish) {
+            for (const auto* redfish_only :
+                 {"bmc-ca", "bmc-pin", "bmc-system", "host-firmware-http", "host-firmware-boot"}) {
+                if (_seen.contains(redfish_only)) {
+                    return std::unexpected(std::string{redfish_only} + " with bmc-ipmi");
+                }
+            }
+        }
+        if (_config.host_firmware_http.empty() != _config.host_firmware_boot.empty()) {
+            return std::unexpected("host-firmware-http and host-firmware-boot go together");
+        }
+        if (!_config.mailbox_link) {
+            return std::unexpected("profile bluefield2 without mailbox-link");
+        }
+        if (!_config.http_boot) {
+            return std::unexpected("profile bluefield2 without http-boot");
+        }
+        if (!_config.card_device && !_config.card_facts) {
+            return std::unexpected("profile bluefield2 without card-device or card-facts");
+        }
+        return {};
+    }
+
     [[nodiscard]] auto fail(const std::string& what) const -> std::unexpected<std::string> {
         return std::unexpected("line " + std::to_string(_number) + ": " + what);
     }
@@ -419,6 +479,40 @@ private:
             }
             _config.card_use =
                 value == "combined" ? proto::CardUse::combined : proto::CardUse::control;
+        } else if (name == "bmc-redfish" || name == "bmc-ipmi") {
+            if (_config.bmc_protocol) {
+                return fail("bmc-redfish and bmc-ipmi together");
+            }
+            auto ep = parse_endpoint(value);
+            if (!ep) {
+                return fail(std::string{name} + " must be HOST:PORT, got '" + std::string{value} +
+                            "'");
+            }
+            _config.bmc_protocol = name == "bmc-redfish" ? HelmConfig::BmcProtocol::redfish
+                                                         : HelmConfig::BmcProtocol::ipmi;
+            _config.bmc_host = std::move(ep->first);
+            _config.bmc_port = ep->second;
+        } else if (name == "bmc-ca") {
+            _config.bmc_ca = std::filesystem::path{value};
+        } else if (name == "bmc-pin") {
+            const auto pin = parse_certificate_pin(value);
+            if (!pin) {
+                return fail("bmc-pin must be sha256: and 64 hex digits");
+            }
+            _config.bmc_pin = *pin;
+        } else if (name == "bmc-system") {
+            if (!value.starts_with("/redfish/")) {
+                return fail("bmc-system must be a Redfish path (/redfish/v1/Systems/...)");
+            }
+            _config.bmc_system = value;
+        } else if (name == "bmc-credentials") {
+            _config.bmc_credentials = std::filesystem::path{value};
+        } else if (name == "bmc-timeout-ms") {
+            return millis(value, _config.bmc_timeout);
+        } else if (name == "host-firmware-http") {
+            _config.host_firmware_http = value;
+        } else if (name == "host-firmware-boot") {
+            _config.host_firmware_boot = value;
         } else if (name == "host-start-timeout-ms") {
             return millis(value, _config.host_start_timeout);
         } else if (name == "board-serial" || name == "board-firmware") {

@@ -3227,7 +3227,23 @@ BOOST_AUTO_TEST_CASE(power_policy_records_reach_the_keeper) {
     } verifier;
     helm::PowerPolicyKeeper keeper{server, nullptr, &verifier};
     helm::TimeFloor time_floor{nullptr};
-    Rig r{link_timeout, nullptr, false, false, &keeper, &time_floor};
+    // A BlueField card's BMC follows each kept policy, and only those.
+    std::vector<std::uint64_t> followed;
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          &keeper,
+          &time_floor,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [&followed](helm::DaemonConfig& c) {
+              c.on_power_policy = [&followed](const proto::PowerPolicy& p) {
+                  followed.push_back(p.policy_version);
+              };
+          }};
     const auto frame = [](std::uint64_t version, std::uint8_t sig) {
         proto::PowerPolicy p = proto::default_power_policy(server);
         p.key_id = 1;
@@ -3254,6 +3270,7 @@ BOOST_AUTO_TEST_CASE(power_policy_records_reach_the_keeper) {
     // Only the kept record's floor counts (cold-start Requirement 7.1),
     // not the forged one's higher floor.
     BOOST_TEST(time_floor.floor() == 1'795'000'002U);
+    BOOST_TEST(followed == (std::vector<std::uint64_t>{2}));
 }
 
 // Requirement 2.3: a kept power policy's keep_image promotes a held image

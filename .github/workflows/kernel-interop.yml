@@ -162,3 +162,9 @@ jobs:
       # task 9).
       - name: Card sideband on a veth pair
         run: sudo tests/sideband_ethernet_netns.sh build/tests/sideband_ethernet_peer
+
+      # tests/helm_bluefield2_netns.sh: ak-helm on the bluefield2 profile,
+      # its BMC harbor/redfish_mock.py, its host port and mailbox veth ends
+      # (dpu-profiles tasks 3-5, bluefield2-control-card tasks 3-4).
+      - name: ak-helm on the bluefield2 profile
+        run: sudo tests/helm_bluefield2_netns.sh build/src/ak-helm python3 harbor/redfish_mock.py

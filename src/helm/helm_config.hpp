@@ -107,7 +107,9 @@
 //                               answers DHCP for http-boot-mac only and
 //                               serves the chosen UKI and provisioning
 //                               frame until hull's first mailbox frame
-//                               (helm/http_boot.hpp). Requires store and
+//                               (helm/http_boot.hpp). helm gives IFNAME
+//                               the link's server end, 10.255.255.1/30,
+//                               and brings it up. Requires store and
 //                               http-boot-mac; profiles harbor and
 //                               bluefield2; not with boot-function
 //   http-boot-mac MAC           the host port's MAC, aa:bb:cc:dd:ee:ff
@@ -124,6 +126,38 @@
 //                               card-device
 //   card-use combined|control   what this card does (default combined; the
 //                               split placement's control card is control)
+//   bmc-redfish HOST:PORT       the host's BMC, over Redfish (HTTPS), or
+//   bmc-ipmi HOST:PORT          over IPMI with ipmitool: helm drives the
+//                               host's power through it (dpu-profiles
+//                               Requirement 3, helm/host_power.hpp) and,
+//                               over Redfish, reads the host's BIOS
+//                               (bluefield2-control-card Requirements 3.2
+//                               and 3.5). One of the two; profile
+//                               bluefield2 only, and required there.
+//                               Requires store: the BMC's credentials live
+//                               in the sealed store
+//   bmc-ca PATH                 Redfish: verify the BMC's chain and name
+//   bmc-pin sha256:HEX          Redfish: or match its certificate exactly
+//                               (one of the two is required)
+//   bmc-system PATH             Redfish: the ComputerSystem (default: the
+//                               only one the BMC lists)
+//   bmc-credentials PATH        a file of two lines, the BMC user and its
+//                               password: when it exists at start, helm
+//                               seals them into its store as
+//                               helm.bmc-credentials and removes the file,
+//                               so they rest only in the sealed store.
+//                               Optional: without, or once removed, the
+//                               stored credentials are used
+//   bmc-timeout-ms N            each BMC exchange (default 20000)
+//   host-firmware-http NAME     the R640 host firmware policy (bluefield2-
+//   host-firmware-boot NAME     control-card Requirement 3.2,
+//                               helm/host_firmware_policy.hpp): the card's
+//                               PF0 as the BIOS names the HTTP boot
+//                               interface (NIC.Slot.3-1-1) and the one
+//                               UefiBootSeq entry allowed
+//                               (NIC.HttpDevice.1-1). Both together;
+//                               requires bmc-redfish. Optional: without,
+//                               the host's BIOS is not checked
 //   power-marker PATH           a file in a tmpfs whose absence means helm's
 //                               own power returned (default
 //                               /run/ak-helm/powered; cold-start Requirement 3.6)
@@ -149,7 +183,7 @@
 //                               once ready, and both ends' 7-bit bus
 //                               addresses and MCTP EIDs (helm's first)
 //   host ARGV...                the host process released after the slots
-//                               (harbor: the L1 QEMU)
+//                               (harbor: the L1 QEMU); not with a BMC
 //   command-timeout-ms N        CommandRouter timeouts and sequencer timings,
 //   release-timeout-ms N        each optional (their defaults otherwise)
 //   clean-timeout-ms N
@@ -164,6 +198,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -219,6 +254,21 @@ struct HelmConfig {
     std::optional<std::filesystem::path> card_facts;  // harbor's stand-in
     std::optional<std::filesystem::path> card_restriction;
     proto::CardUse card_use{proto::CardUse::combined};
+    // The host's BMC (bluefield2). nullopt: no BMC.
+    enum class BmcProtocol : std::uint8_t {
+        redfish,
+        ipmi
+    };
+    std::optional<BmcProtocol> bmc_protocol;
+    std::string bmc_host;
+    std::uint16_t bmc_port{0};
+    std::optional<std::filesystem::path> bmc_ca;
+    std::optional<std::array<std::byte, 32>> bmc_pin;
+    std::string bmc_system;  // empty: discover
+    std::optional<std::filesystem::path> bmc_credentials;
+    std::optional<std::chrono::milliseconds> bmc_timeout;
+    std::string host_firmware_http;  // empty: no host firmware policy
+    std::string host_firmware_boot;
     std::string board_serial;    // empty: no hardware identity reported
     std::string board_firmware;  // empty: none given
     std::filesystem::path power_marker{"/run/ak-helm/powered"};

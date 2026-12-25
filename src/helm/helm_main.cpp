@@ -87,7 +87,10 @@
 #include "helm/power_sequencer.hpp"
 #include "helm/http_boot.hpp"
 #include "helm/profile.hpp"
+#include "helm/bmc_power_on.hpp"
 #include "helm/card_checks.hpp"
+#include "helm/host_firmware_policy.hpp"
+#include "helm/host_power.hpp"
 #include "helm/release_fetch.hpp"
 #include "helm/sealed_store.hpp"
 #include "helm/secure_element.hpp"
@@ -226,6 +229,56 @@ auto make_daemon_config(const helm::HelmConfig& cfg) -> helm::DaemonConfig {
     return dc;
 }
 
+// The host's BMC on a BlueField card (dpu-profiles Requirement 3): the
+// credentials file, if the operator left one, goes into the sealed store
+// first, then helm talks to the BMC with the stored credentials only.
+auto open_bmc(const helm::HelmConfig& cfg, helm::SealedStore& store)
+    -> std::expected<std::unique_ptr<helm::HostPower>, std::string> {
+    if (cfg.bmc_credentials) {
+        auto imported = helm::import_bmc_credentials(store, *cfg.bmc_credentials);
+        if (!imported) {
+            // The stored ones, if any, still work: report and go on.
+            std::println(stderr, "{}: bmc-credentials {}: {}; using the stored credentials",
+                         log_name, cfg.bmc_credentials->string(),
+                         helm::to_string(imported.error()));
+        } else if (*imported) {
+            std::println(stderr, "{}: bmc-credentials: sealed into the store, {} removed", log_name,
+                         cfg.bmc_credentials->string());
+        }
+    }
+    auto creds = helm::load_bmc_credentials(store);
+    if (!creds) {
+        return std::unexpected(std::string{"stored credentials: "} +
+                               helm::to_string(creds.error()));
+    }
+    if (!*creds) {
+        return std::unexpected("no credentials in the sealed store (give bmc-credentials)");
+    }
+    const auto timeout = cfg.bmc_timeout.value_or(std::chrono::seconds{20});
+    if (*cfg.bmc_protocol == helm::HelmConfig::BmcProtocol::ipmi) {
+        return std::make_unique<helm::IpmiPower>(helm::IpmiConfig{.host = cfg.bmc_host,
+                                                                  .port = cfg.bmc_port,
+                                                                  .tool = "ipmitool",
+                                                                  .timeout = timeout,
+                                                                  .http_boot = true},
+                                                 std::move(**creds),
+                                                 std::make_unique<helm::SpawnRunner>());
+    }
+    helm::BmcEndpoint ep{.host = cfg.bmc_host,
+                         .port = cfg.bmc_port,
+                         .ca_file = cfg.bmc_ca ? cfg.bmc_ca->string() : std::string{},
+                         .pin = cfg.bmc_pin,
+                         .timeout = timeout};
+    const auto host = helm::host_header(ep);
+    auto transport = helm::TlsTransport::create(std::move(ep));
+    if (!transport) {
+        return std::unexpected(std::string{"TLS: "} + helm::to_string(transport.error()));
+    }
+    return std::make_unique<helm::RedfishPower>(
+        helm::RedfishConfig{.host = host, .system = cfg.bmc_system, .http_boot = true},
+        std::move(**creds), std::move(*transport));
+}
+
 auto run(const helm::HelmConfig& cfg) -> int {
 #if !AK_HAS_LIBVFIO_USER
     if (cfg.mailbox) {
@@ -276,7 +329,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
     }
     helm::ProcessBackplane backplane{std::move(boards),
                                      helm::ProcessSpec{.argv = cfg.host_argv, .ready_path = {}}};
-    if (cfg.host_argv.empty()) {
+    if (cfg.host_argv.empty() && !cfg.bmc_protocol) {
         std::println(stderr, "{}: no host process configured; the host stays in reset", log_name);
     }
 
@@ -414,6 +467,44 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // back, DPU mode, crypto extensions. A card that fails them does not
     // enroll, keeps the host parked and opens no mailbox; the daemon
     // reports why.
+    // On a BlueField card the host is the BMC's (dpu-profiles Requirement
+    // 3, bluefield2-control-card Requirement 3.1): helm parks it rather
+    // than powering it off, since helm runs only while the host does, and
+    // over Redfish reads its BIOS for the firmware policy and the AC
+    // recovery delay. A BMC that cannot be reached here leaves the policy
+    // unreadable, which keeps the host parked.
+    std::unique_ptr<helm::HostPower> bmc_power;
+    helm::HostBios* host_bios = nullptr;
+    std::optional<helm::BmcBackplane> bmc_backplane;
+    std::optional<helm::CardBackplane> card_backplane;
+    helm::Backplane* active_backplane = &backplane;
+    if (cfg.bmc_protocol) {
+        auto opened = open_bmc(cfg, *store);
+        if (!opened) {
+            std::println(stderr, "{}: bmc {}:{}: {}", log_name, cfg.bmc_host, cfg.bmc_port,
+                         opened.error());
+            return exit_failed;
+        }
+        bmc_power = std::move(*opened);
+        host_bios = dynamic_cast<helm::HostBios*>(bmc_power.get());
+        bmc_backplane.emplace(*bmc_power, helm::HostHold::park);
+        card_backplane.emplace(backplane, *bmc_backplane);
+        active_backplane = &*card_backplane;
+        daemon_config.card_power = bmc_power.get();
+        daemon_config.host_bios = host_bios;
+    }
+    std::optional<helm::HostFirmwarePolicy> firmware_policy;
+    if (!cfg.host_firmware_http.empty()) {
+        firmware_policy = helm::host_firmware_policy({.model = ak::proto::HostFirmwareModel::r640,
+                                                      .http_interface = cfg.host_firmware_http,
+                                                      .boot_entry = cfg.host_firmware_boot});
+        if (!firmware_policy) {
+            std::println(stderr, "{}: host firmware policy: unknown model", log_name);
+            return exit_usage;
+        }
+        daemon_config.firmware_policy = &*firmware_policy;
+    }
+
     helm::SpawnRunner card_runner;
     std::unique_ptr<helm::CardChecks> card_checks;
     std::unique_ptr<helm::HostRestrictionControl> card_restriction;
@@ -428,6 +519,19 @@ auto run(const helm::HelmConfig& cfg) -> int {
     std::optional<helm::CardGate> card_gate;
     if (card_checks) {
         card_gate = helm::run_card_gate(*card_checks, *card_restriction);
+        // The host firmware policy joins the gate (Requirement 3.2): a
+        // difference, or a BIOS that cannot be read, keeps the host parked.
+        if (firmware_policy && host_bios != nullptr) {
+            card_gate->firmware = helm::check_host_firmware(*host_bios, *firmware_policy);
+            if (card_gate->firmware->error) {
+                std::println(stderr, "{}: host firmware: BIOS unreadable: {}", log_name,
+                             helm::to_string(*card_gate->firmware->error));
+            }
+            for (const auto& name : card_gate->firmware->differences) {
+                std::println(stderr, "{}: host firmware: {} differs from the policy", log_name,
+                             name);
+            }
+        }
         daemon_config.card_gate = &*card_gate;
         if (card_gate->facts_error) {
             std::println(stderr, "{}: card: {}", log_name,
@@ -438,9 +542,6 @@ auto run(const helm::HelmConfig& cfg) -> int {
                          static_cast<int>(f.code), f.detail);
         }
     }
-    // The host firmware policy (task 3) joins the gate once helm drives
-    // the BMC on bluefield2 (task 4): the daemon already parks the host,
-    // reports the differences and takes a signed apply.
     const bool card_refuses = card_gate && !card_gate->card_ok();
     const bool card_parks = card_gate && !card_gate->serve();
 
@@ -450,6 +551,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
     }
     std::unique_ptr<helm::SoftwareAttestation> attestation;
     std::optional<std::string> enroll_ca;
+    // A host firmware apply is taken only at enrollment (Requirement 3.2):
+    // on the card boot that enrolled.
+    bool enrolled_now = false;
     if (card_refuses) {
         // Requirement 1.1: no enrollment on a card that failed its checks.
         std::println(stderr, "{}: card checks failed: not enrolling, host parked", log_name);
@@ -491,6 +595,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
             auto ok = helm::ensure_enrolled(enrollment, client, cfg.server_id, cfg.cert);
             if (ok) {
                 if (!was_enrolled && enrollment.enrolled()) {
+                    enrolled_now = true;
                     std::println(stderr, "{}: enrolled as server {}", log_name, cfg.server_id);
                 }
                 break;
@@ -508,7 +613,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
             std::println(stderr, "{}: cannot keep the configured enrollment", log_name);
             return exit_failed;
         }
+        enrolled_now = true;
     }
+    daemon_config.firmware_apply_open = enrolled_now;
     if (enrollment.enrolled() && enrollment.server_id() != cfg.server_id) {
         std::println(stderr, "{}: enrolled as server {} but configured as {}: host held", log_name,
                      enrollment.server_id(), cfg.server_id);
@@ -613,6 +720,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
         http_boot = std::make_unique<helm::HttpBootRunner>(http);
         helm::HttpBootSocketsConfig sockets{};
         sockets.interface = *cfg.http_boot;
+        sockets.assign_address = true;
         if (auto opened = http_boot->open(std::move(sockets)); !opened) {
             std::println(stderr, "{}: http-boot {}: {}", log_name, *cfg.http_boot,
                          std::strerror(opened.error()));
@@ -732,10 +840,43 @@ auto run(const helm::HelmConfig& cfg) -> int {
                      cfg.power_marker.string(), returned.error());
     }
     const auto& policy = power_policy.current();
-    const auto plan =
-        // `power-on-policy skip` counts as a restart: no wait.
+    // `power-on-policy skip` counts as a restart: no wait.
+    auto plan =
         helm::plan_power_on(policy, cfg.apply_power_policy && returned.value_or(true),
                             helm::HostPowerOverride::none, helm::draw_jitter(policy.max_jitter_ms));
+    // On a BlueField card helm's power returns only with the host's, so the
+    // stagger is the BMC's AC recovery delay (bluefield2-control-card
+    // Requirement 3.5): helm keeps it in step with the policy and waits
+    // only the remainder, and only after an AC loss (LastResetCause).
+    bool bmc_delay = false;
+    if (bmc_power) {
+        constexpr helm::BmcDelayRange bmc_range{};
+        if (host_bios != nullptr) {
+            const auto synced = helm::sync_power_recovery(*host_bios, policy, bmc_range);
+            if (!synced) {
+                std::println(stderr, "{}: AC recovery delay: {}", log_name,
+                             helm::to_string(synced.error()));
+            } else if (*synced == helm::RecoverySync::staged) {
+                std::println(stderr, "{}: AC recovery delay staged for the host's next boot",
+                             log_name);
+            }
+            daemon_config.on_power_policy = [host_bios,
+                                             bmc_range](const ak::proto::PowerPolicy& p) {
+                if (auto ok = helm::sync_power_recovery(*host_bios, p, bmc_range); !ok) {
+                    std::println(stderr, "{}: AC recovery delay: {}", log_name,
+                                 helm::to_string(ok.error()));
+                }
+            };
+        }
+        if (cfg.apply_power_policy) {
+            const auto reason =
+                host_bios != nullptr ? host_bios->power_on_reason() : helm::PowerOnReason::unknown;
+            const auto bmc_plan =
+                helm::plan_bmc_power_on(policy, reason, helm::HostPowerOverride::none, bmc_range);
+            plan = bmc_plan.plan;
+            bmc_delay = bmc_plan.bmc_delay;
+        }
+    }
     if (cfg.key_epochs) {
         auto epochs = helm::KeyEpochs::open(*cfg.key_epochs);
         if (!epochs) {
@@ -813,9 +954,20 @@ auto run(const helm::HelmConfig& cfg) -> int {
         std::println(stderr, "{}: decommissioned: keys, media and identity cleared", log_name);
         (void)stop.request_stop();
     };
+    // host_power `off` on a card (Requirement 3.3): the last reports out
+    // before the BMC takes helm's power with the host's.
+    daemon_config.before_host_off = [&link] {
+        constexpr auto flush_limit = std::chrono::seconds{5};
+        const auto give_up = std::chrono::steady_clock::now() + flush_limit;
+        while (link && link->stats().pending_reports > 0 &&
+               std::chrono::steady_clock::now() < give_up) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+    };
     const bool power_returned = returned.value_or(true);
     daemon_config.on_boot = [&link, &daemon_ptr, &time_floor, &store, power_returned, started_at,
-                             rtc_below_floor, waited = plan.wait](const helm::BootResult& booted) {
+                             rtc_below_floor, bmc_delay,
+                             waited = plan.wait](const helm::BootResult& booted) {
         std::println(stderr, "{}: boot: {} slot(s) ready, {} faulted, host {}", log_name,
                      booted.ready.size(), booted.faulted.size(),
                      booted.host_released ? "released" : "held");
@@ -826,7 +978,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
         // with when the report goes, or the boot layer when helm does not
         // fill it.
         auto send = [&link, &time_floor, &store, &daemon_ptr, started_at, rtc_below_floor,
-                     waited](std::vector<ak::proto::StandingStartResult> standing) {
+                     bmc_delay, waited](std::vector<ak::proto::StandingStartResult> standing) {
             const auto* hull_boot = daemon_ptr != nullptr && daemon_ptr->host_boot()
                                         ? &*daemon_ptr->host_boot()
                                         : nullptr;
@@ -839,10 +991,8 @@ auto run(const helm::HelmConfig& cfg) -> int {
                  .rtc_below_floor = rtc_below_floor,
                  .assigned_image_unavailable =
                      hull_boot != nullptr && hull_boot->assigned_unavailable,
-                 // The BMC holds the stagger only on a BlueField card,
-                 // which this helm does not drive yet (task 4's
-                 // plan_bmc_power_on, once the bluefield2 profile runs).
-                 .bmc_delay = false,
+                 // The BMC held the stagger (a BlueField card).
+                 .bmc_delay = bmc_delay,
                  .standing = std::move(standing)},
                 store ? &*store : nullptr));
         };
@@ -920,7 +1070,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
         keys,
         *audit,
         *host,
-        backplane,
+        *active_backplane,
         [&cfg](helm::SlotNumber slot)
             -> std::expected<std::unique_ptr<helm::Binding>, helm::BindingError> {
             auto b = helm::SocketBinding::connect(cfg.slots.at(slot).process.ready_path);

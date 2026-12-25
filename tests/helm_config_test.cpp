@@ -240,10 +240,11 @@ BOOST_AUTO_TEST_CASE(profile_directive_parses) {
         (helm::parse_helm_config(base + "profile harbor\n")->profile == proto::Profile::harbor));
 
     BOOST_TEST(contains(error_of(base + "profile bluefield1\n"), "unknown profile 'bluefield1'"));
-    for (const auto* dpu : {"bluefield2", "bluefield3"}) {
-        BOOST_TEST(contains(error_of(base + "profile " + dpu + "\n"),
-                            std::string{"profile "} + dpu + " is not supported by this build"));
-    }
+    BOOST_TEST(contains(error_of(base + "profile bluefield3\n"),
+                        "profile bluefield3 is not supported by this build"));
+    // bluefield2 runs, with every piece it needs (bmc_directives_parse).
+    BOOST_TEST(contains(error_of(base + "profile bluefield2\n"),
+                        "profile bluefield2 without bmc-redfish or bmc-ipmi"));
     BOOST_TEST(contains(error_of(base + "profile harbor\nprofile harbor\n"), "duplicate profile"));
     // The vfio-user mailbox is harbor's transport.
     BOOST_TEST(contains(error_of(base + "profile backplane\nmailbox /m\n"),
@@ -432,9 +433,8 @@ BOOST_AUTO_TEST_CASE(mistakes_name_their_line) {
     }
 }
 
-// bluefield2-control-card task 2: the card's checks. The tools need the
-// bluefield2 profile, which this build refuses until dpu-profiles tasks
-// 3-5 land, so only harbor's file stand-ins parse here.
+// bluefield2-control-card task 2: the card's checks, the tools on a
+// BlueField-2 or harbor's file stand-ins.
 BOOST_AUTO_TEST_CASE(card_directives_parse) {
     auto plain = helm::parse_helm_config(base);
     BOOST_REQUIRE(plain.has_value());
@@ -464,6 +464,83 @@ BOOST_AUTO_TEST_CASE(card_directives_parse) {
                         "card-use without card-device or card-facts"));
     BOOST_TEST(contains(error_of(base + files + "card-use data\n"),
                         "card-use must be combined or control"));
+}
+
+// dpu-profiles tasks 3-5 and bluefield2-control-card tasks 3-4: a
+// BlueField-2's host is powered through its BMC, talks to helm in frames
+// and boots by HTTP Boot from helm; each piece is required.
+BOOST_AUTO_TEST_CASE(bmc_directives_parse) {
+    const std::string bf2 =
+        "profile bluefield2\nstore /s\nstore-anchor /a\nmailbox-link pf0vf0\n"
+        "http-boot pf0hpf\nhttp-boot-mac 02:00:5e:10:00:0a\ncard-device /dev/mst/x\n";
+    const std::string pin =
+        "bmc-pin sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    auto c = helm::parse_helm_config(
+        base + bf2 + "bmc-redfish 10.0.0.2:443\n" + pin +
+        "bmc-system /redfish/v1/Systems/System.Embedded.1\nbmc-credentials /boot/bmc\n"
+        "bmc-timeout-ms 5000\nhost-firmware-http NIC.Slot.3-1-1\n"
+        "host-firmware-boot NIC.HttpDevice.1-1\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST((c->profile == proto::Profile::bluefield2));
+    BOOST_TEST((c->bmc_protocol == helm::HelmConfig::BmcProtocol::redfish));
+    BOOST_TEST(c->bmc_host == "10.0.0.2");
+    BOOST_TEST(c->bmc_port == 443);
+    BOOST_REQUIRE(c->bmc_pin.has_value());
+    BOOST_TEST((c->bmc_pin->front() == std::byte{0x01}));
+    BOOST_TEST(c->bmc_system == "/redfish/v1/Systems/System.Embedded.1");
+    BOOST_TEST(c->bmc_credentials->string() == "/boot/bmc");
+    BOOST_TEST(c->bmc_timeout->count() == 5000);
+    BOOST_TEST(c->host_firmware_http == "NIC.Slot.3-1-1");
+    BOOST_TEST(c->host_firmware_boot == "NIC.HttpDevice.1-1");
+    BOOST_TEST((helm::mailbox_transport(*c) == proto::MailboxTransport::ethernet));
+
+    auto ipmi = helm::parse_helm_config(base + bf2 + "bmc-ipmi 10.0.0.2:623\n");
+    BOOST_REQUIRE_MESSAGE(ipmi.has_value(), (ipmi ? std::string{} : ipmi.error()));
+    BOOST_TEST((ipmi->bmc_protocol == helm::HelmConfig::BmcProtocol::ipmi));
+    BOOST_TEST(!ipmi->bmc_ca.has_value());
+
+    const std::string redfish = "bmc-redfish 10.0.0.2:443\nbmc-ca /etc/ak/bmc.pem\n";
+    BOOST_TEST(helm::parse_helm_config(base + bf2 + redfish).has_value());
+    BOOST_TEST(contains(error_of(base + bf2 + "bmc-redfish 10.0.0.2:443\n"),
+                        "bmc-redfish without bmc-ca or bmc-pin"));
+    BOOST_TEST(contains(error_of(base + bf2 + "bmc-redfish 10.0.0.2:443\nbmc-ipmi 10.0.0.2:623\n"),
+                        "bmc-redfish and bmc-ipmi together"));
+    BOOST_TEST(
+        contains(error_of(base + bf2 + "bmc-redfish 10.0.0.2\n"), "bmc-redfish must be HOST:PORT"));
+    BOOST_TEST(contains(error_of(base + bf2 + redfish + "bmc-pin sha256:12\n"),
+                        "bmc-pin must be sha256:"));
+    BOOST_TEST(contains(error_of(base + bf2 + redfish + "bmc-system Systems/1\n"),
+                        "bmc-system must be a Redfish path"));
+    BOOST_TEST(contains(error_of(base + bf2 + "bmc-ipmi 10.0.0.2:623\nbmc-ca /c\n"),
+                        "bmc-ca with bmc-ipmi"));
+    BOOST_TEST(contains(error_of(base + bf2 +
+                                 "bmc-ipmi 10.0.0.2:623\nhost-firmware-http N\n"
+                                 "host-firmware-boot B\n"),
+                        "host-firmware-http with bmc-ipmi"));
+    BOOST_TEST(contains(error_of(base + bf2 + redfish + "host-firmware-http N\n"),
+                        "host-firmware-http and host-firmware-boot go together"));
+    BOOST_TEST(contains(error_of(base + bf2 + redfish + "host /usr/bin/qemu\n"),
+                        "host and a BMC together"));
+    BOOST_TEST(contains(error_of(base + "bmc-ca /c\n"), "bmc-ca without bmc-redfish or bmc-ipmi"));
+    BOOST_TEST(contains(error_of(base + "store /s\nstore-anchor /a\nbmc-ipmi 10.0.0.2:623\n"),
+                        "a BMC with profile harbor"));
+
+    // Each piece the profile needs, taken away in turn.
+    const auto without = [&](std::string_view line) {
+        std::string text = base + bf2 + redfish;
+        const auto at = text.find(line);
+        BOOST_REQUIRE(at != std::string::npos);
+        text.erase(at, line.size());
+        return error_of(text);
+    };
+    BOOST_TEST(contains(without("store /s\nstore-anchor /a\n"), "without store"));
+    BOOST_TEST(
+        contains(without("mailbox-link pf0vf0\n"), "profile bluefield2 without mailbox-link"));
+    BOOST_TEST(contains(without("http-boot pf0hpf\nhttp-boot-mac 02:00:5e:10:00:0a\n"),
+                        "profile bluefield2 without http-boot"));
+    BOOST_TEST(contains(without("card-device /dev/mst/x\n"),
+                        "profile bluefield2 without card-device or card-facts"));
+    BOOST_TEST(contains(without("bmc-redfish 10.0.0.2:443\n"), "bmc-ca without bmc-redfish"));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

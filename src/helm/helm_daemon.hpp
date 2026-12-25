@@ -339,6 +339,10 @@ struct DaemonConfig {
     // power_policy records from the controller go to it. Null: they are
     // dropped and counted. Not owned; must outlive the daemon.
     PowerPolicyKeeper* power_policy{nullptr};
+    // Called on the loop thread with each power_policy the keeper kept. On
+    // a BlueField card the BMC's AC recovery delay follows it
+    // (bluefield2-control-card Requirement 3.5). Empty: nothing more.
+    std::function<void(const proto::PowerPolicy&)> on_power_policy;
     // Keeps the standing set (cold-start Requirement 4.1-4.3): standing_set
     // records go to it, and expect_standing() starts its instances. Null:
     // records are dropped and counted. Not owned; must outlive the daemon.

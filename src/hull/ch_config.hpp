@@ -67,6 +67,9 @@ struct VmExtras {
     // on `kvm`, whose NIC and disks are software boards' functions
     // (task 4). Off everywhere else.
     bool shared_memory{false};
+    // A virtual TPM (CRB) whose backend is the swtpm control socket at
+    // this path: hull's TPM proxy (task 6).
+    std::optional<std::filesystem::path> tpm{};
     friend auto operator==(const VmExtras&, const VmExtras&) -> bool = default;
 };
 

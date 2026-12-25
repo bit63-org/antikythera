@@ -391,9 +391,12 @@ BOOST_AUTO_TEST_CASE(a_helm_guest_gets_a_vsock_and_prefaulted_memory,
     const auto j = ak::hull::vm_config_json(
         a, payload,
         {.vsock = ak::hull::VsockDevice{.cid = 3, .socket = "/run/hull/vm-1/vsock"},
-         .prefault = true});
+         .prefault = true,
+         .tpm = "/run/hull/vm-1/tpm"});
     BOOST_TEST(j.find(R"("shared":false,"prefault":true})") != std::string::npos, j);
-    BOOST_TEST(j.ends_with(R"(,"vsock":{"cid":3,"socket":"/run/hull/vm-1/vsock"}})"), j);
+    BOOST_TEST(j.ends_with(R"(,"tpm":{"socket":"/run/hull/vm-1/tpm"})"
+                           R"(,"vsock":{"cid":3,"socket":"/run/hull/vm-1/vsock"}})"),
+               j);
     BOOST_TEST(j.find(R"("affinity":[{"vcpu":0,"host_cpus":[0]},{"vcpu":1,"host_cpus":[48]}])") !=
                    std::string::npos,
                j);

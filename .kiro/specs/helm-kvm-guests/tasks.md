@@ -83,6 +83,20 @@ processes.
     element and attestation run unchanged against it; enrollment quote
     covers PCRs 0-7, 11, 13, 15
   - _Requirements: 2.5, 7.1-7.3, 7.5_
+  - Built so far (6a): `hull/tpm_filter` (allow-list by command code,
+    owner / endorsement / null only, NV writes in the proxy's range and
+    reads also in the TCG EK certificate range, Startup and Shutdown
+    answered by hull) and `hull/tpm_proxy` (swtpm's control channel as
+    Cloud Hypervisor speaks it, one `/dev/tpmrm0` context per VMM
+    connection, non-blocking in hull's loop), a vTPM on every helm guest
+    from hull.conf's `tpm-proxy` line, unit tests per command class
+    against swtpm, and `fuzz_tpm_proxy`.
+    Left (6b): helm has no TPM-backed `SecureElement` yet
+    (`helm/tpm2.hpp` is the enrollment wire format, and the only secure
+    element is the software one), so "helm's TPM secure element and
+    attestation run unchanged against it" needs that element built
+    first; the enrollment quote's PCR selection (0-7, 11, 13, 15) is the
+    controller's, set in kythira metal.
 
 - [ ] 7. Software secure element on `kvm`
   - software secure element files in the sealed store on the helm disk;

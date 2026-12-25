@@ -115,7 +115,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            ${{ matrix.packages }} cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config
+            ${{ matrix.packages }} cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config swtpm
 
       # sccache against kythira-cache, self-hosted runner only. Any missing
       # setting or a failed server start leaves the launcher at none.

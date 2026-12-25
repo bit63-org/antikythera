@@ -80,6 +80,29 @@ not oar-blk's, since software boards must share memory with tenants. It
 depends on Cloud Hypervisor's KVM support for it, so it is a paper check
 (task 13), not a requirement.
 
+- As built (task 6a, `hull/tpm_filter.hpp`, `hull/tpm_proxy.hpp`):
+  - The proxy is swtpm's control channel, not a new protocol: Cloud
+    Hypervisor's `tpm.socket` connects to it and hands over the data
+    channel with `CMD_SET_DATAFD`, and hull answers every control request
+    itself. The capabilities it reports leave out state blobs, so Cloud
+    Hypervisor never snapshots or migrates a host TPM; hashing (TPM 1.2
+    DRTM, which would extend PCR 17) and anything else end the session.
+  - TPM2_Startup is answered TPM_RC_INITIALIZE (Cloud Hypervisor sends
+    Startup(CLEAR) at boot and accepts that answer) and TPM2_Shutdown
+    success; neither reaches the host's TPM.
+  - Each VMM connection opens its own `/dev/tpmrm0`, so the resource
+    manager keeps guests' objects and sessions apart and flushes them
+    when the VMM goes. `/dev/tpmrm0` opened `O_NONBLOCK` signals the
+    response by POLLIN, so the proxy runs in hull's poll loop like the
+    sideband relay, with no thread and one command in flight per guest.
+  - NV reads may also name the TCG EK certificate indices
+    (0x01C00000-0x01C07FFF). NV_ReadLock counts as a write, since locking
+    the EK certificate would lock it for the whole host. EvictControl is
+    refused: helm's primaries are re-created from their templates, so
+    nothing in a guest needs a persistent handle.
+  - Every helm guest gets a vTPM, not only the active one: a vTPM cannot
+    be hot-plugged, and a promoted standby has to unseal at once.
+
 ## hull's helm supervisor
 
 hull-init already reads `hull.conf` and the provisioning file. On `kvm`

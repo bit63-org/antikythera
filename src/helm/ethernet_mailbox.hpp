@@ -61,7 +61,8 @@ struct EthernetMailboxStats {
     std::uint64_t out_of_order{0};  // beyond a gap; hull resends
     std::uint64_t resends{0};       // command frames sent again
     std::uint64_t hellos{0};
-    std::uint64_t heartbeats{0};  // sent
+    std::uint64_t heartbeats{0};          // sent
+    std::uint64_t provision_requests{0};  // answered, with or without a frame
     std::uint64_t send_failures{0};
 };
 
@@ -86,6 +87,10 @@ public:
     // A new host boot: frames are numbered with its epoch from now on, and
     // nothing of the previous boot is pending.
     auto set_epoch(std::uint32_t epoch) -> void;
+    // The provisioning frame this boot's hull-init asks for before it
+    // knows the epoch (provision_request; mailbox_frame.hpp). Empty: none
+    // yet, and a request is answered with length 0.
+    auto set_provisioning(std::vector<std::byte> frame) -> void;
 
     // Handles every frame waiting on the link.
     auto pump() -> void;
@@ -125,6 +130,7 @@ private:
     mutable std::mutex _mutex;
     std::uint32_t _epoch;
     std::optional<Pending> _pending;
+    std::vector<std::byte> _provisioning;
     std::uint32_t _responses_seen{0};  // the last response number handed on
     std::uint32_t _events_seen{0};
     std::optional<std::chrono::milliseconds> _heartbeat;

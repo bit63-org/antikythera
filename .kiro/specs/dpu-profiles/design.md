@@ -101,9 +101,20 @@ to helm).
   cache: the assigned UKI and the provisioning file. Both are read from
   the chunks checked before boot (server-provisioning design "Host
   images"). It stops when hull's first mailbox frame arrives.
-- The provisioning file reaches hull-init as an extra initrd, the way
-  harbor used OVMF HTTP Boot before the boot disk existed. PCR 15 is
-  extended with its digest as on the boot function.
+- The provisioning file reaches hull-init over the mailbox link (Clark,
+  2026-12-25, option 1 of the note on #217; UEFI HTTP Boot fetches only
+  one URI, and an initrd or UKI section would need a loader or a
+  per-host UKI). With `server-id mailbox` in hull.conf, hull-init sends
+  `provision_request` frames (kind 7, epoch 0, numbered) on the link the
+  agent will use, AF_PACKET or its virtio-net driver, and helm's
+  EthernetMailbox answers each with a `provision` frame (kind 8) holding
+  this boot's frame, set when the boot's image is chosen and cleared
+  before the next. Empty answers are waited out, up to
+  `--provision-timeout-ms` (30 s). hull-init extends PCR 15 with the
+  frame's SHA-256 before decoding it, exactly as for the boot function's
+  partition, so the quote binds the same server ID, epoch and floor, and
+  every host keeps the one signed UKI. The HTTP server's `/provisioning`
+  object is then unused.
 
 ## Secure element on a BlueField-2
 

@@ -9,7 +9,8 @@
 //
 //   ethernet_mailbox_peer HELM_IF HULL_IF
 //
-// Checks: hull's hello is acknowledged; two signed commands are each taken
+// Checks: hull-init's provision_request is answered with helm's frame;
+// hull's hello is acknowledged; two signed commands are each taken
 // once and answered; an event reaches helm; a frame of another ethertype
 // sent to hull's interface never reaches hull's link (Requirement 2.3).
 // hull's end is first prepared with prepare_packet_port, as hull-init
@@ -25,6 +26,7 @@
 #include <poll.h>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <utility>
@@ -38,6 +40,8 @@
 #include "helm/mailbox_transport.hpp"
 #include "hull/ethernet_transport.hpp"
 #include "hull/mailbox_client.hpp"
+#include "hull/provision_fetch.hpp"
+#include "proto/provisioning.hpp"
 #include "hull/packet_port.hpp"
 
 namespace mb = ak::helm::mailbox;
@@ -124,6 +128,32 @@ auto main(int argc, char** argv) -> int {
                                        mailbox.host_slot(kind, slot);
                                    }};
     mailbox.set_transport(helm);
+
+    // First, as hull-init on an HTTP-booted host: the provisioning frame
+    // from helm, asked for before the epoch, while helm runs its loop.
+    const auto frame =
+        ak::proto::encode_provisioning({.server_id = server,
+                                        .boot_epoch = epoch,
+                                        .mailbox = ak::proto::MailboxTransport::ethernet});
+    if (!frame) {
+        return fail("encode provisioning");
+    }
+    helm.set_provisioning(*frame);
+    {
+        std::jthread helm_loop{[&helm](const std::stop_token& st) {
+            while (!st.stop_requested()) {
+                pollfd p{.fd = helm.fd(), .events = POLLIN, .revents = 0};
+                (void)::poll(&p, 1, poll_ms);
+                helm.pump();
+            }
+        }};
+        const auto got = ak::hull::fetch_provisioning(**hull_link, 5000ms);
+        if (!got || *got != *frame) {
+            return fail("provisioning over the link: " +
+                        (got ? std::string{"wrong frame"} : got.error()));
+        }
+    }
+
     ak::hull::EthernetTransport hull{**hull_link, epoch};
     ak::hull::MailboxClient client{hull, server, *verifier, sequence, handler};
     if (!client.attach()) {

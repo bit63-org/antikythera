@@ -39,6 +39,8 @@
 #include "helm/mailbox_transport.hpp"
 #include "hull/ethernet_transport.hpp"
 #include "hull/mailbox_client.hpp"
+#include "hull/provision_fetch.hpp"
+#include "proto/provisioning.hpp"
 #include "test_support.hpp"
 
 namespace mb = ak::helm::mailbox;
@@ -429,6 +431,55 @@ BOOST_AUTO_TEST_CASE(heartbeats_reach_hull) {
     BOOST_TEST(mailbox.post_command(destroy(1)));
     settle();
     BOOST_TEST(handler.seen == std::vector<std::uint64_t>{1});
+}
+
+// hull-init asks for the provisioning frame on the link before the agent
+// runs (hull/provision_fetch.hpp); helm answers whatever the epoch.
+struct PumpingLink final : ak::helm::FrameLink {
+    PumpingLink(Wire& w, EthernetMailbox& h) : wire{w}, helm{h} {}
+    auto send(std::span<const std::byte> payload) -> bool override {
+        const bool ok = wire.send(payload);
+        helm.pump();
+        return ok;
+    }
+    auto receive(std::span<std::byte> buffer) -> std::optional<std::size_t> override {
+        return wire.receive(buffer);
+    }
+    [[nodiscard]] auto fd() const noexcept -> int override { return -1; }
+    Wire& wire;
+    EthernetMailbox& helm;
+};
+
+BOOST_AUTO_TEST_CASE(hull_init_gets_the_provisioning_frame_before_the_epoch) {
+    PumpingLink link{hull_wire, helm};
+    ak::hull::ProvisionFetchStats stats;
+    // None chosen yet: empty answers, then the wait runs out.
+    const auto none = ak::hull::fetch_provisioning(link, 40ms, 5ms, &stats);
+    BOOST_REQUIRE(!none.has_value());
+    BOOST_TEST(none.error().find("no provisioning frame from helm") != std::string::npos);
+    BOOST_TEST(stats.empty_answers > 0U);
+
+    const auto frame =
+        ak::proto::encode_provisioning({.server_id = this_server,
+                                        .boot_epoch = epoch + 1,
+                                        .mailbox = ak::proto::MailboxTransport::ethernet});
+    BOOST_REQUIRE(frame.has_value());
+    helm.set_provisioning(*frame);
+    helm.set_epoch(static_cast<std::uint32_t>(epoch + 1));
+    const auto got = ak::hull::fetch_provisioning(link, 1s, 5ms);
+    BOOST_REQUIRE_MESSAGE(got.has_value(), (got ? std::string{} : got.error()));
+    BOOST_TEST((*got == *frame));
+    BOOST_TEST(helm.stats().provision_requests > 0U);
+    BOOST_TEST(helm.stats().wrong_epoch == 0U);
+
+    // An answer to a request never sent is not taken.
+    hull_wire.inbox.clear();
+    hull_wire.inbox.push_back(
+        mf::encode({.kind = mf::FrameKind::provision, .doorbell = 99, .provisioning = *frame}));
+    helm.set_provisioning({});
+    ak::hull::ProvisionFetchStats late;
+    BOOST_TEST(!ak::hull::fetch_provisioning(link, 20ms, 5ms, &late).has_value());
+    BOOST_TEST(late.ignored >= 1U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -239,6 +239,7 @@ add_library(ak_hull
   hull/helm_supervisor.cpp
   hull/host_setup.cpp
   hull/packet_port.cpp
+  hull/provision_fetch.cpp
   hull/jail.cpp
   hull/json.cpp
   hull/kvm_config.cpp

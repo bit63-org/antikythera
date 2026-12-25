@@ -65,6 +65,14 @@ using Sha256Digest = std::array<std::byte, 32>;
 [[nodiscard]] auto extend_pcr(const std::filesystem::path& device, std::uint32_t pcr,
                               const Sha256Digest& digest) -> std::expected<void, SetupFailure>;
 
+// Extends provisioning_pcr with the SHA-256 of `frame` through `tpm`,
+// then decodes it: the same measurement whichever way the frame came (the
+// boot function's partition, or helm over the mailbox link on an HTTP
+// Boot). `frame` must be exactly one frame (provisioning_frame_size).
+[[nodiscard]] auto measure_provisioning(std::span<const std::byte> frame,
+                                        const std::filesystem::path& tpm)
+    -> std::expected<proto::Provisioning, SetupFailure>;
+
 // Finds the provisioning partition, reads its first
 // proto::provisioning_size bytes from <dev>/<DEVNAME>, extends
 // provisioning_pcr with their digest through `tpm`, then decodes them.

@@ -234,6 +234,18 @@ auto read_measured_provisioning(const fs::path& sysfs, const fs::path& dev, cons
             return std::unexpected(failure("provisioning", "cannot read " + path.string()));
         }
     }
+    return measure_provisioning(frame, tpm);
+}
+
+auto measure_provisioning(std::span<const std::byte> frame, const fs::path& tpm)
+    -> std::expected<proto::Provisioning, SetupFailure> {
+    // Exactly one frame's bytes, so what is measured is what is decoded.
+    if (frame.size() < proto::provisioning_size ||
+        frame.size() != proto::provisioning_frame_size(frame)) {
+        return std::unexpected(
+            failure("provisioning",
+                    "a frame of " + std::to_string(frame.size()) + " bytes is not one frame"));
+    }
     // Measure first: nothing reads the frame before the TPM has seen it.
     const auto digest = sha256(frame);
     if (!digest) {

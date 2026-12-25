@@ -249,6 +249,32 @@ BOOST_AUTO_TEST_CASE(a_frame_with_a_cell_is_measured_whole) {
     BOOST_TEST((tpm.command() == hull::pcr_extend_command(hull::provisioning_pcr, *digest)));
 }
 
+// An HTTP-booted host's frame comes from helm over the mailbox link, and
+// is measured the same way before it is read; only exactly one frame is.
+BOOST_AUTO_TEST_CASE(a_frame_from_the_mailbox_is_measured_first) {
+    const auto f = frame();
+    {
+        FakeTpm tpm{0};
+        auto p = hull::measure_provisioning(f, tpm.path());
+        BOOST_REQUIRE_MESSAGE(p.has_value(), (p ? "" : p.error().step + ": " + p.error().detail));
+        BOOST_TEST(p->server_id == 77U);
+        const auto digest = hull::sha256(f);
+        BOOST_REQUIRE(digest.has_value());
+        BOOST_TEST((tpm.command() == hull::pcr_extend_command(hull::provisioning_pcr, *digest)));
+    }
+    // Refused before the TPM is touched: no TPM at all is needed to see it.
+    const std::filesystem::path no_tpm{"/nonexistent/tpm"};
+    auto longer = f;
+    longer.push_back(std::byte{0});
+    BOOST_TEST(hull::measure_provisioning(longer, no_tpm).error().step == "provisioning");
+    BOOST_TEST(hull::measure_provisioning(std::span{f}.first(8), no_tpm).error().step ==
+               "provisioning");
+    {
+        FakeTpm refuses{0x922};
+        BOOST_TEST(hull::measure_provisioning(f, refuses.path()).error().step == "measure");
+    }
+}
+
 BOOST_AUTO_TEST_CASE(fails_closed) {
     TempDir dir;
     const auto sys = dir.path() / "sys";

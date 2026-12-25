@@ -71,6 +71,11 @@ public:
     // limits it to its own functions.
     [[nodiscard]] virtual auto grant_group(std::uint32_t iommu_group) -> bool = 0;
     virtual auto revoke_group(std::uint32_t iommu_group) -> bool = 0;
+    // The same for a software board's vfio-user function socket on `kvm`
+    // (helm-kvm-guests task 4): grant makes it the VM's (0600), so no
+    // other tenant's VMM can connect to it; revoke gives it to root.
+    [[nodiscard]] virtual auto grant_socket(const std::filesystem::path& socket) -> bool = 0;
+    virtual auto revoke_socket(const std::filesystem::path& socket) -> bool = 0;
     // SIGKILL; harmless if it already exited.
     virtual auto kill() -> void = 0;
     // Blocks until the VMM exits and reaps it: its wait status in

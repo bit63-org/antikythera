@@ -49,7 +49,25 @@ auto pci_device_path(const std::filesystem::path& sysfs, const std::string& bdf)
     return sysfs / "bus" / "pci" / "devices" / bdf;
 }
 
+auto board_name(proto::SoftwareBoard board) noexcept -> const char* {
+    switch (board) {
+        case proto::SoftwareBoard::oar_net:
+            return "oar-net";
+        case proto::SoftwareBoard::oar_blk:
+            return "oar-blk";
+    }
+    return "unknown";
+}
+
+auto vfio_user_socket(const std::filesystem::path& dir, proto::SoftwareBoard board,
+                      std::uint16_t function) -> std::filesystem::path {
+    return dir / board_name(board) / ("function-" + std::to_string(function) + ".sock");
+}
+
 auto SysfsFunctionResetter::reset(const InventoryEntry& function) -> bool {
+    if (function.kind == FunctionKind::vfio_user) {
+        return true;
+    }
     if (function.bdf.empty() || function.bdf.find('/') != std::string::npos ||
         function.bdf.starts_with('.')) {
         return false;

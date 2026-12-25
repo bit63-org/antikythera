@@ -69,6 +69,12 @@ public:
         _granted.erase(group);
         return _vfio_dir.empty() || own(group, 0, 0);
     }
+    [[nodiscard]] auto grant_socket(const std::filesystem::path& socket) -> bool override {
+        return own_node(socket, _ids.uid, _ids.gid, S_IFSOCK);
+    }
+    auto revoke_socket(const std::filesystem::path& socket) -> bool override {
+        return own_node(socket, 0, 0, S_IFSOCK);
+    }
     auto kill() -> void override {
         if (_process) {
             (void)_process->signal(SIGKILL);
@@ -89,13 +95,18 @@ public:
 private:
     // chown and chmod 0600 the group's node, without following a link.
     [[nodiscard]] auto own(std::uint32_t group, uid_t uid, gid_t gid) const -> bool {
-        const auto node = _vfio_dir / std::to_string(group);
+        return own_node(_vfio_dir / std::to_string(group), uid, gid, S_IFCHR);
+    }
+    // chown and chmod 0600 `node`, which must be of file type `type`,
+    // without following a link.
+    [[nodiscard]] static auto own_node(const std::filesystem::path& node, uid_t uid, gid_t gid,
+                                       mode_t type) -> bool {
         const int fd = ::open(node.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) {
             return false;
         }
         struct stat st{};
-        const bool ok = ::fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) &&
+        const bool ok = ::fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == type &&
                         ::fchownat(fd, "", uid, gid, AT_EMPTY_PATH) == 0 &&
                         ::chmod(("/proc/self/fd/" + std::to_string(fd)).c_str(), 0600) == 0;
         ::close(fd);

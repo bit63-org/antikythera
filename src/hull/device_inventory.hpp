@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "helm/mailbox.hpp"
+#include "proto/report.hpp"
 
 namespace ak::hull {
 
@@ -34,11 +35,24 @@ enum class ResetMethod : std::uint8_t {
     flr,  // function-level reset (SR-IOV VFs)
 };
 
+// What a function is (helm-kvm-guests task 4): a PCI function passed
+// through by VFIO, or a function a software board serves over vfio-user
+// on `kvm`, which Cloud Hypervisor attaches with --user-device. A
+// vfio-user function has no address, group or reset method of its own:
+// the board resets it when its client disconnects.
+enum class FunctionKind : std::uint8_t {
+    pci,
+    vfio_user,
+};
+
 struct InventoryEntry {
     helm::mailbox::DeviceRef ref;
-    std::string bdf;  // "0000:03:00.1"
+    std::string bdf;  // "0000:03:00.1"; empty for vfio_user
     std::uint32_t iommu_group{0};
     ResetMethod reset{ResetMethod::bus};
+    FunctionKind kind{FunctionKind::pci};
+    proto::SoftwareBoard board{proto::SoftwareBoard::oar_net};  // vfio_user
+    std::uint16_t board_function{0};  // vfio_user: the board's own function number
 
     friend auto operator==(const InventoryEntry&, const InventoryEntry&) -> bool = default;
 };
@@ -61,8 +75,19 @@ private:
 };
 
 // The function's directory under sysfs: <sysfs>/bus/pci/devices/<bdf>.
+// SysfsFunctionResetter reports a vfio_user function reset without
+// touching sysfs: its board resets it.
 [[nodiscard]] auto pci_device_path(const std::filesystem::path& sysfs, const std::string& bdf)
     -> std::filesystem::path;
+
+// A software board's name as hull.conf and the inventory write it
+// ("oar-net", "oar-blk").
+[[nodiscard]] auto board_name(proto::SoftwareBoard board) noexcept -> const char*;
+
+// Where board `board` serves its function `function`:
+// <dir>/<board name>/function-<n>.sock.
+[[nodiscard]] auto vfio_user_socket(const std::filesystem::path& dir, proto::SoftwareBoard board,
+                                    std::uint16_t function) -> std::filesystem::path;
 
 class FunctionResetter {
 public:

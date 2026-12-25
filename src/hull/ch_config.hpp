@@ -63,6 +63,10 @@ struct VsockDevice {
 struct VmExtras {
     std::optional<VsockDevice> vsock;
     bool prefault{false};
+    // Guest memory a vfio-user server may map (memfd, `shared`): a tenant
+    // on `kvm`, whose NIC and disks are software boards' functions
+    // (task 4). Off everywhere else.
+    bool shared_memory{false};
     friend auto operator==(const VmExtras&, const VmExtras&) -> bool = default;
 };
 

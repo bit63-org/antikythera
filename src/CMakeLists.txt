@@ -249,7 +249,9 @@ add_library(ak_hull
   hull/resource_allocator.cpp
   hull/sequence_tracker.cpp
   hull/cell_keys.cpp
+  hull/sideband_relay.cpp
   hull/signature_verifier.cpp
+  hull/software_board.cpp
   hull/standing_starts.cpp
   hull/storage_relay/control.cpp
   hull/storage_relay/notify.cpp

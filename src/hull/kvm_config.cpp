@@ -249,12 +249,17 @@ auto KvmConfigParser::board(std::span<const std::string_view> w) -> Result {
         return bad("board oar-net ... | board oar-blk ...");
     }
     BoardRule rule;
-    // board oar-net cpus L memory M uplink pci BDF driver D  (11 words)
-    // board oar-blk cpus L memory M                         (6 words)
+    // board oar-net cpus L memory M uplink pci BDF driver D <tail>  (11 words)
+    // board oar-blk cpus L memory M <tail>                          (6 words)
+    // <tail> = slot N functions N [args ARG...]
+    std::size_t fixed = 0;
     if (w[1] == "oar-net") {
-        if (w.size() != 11 || w[2] != "cpus" || w[4] != "memory" || w[6] != "uplink" ||
+        fixed = 11;
+        if (w.size() < fixed || w[2] != "cpus" || w[4] != "memory" || w[6] != "uplink" ||
             w[7] != "pci" || w[9] != "driver") {
-            return bad("board oar-net cpus <list> memory <MiB> uplink pci <bdf> driver vfio|xdp");
+            return bad(
+                "board oar-net cpus <list> memory <MiB> uplink pci <bdf> driver vfio|xdp "
+                "slot <n> functions <n> [args ...]");
         }
         rule.board = proto::SoftwareBoard::oar_net;
         if (!valid_bdf(w[8])) {
@@ -269,8 +274,9 @@ auto KvmConfigParser::board(std::span<const std::string_view> w) -> Result {
             return bad("oar-net uplink driver is vfio or xdp");
         }
     } else if (w[1] == "oar-blk") {
-        if (w.size() != 6 || w[2] != "cpus" || w[4] != "memory") {
-            return bad("board oar-blk cpus <list> memory <MiB>");
+        fixed = 6;
+        if (w.size() < fixed || w[2] != "cpus" || w[4] != "memory") {
+            return bad("board oar-blk cpus <list> memory <MiB> slot <n> functions <n> [args ...]");
         }
         rule.board = proto::SoftwareBoard::oar_blk;
     } else {
@@ -286,9 +292,30 @@ auto KvmConfigParser::board(std::span<const std::string_view> w) -> Result {
         return bad("bad board memory");
     }
     rule.memory_mib = *m;
+    const auto tail = w.subspan(fixed);
+    if (tail.size() < 4 || tail[0] != "slot" || tail[2] != "functions" ||
+        (tail.size() > 4 && (tail[4] != "args" || tail.size() == 5))) {
+        return bad("a board line ends slot <n> functions <n> [args ARG...]");
+    }
+    const auto slot = decimal<unsigned>(tail[1], 0xFE);  // 0xFF means "no slot"
+    const auto functions = decimal<unsigned>(tail[3], max_board_functions);
+    if (!slot) {
+        return bad("bad board slot");
+    }
+    if (!functions || *functions == 0) {
+        return bad("board functions is 1 to 64");
+    }
+    rule.slot = static_cast<std::uint8_t>(*slot);
+    rule.functions = static_cast<std::uint16_t>(*functions);
+    for (std::size_t i = 5; i < tail.size(); ++i) {
+        rule.args.emplace_back(tail[i]);
+    }
     for (const auto& b : _boards) {
         if (b.board == rule.board) {
             return bad("board listed twice");
+        }
+        if (b.slot == rule.slot) {
+            return bad("two boards in one slot");
         }
     }
     _boards.push_back(std::move(rule));
@@ -412,6 +439,24 @@ auto kvm_helm_hugepages(const KvmConfig& config) -> std::uint32_t {
         pages += pages_for(s.memory_mib);
     }
     return pages;
+}
+
+auto kvm_board_inventory(const KvmConfig& config) -> std::vector<InventoryEntry> {
+    std::vector<InventoryEntry> out;
+    for (const auto& b : config.boards) {
+        const auto type = b.board == proto::SoftwareBoard::oar_net
+                              ? helm::mailbox::DeviceType::nic_vf
+                              : helm::mailbox::DeviceType::blk_fn;
+        for (std::uint16_t f = 0; f < b.functions; ++f) {
+            InventoryEntry e;
+            e.ref = {.slot = b.slot, .type = type, .function = f};
+            e.kind = FunctionKind::vfio_user;
+            e.board = b.board;
+            e.board_function = f;
+            out.push_back(std::move(e));
+        }
+    }
+    return out;
 }
 
 }  // namespace ak::hull

@@ -389,9 +389,14 @@ BOOST_AUTO_TEST_CASE(cgroup_writes_reject_bad_limits,
     unordered.cpus = {3, 2};
     auto no_mems = good;
     no_mems.mems.clear();
+    // No pages is a software board's cgroup (helm-kvm-guests task 4).
     auto no_pages = good;
     no_pages.hugepages = 0;
-    for (const auto& bad : {no_cpus, unordered, no_mems, no_pages}) {
+    const auto board = ak::hull::cgroup_writes(no_pages);
+    BOOST_TEST_REQUIRE(board.has_value());
+    BOOST_TEST((std::ranges::find(*board, std::pair<std::string, std::string>{
+                                              "hugetlb.1GB.max", "0"}) != board->end()));
+    for (const auto& bad : {no_cpus, unordered, no_mems}) {
         const auto r = ak::hull::cgroup_writes(bad);
         BOOST_TEST_REQUIRE(!r.has_value());
         BOOST_TEST(r.error().error == CgroupError::invalid_limits);

@@ -26,6 +26,12 @@
 //   LIST_VMS    the VMs by ID (mailbox.hpp, VmList).
 //   VM_STATUS   one VM's state, vCPUs, pages and device count.
 //
+// On `kvm` (helm-kvm-guests task 4) a function may be a software board's
+// vfio-user function: attach passes its socket with vm.add-user-device
+// instead of handing over a VFIO group, and its board resets it. When a
+// board restarts, replug_board() and poll_replugs() unplug and re-plug
+// each of its functions in the VMs holding them.
+//
 // Attach and detach (task 9, Requirement 7):
 //
 //   ATTACH_DEVICE / ATTACH_VOLUME
@@ -143,6 +149,23 @@ public:
     // kvm-guests Requirement 3.1). None: every CREATE_VM may go ahead.
     auto set_start_gate(std::function<bool()> gate) -> void { _start_gate = std::move(gate); }
 
+    // On `kvm` (task 4): what every tenant's configuration adds (shared
+    // memory, so the software boards can map it), and where the boards'
+    // vfio-user sockets are (vfio_user_socket()).
+    auto set_vm_extras(VmExtras extras) -> void { _extras = std::move(extras); }
+    auto set_user_device_dir(std::filesystem::path dir) -> void { _user_dir = std::move(dir); }
+
+    // A software board restarted: its functions vanished under the VMs
+    // holding them. Asks each VMM to remove every such function (the guest
+    // sees a hot-unplug), then poll_replugs() adds each back once the VMM
+    // no longer lists it (the re-plug). Returns how many it asked about.
+    auto replug_board(proto::SoftwareBoard board) -> std::size_t;
+    // One vm.info per VM with a pending re-plug; returns how many it added
+    // back. A function whose re-add fails is released (DEVICE_RELEASED,
+    // reset failed), so helm faults it rather than waiting.
+    auto poll_replugs() -> std::size_t;
+    [[nodiscard]] auto has_pending_replugs() const noexcept -> bool;
+
     using Clock = std::chrono::steady_clock;
     // For tests: the clock detach deadlines are measured on.
     auto set_clock(std::function<Clock::time_point()> now) -> void { _now = std::move(now); }
@@ -176,6 +199,7 @@ private:
         helm::mailbox::VmRunState state{helm::mailbox::VmRunState::created};
         std::vector<helm::mailbox::DeviceRef> devices;  // in attach order
         std::vector<PendingDetach> pending;
+        std::vector<helm::mailbox::DeviceRef> replugs;  // removed, to add back
     };
 
     // Resets and releases every function `vm` held (DEVICE_RELEASED each),
@@ -188,6 +212,7 @@ private:
     // then release_vm. Erases it from _vms.
     auto kill_vm(std::map<std::uint64_t, Vm>::iterator it) -> void;
     [[nodiscard]] auto holder_of(const helm::mailbox::DeviceRef& ref) const -> const Vm*;
+    [[nodiscard]] auto socket_of(const InventoryEntry& e) const -> std::filesystem::path;
     auto queue_event(helm::mailbox::Body event) -> void { _events.push_back(std::move(event)); }
 
     ResourceAllocator* _allocator;
@@ -200,6 +225,8 @@ private:
     SupervisorStats _stats;
     std::function<Clock::time_point()> _now{[] { return Clock::now(); }};
     std::function<bool()> _start_gate;
+    VmExtras _extras;
+    std::filesystem::path _user_dir{"/run/hull/boards"};
 };
 
 // The exit reason and status VM_EXITED reports for a VMM wait status: a

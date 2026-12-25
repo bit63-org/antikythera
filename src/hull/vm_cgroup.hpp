@@ -33,7 +33,8 @@ namespace ak::hull {
 struct CgroupLimits {
     std::vector<CpuId> cpus;                  // cpuset.cpus: the VM's cores, strictly ascending
     std::string mems{"0"};                    // cpuset.mems: NUMA nodes (one pool until NUMA lands)
-    std::uint32_t hugepages{0};               // hugetlb.1GB.max, in 1 GiB pages
+    std::uint32_t hugepages{0};               // hugetlb.1GB.max, in 1 GiB pages; 0 for a
+                                              // software board, which owns none
     std::uint32_t pids_max{0};                // pids.max; 0 writes nothing (inherit)
     std::optional<std::uint64_t> memory_max;  // memory.max in bytes (VMM overhead only:
                                               // hugetlb pages are not charged to memory)
@@ -47,7 +48,7 @@ struct CgroupLimits {
                               std::optional<std::uint64_t> memory_max) -> CgroupLimits;
 
 enum class CgroupError : std::uint8_t {
-    invalid_limits,  // empty or unordered cpuset, empty mems, zero pages
+    invalid_limits,  // empty or unordered cpuset, empty mems
     open_failed,     // the parent directory or a control file cannot be opened
     already_exists,  // vm-<id> exists: a stale VM must be removed first
     mkdir_failed,    // creating vm-<id> failed for another reason

@@ -206,6 +206,30 @@ mappings and keys again from helm over its reopened sideband. The tenant
 sees a NIC or disk hot-unplug and re-plug. That matches a card reset
 (`bluefield2-control-card` design, power table).
 
+- As built (task 4, `hull/software_board.hpp`, `hull/sideband_relay.hpp`):
+  - A board line ends `slot <n> functions <n> [args ARG...]`: helm names
+    the board's vfio-user functions by that slot (nic_vf for oar-net,
+    blk_fn for oar-blk; `kvm_board_inventory`), and the inventory line is
+    `<slot> <type> <function> vfio-user <board> <n>`.
+  - hull starts `ak-oar-net` / `ak-oar-blk` from its UKI with
+    `--sideband <dir>/<board>/sideband.sock`, one `--function
+    <dir>/<board>/function-<n>.sock` each, then `args`; the role's
+    underlay and uplink settings come with task 8. The jail allows only
+    the binary, the board's run directory, /dev/urandom, and /dev/vfio
+    plus /sys for a vfio uplink. Its cgroup has its CPUs, memory.max and
+    hugetlb.1GB.max 0: tenants on `kvm` are prefaulted and shared, so a
+    board only maps pages their VMMs already faulted.
+  - The run directory is 0711; a function socket becomes a VM's (0600)
+    only while that VM holds it (`VmmHandle::grant_socket`), so one
+    tenant's VMM cannot open another's function.
+  - A board exit is restarted alone after a 1 s pause, reported as
+    `HOST_FAULT` device_lost on the board's slot (detail: the wait
+    status), and every tenant function of that board is removed and,
+    once the VMM stops listing it, granted and added again.
+  - The sideband relay joins the active guest's vsock port (VsockLink
+    framing) to the board's seqpacket socket, one packet per frame,
+    bounded by mctp's packet size.
+
 ## Mailbox and sidebands
 
 The `dpu-profiles` task 3 code already splits the Ethernet mailbox into

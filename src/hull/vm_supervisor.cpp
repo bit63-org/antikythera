@@ -46,7 +46,7 @@ auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
         (void)_allocator->release(cmd.vm_id);
         return mb::Status::internal_error;
     }
-    if (auto r = (*vmm)->api().create(vm_config_json(*allocation, _payload)); !r) {
+    if (auto r = (*vmm)->api().create(vm_config_json(*allocation, _payload, _extras)); !r) {
         ++_stats.api_failures;
         vmm->reset();  // kills and reaps the VMM, frees its cgroup and UID
         (void)_allocator->release(cmd.vm_id);
@@ -56,7 +56,8 @@ auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
                                .allocation = std::move(*allocation),
                                .state = mb::VmRunState::created,
                                .devices = {},
-                               .pending = {}});
+                               .pending = {},
+                               .replugs = {}});
     ++_stats.created;
     return mb::Status::ok;
 }
@@ -88,7 +89,11 @@ auto VmSupervisor::release_vm(std::uint64_t vm_id, Vm& vm) -> void {
 auto VmSupervisor::release_function(std::uint64_t vm_id, Vm& vm, const mb::DeviceRef& ref) -> void {
     const auto* entry = _inventory->find(ref);
     if (entry != nullptr && vm.vmm) {
-        (void)vm.vmm->revoke_group(entry->iommu_group);
+        if (entry->kind == FunctionKind::pci) {
+            (void)vm.vmm->revoke_group(entry->iommu_group);
+        } else {
+            (void)vm.vmm->revoke_socket(socket_of(*entry));
+        }
     }
     const bool ok = entry != nullptr && _resetter->reset(*entry);
     if (!ok) {
@@ -98,6 +103,7 @@ auto VmSupervisor::release_function(std::uint64_t vm_id, Vm& vm, const mb::Devic
                                    .device = ref,
                                    .reset = ok ? mb::ResetResult::ok : mb::ResetResult::failed});
     std::erase(vm.devices, ref);
+    std::erase(vm.replugs, ref);
     std::erase_if(vm.pending, [&](const PendingDetach& p) { return p.ref == ref; });
 }
 
@@ -151,17 +157,27 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
     auto& vm = it->second;
     auto& api = vm.vmm->api();
     const auto id = device_id(ref);
-    if (!vm.vmm->grant_group(entry->iommu_group)) {
-        (void)vm.vmm->revoke_group(entry->iommu_group);
+    const bool pci = entry->kind == FunctionKind::pci;
+    const auto revoke = [&] {
+        if (pci) {
+            (void)vm.vmm->revoke_group(entry->iommu_group);
+        } else {
+            (void)vm.vmm->revoke_socket(socket_of(*entry));
+        }
+    };
+    if (pci ? !vm.vmm->grant_group(entry->iommu_group) : !vm.vmm->grant_socket(socket_of(*entry))) {
+        revoke();
         return mb::Status::internal_error;
     }
-    if (auto added = api.add_device(id, pci_device_path("/sys", entry->bdf)); !added) {
+    auto added = pci ? api.add_device(id, pci_device_path("/sys", entry->bdf))
+                     : api.add_user_device(id, socket_of(*entry));
+    if (!added) {
         ++_stats.api_failures;
         // A refusal is a refusal; after a timeout the VMM may have added
         // it anyway, and a function the VMM holds must stay booked to it.
         const bool ambiguous = added.error().error != VmmApiError::refused;
         if (!ambiguous || lists_device(api, id) != std::optional<bool>{true}) {
-            (void)vm.vmm->revoke_group(entry->iommu_group);
+            revoke();
             return mb::Status::internal_error;
         }
     }
@@ -172,7 +188,7 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
             // Not booted, so the VMM only drops it from the configuration.
             if (api.remove_device(id) || lists_device(api, id) == std::optional<bool>{false}) {
                 std::erase(vm.devices, ref);
-                (void)vm.vmm->revoke_group(entry->iommu_group);
+                revoke();
             }
             return mb::Status::internal_error;
         }
@@ -343,6 +359,68 @@ auto VmSupervisor::take_events() -> std::vector<mb::Body> {
                               std::make_move_iterator(_events.end())};
     _events.clear();
     return out;
+}
+
+auto VmSupervisor::socket_of(const InventoryEntry& e) const -> std::filesystem::path {
+    return vfio_user_socket(_user_dir, e.board, e.board_function);
+}
+
+auto VmSupervisor::replug_board(proto::SoftwareBoard board) -> std::size_t {
+    std::size_t asked = 0;
+    for (auto& [vm_id, vm] : _vms) {
+        for (const auto& ref : vm.devices) {
+            const auto* entry = _inventory->find(ref);
+            if (entry == nullptr || entry->kind != FunctionKind::vfio_user ||
+                entry->board != board || std::ranges::find(vm.replugs, ref) != vm.replugs.end()) {
+                continue;
+            }
+            // A running guest is asked to eject it; a created VM drops it
+            // at once. Either way poll_replugs() waits for the VMM to stop
+            // listing it.
+            (void)vm.vmm->api().remove_device(device_id(ref));
+            vm.replugs.push_back(ref);
+            ++asked;
+        }
+    }
+    return asked;
+}
+
+auto VmSupervisor::has_pending_replugs() const noexcept -> bool {
+    return std::ranges::any_of(_vms, [](const auto& kv) { return !kv.second.replugs.empty(); });
+}
+
+auto VmSupervisor::poll_replugs() -> std::size_t {
+    std::size_t added = 0;
+    for (auto& [vm_id, vm] : _vms) {
+        if (vm.replugs.empty()) {
+            continue;
+        }
+        auto& api = vm.vmm->api();
+        const auto info = api.info();
+        if (!info) {
+            ++_stats.api_failures;
+            continue;
+        }
+        const auto waiting = vm.replugs;
+        for (const auto& ref : waiting) {
+            const auto id = device_id(ref);
+            if (std::ranges::find(info->device_ids, id) != info->device_ids.end()) {
+                continue;  // the guest has not ejected it yet
+            }
+            std::erase(vm.replugs, ref);
+            // The restarted board made its sockets afresh, owned by itself:
+            // the VM gets this one again before the VMM reconnects.
+            const auto* entry = _inventory->find(ref);
+            if (entry != nullptr && vm.vmm->grant_socket(socket_of(*entry)) &&
+                api.add_user_device(id, socket_of(*entry))) {
+                ++added;
+                continue;
+            }
+            ++_stats.api_failures;
+            release_function(vm_id, vm, ref);
+        }
+    }
+    return added;
 }
 
 }  // namespace ak::hull

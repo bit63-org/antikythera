@@ -68,7 +68,7 @@ auto limits_for(const Allocation& allocation, std::uint32_t pids_max,
 auto cgroup_writes(const CgroupLimits& limits)
     -> std::expected<std::vector<std::pair<std::string, std::string>>, CgroupFailure> {
     const auto cpus = format_cpu_list(limits.cpus);
-    if (!cpus || cpus->empty() || limits.mems.empty() || limits.hugepages == 0) {
+    if (!cpus || cpus->empty() || limits.mems.empty()) {
         return std::unexpected(CgroupFailure{CgroupError::invalid_limits, {}, 0});
     }
     std::vector<std::pair<std::string, std::string>> out;

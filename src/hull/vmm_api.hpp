@@ -84,6 +84,11 @@ public:
     [[nodiscard]] virtual auto boot() -> Result = 0;
     [[nodiscard]] virtual auto add_device(std::string_view id, const std::filesystem::path& path)
         -> Result = 0;
+    // A vfio-user device (helm-kvm-guests task 4): a software board's
+    // function, served on `socket`. vm.remove-device removes it like any
+    // other device, and vm.info lists it with them.
+    [[nodiscard]] virtual auto add_user_device(std::string_view id,
+                                               const std::filesystem::path& socket) -> Result = 0;
     [[nodiscard]] virtual auto remove_device(std::string_view id) -> Result = 0;
     [[nodiscard]] virtual auto info() -> std::expected<VmmInfo, VmmApiFailure> = 0;
     [[nodiscard]] virtual auto shutdown_vmm() -> Result = 0;
@@ -137,6 +142,8 @@ public:
     [[nodiscard]] auto create(std::string_view config_json) -> Result override;
     [[nodiscard]] auto boot() -> Result override;
     [[nodiscard]] auto add_device(std::string_view id, const std::filesystem::path& path)
+        -> Result override;
+    [[nodiscard]] auto add_user_device(std::string_view id, const std::filesystem::path& socket)
         -> Result override;
     [[nodiscard]] auto remove_device(std::string_view id) -> Result override;
     [[nodiscard]] auto info() -> std::expected<VmmInfo, VmmApiFailure> override;

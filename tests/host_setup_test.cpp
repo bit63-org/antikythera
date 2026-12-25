@@ -570,6 +570,44 @@ BOOST_AUTO_TEST_CASE(round_trips) {
     BOOST_TEST(parse_inventory("")->empty());
 }
 
+// helm-kvm-guests task 4: a software board's vfio-user function.
+BOOST_AUTO_TEST_CASE(round_trips_vfio_user_functions) {
+    const std::vector<InventoryEntry> entries{
+        {.ref = {.slot = 3, .type = mb::DeviceType::nic_vf, .function = 1},
+         .bdf = "0000:03:00.1",
+         .iommu_group = 11,
+         .reset = ResetMethod::flr},
+        {.ref = {.slot = 8, .type = mb::DeviceType::nic_vf, .function = 0},
+         .bdf = {},
+         .iommu_group = 0,
+         .reset = ResetMethod::bus,
+         .kind = ak::hull::FunctionKind::vfio_user,
+         .board = ak::proto::SoftwareBoard::oar_net,
+         .board_function = 0},
+        {.ref = {.slot = 9, .type = mb::DeviceType::blk_fn, .function = 1},
+         .bdf = {},
+         .iommu_group = 0,
+         .reset = ResetMethod::bus,
+         .kind = ak::hull::FunctionKind::vfio_user,
+         .board = ak::proto::SoftwareBoard::oar_blk,
+         .board_function = 7},
+    };
+    const auto text = format_inventory(entries);
+    BOOST_TEST(text ==
+               "3 nic_vf 1 0000:03:00.1 11 flr\n8 nic_vf 0 vfio-user oar-net 0\n"
+               "9 blk_fn 1 vfio-user oar-blk 7\n");
+    const auto back = parse_inventory(text);
+    BOOST_TEST_REQUIRE(back.has_value());
+    BOOST_TEST((*back == entries));
+    BOOST_TEST(!parse_inventory("8 nic_vf 0 vfio-user oar-gpu 0\n").has_value());
+    BOOST_TEST(!parse_inventory("8 nic_vf 0 vfio-user oar-net x\n").has_value());
+    // The same board function twice.
+    BOOST_TEST(!parse_inventory("8 nic_vf 0 vfio-user oar-net 0\n8 nic_vf 1 vfio-user oar-net 0\n")
+                    .has_value());
+    BOOST_TEST(ak::hull::vfio_user_socket("/run/b", ak::proto::SoftwareBoard::oar_blk, 3) ==
+               std::filesystem::path{"/run/b/oar-blk/function-3.sock"});
+}
+
 BOOST_AUTO_TEST_CASE(rejects_a_bad_inventory) {
     const auto line = [](std::string_view t) {
         const auto r = parse_inventory(t);

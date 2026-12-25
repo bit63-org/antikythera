@@ -40,13 +40,20 @@ processes.
     supervisor, the compiled-in helm image keys and the vsock mailbox
     into hull-init and hull-agent.
 
-- [ ] 4. Software boards under hull
+- [x] 4. Software boards under hull
   - hull starts oar-net and oar-blk as jailed vfio-user servers with
     cgroup CPU sets and memory limits; inventory function kind
     `vfio-user <board> <function>`; `attach_device` passes them with
     `--user-device`; sideband sockets wired to the helm guest's vsock
     ports; board restart with tenant re-attach; host fault on restart
   - _Requirements: 3.3, 4.3, 5.4, 6.1, 10.7_
+  - As built: `hull/software_board.hpp` (jailed board launch, cgroup with
+    no huge pages, `BoardSupervisor` restarts and `HOST_FAULT`
+    device_lost), `hull/sideband_relay.hpp` (vsock stream to the board's
+    seqpacket socket), inventory kind `vfio-user`, `vm.add-user-device`,
+    per-VM function socket grants, `VmSupervisor::replug_board`. The
+    roles' own settings (underlay address, uplink) come with task 8;
+    helm's side of the vsock sidebands and the agent wiring with task 5.
 
 - [ ] 5. Failover and the helm group
   - heartbeat loss and CH exit detection; fence by kill; hot-plug of the

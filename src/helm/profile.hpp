@@ -44,12 +44,12 @@ namespace ak::helm {
     return std::nullopt;
 }
 
-// Whether this build has every interface the profile needs. The DPU
-// profiles wait for their mailbox transport, host power and boot delivery
-// (dpu-profiles tasks 3-5), so helm refuses them rather than starting
-// with pieces missing (Requirement 1.1).
+// Whether this build has every interface the profile needs (Requirement
+// 1.1). bluefield2 has its Ethernet mailbox, BMC power and HTTP Boot
+// (dpu-profiles tasks 3-5); bluefield3 waits for its paper checks (task
+// 9), so helm refuses it rather than starting with pieces missing.
 [[nodiscard]] constexpr auto profile_supported(proto::Profile p) noexcept -> bool {
-    return p == proto::Profile::harbor || p == proto::Profile::backplane;
+    return p != proto::Profile::bluefield3;
 }
 
 // How hull reaches the mailbox on this profile, written into every boot's

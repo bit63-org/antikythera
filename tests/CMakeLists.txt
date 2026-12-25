@@ -397,6 +397,15 @@ if(Python3_Interpreter_FOUND AND AK_OPENSSL_CLI)
                    $<TARGET_FILE:ak-bmc-power> ${Python3_EXECUTABLE}
                    ${PROJECT_SOURCE_DIR}/harbor/redfish_mock.py)
   set_tests_properties(redfish_harbor PROPERTIES TIMEOUT 120)
+  # dpu-profiles tasks 3-5, bluefield2-control-card tasks 3-4: ak-helm on
+  # the bluefield2 profile against the same mock, with veth ends for the
+  # host port and the mailbox. Root only; CI runs
+  # tests/helm_bluefield2_netns.sh under sudo.
+  add_test(NAME helm_bluefield2_netns
+           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/helm_bluefield2_netns.sh
+                   $<TARGET_FILE:ak-helm> ${Python3_EXECUTABLE}
+                   ${PROJECT_SOURCE_DIR}/harbor/redfish_mock.py)
+  set_tests_properties(helm_bluefield2_netns PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 endif()
 
 # harbor's sample ak-helm configuration must keep parsing.

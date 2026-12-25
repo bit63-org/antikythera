@@ -23,19 +23,31 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
   - _Requirements: 2.1-2.5, 8.1_
   - Done: codec, vectors and fuzz target, helm on a representor, hull
     over VFIO, and a netns test on a veth pair (#210, #213, #214).
-    Open: hull on `AF_PACKET` and the harbor case.
+    ak-helm runs the `bluefield2` profile with it (`mailbox-link`, now
+    required there). Open: hull on `AF_PACKET` and the harbor case.
 
 - [ ] 4. Host power through the BMC
   - `HostPower` interface; `RedfishPower` and `IpmiPower`; BMC
     credentials sealed; harbor case against a Redfish mock; unenrolled
     helm keeps the host off
   - _Requirements: 3.1-3.5, 8.1_
+  - Done: the interface, both BMCs, sealed credentials, the Redfish mock
+    case (#215), and ak-helm on `bluefield2` (`bmc-redfish`/`bmc-ipmi`;
+    `bmc-credentials` seals an operator's file into the store and
+    removes it; the host is parked, never powered off, per
+    bluefield2-control-card Requirement 3.1) with a netns case against
+    the mock (`tests/helm_bluefield2_netns.sh`). Open: harbor's
+    bluefield2 VM mode running this helm.
 
 - [ ] 5. HTTP boot from helm
   - `HttpBootServer` (one-client DHCPv4, two-object HTTP) from the image
     cache; stops on hull's first frame; harbor boots OVMF HTTP Boot over
     the veth host port; PCR 15 test
   - _Requirements: 4.1-4.3_
+  - Done: the server, DHCP and the writer (#217); ak-helm serves it on
+    `http-boot`, giving the representor 10.255.255.1/30 itself. Open:
+    OVMF HTTP Boot in harbor's bluefield2 VM mode, and the provisioning
+    carrier with its PCR 15 test (the note on #217).
 
 - [ ] 6. Software secure element on the card
   - eMMC paths, permissions and Secure Boot notes for `bluefield2`;

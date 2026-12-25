@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Clark Rawlins
 // SPDX-License-Identifier: Apache-2.0
 
-// Fuzzes the sealed BMC credentials record and ipmitool's power status
-// line (.kiro/specs/dpu-profiles/ Requirement 3.3). A record that decodes
-// must encode back to the same bytes.
+// Fuzzes the sealed BMC credentials record, the operator's credentials
+// file and ipmitool's power status line (.kiro/specs/dpu-profiles/
+// Requirement 3.3). A record that decodes must encode back to the same
+// bytes; credentials the file gives must encode.
 
 #include <algorithm>
 #include <cstddef>
@@ -24,6 +25,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             std::abort();
         }
     }
-    static_cast<void>(helm::parse_ipmi_power_status({reinterpret_cast<const char*>(data), size}));
+    const std::string_view text{reinterpret_cast<const char*>(data), size};
+    if (const auto f = helm::parse_bmc_credentials_file(text); f) {
+        if (!helm::encode_bmc_credentials(*f)) {
+            std::abort();
+        }
+    }
+    static_cast<void>(helm::parse_ipmi_power_status(text));
     return 0;
 }

@@ -174,6 +174,11 @@ struct HttpBootSocketsConfig {
     // The TCP listener's address; nullopt: the server's server_ip. Port 0
     // in the server's config picks a free one (http_port() says which).
     std::optional<Ipv4Address> http_address;
+    // Give the interface the server's end of the /30 (server_ip and
+    // subnet_mask) and bring it up before binding: the representor is
+    // helm's alone, so helm configures it (ak-helm sets this; tests on
+    // loopback do not). Needs CAP_NET_ADMIN.
+    bool assign_address{false};
 };
 
 class HttpBootSockets {

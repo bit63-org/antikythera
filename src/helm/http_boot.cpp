@@ -4,8 +4,10 @@
 #include "helm/http_boot.hpp"
 
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -357,10 +359,53 @@ HttpBootSockets::~HttpBootSockets() {
     }
 }
 
+namespace {
+
+// SIOCSIFADDR, SIOCSIFNETMASK and IFF_UP on `interface`: the representor
+// takes the server's end of the link. 0 or an errno.
+auto assign_link_address(const std::string& interface, Ipv4Address address, Ipv4Address mask)
+    -> int {
+    if (interface.empty() || interface.size() >= IFNAMSIZ) {
+        return EINVAL;
+    }
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return errno;
+    }
+    ifreq req{};
+    std::memcpy(req.ifr_name, interface.data(), interface.size());
+    const auto set = [&](unsigned long request, Ipv4Address a) {
+        const auto sa = to_sockaddr(a, 0);
+        std::memcpy(&req.ifr_addr, &sa, sizeof(sa));
+        return ::ioctl(fd, request, &req) == 0;
+    };
+    int err = 0;
+    if (!set(SIOCSIFADDR, address) || !set(SIOCSIFNETMASK, mask) ||
+        ::ioctl(fd, SIOCGIFFLAGS, &req) != 0) {
+        err = errno;
+    } else if ((req.ifr_flags & IFF_UP) == 0) {
+        req.ifr_flags = static_cast<short>(req.ifr_flags | IFF_UP);
+        if (::ioctl(fd, SIOCSIFFLAGS, &req) != 0) {
+            err = errno;
+        }
+    }
+    ::close(fd);
+    return err;
+}
+
+}  // namespace
+
 auto HttpBootSockets::open(HttpBootSocketsConfig config, HttpBootServer& server)
     -> std::expected<std::unique_ptr<HttpBootSockets>, int> {
     std::unique_ptr<HttpBootSockets> s{new HttpBootSockets{std::move(config), server}};
     const int one = 1;
+    if (s->_config.assign_address) {
+        if (const int err = assign_link_address(s->_config.interface, server.config().server_ip,
+                                                server.config().subnet_mask);
+            err != 0) {
+            return std::unexpected(err);
+        }
+    }
 
     s->_udp = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (s->_udp < 0) {

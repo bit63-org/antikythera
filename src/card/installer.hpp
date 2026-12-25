@@ -35,16 +35,19 @@ struct BootEntries {
     -> std::expected<BootEntries, helm::EfiError>;
 
 enum class KeepStoreError : std::uint8_t {
-    no_table,  // the disk has no table of ours to keep the store from
-    no_store,  // the old table has no ak-store
-    moved,     // the planned ak-store does not have the old one's extent
+    no_table,     // the disk has no table of ours to keep the store from
+    no_store,     // the old table has no ak-store
+    moved,        // the planned ak-store does not have the old one's extent
+    no_state,     // the old table has no ak-state
+    state_moved,  // the planned ak-state does not have the old one's extent
 };
 
 [[nodiscard]] auto to_string(KeepStoreError e) noexcept -> const char*;
 
 // A reinstall the controller asked to keep the sealed store (Requirement
-// 5.5): the new plan takes the old ak-store's extent and GUID, so the
-// store's bytes are neither moved nor wiped. Without that request the
+// 5.5): the new plan takes the old ak-store's and ak-state's extents and
+// GUIDs, so the store's bytes and helm's files (the store is sealed under
+// the key they hold) are neither moved nor wiped. Without that request the
 // installer wipes the store, and the controller has decommissioned the
 // server first.
 [[nodiscard]] auto keep_store(GptLayout& plan, const GptLayout& old)

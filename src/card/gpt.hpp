@@ -86,6 +86,7 @@ struct CardLayoutSizes {
     std::uint64_t esp{std::uint64_t{512} << 20};
     std::uint64_t root{std::uint64_t{4} << 30};
     std::uint64_t store{std::uint64_t{4} << 30};
+    std::uint64_t state{std::uint64_t{64} << 20};
     std::uint64_t min_cache{std::uint64_t{1} << 30};
 };
 

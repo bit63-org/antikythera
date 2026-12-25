@@ -213,7 +213,7 @@ target_link_libraries(ak-bmc-power PRIVATE ak::helm ak::warnings ak::hardening)
 # ak-card-init, its PID 1, with the configuration parser and cgroup
 # set-up in ak_card so they are tested off the card; ak-card-pack, which
 # writes the image container (proto/card_image.hpp).
-add_library(ak_card card/gpt.cpp card/init_config.cpp card/installer.cpp card/net_setup.cpp card/supervisor.cpp)
+add_library(ak_card card/gpt.cpp card/init_config.cpp card/installer.cpp card/net_setup.cpp card/partitions.cpp card/supervisor.cpp)
 add_library(ak::card ALIAS ak_card)
 target_link_libraries(ak_card PUBLIC ak::hull PRIVATE ak::warnings ak::hardening)
 add_executable(ak-card-init card/init_main.cpp)

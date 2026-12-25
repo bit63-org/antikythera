@@ -58,6 +58,9 @@ inline constexpr std::string_view card_root_label_a = "ak-root-a";
 inline constexpr std::string_view card_root_label_b = "ak-root-b";
 inline constexpr std::string_view card_store_label = "ak-store";
 inline constexpr std::string_view card_cache_label = "ak-cache";
+// helm's files (master key, store anchor, audit log): ext4, mounted by
+// ak-card-init at /var/lib/ak and kept with the store on a reinstall.
+inline constexpr std::string_view card_state_label = "ak-state";
 inline constexpr std::uint64_t min_card_store_size = std::uint64_t{2} << 30;
 inline constexpr std::string_view card_entry_a = "ak-card-a";
 inline constexpr std::string_view card_entry_b = "ak-card-b";
@@ -84,6 +87,7 @@ struct CardLayout {
     CardPartition root_a;
     CardPartition root_b;
     CardPartition store;
+    CardPartition state;
     CardPartition cache;
     [[nodiscard]] auto root(proto::CardSlot s) const -> const CardPartition& {
         return s == proto::CardSlot::a ? root_a : root_b;

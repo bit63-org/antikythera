@@ -394,13 +394,15 @@ BOOST_AUTO_TEST_CASE(partitions_are_found_by_name) {
     add("mmcblk0p2", "ak-root-a", 4194304);
     add("mmcblk0p3", "ak-root-b", 4194304);
     add("mmcblk0p4", "ak-store", 4194304);
+    add("mmcblk0p5", "ak-state", 131072);
     const auto missing = helm::find_card_layout(s.dir, "/dev");
     BOOST_TEST((missing.error().error == helm::LayoutError::missing_partition));
     BOOST_TEST(missing.error().label == "ak-cache");
-    add("mmcblk0p5", "ak-cache", 8388608);
+    add("mmcblk0p6", "ak-cache", 8388608);
     const auto l = helm::find_card_layout(s.dir, "/dev").value();
     BOOST_TEST(l.root(CardSlot::b).device == fs::path{"/dev/mmcblk0p3"});
     BOOST_TEST(l.store.size == (std::uint64_t{2} << 30));
+    BOOST_TEST(l.state.device == fs::path{"/dev/mmcblk0p5"});
     add("mmcblk0p4", "ak-store", 4194303);
     BOOST_TEST((helm::find_card_layout(s.dir, "/dev").error().error ==
                 helm::LayoutError::store_too_small));

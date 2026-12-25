@@ -9,6 +9,7 @@
 #
 #   /init             ak-card-install (src/card/install_main.cpp)
 #   /usr/sbin/mkfs.fat  to format the ESP (dosfstools)
+#   /usr/sbin/mke2fs    to format ak-state, helm's files (e2fsprogs)
 #   /payload/         the card image's parts from card/build-image.sh:
 #                     uki-a.efi, uki-b.efi and root.img
 #
@@ -20,7 +21,7 @@
 #
 # Usage: card/build-installer.sh --arch arm64|x86_64 --bin-dir DIR
 #            --image-dir DIR --kernel IMAGE --out DIR [--sysroot DIR]
-#            [--mkfs-fat PATH] [--stub EFI_STUB] [--key KEY --cert CERT |
+#            [--mkfs-fat PATH] [--mke2fs PATH] [--stub EFI_STUB] [--key KEY --cert CERT |
 #            --unsigned] [--initramfs-only] [-- INSTALLER_ARG...]
 #   --image-dir  card/build-image.sh's --out (a full image, not --root-only)
 #   --kernel     harbor/kernel/build.sh --variant card-installer --build
@@ -46,6 +47,7 @@ kernel=""
 out=""
 sysroot="/"
 mkfs_fat=""
+mke2fs=""
 stub=""
 key=""
 cert=""
@@ -61,6 +63,7 @@ while [[ $# -gt 0 ]]; do
         --out) out="$2"; shift 2 ;;
         --sysroot) sysroot="$2"; shift 2 ;;
         --mkfs-fat) mkfs_fat="$2"; shift 2 ;;
+        --mke2fs) mke2fs="$2"; shift 2 ;;
         --stub) stub="$2"; shift 2 ;;
         --key) key="$2"; shift 2 ;;
         --cert) cert="$2"; shift 2 ;;
@@ -84,6 +87,9 @@ done
 mkfs_fat="${mkfs_fat:-${sysroot%/}/usr/sbin/mkfs.fat}"
 [[ -f "${mkfs_fat}" ]] || mkfs_fat="${sysroot%/}/sbin/mkfs.fat"
 [[ -f "${mkfs_fat}" ]] || die "mkfs.fat for ${arch} not found (dosfstools; --mkfs-fat)"
+mke2fs="${mke2fs:-${sysroot%/}/usr/sbin/mke2fs}"
+[[ -f "${mke2fs}" ]] || mke2fs="${sysroot%/}/sbin/mke2fs"
+[[ -f "${mke2fs}" ]] || die "mke2fs for ${arch} not found (e2fsprogs; --mke2fs)"
 command -v cpio >/dev/null || die "cpio not found"
 
 mkdir -p "${out}"
@@ -93,6 +99,7 @@ rm -rf "${root}"
 mkdir -p "${root}"/{proc,sys,dev,run,payload}
 install_bin "${bin_dir}/ak-card-install" /init
 install_bin "${mkfs_fat}" /usr/sbin/mkfs.fat
+install_bin "${mke2fs}" /usr/sbin/mke2fs
 for part in uki-a.efi uki-b.efi root.img; do
     cp "${image_dir}/${part}" "${root}/payload/${part}"
 done

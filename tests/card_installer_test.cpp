@@ -90,9 +90,9 @@ BOOST_AUTO_TEST_CASE(crc32_and_guids) {
 
 BOOST_AUTO_TEST_CASE(the_layout_fits_the_card_and_aligns) {
     const auto l = plan();
-    BOOST_TEST_REQUIRE(l.partitions.size() == 5U);
-    const char* names[] = {"ak-esp", "ak-root-a", "ak-root-b", "ak-store", "ak-cache"};
-    for (std::size_t i = 0; i < 5; ++i) {
+    BOOST_TEST_REQUIRE(l.partitions.size() == 6U);
+    const char* names[] = {"ak-esp", "ak-root-a", "ak-root-b", "ak-store", "ak-state", "ak-cache"};
+    for (std::size_t i = 0; i < 6; ++i) {
         BOOST_TEST(l.partitions[i].name == names[i]);
         BOOST_TEST(l.partitions[i].first_lba % card::gpt_alignment == 0U);
         BOOST_TEST((l.partitions[i].last_lba + 1) % card::gpt_alignment == 0U);
@@ -101,7 +101,8 @@ BOOST_AUTO_TEST_CASE(the_layout_fits_the_card_and_aligns) {
     BOOST_TEST((l.partitions[3].type == card::linux_data_type));
     BOOST_TEST(l.find("ak-store")->sectors() * card::sector_size >= helm::min_card_store_size);
     BOOST_TEST(l.find("ak-root-a")->sectors() * card::sector_size == 4 * gib);
-    BOOST_TEST(l.partitions[4].last_lba < l.disk_sectors - card::gpt_primary_sectors);
+    BOOST_TEST(l.find("ak-state")->sectors() * card::sector_size == 64 * (gib >> 10));
+    BOOST_TEST(l.partitions[5].last_lba < l.disk_sectors - card::gpt_primary_sectors);
     BOOST_TEST((card::plan_card_layout(13 * gib, {}, counter_guids()).error() ==
                 GptError::disk_too_small));
 }
@@ -163,12 +164,24 @@ BOOST_AUTO_TEST_CASE(the_store_is_kept_only_where_it_was) {
                  }).value();
     BOOST_TEST_REQUIRE(card::keep_store(again, old).has_value());
     BOOST_TEST((again.find("ak-store")->unique == old.find("ak-store")->unique));
+    BOOST_TEST((again.find("ak-state")->unique == old.find("ak-state")->unique));
     auto bigger = plan(32 * gib);
     BOOST_TEST((card::keep_store(bigger, old).error() == card::KeepStoreError::moved));
     auto none = old;
     none.partitions.erase(none.partitions.begin() + 3);
     auto p = plan();
     BOOST_TEST((card::keep_store(p, none).error() == card::KeepStoreError::no_store));
+    // A table from before ak-state: refused, and the plan is unchanged.
+    auto stateless = old;
+    stateless.partitions.erase(stateless.partitions.begin() + 4);
+    auto q = plan();
+    const auto before = q;
+    BOOST_TEST((card::keep_store(q, stateless).error() == card::KeepStoreError::no_state));
+    BOOST_TEST((q.partitions == before.partitions));
+    auto shifted = old;
+    shifted.partitions[4].last_lba -= card::gpt_alignment;
+    auto r = plan();
+    BOOST_TEST((card::keep_store(r, shifted).error() == card::KeepStoreError::state_moved));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -52,7 +52,12 @@ The eMMC layout it writes (GPT, 1 MiB aligned):
 | `ak-root-a` | 4 GiB             | slot A root (erofs + dm-verity)        |
 | `ak-root-b` | 4 GiB             | slot B root                            |
 | `ak-store`  | 4 GiB             | helm's sealed store (wiped)            |
+| `ak-state`  | 64 MiB, ext4      | helm's master key, store anchor and audit log, at `/var/lib/ak` (wiped) |
 | `ak-cache`  | the rest, ≥ 1 GiB | boot and image cache (wiped)           |
+
+A reinstall with `--keep-store` keeps both `ak-store` and `ak-state`:
+the store is sealed under the keys `ak-state` holds, so one is no use
+without the other.
 
 DPU mode and the host restriction are set only when the installer UKI
 was built with the NVIDIA MFT tools (`mlxconfig`, `mlxprivhost`) and

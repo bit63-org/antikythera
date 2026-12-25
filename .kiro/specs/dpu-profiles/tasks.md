@@ -53,6 +53,11 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
   - eMMC paths, permissions and Secure Boot notes for `bluefield2`;
     enrollment as a host with no TPM; controller placement flag
   - _Requirements: 5.1-5.3_
+  - Done: the files live on `ak-state` (ext4, `/var/lib/ak`, 0700),
+    made by the installer and mounted by ak-card-init; how the master
+    key is protected at rest is in bluefield2-control-card's design
+    "helm's files: `ak-state`". Open: the enrollment window and
+    placement flag are kythira metal's side.
 
 - [ ] 7. Guest NICs on VFs
   - oar-net guest port on a representor (AF_XDP); guest NICs from the

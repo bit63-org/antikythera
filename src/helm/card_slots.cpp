@@ -135,7 +135,7 @@ auto find_card_layout(const std::filesystem::path& sys_block, const std::filesys
     const std::pair<std::string_view, CardPartition*> wanted[] = {
         {card_esp_label, &layout.esp},       {card_root_label_a, &layout.root_a},
         {card_root_label_b, &layout.root_b}, {card_store_label, &layout.store},
-        {card_cache_label, &layout.cache},
+        {card_state_label, &layout.state},   {card_cache_label, &layout.cache},
     };
     for (const auto& [label, part] : wanted) {
         const auto f = found.find(label);

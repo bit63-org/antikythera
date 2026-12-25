@@ -11,10 +11,13 @@
 //   1. mount /proc, /sys, /dev and, under UEFI, efivarfs;
 //   2. plan the eMMC layout (card/gpt.hpp) for the disk's size; with
 //      --keep-store (a reinstall the controller asked to keep the sealed
-//      store) take the old table's ak-store extent, else wipe the store
-//      (the controller decommissioned the server first, Requirement 5.5);
+//      store) take the old table's ak-store and ak-state extents, else
+//      wipe both (the controller decommissioned the server first,
+//      Requirement 5.5);
 //   3. write the partition table and have the kernel read it;
-//   4. format the ESP (mkfs.fat) and write both slots: the same root to
+//   4. format the ESP (mkfs.fat) and, unless kept, ak-state (mke2fs -t
+//      ext4: helm's master key, store anchor and audit log), and write
+//      both slots: the same root to
 //      ak-root-a and ak-root-b and each slot's UKI, read back;
 //   5. under UEFI, the ak-card-a and ak-card-b boot entries first in
 //      BootOrder, the card UEFI's own HTTP Boot after them;
@@ -257,10 +260,12 @@ auto main(int argc, char** argv) -> int {
         !pwrite_all(disk, gpt->backup, gpt->backup_lba * sector_size) || ::fsync(disk) != 0) {
         die("cannot write the partition table");
     }
-    // Wipe what must not survive: the store (unless kept) and the cache.
+    // Wipe what must not survive: the store and helm's files (unless
+    // kept) and the cache.
     const std::vector<std::byte> zeros(std::size_t{16} << 20);
-    for (const auto label : {helm::card_store_label, helm::card_cache_label}) {
-        if (label == helm::card_store_label && o.keep_store) {
+    for (const auto label :
+         {helm::card_store_label, helm::card_state_label, helm::card_cache_label}) {
+        if (label != helm::card_cache_label && o.keep_store) {
             continue;
         }
         const auto* p = plan->find(label);
@@ -295,6 +300,13 @@ auto main(int argc, char** argv) -> int {
     }
     if (!run({"/usr/sbin/mkfs.fat", "-F", "32", "-n", "AK-ESP", layout->esp.device.string()})) {
         die("cannot format the ESP");
+    }
+    // Lazy init off: the card may lose power any time after the install,
+    // and nothing should still be writing the inode tables then.
+    if (!o.keep_store && !run({"/usr/sbin/mke2fs", "-q", "-F", "-t", "ext4", "-L", "ak-state", "-E",
+                               "lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0", "-m", "0",
+                               layout->state.device.string()})) {
+        die("cannot format ak-state");
     }
     const auto root = read_all(o.payload / "root.img");
     const auto uki_a = read_all(o.payload / "uki-a.efi");

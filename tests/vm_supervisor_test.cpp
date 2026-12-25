@@ -255,6 +255,26 @@ BOOST_AUTO_TEST_CASE(create_starts_a_vmm_with_the_allocation,
     BOOST_TEST(h.supervisor.take_events().empty());
 }
 
+// helm-kvm-guests task 3 (Requirements 3.1, 3.5): on kvm no tenant starts
+// while the start gate is closed, and helm's own guests' IDs are never a
+// tenant's.
+BOOST_AUTO_TEST_CASE(create_honours_the_kvm_start_gate,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    BOOST_TEST((h.supervisor.create(
+                    {.vm_id = ak::hull::helm_guest_vm_id(1), .vcpus = 1, .memory_mib = 1024}) ==
+                mb::Status::conflict));
+    bool open = false;
+    h.supervisor.set_start_gate([&] { return open; });
+    BOOST_TEST((h.supervisor.create({.vm_id = 5, .vcpus = 1, .memory_mib = 1024}) ==
+                mb::Status::conflict));
+    BOOST_TEST(h.launcher.logs.empty());  // nothing was launched or allocated
+    BOOST_TEST(h.allocator.free_cores() == 4U);
+    open = true;
+    BOOST_TEST(
+        (h.supervisor.create({.vm_id = 5, .vcpus = 1, .memory_mib = 1024}) == mb::Status::ok));
+}
+
 BOOST_AUTO_TEST_CASE(create_refuses_without_partial_allocation,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     Harness h;

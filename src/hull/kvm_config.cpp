@@ -1,0 +1,417 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#include "hull/kvm_config.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <set>
+
+#include "hull/host_setup.hpp"
+
+namespace ak::hull {
+
+namespace {
+
+using Result = std::expected<void, std::string>;
+
+auto bad(std::string why) -> Result {
+    return std::unexpected(std::move(why));
+}
+
+template<typename T> auto decimal(std::string_view s, T max) -> std::optional<T> {
+    if (s.empty() || s.size() > 20 ||
+        !std::ranges::all_of(s, [](char c) { return c >= '0' && c <= '9'; }) ||
+        (s.size() > 1 && s[0] == '0')) {
+        return std::nullopt;
+    }
+    T v{};
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || ptr != s.data() + s.size() || v > max) {
+        return std::nullopt;
+    }
+    return v;
+}
+
+// "0x" and one to eight lower-case hex digits.
+auto hex32(std::string_view s) -> std::optional<std::uint32_t> {
+    if (s.size() < 3 || s.size() > 10 || !s.starts_with("0x")) {
+        return std::nullopt;
+    }
+    s.remove_prefix(2);
+    if (!std::ranges::all_of(
+            s, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) {
+        return std::nullopt;
+    }
+    std::uint32_t v = 0;
+    std::from_chars(s.data(), s.data() + s.size(), v, 16);
+    return v;
+}
+
+// A non-empty strict cpulist.
+auto cpus(std::string_view s) -> std::optional<std::vector<CpuId>> {
+    auto l = parse_cpu_list(s);
+    if (!l || l->empty()) {
+        return std::nullopt;
+    }
+    return std::move(*l);
+}
+
+auto memory(std::string_view s) -> std::optional<std::uint32_t> {
+    const auto m = decimal<std::uint32_t>(s, max_kvm_memory_mib);
+    if (!m || *m == 0) {
+        return std::nullopt;
+    }
+    return m;
+}
+
+auto absolute_normal(std::string_view s) -> bool {
+    const std::filesystem::path p{s};
+    return s.starts_with('/') && p.lexically_normal() == p && p.has_filename();
+}
+
+auto pages_for(std::uint32_t mib) -> std::uint32_t {
+    return (mib + mib_per_hugepage - 1) / mib_per_hugepage;
+}
+
+}  // namespace
+
+auto KvmConfigParser::line(std::span<const std::string_view> w)
+    -> std::optional<std::expected<void, std::string>> {
+    const auto keyword = w[0];
+    if (keyword == "profile") {
+        if (w.size() != 2) {
+            return bad("profile takes one name");
+        }
+        if (w[1] != "kvm") {
+            // The other profiles need no line: their mailbox line says
+            // where helm is.
+            return bad("hull.conf names only profile kvm");
+        }
+        if (_profile) {
+            return bad("second profile line");
+        }
+        _profile = true;
+        return Result{};
+    }
+    std::optional<Result> r;
+    if (keyword == "helm-guest") {
+        r = helm_guest(w);
+    } else if (keyword == "helm-control-port") {
+        r = control_port(w);
+    } else if (keyword == "helm-disk") {
+        r = helm_disk(w);
+    } else if (keyword == "board") {
+        r = board(w);
+    } else if (keyword == "tpm-proxy") {
+        r = tpm_proxy(w);
+    } else {
+        return std::nullopt;
+    }
+    _any = true;
+    return r;
+}
+
+auto KvmConfigParser::helm_guest(std::span<const std::string_view> w) -> Result {
+    if (_helm) {
+        return bad("second helm-guest line");
+    }
+    HelmGuestRule rule;
+    std::optional<std::uint8_t> max;
+    std::optional<std::vector<HelmSeat>> standby_cpus;
+    std::optional<std::uint32_t> standby_memory;
+    bool have_cpus = false;
+    bool have_memory = false;
+    bool have_image = false;
+    if (w.size() % 2 != 1) {
+        return bad("helm-guest takes <key> <value> pairs");
+    }
+    for (std::size_t i = 1; i + 1 < w.size(); i += 2) {
+        const auto key = w[i];
+        const auto value = w[i + 1];
+        if (key == "cpus" && !have_cpus) {
+            auto c = cpus(value);
+            if (!c) {
+                return bad("bad helm-guest cpus");
+            }
+            rule.active.cpus = std::move(*c);
+            have_cpus = true;
+        } else if (key == "memory" && !have_memory) {
+            const auto m = memory(value);
+            if (!m) {
+                return bad("bad helm-guest memory");
+            }
+            rule.active.memory_mib = *m;
+            have_memory = true;
+        } else if (key == "max" && !max) {
+            const auto m = decimal<unsigned>(value, proto::max_helm_group_guests);
+            if (!m || *m == 0) {
+                return bad("helm-guest max is 1 to 3");
+            }
+            max = static_cast<std::uint8_t>(*m);
+        } else if (key == "standby-cpus" && !standby_cpus) {
+            std::vector<HelmSeat> seats;
+            std::string_view rest = value;
+            while (true) {
+                const auto slash = rest.find('/');
+                auto c = cpus(rest.substr(0, slash));
+                if (!c) {
+                    return bad("bad helm-guest standby-cpus");
+                }
+                seats.push_back(HelmSeat{.cpus = std::move(*c), .memory_mib = 0});
+                if (slash == std::string_view::npos) {
+                    break;
+                }
+                rest.remove_prefix(slash + 1);
+            }
+            standby_cpus = std::move(seats);
+        } else if (key == "standby-memory" && !standby_memory) {
+            const auto m = memory(value);
+            if (!m) {
+                return bad("bad helm-guest standby-memory");
+            }
+            standby_memory = m;
+        } else if (key == "image" && !have_image) {
+            if (!absolute_normal(value)) {
+                return bad("helm-guest image is not an absolute normal path");
+            }
+            rule.image = std::filesystem::path{value};
+            have_image = true;
+        } else {
+            return bad("unknown or repeated helm-guest key");
+        }
+    }
+    if (!have_cpus || !have_memory) {
+        return bad("helm-guest needs cpus and memory");
+    }
+    const std::uint8_t n = max.value_or(1);
+    if (n == 1) {
+        if (standby_cpus || standby_memory) {
+            return bad("standby-cpus and standby-memory need max 2 or 3");
+        }
+    } else {
+        if (!standby_cpus || !standby_memory) {
+            return bad("max 2 or 3 needs standby-cpus and standby-memory");
+        }
+        if (standby_cpus->size() != n - 1U) {
+            return bad("standby-cpus needs one list per standby (max - 1)");
+        }
+        for (auto& s : *standby_cpus) {
+            s.memory_mib = *standby_memory;
+        }
+        rule.standbys = std::move(*standby_cpus);
+    }
+    _helm = std::move(rule);
+    return {};
+}
+
+auto KvmConfigParser::control_port(std::span<const std::string_view> w) -> Result {
+    if (_control_port) {
+        return bad("second helm-control-port line");
+    }
+    if (w.size() == 3 && w[1] == "pci") {
+        if (!valid_bdf(w[2])) {
+            return bad("bad helm-control-port address");
+        }
+        _control_port =
+            ControlPortRule{.kind = ControlPortKind::pci, .bdf = std::string{w[2]}, .vlan = 0};
+        return {};
+    }
+    if (w.size() == 4 && w[1] == "oar-net" && w[2] == "vlan") {
+        const auto vlan = decimal<unsigned>(w[3], 4094);
+        if (!vlan || *vlan == 0) {
+            return bad("helm-control-port vlan is 1 to 4094");
+        }
+        _control_port = ControlPortRule{.kind = ControlPortKind::oar_net_vlan,
+                                        .bdf = {},
+                                        .vlan = static_cast<std::uint16_t>(*vlan)};
+        return {};
+    }
+    return bad("helm-control-port pci <bdf> | helm-control-port oar-net vlan <n>");
+}
+
+auto KvmConfigParser::helm_disk(std::span<const std::string_view> w) -> Result {
+    if (_helm_disk) {
+        return bad("second helm-disk line");
+    }
+    if (w.size() != 3 || w[1] != "pci") {
+        return bad("helm-disk pci <bdf>");
+    }
+    if (!valid_bdf(w[2])) {
+        return bad("bad helm-disk address");
+    }
+    _helm_disk = std::string{w[2]};
+    return {};
+}
+
+auto KvmConfigParser::board(std::span<const std::string_view> w) -> Result {
+    if (w.size() < 2) {
+        return bad("board oar-net ... | board oar-blk ...");
+    }
+    BoardRule rule;
+    // board oar-net cpus L memory M uplink pci BDF driver D  (11 words)
+    // board oar-blk cpus L memory M                         (6 words)
+    if (w[1] == "oar-net") {
+        if (w.size() != 11 || w[2] != "cpus" || w[4] != "memory" || w[6] != "uplink" ||
+            w[7] != "pci" || w[9] != "driver") {
+            return bad("board oar-net cpus <list> memory <MiB> uplink pci <bdf> driver vfio|xdp");
+        }
+        rule.board = proto::SoftwareBoard::oar_net;
+        if (!valid_bdf(w[8])) {
+            return bad("bad oar-net uplink address");
+        }
+        rule.uplink_bdf = std::string{w[8]};
+        if (w[10] == "vfio") {
+            rule.driver = UplinkDriver::vfio;
+        } else if (w[10] == "xdp") {
+            rule.driver = UplinkDriver::xdp;
+        } else {
+            return bad("oar-net uplink driver is vfio or xdp");
+        }
+    } else if (w[1] == "oar-blk") {
+        if (w.size() != 6 || w[2] != "cpus" || w[4] != "memory") {
+            return bad("board oar-blk cpus <list> memory <MiB>");
+        }
+        rule.board = proto::SoftwareBoard::oar_blk;
+    } else {
+        return bad("unknown board");
+    }
+    auto c = cpus(w[3]);
+    if (!c) {
+        return bad("bad board cpus");
+    }
+    rule.cpus = std::move(*c);
+    const auto m = memory(w[5]);
+    if (!m) {
+        return bad("bad board memory");
+    }
+    rule.memory_mib = *m;
+    for (const auto& b : _boards) {
+        if (b.board == rule.board) {
+            return bad("board listed twice");
+        }
+    }
+    _boards.push_back(std::move(rule));
+    return {};
+}
+
+auto KvmConfigParser::tpm_proxy(std::span<const std::string_view> w) -> Result {
+    if (_tpm) {
+        return bad("second tpm-proxy line");
+    }
+    if (w.size() != 4 || w[2] != "nv-range") {
+        return bad("tpm-proxy <device> nv-range 0x<first>-0x<last>");
+    }
+    if (!absolute_normal(w[1])) {
+        return bad("tpm-proxy device is not an absolute normal path");
+    }
+    const auto dash = w[3].find('-');
+    if (dash == std::string_view::npos) {
+        return bad("bad tpm-proxy nv-range");
+    }
+    const auto first = hex32(w[3].substr(0, dash));
+    const auto last = hex32(w[3].substr(dash + 1));
+    if (!first || !last || *first > *last || *first < tpm_nv_index_first ||
+        *last > tpm_nv_index_last) {
+        return bad("tpm-proxy nv-range is NV index handles 0x01000000-0x01ffffff, first <= last");
+    }
+    _tpm =
+        TpmProxyRule{.device = std::filesystem::path{w[1]}, .nv_first = *first, .nv_last = *last};
+    return {};
+}
+
+auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, std::string> {
+    if (!_profile) {
+        if (_any) {
+            return std::unexpected(
+                "helm-guest, helm-control-port, helm-disk, board and "
+                "tpm-proxy need profile kvm");
+        }
+        return std::optional<KvmConfig>{};
+    }
+    if (!_helm || !_control_port || !_helm_disk) {
+        return std::unexpected("profile kvm needs helm-guest, helm-control-port and helm-disk");
+    }
+    KvmConfig cfg{.helm = *_helm,
+                  .control_port = *_control_port,
+                  .helm_disk = *_helm_disk,
+                  .boards = _boards,
+                  .tpm = _tpm};
+    std::ranges::sort(cfg.boards, {}, &BoardRule::board);
+    const auto* net = [&]() -> const BoardRule* {
+        for (const auto& b : cfg.boards) {
+            if (b.board == proto::SoftwareBoard::oar_net) {
+                return &b;
+            }
+        }
+        return nullptr;
+    }();
+    if (cfg.control_port.kind == ControlPortKind::oar_net_vlan && net == nullptr) {
+        return std::unexpected("helm-control-port oar-net needs board oar-net");
+    }
+    // No CPU in two places.
+    std::set<CpuId> seen;
+    std::size_t listed = 0;
+    auto take = [&](const std::vector<CpuId>& l) {
+        listed += l.size();
+        seen.insert(l.begin(), l.end());
+    };
+    for (const auto& s : kvm_seats(cfg)) {
+        take(s.cpus);
+    }
+    for (const auto& b : cfg.boards) {
+        take(b.cpus);
+    }
+    if (seen.size() != listed) {
+        return std::unexpected("a CPU is in two helm seats or boards");
+    }
+    // No PCI function in two places.
+    std::set<std::string_view> functions{cfg.helm_disk};
+    if (cfg.control_port.kind == ControlPortKind::pci &&
+        !functions.insert(cfg.control_port.bdf).second) {
+        return std::unexpected("helm-control-port and helm-disk name the same function");
+    }
+    if (net != nullptr && !functions.insert(net->uplink_bdf).second) {
+        return std::unexpected("oar-net's uplink is also the control port or the helm disk");
+    }
+    return std::optional<KvmConfig>{std::move(cfg)};
+}
+
+auto kvm_seats(const KvmConfig& config) -> std::vector<HelmSeat> {
+    std::vector<HelmSeat> seats{config.helm.active};
+    seats.insert(seats.end(), config.helm.standbys.begin(), config.helm.standbys.end());
+    return seats;
+}
+
+auto kvm_reserved_cpus(const KvmConfig& config) -> std::vector<CpuId> {
+    std::set<CpuId> all;
+    for (const auto& s : kvm_seats(config)) {
+        all.insert(s.cpus.begin(), s.cpus.end());
+    }
+    for (const auto& b : config.boards) {
+        all.insert(b.cpus.begin(), b.cpus.end());
+    }
+    return {all.begin(), all.end()};
+}
+
+auto kvm_tenant_cpus(std::span<const CpuId> guest_cpus, const KvmConfig& config)
+    -> std::vector<CpuId> {
+    const auto reserved = kvm_reserved_cpus(config);
+    std::vector<CpuId> out;
+    for (const auto c : guest_cpus) {
+        if (!std::ranges::binary_search(reserved, c)) {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+auto kvm_helm_hugepages(const KvmConfig& config) -> std::uint32_t {
+    std::uint32_t pages = 0;
+    for (const auto& s : kvm_seats(config)) {
+        pages += pages_for(s.memory_mib);
+    }
+    return pages;
+}
+
+}  // namespace ak::hull

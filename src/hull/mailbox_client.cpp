@@ -134,7 +134,9 @@ auto MailboxClient::service() -> bool {
     }
 
     // A signed command was accepted: this boot's standing starts are over
-    // (cold-start Requirement 4.5).
+    // (cold-start Requirement 4.5). On kvm the agent also opens the tenant
+    // start gate on it (helm-kvm-guests Requirement 3.1).
+    ++_stats.signed_accepted;
     if (_standing != nullptr) {
         _standing->close();
     }

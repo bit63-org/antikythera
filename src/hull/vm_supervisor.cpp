@@ -26,6 +26,9 @@ auto exit_report(int wait_status) noexcept -> std::pair<mb::ExitReason, std::uin
 }
 
 auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
+    if (is_helm_guest_vm_id(cmd.vm_id) || (_start_gate && !_start_gate())) {
+        return mb::Status::conflict;
+    }
     if (_vms.contains(cmd.vm_id)) {
         return mb::Status::conflict;
     }

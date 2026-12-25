@@ -236,10 +236,12 @@ add_library(ak_hull
   hull/command_auth.cpp
   hull/cpu_topology.cpp
   hull/device_inventory.cpp
+  hull/helm_supervisor.cpp
   hull/host_setup.cpp
   hull/packet_port.cpp
   hull/jail.cpp
   hull/json.cpp
+  hull/kvm_config.cpp
   hull/mailbox_client.cpp
   hull/mailbox_transport.cpp
   hull/ethernet_transport.cpp

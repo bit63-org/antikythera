@@ -144,6 +144,8 @@ ak_add_test(vm_supervisor_test SOURCES vm_supervisor_test.cpp LIBS ak::hull)
 # hull-init and the agent's setup (task 3): host_setup_test runs hull-init
 # over a fake sysfs tree; capabilities_test drops in a forked child.
 ak_add_test(host_setup_test   SOURCES host_setup_test.cpp   LIBS ak::hull)
+# helm-kvm-guests task 3: hull.conf's kvm lines, the helm supervisor.
+ak_add_test(hull_kvm_test SOURCES hull_kvm_test.cpp LIBS ak::hull)
 target_compile_definitions(host_setup_test PRIVATE HULL_INIT_PATH="$<TARGET_FILE:hull-init>")
 add_dependencies(host_setup_test hull-init)
 ak_add_test(capabilities_test SOURCES capabilities_test.cpp LIBS ak::hull)

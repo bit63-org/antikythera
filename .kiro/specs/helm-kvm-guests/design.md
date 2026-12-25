@@ -109,6 +109,33 @@ tpm-proxy /dev/tpmrm0 nv-range 0x01c10000-0x01c100ff
   sideband sockets, control port, helm disk) move only to an `active`
   guest after the previous active is `fenced`.
 
+- As built (task 3, `hull/kvm_config.hpp`, `hull/helm_supervisor.hpp`):
+  - `helm-guest` takes `cpus`, `memory`, and with `max 2` or `3` one
+    `standby-cpus` list per standby separated by `/` (`1,49/2,50`) and
+    one `standby-memory`; `image` names the delivered file (default
+    `/.extra/helm-guest.img`, descriptor beside it with `.akhi`). A guest
+    keeps its seat for life: a promoted standby stays on its own CPUs and
+    the replacement takes the freed seat. Guest IDs are seat numbers
+    1-3, and their VMMs use VM IDs `0xFFFFFFFFFFFFFF00 | id`, which
+    `CREATE_VM` refuses (`conflict`).
+  - `profile kvm` replaces the `mailbox` line. Every seat and board CPU
+    leaves the tenant set (`kvm_tenant_cpus`), so the allocator also
+    refuses any core with a held-back thread, and helm seats' 1 GiB pages
+    come off the tenant pool (`kvm_helm_hugepages`). hull has no capacity
+    message on the mailbox; its allocator is what tenants are placed
+    against, and hull-agent's start line prints it.
+  - A helm guest is the existing `JailedVmmLauncher` with the verified
+    image as its kernel; `vm_config_json` gains `VmExtras` (vsock CID 3
+    with its socket in the VM's run directory, `prefault`). Mailbox port
+    1024, sideband ports from 1025.
+  - The supervisor promotes the lowest-seat standby when nothing is
+    active, and only once every earlier grant was given back by a reap:
+    kill, wait, then each VFIO group back to root. A guest that cannot
+    take its devices is fenced like a failed one. `VmSupervisor`'s start
+    gate stays closed until a guest is active and the agent has seen a
+    signed command or a verified standing set
+    (`MailboxClientStats::signed_accepted`).
+
 ### Active, standby and fencing
 
 ```

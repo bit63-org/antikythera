@@ -20,6 +20,9 @@
 //   VMM exit    a VMM that exits without DESTROY_VM (the guest powered off,
 //               the VMM crashed or was killed) produces VM_EXITED, then the
 //               same reset and release sequence (Requirement 6.4).
+//               A VM ID of helm's own guests (helm_guest_vm_id) is
+//               refused with `conflict`, as is any CREATE_VM while the
+//               start gate (set_start_gate) is closed.
 //   LIST_VMS    the VMs by ID (mailbox.hpp, VmList).
 //   VM_STATUS   one VM's state, vCPUs, pages and device count.
 //
@@ -135,6 +138,11 @@ public:
     auto poll_detaches() -> std::size_t;
     [[nodiscard]] auto has_pending_detaches() const noexcept -> bool;
 
+    // On `kvm`: asked before every CREATE_VM, which is refused with
+    // `conflict` while it says no (HelmSupervisor::tenants_allowed, helm-
+    // kvm-guests Requirement 3.1). None: every CREATE_VM may go ahead.
+    auto set_start_gate(std::function<bool()> gate) -> void { _start_gate = std::move(gate); }
+
     using Clock = std::chrono::steady_clock;
     // For tests: the clock detach deadlines are measured on.
     auto set_clock(std::function<Clock::time_point()> now) -> void { _now = std::move(now); }
@@ -191,6 +199,7 @@ private:
     std::deque<helm::mailbox::Body> _events;
     SupervisorStats _stats;
     std::function<Clock::time_point()> _now{[] { return Clock::now(); }};
+    std::function<bool()> _start_gate;
 };
 
 // The exit reason and status VM_EXITED reports for a VMM wait status: a

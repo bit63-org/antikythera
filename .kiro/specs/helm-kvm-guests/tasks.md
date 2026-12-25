@@ -23,7 +23,7 @@ processes.
     length framing; heartbeat frames sent from helm's main loop
   - _Requirements: 5.1-5.3, 10.3_
 
-- [ ] 3. hull's helm supervisor
+- [x] 3. hull's helm supervisor
   - `hull.conf` directives (`profile kvm`, `helm-guest`, `helm-control-port`,
     `helm-disk`, `board`, `tpm-proxy`) with parser tests; starts helm
     guests under the existing Cloud Hypervisor jail (direct kernel boot,
@@ -33,6 +33,12 @@ processes.
     fenced; tenant cores exclude helm and board cores; capacity report
     subtracts them; no tenant start before the first signed command
   - _Requirements: 1.3, 3.1, 3.2, 3.4, 3.5, 4.1, 4.2, 4.4, 4.5, 10.1, 10.2_
+  - As built: `hull/kvm_config.hpp` (the lines, `kvm_tenant_cpus`,
+    `kvm_helm_hugepages`), `hull/helm_supervisor.hpp` (image check,
+    `JailedHelmGuestLauncher`, `HelmSupervisor`), `VmSupervisor`'s start
+    gate. hull-init refuses `profile kvm` until task 5 wires the
+    supervisor, the compiled-in helm image keys and the vsock mailbox
+    into hull-init and hull-agent.
 
 - [ ] 4. Software boards under hull
   - hull starts oar-net and oar-blk as jailed vfio-user servers with

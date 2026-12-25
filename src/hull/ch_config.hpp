@@ -49,6 +49,27 @@ struct BootPayload {
 [[nodiscard]] auto vm_config_json(const Allocation& allocation, const BootPayload& payload)
     -> std::string;
 
+// What a helm guest has that a tenant does not (.kiro/specs/helm-kvm-
+// guests/ task 3): a vsock device whose host end is Cloud Hypervisor's
+// hybrid Unix socket (the guest connects to CID 2, and the VMM connects to
+// `<socket>_<port>` on the host), and memory faulted in when the VM is
+// created, so a helm guest never waits on the kernel for a page.
+struct VsockDevice {
+    std::uint32_t cid{3};  // the guest's CID; 0-2 are reserved
+    std::filesystem::path socket;
+    friend auto operator==(const VsockDevice&, const VsockDevice&) -> bool = default;
+};
+
+struct VmExtras {
+    std::optional<VsockDevice> vsock;
+    bool prefault{false};
+    friend auto operator==(const VmExtras&, const VmExtras&) -> bool = default;
+};
+
+// vm_config_json(allocation, payload) with `extras` added.
+[[nodiscard]] auto vm_config_json(const Allocation& allocation, const BootPayload& payload,
+                                  const VmExtras& extras) -> std::string;
+
 // The VMM's command line: the API socket, Cloud Hypervisor's own seccomp
 // filter, and nothing else (the VM itself comes over the socket).
 [[nodiscard]] auto ch_argv(const std::filesystem::path& binary,

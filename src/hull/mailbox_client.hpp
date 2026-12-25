@@ -77,7 +77,8 @@ public:
 };
 
 struct MailboxClientStats {
-    std::uint64_t commands{0};  // reached the handler
+    std::uint64_t commands{0};         // reached the handler
+    std::uint64_t signed_accepted{0};  // signed commands whose signature and sequence passed
     std::uint64_t malformed{0};
     std::uint64_t bad_signature{0};
     std::uint64_t replayed{0};

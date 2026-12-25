@@ -36,6 +36,18 @@ namespace ak::hull {
 
 using VmId = std::uint64_t;
 
+// The VM IDs of helm's own guests on `kvm` (hull/helm_supervisor.hpp):
+// the very top of the range, which helm never gives a tenant. Their
+// cores and pages are the helm seats', never this allocator's, and a
+// tenant command naming one is refused (helm-kvm-guests Requirement 3.5).
+inline constexpr VmId helm_guest_vm_id_base = 0xFFFF'FFFF'FFFF'FF00U;
+[[nodiscard]] constexpr auto helm_guest_vm_id(std::uint8_t guest) noexcept -> VmId {
+    return helm_guest_vm_id_base | guest;
+}
+[[nodiscard]] constexpr auto is_helm_guest_vm_id(VmId id) noexcept -> bool {
+    return (id & ~VmId{0xFF}) == helm_guest_vm_id_base;
+}
+
 inline constexpr std::uint64_t hugepage_bytes = std::uint64_t{1} << 30U;
 inline constexpr std::uint32_t mib_per_hugepage = 1024;
 

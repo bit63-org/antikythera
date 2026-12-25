@@ -8,6 +8,12 @@
 // when frames or their acknowledgements are lost, responses and events
 // arrive once and in order, a new agent never acts on a command meant for
 // the last one, and frames from another boot are dropped.
+//
+// Built twice: as ethernet_mailbox_test over the in-memory link, and as
+// ethernet_mailbox_vsock_test (AK_TEST_OVER_VSOCK) with every frame that
+// is not lost crossing a real VsockLink pair on a Unix socketpair, as the
+// `kvm` profile carries the same frames (.kiro/specs/helm-kvm-guests/
+// task 2).
 
 #define BOOST_TEST_MODULE ethernet_mailbox_test
 #include <boost/test/unit_test.hpp>
@@ -17,13 +23,17 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
+#include <sys/socket.h>
+
 #include "ed25519_test_support.hpp"
 #include "helm/ethernet_mailbox.hpp"
 #include "helm/frame_link.hpp"
+#include "helm/vsock_link.hpp"
 #include "helm/mailbox.hpp"
 #include "helm/mailbox_frame.hpp"
 #include "helm/mailbox_transport.hpp"
@@ -54,8 +64,15 @@ constexpr mb::ServerId this_server = 7;
 constexpr std::uint64_t epoch = 0x1'0000'0005;  // only the low 32 bits travel
 constexpr std::uint64_t sample_vm = 42;
 
+#ifdef AK_TEST_OVER_VSOCK
+constexpr bool over_vsock = true;
+#else
+constexpr bool over_vsock = false;
+#endif
+
 // One end of a point-to-point link. `drop` decides, per frame sent, whether
-// it is lost on the way.
+// it is lost on the way. Over vsock, a frame that is not lost is written to
+// this end's VsockLink and read off the peer's into its inbox.
 class Wire final : public ak::helm::FrameLink {
 public:
     auto send(std::span<const std::byte> payload) -> bool override {
@@ -66,10 +83,28 @@ public:
         if (drop && drop(payload)) {
             return true;  // gone on the wire
         }
+        if (stream) {
+            return stream->send(payload);
+        }
         peer->inbox.emplace_back(payload.begin(), payload.end());
         return true;
     }
+    // Moves every frame the stream has whole into the inbox.
+    auto pull() -> void {
+        if (!stream) {
+            return;
+        }
+        std::array<std::byte, ak::helm::default_vsock_max_payload> buf{};
+        while (const auto n = stream->receive(buf)) {
+            inbox.emplace_back(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(*n));
+        }
+    }
+    [[nodiscard]] auto idle() -> bool {
+        pull();
+        return inbox.empty();
+    }
     auto receive(std::span<std::byte> buffer) -> std::optional<std::size_t> override {
+        pull();
         if (inbox.empty()) {
             return std::nullopt;
         }
@@ -88,7 +123,20 @@ public:
     std::vector<std::vector<std::byte>> sent;
     std::function<bool(std::span<const std::byte>)> drop;
     bool refuse{false};
+    std::unique_ptr<ak::helm::VsockLink> stream;  // over vsock only
 };
+
+// Joins two wires by a socketpair, each end a VsockLink.
+auto join_by_vsock(Wire& a, Wire& b) -> void {
+    std::array<int, 2> fds{};
+    BOOST_REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.data()) == 0);
+    auto left = ak::helm::VsockLink::adopt(fds[0]);
+    auto right = ak::helm::VsockLink::adopt(fds[1]);
+    BOOST_REQUIRE(left.has_value());
+    BOOST_REQUIRE(right.has_value());
+    a.stream = std::move(*left);
+    b.stream = std::move(*right);
+}
 
 auto kind_of(std::span<const std::byte> frame) -> mf::FrameKind {
     return static_cast<mf::FrameKind>(frame[5]);
@@ -147,6 +195,15 @@ struct Rig {
                            [this] { return now; }};
     MailboxClient client{hull, this_server, verifier, sequence, handler};
 
+    // Joined before the transports below are built, so attach() reads the
+    // stream from its start.
+    bool joined = [this] {
+        if (over_vsock) {
+            join_by_vsock(helm_wire, hull_wire);
+        }
+        return true;
+    }();
+
     Rig() {
         helm_wire.peer = &hull_wire;
         hull_wire.peer = &helm_wire;
@@ -160,11 +217,11 @@ struct Rig {
     // due, until the link is quiet.
     auto settle() -> void {
         for (int round = 0; round < 50; ++round) {
-            const bool quiet = helm_wire.inbox.empty() && hull_wire.inbox.empty();
+            const bool quiet = helm_wire.idle() && hull_wire.idle();
             helm.pump();
             helm.tick();
             (void)client.service();
-            if (quiet && helm_wire.inbox.empty() && hull_wire.inbox.empty()) {
+            if (quiet && helm_wire.idle() && hull_wire.idle()) {
                 return;
             }
         }
@@ -298,6 +355,7 @@ BOOST_AUTO_TEST_CASE(no_command_is_taken_before_hello_is_acknowledged) {
     settle();
     BOOST_TEST(!hull.hello_acknowledged());
     // A command helm sent before it saw the new hello is not taken.
+    helm_wire.pull();
     helm_wire.inbox.clear();
     hull_wire.inbox.push_back(mf::encode({.kind = mf::FrameKind::command,
                                           .epoch = static_cast<std::uint32_t>(epoch),
@@ -348,6 +406,29 @@ BOOST_AUTO_TEST_CASE(a_full_queue_drops_the_oldest) {
         BOOST_TEST(client.send_event(mb::VmExited{.vm_id = vm}));
     }
     BOOST_TEST(hull.stats().dropped_unacked == 2U);
+}
+
+// helm-kvm-guests task 2: heartbeats from helm's loop reach hull, numbered,
+// and are never acknowledged or taken for anything else.
+BOOST_AUTO_TEST_CASE(heartbeats_reach_hull) {
+    BOOST_TEST(!hull.last_heartbeat().has_value());
+    helm.enable_heartbeat(5s);
+    settle();  // the first is sent at once
+    BOOST_TEST(hull.stats().heartbeats == 1U);
+    BOOST_TEST(hull.heartbeat_number() == 1U);
+    BOOST_TEST((hull.last_heartbeat() == now));
+    later();  // 100 ms on: not due
+    BOOST_TEST(hull.stats().heartbeats == 1U);
+    now += 5s;
+    settle();
+    BOOST_TEST(hull.stats().heartbeats == 2U);
+    BOOST_TEST(hull.heartbeat_number() == 2U);
+    BOOST_TEST(helm.stats().heartbeats == 2U);
+    BOOST_TEST(hull.stats().unexpected == 0U);
+    // A command still goes through between them.
+    BOOST_TEST(mailbox.post_command(destroy(1)));
+    settle();
+    BOOST_TEST(handler.seen == std::vector<std::uint64_t>{1});
 }
 
 BOOST_AUTO_TEST_SUITE_END()

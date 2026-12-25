@@ -137,9 +137,25 @@ auto EthernetMailbox::pump() -> void {
     }
 }
 
+auto EthernetMailbox::enable_heartbeat(std::chrono::milliseconds interval) -> void {
+    const std::scoped_lock lock{_mutex};
+    _heartbeat = interval;
+    _last_heartbeat.reset();
+}
+
 auto EthernetMailbox::tick() -> void {
     const std::scoped_lock lock{_mutex};
     const auto t = now();
+    if (_heartbeat && (!_last_heartbeat || t - *_last_heartbeat >= *_heartbeat)) {
+        // Counted from 1; a wrap after 680 years at 5 s is harmless.
+        ++_heartbeat_count;
+        if (send_locked({.kind = mf::FrameKind::heartbeat,
+                         .epoch = _epoch,
+                         .doorbell = _heartbeat_count})) {
+            ++_stats.heartbeats;
+        }
+        _last_heartbeat = t;
+    }
     if (!_pending || t - _pending->sent < _resend) {
         return;
     }

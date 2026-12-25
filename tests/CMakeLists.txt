@@ -105,6 +105,11 @@ ak_add_test(mailbox_client_test     SOURCES mailbox_client_test.cpp     LIBS ak:
 ak_add_test(mailbox_transport_test SOURCES mailbox_transport_test.cpp LIBS ak::hull ak::helm)
 ak_add_test(mailbox_frame_test SOURCES mailbox_frame_test.cpp LIBS ak::helm)
 ak_add_test(ethernet_mailbox_test SOURCES ethernet_mailbox_test.cpp LIBS ak::hull ak::helm)
+# helm-kvm-guests task 2: the same cases with the frames crossing a real
+# VsockLink pair.
+ak_add_test(ethernet_mailbox_vsock_test SOURCES ethernet_mailbox_test.cpp LIBS ak::hull ak::helm)
+target_compile_definitions(ethernet_mailbox_vsock_test PRIVATE AK_TEST_OVER_VSOCK)
+ak_add_test(vsock_link_test SOURCES vsock_link_test.cpp LIBS ak::hull ak::helm)
 ak_add_test(virtio_net_driver_test SOURCES virtio_net_driver_test.cpp
             LIBS ak::hull ak::helm ak::oar_net)
 ak_add_test(standing_starts_test    SOURCES standing_starts_test.cpp    LIBS ak::hull)

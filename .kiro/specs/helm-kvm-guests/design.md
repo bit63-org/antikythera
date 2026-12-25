@@ -193,6 +193,21 @@ one `FrameLink`:
 - The frame bytes, doorbell semantics, epochs and the `hello` at attach
   are those of the Ethernet mailbox, so helm and hull mailbox code is
   shared and its tests run on this link too.
+- As built (task 2, `helm/vsock_link.hpp`): the length is 1 to
+  `max_payload` bytes, 1500 by default (an Ethernet payload), so every
+  frame kind the Ethernet mailbox carries crosses unchanged, including
+  the pre-epoch `provision_request` and `provision` frames (kinds 7 and
+  8, `bluefield2-control-card`). A length of 0 or above the limit closes
+  the link for good; the guest reconnects and hull says hello again. The
+  guest connects to the host (CID 2) on the mailbox port, and hull
+  listens on Cloud Hypervisor's `<vsock socket>_<port>` Unix socket
+  (`VsockListener`). Sends never block: up to 64 KiB of unsent frames
+  wait for the next call, beyond which a send fails and the mailbox's
+  resend covers it. `EthernetMailbox::enable_heartbeat()` makes helm's
+  loop-thread `tick()` send the heartbeat; hull's `EthernetTransport`
+  records when the last one came (`last_heartbeat()`) for the
+  supervisor to act on (task 5). helm turns heartbeats and the vsock
+  link on in `ak-helm` once the `kvm` profile is accepted.
 - Sidebands: one vsock port per software board, connected by hull to that
   board's Unix socket, carrying `SocketBinding` packets as harbor does.
   The guest cannot connect to any port hull has not wired.

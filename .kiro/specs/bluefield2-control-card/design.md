@@ -79,9 +79,10 @@ helm accepts it only while the daemon's `firmware_apply_open` is set:
 helm enrolled on this card boot. The setup password, Secure Boot's db
 contents and the iDRAC's dedicated port are not BIOS attributes, so they
 wait for task 13 (see `helm/host_firmware_policy.hpp`).
-`AcPwrRcvryUserDelay` is task 4's. helm_main hands the daemon a
-`HostBios` once the `bluefield2` profile runs (dpu-profiles tasks 3-5
-make `profile_supported()` accept it).
+`AcPwrRcvryUserDelay` is task 4's. ak-helm on `bluefield2` hands the
+daemon the BMC's `HostBios` and checks the policy named by
+`host-firmware-http` and `host-firmware-boot` into the card gate before
+anything is served.
 
 Parking itself is `BmcBackplane` with `HostHold::park`. Holding the host
 changes nothing at the BMC. Releasing it powers on only a host that is
@@ -140,9 +141,10 @@ remainder helm waited. host_power on a card is `HelmDaemon`'s
 `card_power`: `on` gets `use_redfish_driver`, `hold` restarts a released
 host into its firmware, `cycle` restarts it through the BMC, and `off`
 answers, runs `before_host_off` (flush the link and the store), then
-shuts down (`ForceOff` with `force`). helm_main wires the BMC, the
-`HostBios` from task 3 and `plan_bmc_power_on` once the `bluefield2`
-profile runs (dpu-profiles tasks 3-5).
+shuts down (`ForceOff` with `force`). ak-helm on `bluefield2` wires the
+BMC (`bmc-redfish` or `bmc-ipmi`, credentials sealed from
+`bmc-credentials`), the `HostBios` from task 3 and `plan_bmc_power_on`,
+and keeps the AC recovery delay in step with each kept policy.
 
 ## Isolation from the host
 
@@ -282,8 +284,9 @@ Task 6 built this in `helm/card_slots` and `helm/efi_vars`.
   to the card slots first, then to the hull image cache.
 - The card kernel gains vfat, its code pages and efivarfs;
   ak-card-init mounts efivarfs when booted under UEFI.
-- helm_main does not build the updater yet: like tasks 3 and 4 it waits
-  for the `bluefield2` profile (dpu-profiles tasks 3-5).
+- ak-helm builds the updater with `card-slots ESP_DIR` (and
+  `card-efivars`): the layout is found by label at start, and a card
+  whose eMMC lacks a partition runs on with card images refused.
 
 ### Factory install and recovery
 
@@ -390,8 +393,8 @@ Task 8 built this in `card/init.conf`, `ak-card-init` and
   daemon poll, at most every 5 s. The card kernel sets
   `WATCHDOG_NOWAYOUT`, and helm never writes the magic close, so a helm
   that hangs or stays down past the timeout resets the card.
-- helm_main builds neither yet: as for tasks 3, 4 and 6, that waits for
-  the `bluefield2` profile (dpu-profiles tasks 3-5). The harbor load
+- ak-helm builds them with `card-status EMMC_DIR` (the SoC sensor from
+  thermal_zone0 when present) and `card-watchdog DEV`. The harbor load
   test (Requirement 6.7) needs task 10's card VM and goes with task 11.
 
 ## Combined and split placement
@@ -438,8 +441,10 @@ Task 9 built this in `helm/sideband_frame`, `helm/sideband_ethernet`,
   tag is AES-256-GCM with no plaintext. Enrollment authenticates the
   peer instead: `accept_peer` pins the data card's key, and helm's answer
   is the key it kept when the role first enrolled, so a moved or tapped
-  cable opens no session. Storing the pin and wiring the binding into a
-  slot wait for helm_main's `bluefield2` profile, like tasks 3-8.
+  cable opens no session. ak-helm keeps placements (`CardPlacementKeeper`,
+  writing `AkPlacement` through `card-efivars`); storing the pin and
+  binding a slot to the sideband are still to do, with task 12's split
+  placement in harbor.
 - Ordering: numbers from 1 per session; older is a replay and dropped;
   newer is a gap: the receiver draws a new nonce and both ends re-key.
   A hello with a new nonce re-keys too (a restarted peer), and an open end

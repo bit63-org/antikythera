@@ -464,6 +464,28 @@ BOOST_AUTO_TEST_CASE(card_directives_parse) {
                         "card-use without card-device or card-facts"));
     BOOST_TEST(contains(error_of(base + files + "card-use data\n"),
                         "card-use must be combined or control"));
+
+    // The card's own image, placement, watchdog and status (tasks 6, 8, 9).
+    const std::string store = "store /s\nstore-anchor /a\n";
+    auto full = helm::parse_helm_config(
+        base + files + store +
+        "card-efivars /sys/firmware/efi/efivars\ncard-slots /run/ak-esp\n"
+        "card-watchdog /dev/watchdog0\ncard-status /sys/block/mmcblk0/device\n");
+    BOOST_REQUIRE_MESSAGE(full.has_value(), (full ? std::string{} : full.error()));
+    BOOST_TEST(full->card_efivars->string() == "/sys/firmware/efi/efivars");
+    BOOST_TEST(full->card_slots->string() == "/run/ak-esp");
+    BOOST_TEST(full->card_watchdog->string() == "/dev/watchdog0");
+    BOOST_TEST(full->card_status->string() == "/sys/block/mmcblk0/device");
+    for (const auto* d : {"card-efivars", "card-slots", "card-watchdog", "card-status"}) {
+        BOOST_TEST(contains(error_of(base + std::string{d} + " /x\n"),
+                            std::string{d} + " without card-device or card-facts"));
+        BOOST_TEST(contains(error_of(base + files + std::string{d} + " x\n"),
+                            std::string{d} + " must be an absolute path"));
+    }
+    BOOST_TEST(contains(error_of(base + files + store + "card-slots /e\n"),
+                        "card-slots without card-efivars and store"));
+    BOOST_TEST(contains(error_of(base + files + "card-efivars /v\ncard-slots /e\n"),
+                        "card-slots without card-efivars and store"));
 }
 
 // dpu-profiles tasks 3-5 and bluefield2-control-card tasks 3-4: a

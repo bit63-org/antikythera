@@ -89,6 +89,10 @@
 #include "helm/profile.hpp"
 #include "helm/bmc_power_on.hpp"
 #include "helm/card_checks.hpp"
+#include "helm/card_placement.hpp"
+#include "helm/card_slots.hpp"
+#include "helm/card_status.hpp"
+#include "helm/efi_vars.hpp"
 #include "helm/host_firmware_policy.hpp"
 #include "helm/host_power.hpp"
 #include "helm/release_fetch.hpp"
@@ -703,6 +707,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
         boot_stores.push_back({.store = boot_layer.get(), .prefix = boot_layer_prefix});
     }
     helm::ReleaseFetchStats fetch_stats;
+    // The card's own image comes from the same stores (bluefield2-control-
+    // card task 6); the host booter takes its list below.
+    const std::vector<helm::BootStore> card_stores = boot_stores;
     // The Ethernet mailbox (mailbox-link), created with the other mailbox
     // below; the boot callback renumbers its frames for each host boot.
     std::unique_ptr<helm::PacketLink> mailbox_link;
@@ -789,6 +796,74 @@ auto run(const helm::HelmConfig& cfg) -> int {
         std::println(stderr, "{}: {}: no image cache; the host boots as configured", log_name,
                      cfg.http_boot ? "http-boot" : "boot-function");
     }
+    // The card's own state (bluefield2-control-card tasks 6, 8 and 9): its
+    // UEFI variables, its image slots on the eMMC, its watchdog, its
+    // status report and its placement.
+    std::unique_ptr<helm::EfivarfsVariables> card_vars;
+    if (cfg.card_efivars) {
+        card_vars = std::make_unique<helm::EfivarfsVariables>(*cfg.card_efivars);
+    }
+    std::optional<helm::CardBootControl> card_boot;
+    std::unique_ptr<helm::EmmcSlotStorage> card_storage;
+    std::optional<helm::BootImageKeeper> card_images;
+    std::optional<helm::CardUpdater> card_updater;
+    if (cfg.card_slots) {
+        auto layout = helm::find_card_layout();
+        if (!layout) {
+            // The card keeps running its image; updates are refused.
+            std::println(stderr, "{}: card slots: {} {}; card images are refused", log_name,
+                         helm::to_string(layout.error().error), layout.error().label);
+        } else {
+            card_boot.emplace(*card_vars);
+            card_storage =
+                std::make_unique<helm::EmmcSlotStorage>(std::move(*layout), *cfg.card_slots);
+            card_images.emplace(cfg.server_id, &*store, verifier.get(), image_verifier.get(),
+                                ak::proto::HostImageKind::card);
+            if (const auto v = card_images->load();
+                v != helm::PolicyVerdict::kept && v != helm::PolicyVerdict::none) {
+                std::println(stderr, "{}: stored card image assignment: {}", log_name,
+                             helm::to_string(v));
+            }
+            card_updater.emplace(
+                &*store, *card_boot, *card_storage,
+                card_stores.empty()
+                    ? helm::ImageFetch{}
+                    : helm::release_fetch(card_stores, image_verifier.get(), &fetch_stats));
+            daemon_config.card_images = &*card_images;
+            daemon_config.card_updater = &*card_updater;
+        }
+    }
+    std::optional<helm::CardWatchdog> card_watchdog;
+    if (cfg.card_watchdog) {
+        auto opened = helm::CardWatchdog::open(*cfg.card_watchdog);
+        if (!opened) {
+            std::println(stderr, "{}: card-watchdog {}: {}", log_name, cfg.card_watchdog->string(),
+                         opened.error());
+            return exit_failed;
+        }
+        card_watchdog.emplace(std::move(*opened));
+        daemon_config.card_watchdog = &*card_watchdog;
+    }
+    if (cfg.card_status) {
+        helm::CardStatusConfig status{};
+        status.emmc_device = *cfg.card_status;
+        const std::filesystem::path soc{"/sys/class/thermal/thermal_zone0/temp"};
+        if (std::error_code ec; std::filesystem::exists(soc, ec)) {
+            status.sensors.push_back({.sensor = ak::proto::CardSensor::soc, .temp = soc});
+        }
+        daemon_config.card_status = std::move(status);
+    }
+    std::optional<helm::CardPlacementKeeper> card_placement;
+    if (card_gate && card_gate->facts) {
+        card_placement.emplace(cfg.server_id, card_gate->facts->serial, store ? &*store : nullptr,
+                               verifier.get(), card_vars.get());
+        if (const auto v = card_placement->load();
+            v != helm::PolicyVerdict::kept && v != helm::PolicyVerdict::none) {
+            std::println(stderr, "{}: stored card placement: {}", log_name, helm::to_string(v));
+        }
+        daemon_config.card_placement = &*card_placement;
+    }
+
     helm::PowerPolicyKeeper power_policy{cfg.server_id, store ? &*store : nullptr, verifier.get()};
     const auto loaded = power_policy.load();
     if (loaded != helm::PolicyVerdict::kept && loaded != helm::PolicyVerdict::none) {

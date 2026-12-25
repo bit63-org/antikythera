@@ -236,8 +236,14 @@ public:
             return std::unexpected("card-facts with profile " +
                                    std::string{profile_name(_config.profile)});
         }
-        if (_seen.contains("card-use") && !_config.card_device && !_config.card_facts) {
-            return std::unexpected("card-use without card-device or card-facts");
+        for (const auto* needs :
+             {"card-use", "card-efivars", "card-slots", "card-watchdog", "card-status"}) {
+            if (_seen.contains(needs) && !_config.card_device && !_config.card_facts) {
+                return std::unexpected(std::string{needs} + " without card-device or card-facts");
+            }
+        }
+        if (_config.card_slots && (!_config.card_efivars || !_config.store)) {
+            return std::unexpected("card-slots without card-efivars and store");
         }
         const bool delivers = _config.boot_function || _config.http_boot;
         if (_config.boot_layer && !delivers) {
@@ -479,6 +485,16 @@ private:
             }
             _config.card_use =
                 value == "combined" ? proto::CardUse::combined : proto::CardUse::control;
+        } else if (name == "card-efivars" || name == "card-slots" || name == "card-watchdog" ||
+                   name == "card-status") {
+            if (!value.starts_with('/')) {
+                return fail(std::string{name} + " must be an absolute path");
+            }
+            auto& field = name == "card-efivars"    ? _config.card_efivars
+                          : name == "card-slots"    ? _config.card_slots
+                          : name == "card-watchdog" ? _config.card_watchdog
+                                                    : _config.card_status;
+            field = std::filesystem::path{value};
         } else if (name == "bmc-redfish" || name == "bmc-ipmi") {
             if (_config.bmc_protocol) {
                 return fail("bmc-redfish and bmc-ipmi together");

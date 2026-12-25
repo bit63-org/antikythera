@@ -15,7 +15,9 @@
 #     so the BMC sees no reset at all;
 #   - on a card that fails its checks enrolls nothing, opens no mailbox
 #     and does not serve HTTP Boot;
-#   - refuses to start with no credentials anywhere.
+#   - refuses to start with no credentials anywhere;
+#   - pets the card's watchdog, and refuses card images on a card whose
+#     eMMC has none of the card's partitions (this machine's disks).
 #
 # The host's own boot by UEFI HTTP Boot is harbor's bluefield2 mode
 # (harbor/bluefield2.sh), which needs QEMU.
@@ -124,7 +126,13 @@ bmc-redfish 127.0.0.1:$bmc_port
 bmc-pin $pin
 bmc-credentials $work/bmc.credentials
 bmc-timeout-ms 5000
+card-efivars $work/efivars
+card-slots $work/esp
+card-watchdog $work/watchdog
+card-status $work/emmc
 EOF
+mkdir -p "$work/efivars" "$work/esp" "$work/emmc"
+: >"$work/watchdog"
 
 "$helm" --check "$work/helm.conf" >/dev/null || fail "the configuration does not parse"
 
@@ -160,6 +168,12 @@ wait_log "mailbox: Ethernet on pf0mb"
 wait_log "http-boot: serving on pf0hpf"
 wait_log "ak-helm: boot: "
 [[ ! -e $work/bmc.credentials ]] || fail "the credentials file was not removed"
+wait_log "card slots: .*card images are refused"
+for _ in $(seq 50); do
+    [[ -s $work/watchdog ]] && break
+    sleep 0.1
+done
+[[ -s $work/watchdog ]] || fail "the card's watchdog was not petted"
 sleep 1
 stop_helm
 [[ $(resets) -eq 0 ]] || fail "the BMC was told to reset: $(cat "$work/bmc.log")"

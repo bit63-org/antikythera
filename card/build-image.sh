@@ -24,6 +24,7 @@
 #            [--sysroot DIR] [--helm-conf FILE] [--vendor-dir DIR]
 #            [--kernel IMAGE] [--stub EFI_STUB] [--key KEY --cert CERT |
 #            --unsigned] [--debug [--busybox PATH]] [--root-only]
+#            [--init-extra FILE]
 #   --bin-dir  the build tree's src/ (ak-helm, ak-card-init, ak-card-pack
 #              for --arch; ak-card-pack runs here, so with a cross build
 #              give --pack from a native tree)
@@ -34,6 +35,8 @@
 #   --stub     systemd's EFI stub (default /usr/lib/systemd/boot/efi/
 #              linux{aa64,x64}.efi.stub)
 #   --pack     ak-card-pack to run (default BIN_DIR/ak-card-pack)
+#   --init-extra  lines appended to card/init.conf, such as the `link` and
+#              `address` lines naming a machine's ports (harbor's card VM)
 
 set -euo pipefail
 
@@ -62,6 +65,7 @@ debug=0
 busybox="/bin/busybox"
 root_only=0
 pack=""
+init_extra=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -80,6 +84,7 @@ while [[ $# -gt 0 ]]; do
         --busybox) busybox="$2"; shift 2 ;;
         --root-only) root_only=1; shift ;;
         --pack) pack="$2"; shift 2 ;;
+        --init-extra) init_extra="$2"; shift 2 ;;
         -h | --help)
             # Print the comment block after the copyright notice, matched
             # by content rather than by line numbers.
@@ -140,6 +145,10 @@ fi
 
 conf="${root}/etc/ak-card/init.conf"
 cp "${card_dir}/init.conf" "${conf}"
+if [[ -n "${init_extra}" ]]; then
+    [[ -f "${init_extra}" ]] || die "--init-extra ${init_extra}: no such file"
+    cat "${init_extra}" >>"${conf}"
+fi
 
 # Vendored files (card/vendor.manifest).
 while read -r digest source dest mode service cgroup args; do

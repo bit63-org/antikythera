@@ -157,6 +157,11 @@ jobs:
       - name: Ethernet mailbox on a veth pair
         run: sudo tests/ethernet_mailbox_netns.sh build/tests/ethernet_mailbox_peer
 
+      # tests/card_net_netns.sh: ak-card-init's link and address lines on a
+      # veth pair (the card's out-of-band port).
+      - name: Card links and addresses
+        run: sudo tests/card_net_netns.sh build/tests/card_net_peer
+
       # tests/sideband_ethernet_netns.sh: the split placement's card
       # sideband through AF_PACKET on a veth pair (bluefield2-control-card
       # task 9).

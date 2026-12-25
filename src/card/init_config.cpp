@@ -4,6 +4,7 @@
 #include "card/init_config.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <limits>
 #include <ranges>
@@ -76,6 +77,54 @@ auto parse_u64(std::string_view s) -> std::optional<std::uint64_t> {
     return v;
 }
 
+// An interface name: 1-15 of [a-z0-9_-] (IFNAMSIZ less the NUL).
+auto good_ifname(std::string_view s) -> bool {
+    constexpr std::size_t max_ifname = 15;
+    return s.size() <= max_ifname && good_name(s);
+}
+
+// "aa:bb:cc:dd:ee:ff", lower or upper case hex.
+auto parse_mac(std::string_view s) -> std::optional<std::array<std::uint8_t, 6>> {
+    constexpr std::size_t mac_text = 17;
+    constexpr int hex = 16;
+    std::array<std::uint8_t, 6> mac{};
+    if (s.size() != mac_text) {
+        return std::nullopt;
+    }
+    for (std::size_t i = 0; i < mac.size(); ++i) {
+        if (i + 1 < mac.size() && s[(3 * i) + 2] != ':') {
+            return std::nullopt;
+        }
+        const char* first = s.data() + (3 * i);
+        const auto [p, ec] = std::from_chars(first, first + 2, mac.at(i), hex);
+        if (ec != std::errc{} || p != first + 2) {
+            return std::nullopt;
+        }
+    }
+    return mac;
+}
+
+// Dotted quad, each part 0-255 in decimal without leading zeros.
+auto parse_ipv4(std::string_view s) -> std::optional<std::array<std::uint8_t, 4>> {
+    std::array<std::uint8_t, 4> a{};
+    std::size_t i = 0;
+    for (auto part : std::views::split(s, '.')) {
+        const std::string_view p{part.begin(), part.end()};
+        if (i == a.size() || p.empty() || p.size() > 3 || (p.size() > 1 && p.front() == '0')) {
+            return std::nullopt;
+        }
+        const auto v = parse_u64(p);
+        if (!v || *v > 255) {
+            return std::nullopt;
+        }
+        a.at(i++) = static_cast<std::uint8_t>(*v);
+    }
+    if (i != a.size()) {
+        return std::nullopt;
+    }
+    return a;
+}
+
 auto canonical_cpus(std::string_view s) -> std::optional<std::string> {
     const auto cpus = hull::parse_cpu_list(s);
     if (!cpus || cpus->empty()) {
@@ -118,6 +167,8 @@ auto to_string(InitConfigError e) -> std::string_view {
             return "unknown or repeated placement part";
         case InitConfigError::unknown_program:
             return "not a service declared above";
+        case InitConfigError::bad_address:
+            return "bad MAC, interface name, address, prefix or gateway";
     }
     return "unknown error";
 }
@@ -235,6 +286,53 @@ auto parse_init_config(std::string_view text) -> std::expected<InitConfig, InitC
                 }
             }
             config.cgroups.push_back(std::move(c));
+            continue;
+        }
+        if (f[0] == "link") {
+            if (f.size() != 3) {
+                return fail(InitConfigError::missing_field);
+            }
+            const auto mac = parse_mac(f[1]);
+            if (!mac || !good_ifname(f[2]) ||
+                std::ranges::any_of(config.links, [&](const NetLink& l) {
+                    return l.mac == *mac || l.name == f[2];
+                })) {
+                return fail(InitConfigError::bad_address);
+            }
+            if (config.links.size() == max_init_links) {
+                return fail(InitConfigError::too_many);
+            }
+            config.links.push_back({.mac = *mac, .name = std::string{f[2]}});
+            continue;
+        }
+        if (f[0] == "address") {
+            if (f.size() != 3 && f.size() != 5) {
+                return fail(InitConfigError::missing_field);
+            }
+            NetAddress a{.interface = std::string{f[1]}, .address = {}, .prefix = 0, .gateway = {}};
+            const auto slash = f[2].find('/');
+            const auto addr = parse_ipv4(f[2].substr(0, slash));
+            const auto prefix =
+                slash == std::string_view::npos ? std::nullopt : parse_u64(f[2].substr(slash + 1));
+            if (!good_ifname(f[1]) || !addr || !prefix || *prefix == 0 || *prefix > 32 ||
+                std::ranges::any_of(config.addresses,
+                                    [&](const NetAddress& o) { return o.interface == f[1]; })) {
+                return fail(InitConfigError::bad_address);
+            }
+            a.address = *addr;
+            a.prefix = static_cast<std::uint8_t>(*prefix);
+            if (f.size() == 5) {
+                a.gateway = f[3] == "via" ? parse_ipv4(f[4]) : std::nullopt;
+                if (!a.gateway || std::ranges::any_of(config.addresses, [](const NetAddress& o) {
+                        return o.gateway.has_value();
+                    })) {
+                    return fail(InitConfigError::bad_address);
+                }
+            }
+            if (config.addresses.size() == max_init_links) {
+                return fail(InitConfigError::too_many);
+            }
+            config.addresses.push_back(std::move(a));
             continue;
         }
         if (f[0] == "roles") {

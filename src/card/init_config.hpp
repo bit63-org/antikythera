@@ -41,6 +41,16 @@
 //       service declared above; one line per PART. A PART with no line
 //       starts every service; oneshots and the console always run.
 //
+//   link MAC NAME
+//       before anything starts, the interface with MAC (aa:bb:cc:dd:ee:ff)
+//       is renamed NAME (1-15 of [a-z0-9_-]) and brought up: the card
+//       image has no udev, and helm.conf names interfaces. At most 16.
+//   address NAME A.B.C.D/PREFIX [via GW]
+//       then gives the interface NAME (one renamed above, or a kernel
+//       name) one IPv4 address, and with `via` the default route through
+//       GW: the out-of-band port's address for the controller link and
+//       the BMC. At most one per interface and one `via` in all.
+//
 // PATH is absolute. Names are 1-32 of [a-z0-9_-] and unique among
 // cgroups and among programs.
 
@@ -96,10 +106,28 @@ struct RoleSet {
     friend auto operator==(const RoleSet&, const RoleSet&) -> bool = default;
 };
 
+inline constexpr std::size_t max_init_links = 16;
+
+struct NetLink {
+    std::array<std::uint8_t, 6> mac{};
+    std::string name;
+    friend auto operator==(const NetLink&, const NetLink&) -> bool = default;
+};
+
+struct NetAddress {
+    std::string interface;
+    std::array<std::uint8_t, 4> address{};
+    std::uint8_t prefix{0};  // 1-32
+    std::optional<std::array<std::uint8_t, 4>> gateway;
+    friend auto operator==(const NetAddress&, const NetAddress&) -> bool = default;
+};
+
 struct InitConfig {
     std::vector<CgroupBudget> cgroups;
     std::vector<Program> programs;  // in file order
     std::vector<RoleSet> roles;     // at most one per part
+    std::vector<NetLink> links;
+    std::vector<NetAddress> addresses;
 };
 
 // Whether init starts `p` when the card runs as `part`.
@@ -122,6 +150,7 @@ enum class InitConfigError : std::uint8_t {
     second_console,
     unknown_part,     // roles: not combined, control or data, or a second line
     unknown_program,  // roles: not a service declared above
+    bad_address,      // link or address: a MAC, name, address, prefix or gateway
 };
 
 struct InitConfigProblem {

@@ -388,10 +388,11 @@ add_library(ak_oar_blk
   oar/blk/request_parser.cpp
   oar/blk/virtio_blk_function.cpp
   oar/blk/volume_copier.cpp
+  oar/blk/volume_engine.cpp
   oar/blk/xts_cipher.cpp)
 add_library(ak::oar_blk ALIAS ak_oar_blk)
 target_link_libraries(ak_oar_blk
-  PUBLIC ak::common ak::oar_virtio OpenSSL::Crypto
+  PUBLIC ak::common ak::oar_virtio OpenSSL::Crypto Threads::Threads
   PRIVATE ak::warnings ak::hardening)
 
 # The network role as helm drives it over the sideband: the VTEP's
@@ -645,7 +646,7 @@ set(AK_HAS_SPDK OFF CACHE INTERNAL "SPDK found")
 if(AK_HAS_VFU_WINDOWS)
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
-    pkg_check_modules(SPDK_WHOLE QUIET spdk_nvmf spdk_env_dpdk)
+    pkg_check_modules(SPDK_WHOLE QUIET spdk_nvmf spdk_env_dpdk spdk_event spdk_event_bdev)
     pkg_check_modules(SPDK_SYS QUIET spdk_syslibs)
   endif()
   if(SPDK_WHOLE_FOUND AND SPDK_SYS_FOUND)
@@ -665,6 +666,17 @@ if(AK_HAS_VFU_WINDOWS)
     set(AK_HAS_SPDK ON CACHE INTERNAL "SPDK found")
     message(STATUS "SPDK (${SPDK_WHOLE_INCLUDE_DIRS}): building the storage VM's parts")
   endif()
+endif()
+# The AK bdev (storage-vm-nvme task 7): oar-blk volumes as SPDK bdevs, over
+# the volume engine in ak_oar_blk.
+if(AK_HAS_SPDK)
+  add_library(ak_oar_blk_spdk oar/blk/spdk/ak_bdev.cpp)
+  add_library(ak::oar_blk_spdk ALIAS ak_oar_blk_spdk)
+  target_link_libraries(ak_oar_blk_spdk
+    PUBLIC ak::oar_blk ak::spdk
+    PRIVATE ak::warnings ak::hardening)
+  # SPDK's headers are C: flexible array members, zero-length arrays.
+  target_compile_options(ak_oar_blk_spdk PRIVATE -Wno-pedantic)
 endif()
 if(NOT AK_HAS_SPDK)
   message(STATUS "SPDK not found (or libvfio-user lacks the storage VM's patches): "

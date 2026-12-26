@@ -3,6 +3,7 @@
 
 #include "helm/helm_config.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstddef>
@@ -25,6 +26,9 @@ namespace {
 constexpr int hex_base = 16;
 constexpr int dec_base = 10;
 constexpr std::size_t slot_fixed_words = 7;  // slot N SOCKET ADDR PEER EID PEER_EID
+constexpr std::string_view vsock_prefix = "vsock:";
+// VMADDR_PORT_ANY (0xFFFFFFFF) is never a port to connect to.
+constexpr std::uint32_t max_vsock_port = 0xFFFF'FFFEU;
 
 // A non-empty identity text field: at most identity_text_size printable
 // characters.
@@ -275,6 +279,9 @@ public:
                                        " (its mailbox is BAR0)");
             }
         }
+        if (auto kvm = check_kvm(); !kvm) {
+            return std::unexpected(kvm.error());
+        }
         if (auto bmc = check_bmc(); !bmc) {
             return std::unexpected(bmc.error());
         }
@@ -357,6 +364,47 @@ private:
         }
         if (!_config.card_device && !_config.card_facts) {
             return std::unexpected("profile bluefield2 without card-device or card-facts");
+        }
+        return {};
+    }
+
+    // The kvm profile (helm-kvm-guests Requirements 4 and 5): helm is a
+    // guest of hull's, so its mailbox is the vsock, its boards are hull's
+    // and it boots no host. Everything else that drives a host (a host
+    // process, a boot function, HTTP Boot, a card's checks) is refused.
+    [[nodiscard]] auto check_kvm() const -> std::expected<void, std::string> {
+        const bool kvm = _config.profile == proto::Profile::kvm;
+        const bool vsock_slots = std::ranges::any_of(
+            _config.slots, [](const auto& s) { return s.second.vsock_port.has_value(); });
+        if (!kvm) {
+            if (_config.mailbox_vsock) {
+                return std::unexpected("mailbox-vsock without profile kvm");
+            }
+            if (vsock_slots) {
+                return std::unexpected("a vsock slot without profile kvm");
+            }
+            return {};
+        }
+        if (!_config.mailbox_vsock) {
+            return std::unexpected("profile kvm without mailbox-vsock");
+        }
+        if (!std::ranges::all_of(_config.slots,
+                                 [](const auto& s) { return s.second.vsock_port.has_value(); })) {
+            return std::unexpected("profile kvm with a slot that is not vsock (hull runs them)");
+        }
+        std::set<std::uint32_t> ports{*_config.mailbox_vsock};
+        for (const auto& [n, entry] : _config.slots) {
+            if (!ports.insert(*entry.vsock_port).second) {
+                return std::unexpected("slot " + std::to_string(n) + " reuses vsock port " +
+                                       std::to_string(*entry.vsock_port));
+            }
+        }
+        if (!_config.host_argv.empty()) {
+            return std::unexpected("host with profile kvm (helm runs on the host)");
+        }
+        if (_config.boot_function) {
+            return std::unexpected(
+                "boot-function with profile kvm (hull boots from the helm disk)");
         }
         return {};
     }
@@ -462,6 +510,12 @@ private:
                 return fail("mailbox-link needs an interface name");
             }
             _config.mailbox_link = std::string{value};
+        } else if (name == "mailbox-vsock") {
+            const auto port = parse_uint<std::uint32_t>(value, max_vsock_port);
+            if (!port || *port == 0) {
+                return fail("mailbox-vsock needs a port number");
+            }
+            _config.mailbox_vsock = port;
         } else if (name == "http-boot") {
             if (!interface_name_ok(value)) {
                 return fail("http-boot needs an interface name");
@@ -571,8 +625,13 @@ private:
     }
 
     auto slot(const std::vector<std::string_view>& w) -> std::expected<void, std::string> {
-        if (w.size() <= slot_fixed_words) {
+        // kvm: the sideband is a vsock port and hull runs the board.
+        const bool vsock = w.size() >= 3 && w[2].starts_with(vsock_prefix);
+        if (w.size() < slot_fixed_words || (w.size() == slot_fixed_words && !vsock)) {
             return fail("slot needs N SOCKET ADDR PEER_ADDR EID PEER_EID ARGV...");
+        }
+        if (vsock && w.size() != slot_fixed_words) {
+            return fail("a vsock slot takes no ARGV (hull runs the board)");
         }
         const auto n = parse_uint<SlotNumber>(w[1], std::numeric_limits<SlotNumber>::max());
         if (!n) {
@@ -592,14 +651,23 @@ private:
         if (!eid || !peer_eid || !valid_eid(*eid) || !valid_eid(*peer_eid) || *eid == *peer_eid) {
             return fail("slot EIDs must be distinct, assignable (8-254)");
         }
-        if (!w[slot_fixed_words].starts_with('/')) {
+        std::optional<std::uint32_t> port;
+        if (vsock) {
+            port = parse_uint<std::uint32_t>(w[2].substr(vsock_prefix.size()), max_vsock_port);
+            if (!port || *port == 0) {
+                return fail("bad sideband vsock port '" + std::string{w[2]} + "'");
+            }
+        } else if (!w[slot_fixed_words].starts_with('/')) {
             return fail("slot ARGV[0] must be an absolute path");
         }
         SlotEntry entry{.address = {.local_addr = *addr,
                                     .peer_addr = *peer_addr,
                                     .local_eid = *eid,
                                     .peer_eid = *peer_eid},
-                        .process = {.argv = {}, .ready_path = std::filesystem::path{w[2]}}};
+                        .process = {.argv = {},
+                                    .ready_path = vsock ? std::filesystem::path{}
+                                                        : std::filesystem::path{w[2]}},
+                        .vsock_port = port};
         for (std::size_t i = slot_fixed_words; i < w.size(); ++i) {
             entry.process.argv.emplace_back(w[i]);
         }

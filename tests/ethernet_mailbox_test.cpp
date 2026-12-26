@@ -412,6 +412,19 @@ BOOST_AUTO_TEST_CASE(a_full_queue_drops_the_oldest) {
 
 // helm-kvm-guests task 2: heartbeats from helm's loop reach hull, numbered,
 // and are never acknowledged or taken for anything else.
+// kvm: hull names the epoch in its hello (one per promotion), and helm
+// takes it from there.
+BOOST_AUTO_TEST_CASE(a_hello_sets_the_epoch_when_followed) {
+    helm.set_epoch(6);
+    helm.follow_hello_epoch();
+    BOOST_TEST(client.attach().has_value());
+    settle();
+    BOOST_TEST(hull.hello_acknowledged());
+    BOOST_TEST(mailbox.post_command(destroy(1)));
+    settle();
+    BOOST_TEST(handler.seen == std::vector<std::uint64_t>{1});
+}
+
 BOOST_AUTO_TEST_CASE(heartbeats_reach_hull) {
     BOOST_TEST(!hull.last_heartbeat().has_value());
     helm.enable_heartbeat(5s);

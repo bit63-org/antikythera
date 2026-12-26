@@ -234,8 +234,8 @@ oar-blk's block layer.
     and the doorbell file already spares the guest's exit, so
     Requirement 2.4 now asks for exit-free doorbells (design
     "Doorbells").
-  - left: attach and detach order with windows (with
-    task 5)
+  - left: hull-agent polling StorageAttach on a short timer while
+    functions are releasing (with task 5's StorageVmHost)
   - 9d done: `ATTACH_VOLUME` names the guest interface (optional
     `interface u8 | rsvd [3]`, 24 bytes; 1 virtio_blk or 2 nvme), and
     helm passes it to `prepare_function` for local and network volumes.
@@ -284,6 +284,14 @@ oar-blk's block layer.
     virtio driver in the test over vfio-user. Left for task 11: the
     relay's away answers are NVMe's, so a storage VM restart is not yet
     transparent to a virtio-blk guest.
+  - 9i done: detach order with windows. Each function's record-table
+    slot ends in a held word: hull sets it when it opens the function's
+    windows, `StorageVmEndpoints::release` zeroes it once the controller
+    is gone and the windows dropped, and `StorageAttach` takes a
+    tenant's windows out only when the storage VM has let go (or is
+    down); until then the function is releasing and refuses a new
+    attach. Unplugging an ivshmem device the storage VM still maps would
+    revoke the mapping under SPDK.
 
 - [ ] 10. Network and image back ends in the storage VM
   - storage network function (oar-net infrastructure NIC by default,

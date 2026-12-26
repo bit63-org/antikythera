@@ -25,8 +25,10 @@
 // one tenant. A record that is zero or bad leaves the context with no
 // windows, so every DMA map fails: a controller never resolves another
 // tenant's RAM. release(f), when the function is cleaned, drops its
-// windows; a window no controller holds is unmapped, since hull unplugs it
-// after the tenant's last controller.
+// windows (a window no controller holds is unmapped) and then zeroes f's
+// held word in the record table: hull unplugs a tenant's windows only
+// once none of its functions is held, so no window is revoked under a
+// controller still using it.
 //
 // A virtio-blk function (virtio_controller.hpp) is served the same way:
 // virtio_listen(f) gives its endpoint's name, vsock port, BAR4 file (the
@@ -99,14 +101,16 @@ public:
     [[nodiscard]] auto records_path() const -> std::filesystem::path;
 
     // Drops the windows function f's context holds (the function was
-    // cleaned and its controller destroyed).
+    // cleaned and its controller destroyed), then zeroes f's held word in
+    // the record table so hull may take the tenant's windows out.
     auto release(std::uint16_t function) -> void;
 
     struct Stats {
-        std::uint64_t attaches{0};      // clients that attached
-        std::uint64_t bad_records{0};   // attaches whose record was zero or bad
-        std::uint64_t map_failures{0};  // windows that would not map or add
-        std::size_t windows_mapped{0};  // windows mapped now
+        std::uint64_t attaches{0};          // clients that attached
+        std::uint64_t bad_records{0};       // attaches whose record was zero or bad
+        std::uint64_t map_failures{0};      // windows that would not map or add
+        std::uint64_t release_failures{0};  // releases that could not clear the held word
+        std::size_t windows_mapped{0};      // windows mapped now
     };
     [[nodiscard]] auto stats() const -> Stats;
     // The windows function f's context holds now.

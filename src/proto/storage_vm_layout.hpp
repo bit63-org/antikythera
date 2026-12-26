@@ -97,13 +97,27 @@ inline constexpr PciSlot storage_vm_record_slot{.segment = 5, .device = 31};
     return std::uint64_t{function} * storage_vm_record_stride;
 }
 
+// The held word, the last 4 bytes of a function's slot: hull sets it to
+// window_held_magic when it opens the function's windows, and the storage
+// VM zeroes it once the function's controller is gone and it has let go
+// of the windows (StorageVmEndpoints::release). hull takes a window out of
+// the storage VM only when no slot of its tenant's is held: an ivshmem
+// device unplugged while the storage VM still maps it is revoked under
+// SPDK, and a late DMA there kills the storage VM with SIGBUS.
+inline constexpr std::uint64_t window_held_offset = storage_vm_record_stride - 4;
+inline constexpr std::uint32_t window_held_magic = 0x4857'4B41;  // "AKWH" as little-endian bytes
+[[nodiscard]] constexpr auto storage_vm_held_offset(std::uint16_t function) noexcept
+    -> std::uint64_t {
+    return storage_vm_record_offset(function) + window_held_offset;
+}
+
 inline constexpr std::uint32_t window_record_magic = 0x5257'4B41;  // "AKWR" as little-endian bytes
 inline constexpr std::uint16_t window_record_version = 1;
 // The relay's own limit on a tenant's windows (hull/storage_relay/
 // window_table.hpp max_windows).
 inline constexpr std::size_t max_record_windows = 16;
 inline constexpr std::size_t window_record_size = 8 + (4 * max_record_windows);
-static_assert(window_record_size <= storage_vm_record_stride);
+static_assert(window_record_size <= window_held_offset);
 static_assert(storage_vm_doorbell_slot(max_storage_vm_functions - 1).segment <
                   storage_vm_record_slot.segment ||
               storage_vm_doorbell_slot(max_storage_vm_functions - 1).device <

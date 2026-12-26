@@ -3,10 +3,14 @@
 
 #include "hull/storage_vm_supervisor.hpp"
 
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <iterator>
 #include <utility>
@@ -97,6 +101,63 @@ auto window_address(std::uint32_t window) -> WindowAddress {
                          .device = static_cast<std::uint8_t>(1 + (n % per_segment))};
 }
 
+auto doorbell_device_id(std::uint16_t function) -> std::string {
+    return "ak-db-" + std::to_string(function);
+}
+
+auto doorbell_address(std::uint16_t function) -> WindowAddress {
+    constexpr std::uint32_t per_segment = 31;
+    return WindowAddress{.segment = static_cast<std::uint16_t>(3 + (function / per_segment)),
+                         .device = static_cast<std::uint8_t>(1 + (function % per_segment))};
+}
+
+auto doorbell_file(const fs::path& dir, std::uint8_t number, std::uint16_t function) -> fs::path {
+    return dir / ("sv-" + std::to_string(number)) / ("fn-" + std::to_string(function));
+}
+
+auto prepare_doorbells(const fs::path& dir, const StorageVmRule& rule, gid_t gid)
+    -> std::expected<std::vector<IvshmemDevice>, int> {
+    const auto vm_dir = dir / ("sv-" + std::to_string(rule.number));
+    if (::mkdir(vm_dir.c_str(), 0711) != 0 && errno != EEXIST) {
+        return std::unexpected(errno);
+    }
+    if (::chmod(vm_dir.c_str(), 0711) != 0) {
+        return std::unexpected(errno);
+    }
+    std::vector<IvshmemDevice> out;
+    for (std::uint16_t f = 0; f < rule.functions; ++f) {
+        auto file = doorbell_file(dir, rule.number, f);
+        const int fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0) {
+            return std::unexpected(errno);
+        }
+        struct stat st{};
+        int err = ::fstat(fd, &st) != 0 ? errno : 0;
+        if (err == 0 && !S_ISREG(st.st_mode)) {
+            err = EINVAL;
+        }
+        // ftruncate only a new or wrong-sized file: an existing one holds a
+        // tenant's live doorbells.
+        if (err == 0 &&
+            ((static_cast<std::uint64_t>(st.st_size) != storage_vm_doorbell_size &&
+              ::ftruncate(fd, static_cast<off_t>(storage_vm_doorbell_size)) != 0) ||
+             ::fchown(fd, static_cast<uid_t>(-1), gid) != 0 || ::fchmod(fd, 0660) != 0)) {
+            err = errno;
+        }
+        ::close(fd);
+        if (err != 0) {
+            return std::unexpected(err);
+        }
+        const auto at = doorbell_address(f);
+        out.push_back(IvshmemDevice{.id = doorbell_device_id(f),
+                                    .file = std::move(file),
+                                    .size = storage_vm_doorbell_size,
+                                    .segment = at.segment,
+                                    .device = at.device});
+    }
+    return out;
+}
+
 auto to_string(WindowError e) noexcept -> const char* {
     switch (e) {
         case WindowError::unknown_storage_vm:
@@ -136,9 +197,15 @@ auto JailedStorageVmLauncher::launch(const StorageVmRule& rule,
     }
     const auto dir = _run_dir / ("vm-" + std::to_string(allocation.vm_id));
     auto socket = dir / "vsock";
+    auto doorbells = prepare_doorbells(_doorbell_dir, rule, (*vmm)->gid());
+    if (!doorbells) {
+        return std::unexpected(LaunchFailure{
+            .error = LaunchError::run_dir, .detail = "doorbells", .sys_errno = doorbells.error()});
+    }
     const VmExtras extras{.vsock = VsockDevice{.cid = storage_vm_cid, .socket = socket},
                           .prefault = true,
-                          .pci_segments = storage_vm_pci_segments};
+                          .pci_segments = storage_vm_pci_segments,
+                          .ivshmem = std::move(*doorbells)};
     auto& api = (*vmm)->api();
     if (!api.create(vm_config_json(allocation, payload->second, extras))) {
         return exited("vm.create");

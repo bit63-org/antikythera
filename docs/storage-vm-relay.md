@@ -139,7 +139,7 @@ control socket as file descriptors (`control.hpp`):
 | `add_controller` (1) | hull → relay | doorbell size and window table; fds: the tenant's listening socket, the doorbell file |
 | `remove_controller` (2) | hull → relay | |
 | `storage_up` (3) | hull → relay | fd: the stream hull connected to the storage VM's vfio-user port for the controller |
-| `storage_down` (4) | hull → relay | hull fenced the storage VM |
+| `storage_down` (4) | hull → relay | hull fenced the storage VM (one per controller) |
 | `notify_listener` (5) | hull → relay | fd: the listening socket the storage VM's notify connections reach |
 | `fault` (0x81) | relay → hull | the controller and the fault, to report as a host fault |
 | `tenant_closed` (0x82) | relay → hull | the tenant's VMM hung up |

@@ -286,6 +286,7 @@ add_library(ak_hull
   hull/device_inventory.cpp
   hull/helm_supervisor.cpp
   hull/storage_vm_supervisor.cpp
+  hull/storage_relay_host.cpp
   hull/tenant_memory.cpp
   hull/host_setup.cpp
   hull/packet_port.cpp

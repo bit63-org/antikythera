@@ -115,6 +115,8 @@ auto mount_all() -> void {
     // 0711, so a VMM can open a file it is told of but list nothing.
     ::mkdir("/run/hull", 0755);
     mount_or_die("hugetlbfs", "/run/hull/mem", "hugetlbfs", secure, "pagesize=1G,mode=0711");
+    // Storage VMs' doorbell pages (hull/storage_vm_supervisor.hpp), on /run's tmpfs.
+    ::mkdir("/run/hull/doorbell", 0711);
     mount_or_die("cgroup2", "/sys/fs/cgroup", "cgroup2", secure, nullptr);
     std::ofstream ctl{"/sys/fs/cgroup/cgroup.subtree_control"};
     ctl << "+cpuset +hugetlb +pids +memory";

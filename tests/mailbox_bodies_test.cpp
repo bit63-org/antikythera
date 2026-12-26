@@ -172,6 +172,10 @@ auto every_body() -> std::vector<mb::Body> {
         image_volume(),
         mb::DeleteVolume{.volume_id = volume},
         mb::AttachVolume{.volume_id = volume, .vm_id = vm_a, .device = blk},
+        mb::AttachVolume{.volume_id = volume,
+                         .vm_id = vm_a,
+                         .device = blk,
+                         .interface = mb::volume_interface_nvme},
         mb::DetachVolume{.volume_id = volume,
                          .vm_id = vm_a,
                          .device = blk,
@@ -278,6 +282,16 @@ BOOST_AUTO_TEST_CASE(nic_attach_fields, *boost::unit_test::timeout(unit_timeout_
     expect_invalid(nic_attach(), attach_mac, vendor_mac);
     expect_invalid(nic_attach(), attach_rsvd, nonzero);
     expect_invalid(nic_attach(), attach_rsvd + 1, nonzero);
+
+    // ATTACH_VOLUME's interface: 1 or 2 when named, reserved bytes zero.
+    const mb::AttachVolume named{.volume_id = volume,
+                                 .vm_id = vm_a,
+                                 .device = blk,
+                                 .interface = mb::volume_interface_virtio_blk};
+    expect_invalid(named, 20, std::byte{0});  // named means named
+    expect_invalid(named, 20, std::byte{3});  // nvme_tcp: the guest's own initiator
+    expect_invalid(named, 21, nonzero);
+    expect_invalid(named, 23, nonzero);
 
     const mb::AttachDevice gpu_attach{.vm_id = vm_a, .device = gpu};
     expect_invalid(gpu_attach, attach_vni, nonzero);

@@ -220,8 +220,12 @@ oar-blk's block layer.
     Requirement 2.4 now asks for exit-free doorbells (design
     "Doorbells").
   - left: virtio-blk
-    option; oar-blk sideband over vsock; `prepare_function` interface
-    field; attach and detach order with windows (with task 5)
+    option; oar-blk sideband over vsock; attach and detach order with
+    windows (with task 5)
+  - 9d done: `ATTACH_VOLUME` names the guest interface (optional
+    `interface u8 | rsvd [3]`, 24 bytes; 1 virtio_blk or 2 nvme), and
+    helm passes it to `prepare_function` for local and network volumes.
+    Kythira's controller sends it once its placement picks NVMe.
 
 - [ ] 10. Network and image back ends in the storage VM
   - storage network function (oar-net infrastructure NIC by default,

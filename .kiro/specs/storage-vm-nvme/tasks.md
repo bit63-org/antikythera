@@ -77,12 +77,24 @@ oar-blk's block layer.
     `boot_image` kind `storage_vm`; measured and verified by hull-init
   - _Requirements: 1.2, 1.3, 5.6_
 
-- [ ] 7. AK bdev
+- [x] 7. AK bdev
   - SPDK bdev module over oar-blk's `BlockBackend` chain with a worker
     pool and reactor completion; owner check and XTS as in
     `VirtioBlkFunction`; `KeySlot` rules unchanged; builds for x86-64 and
     arm64; unit tests with a malloc backend and the existing XTS vectors
   - _Requirements: 5.1, 11.1_
+  - Done: `oar/blk/volume_engine` (`BackendWorker`, `BackendWorkerPool`,
+    `VolumeEngine`: XTS, key slot, zero-block rule, the backend's role
+    thread) in `ak_oar_blk`, which ci.yml builds for x86-64 and arm64;
+    `oar/blk/spdk/ak_bdev` (module `ak`, `ak::oar_blk_spdk`, only with
+    SPDK, so x86-64 only until an arm64 SPDK build exists, task 16 or
+    18). Tests `volume_engine_test` (IEEE 1619 vector 10, async backend,
+    close) and `ak_bdev_test` (SPDK app without hugepages). The owner
+    check stays at attach, against the volume header, before the backend
+    reaches the engine (task 9 wires it). The storage VM must run SPDK
+    with `bdev_auto_examine` off. A pool of workers spreads volumes, each
+    volume's backend on one worker; a native lvol path is the design's
+    later option.
 
 - [ ] 8. Local volumes on drives
   - `LvolBackend` (thin lvol per volume, oar-blk volume header in block

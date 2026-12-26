@@ -87,8 +87,8 @@ build also works against system packages. See
 - **Status**: Optional, QUIET. Enabled by the `spdk` vcpkg feature
   (`vcpkg install --x-feature=spdk`), or built without vcpkg by
   `.github/scripts/build-spdk.sh PREFIX`. Linux x64 only. `AK_HAS_SPDK`
-  is ON when CMake finds `spdk_nvmf.pc`, `spdk_env_dpdk.pc` and
-  `spdk_syslibs.pc` (put the prefix's `lib/pkgconfig` on
+  is ON when CMake finds `spdk_nvmf.pc`, `spdk_env_dpdk.pc`,
+  `spdk_event.pc`, `spdk_event_bdev.pc` and `spdk_syslibs.pc` (put the prefix's `lib/pkgconfig` on
   `PKG_CONFIG_PATH`) and libvfio-user has the storage VM's patches
   (`AK_HAS_VFU_WINDOWS`). Otherwise nothing that needs it is built.
 - **Purpose**: the storage VM (`.kiro/specs/storage-vm-nvme/`): SPDK's
@@ -108,9 +108,12 @@ build also works against system packages. See
 - **Notes**: `ak::spdk` links SPDK's and DPDK's archives whole, because
   their transports, bdev modules and drivers register from constructors,
   then libvfio-user (from `ak_libvfio_user`, since SPDK installs no copy)
-  and the system libraries. `tests/spdk_link_test.cpp` checks that the
-  vfio-user and TCP transports are registered. CI runs it in
-  `.github/workflows/vfio-user.yml`.
+  and the system libraries. The event framework and its bdev subsystem
+  are in it too (the storage VM's agent runs as an SPDK app).
+  `tests/spdk_link_test.cpp` checks that the vfio-user and TCP
+  transports are registered, and `tests/ak_bdev_test.cpp` runs the AK
+  bdev in an SPDK app with no hugepages or PCI (1 GiB of anonymous
+  memory, no root). CI runs both in `.github/workflows/vfio-user.yml`.
 
 ### libbpf — AF_XDP ports
 - **Status**: Optional, QUIET, from the system for now (Ubuntu's

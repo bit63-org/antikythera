@@ -73,6 +73,8 @@ ak_add_test(key_slot_test     SOURCES key_slot_test.cpp     LIBS ak::oar_blk)
 ak_add_test(request_parser_test     SOURCES request_parser_test.cpp     LIBS ak::oar_blk)
 ak_add_test(virtio_blk_function_test SOURCES virtio_blk_function_test.cpp LIBS ak::oar_blk)
 ak_add_test(virtio_blk_async_test    SOURCES virtio_blk_async_test.cpp    LIBS ak::oar_blk)
+# storage-vm-nvme task 7: the volume engine behind the AK bdev.
+ak_add_test(volume_engine_test       SOURCES volume_engine_test.cpp       LIBS ak::oar_blk)
 ak_add_test(file_backend_test        SOURCES file_backend_test.cpp        LIBS ak::oar_blk)
 ak_add_test(net_role_test            SOURCES net_role_test.cpp            LIBS ak::oar_net_role ak::hull OpenSSL::Crypto)
 ak_add_test(blk_role_test            SOURCES blk_role_test.cpp            LIBS ak::oar_blk_role ak::hold_server)
@@ -461,6 +463,9 @@ endif()
 if(AK_HAS_SPDK)
   ak_add_test(spdk_link_test SOURCES spdk_link_test.cpp LIBS ak::spdk ak::common)
   target_compile_options(spdk_link_test PRIVATE -Wno-pedantic)
+  # Task 7: the AK bdev in a running SPDK app (no hugepages, no PCI).
+  ak_add_test(ak_bdev_test SOURCES ak_bdev_test.cpp LIBS ak::oar_blk_spdk)
+  target_compile_options(ak_bdev_test PRIVATE -Wno-pedantic)
 endif()
 
 # vpc-security-groups task 10: the SecurityEngine's cost in one VSwitch.

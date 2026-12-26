@@ -44,6 +44,10 @@ struct AkBdevParams {
     std::string name;  // the SPDK bdev name: unique, 1 to 255 bytes
     VolumeParams volume{};
     std::array<std::uint8_t, 16> uuid{};  // all zero: SPDK picks one
+    // A read-only attachment: the bdev takes no writes, unmaps or write
+    // zeroes (io_type_supported says so, and any that arrive fail), so
+    // the NVMe-oF target reports the namespace write protected.
+    bool read_only{false};
 };
 
 struct AkBdevError {

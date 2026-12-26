@@ -182,15 +182,16 @@ struct Volume {
     spdk_io_channel* ch{nullptr};
 
     explicit Volume(std::string n,
-                    blk::VolumeParams params = {.block_size = bs, .num_blocks = blocks})
+                    blk::VolumeParams params = {.block_size = bs, .num_blocks = blocks},
+                    bool read_only = false)
         : name{std::move(n)} {
         BOOST_REQUIRE(g_app != nullptr && g_app->ok());
         auto mem = std::make_unique<MemoryBackend>(params.num_blocks * params.block_size,
                                                    params.trim, gone);
         backend = mem.get();
         g_app->run([&] {
-            auto r = sb::AkBdev::create({.name = name, .volume = params}, std::move(mem),
-                                        *g_global->worker);
+            auto r = sb::AkBdev::create({.name = name, .volume = params, .read_only = read_only},
+                                        std::move(mem), *g_global->worker);
             BOOST_REQUIRE_MESSAGE(r.has_value(), "create failed");
             ak = *r;
             BOOST_REQUIRE(spdk_bdev_open_ext(
@@ -397,6 +398,27 @@ BOOST_AUTO_TEST_CASE(trim_volumes_unmap) {
     // SPDK passes it on; the module fails it.
     BOOST_TEST((plain.io(Volume::Op::unmap, 0, 1) == std::optional{false}));
     BOOST_TEST(plain.ak->engine().counters().unsupported == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(read_only_takes_no_changes) {
+    Volume v{"ak-ro", {.block_size = bs, .num_blocks = blocks, .trim = true}, true};
+    deliver(*v.ak);
+    g_app->run([] {
+        auto* b = spdk_bdev_get_by_name("ak-ro");
+        BOOST_TEST(spdk_bdev_io_type_supported(b, SPDK_BDEV_IO_TYPE_READ));
+        BOOST_TEST(spdk_bdev_io_type_supported(b, SPDK_BDEV_IO_TYPE_FLUSH));
+        // What the NVMe-oF target reads as write protect (SPDK patch 0004).
+        BOOST_TEST(!spdk_bdev_io_type_supported(b, SPDK_BDEV_IO_TYPE_WRITE));
+        BOOST_TEST(!spdk_bdev_io_type_supported(b, SPDK_BDEV_IO_TYPE_UNMAP));
+        BOOST_TEST(!spdk_bdev_io_type_supported(b, SPDK_BDEV_IO_TYPE_WRITE_ZEROES));
+    });
+    DmaBuffer buf{bs};
+    // Refused at submission or failed by the module: never written.
+    BOOST_TEST((v.io(Volume::Op::write, 0, 1, buf.p) != std::optional{true}));
+    BOOST_TEST((v.io(Volume::Op::unmap, 1, 1) != std::optional{true}));
+    BOOST_TEST(v.backend->writes.load() == 0);
+    BOOST_TEST((v.io(Volume::Op::read, 0, 1, buf.p) == std::optional{true}));
+    BOOST_TEST((v.io(Volume::Op::flush, 0, 1) == std::optional{true}));
 }
 
 BOOST_AUTO_TEST_CASE(destroy_closes_the_engine) {

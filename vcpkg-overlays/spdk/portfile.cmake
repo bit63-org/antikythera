@@ -25,6 +25,7 @@ vcpkg_from_git(
         0001-libvfio-user-update-to-v0.8.patch
         0002-nvmf-vfio-user-align-the-dma_sg_t-array-in-requests.patch
         0003-makefile-do-not-install-the-python-package.patch
+        0004-nvmf-write-protect-a-namespace-whose-bdev-takes-no-writes.patch
 )
 vcpkg_from_git(
     OUT_SOURCE_PATH DPDK_PATH

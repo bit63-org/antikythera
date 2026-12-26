@@ -1,0 +1,90 @@
+Subject: [PATCH] nvmf: write protect a namespace whose bdev takes no writes
+
+A read-only volume attachment must look write protected to the guest and
+fail every write with a status (antikythera storage-vm-nvme Requirement
+2.7). The target had no notion of a write-protected namespace: Identify
+Namespace never set NSATTR.CWP, and a write to a bdev that does not
+support writes reached the bdev and failed there with a generic error.
+
+A namespace whose bdev does not support SPDK_BDEV_IO_TYPE_WRITE now
+reports NSATTR.CWP, and Write, Write Uncorrectable, Write Zeroes,
+Dataset Management and Copy to it complete with Namespace is Write
+Protected (generic status 20h) before reaching the bdev. Reads, Flush
+and Compare are unchanged. No new option: a bdev without writes was
+never writable, so the change only makes the target say so. Meant for
+upstream.
+
+diff --git a/lib/nvmf/ctrlr.c b/lib/nvmf/ctrlr.c
+index 5d4ca65..66cae46 100644
+--- a/lib/nvmf/ctrlr.c
++++ b/lib/nvmf/ctrlr.c
+@@ -5201,6 +5201,21 @@ spdk_nvmf_request_zcopy_end(struct spdk_nvmf_request *req, bool commit)
+ 	nvmf_bdev_ctrlr_zcopy_end(req, commit);
+ }
+ 
++static bool
++nvmf_opc_writes_media(uint8_t opc)
++{
++	switch (opc) {
++	case SPDK_NVME_OPC_WRITE:
++	case SPDK_NVME_OPC_WRITE_UNCORRECTABLE:
++	case SPDK_NVME_OPC_WRITE_ZEROES:
++	case SPDK_NVME_OPC_DATASET_MANAGEMENT:
++	case SPDK_NVME_OPC_COPY:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ int
+ nvmf_ctrlr_process_io_cmd(struct spdk_nvmf_request *req)
+ {
+@@ -5261,6 +5276,15 @@ nvmf_ctrlr_process_io_cmd(struct spdk_nvmf_request *req)
+ 	desc = ns->desc;
+ 	ch = ns_info->channel;
+ 
++	/* A namespace whose bdev takes no writes is write protected
++	 * (Identify Namespace NSATTR.CWP): every command that would change
++	 * it fails with Namespace is Write Protected, never by dropping it. */
++	if (spdk_unlikely(nvmf_ns_is_write_protected(ns) && nvmf_opc_writes_media(cmd->opc))) {
++		response->status.sct = SPDK_NVME_SCT_GENERIC;
++		response->status.sc = SPDK_NVME_SC_COMMAND_NAMESPACE_IS_PROTECTED;
++		return SPDK_NVMF_REQUEST_EXEC_STATUS_COMPLETE;
++	}
++
+ 	if (spdk_unlikely(cmd->fuse & SPDK_NVME_CMD_FUSE_MASK)) {
+ 		return nvmf_ctrlr_process_io_fused_cmd(req, bdev, desc, ch);
+ 	} else if (spdk_unlikely(qpair->first_fused_req != NULL)) {
+diff --git a/lib/nvmf/ctrlr_bdev.c b/lib/nvmf/ctrlr_bdev.c
+index 3a14536..d7ce4ba 100644
+--- a/lib/nvmf/ctrlr_bdev.c
++++ b/lib/nvmf/ctrlr_bdev.c
+@@ -172,6 +172,7 @@ nvmf_bdev_ctrlr_identify_ns(struct spdk_nvmf_ns *ns, struct spdk_nvme_ns_data *n
+ 	/* Linux driver uses min(nawupf, npwg) to set physical_block_size */
+ 	nsdata->nsfeat.optperf = 1;
+ 	nsdata->nsfeat.ns_atomic_write_unit = 1;
++	nsdata->nsattr.cwp = nvmf_ns_is_write_protected(ns);
+ 	/* Note that all of these preferred and optimal sizes are 0-based. */
+ 	npwg = spdk_bdev_get_preferred_write_granularity(bdev);
+ 	if (npwg == 0) {
+diff --git a/lib/nvmf/nvmf_internal.h b/lib/nvmf/nvmf_internal.h
+index 47db6db..928056f 100644
+--- a/lib/nvmf/nvmf_internal.h
++++ b/lib/nvmf/nvmf_internal.h
+@@ -557,6 +557,15 @@ void nvmf_ctrlr_reservation_notice_log(struct spdk_nvmf_ctrlr *ctrlr,
+ 				       enum spdk_nvme_reservation_notification_log_page_type type);
+ 
+ bool nvmf_ns_is_ptpl_capable(const struct spdk_nvmf_ns *ns);
++
++/* A namespace is write protected when its bdev takes no writes: Identify
++ * Namespace reports NSATTR.CWP and commands that would change the media
++ * fail with Namespace is Write Protected. */
++static inline bool
++nvmf_ns_is_write_protected(const struct spdk_nvmf_ns *ns)
++{
++	return !spdk_bdev_io_type_supported(ns->bdev, SPDK_BDEV_IO_TYPE_WRITE);
++}
+ struct spdk_nvme_rescap nvmf_ns_get_rescap(struct spdk_nvmf_ns *ns);
+ size_t nvmf_ns_registrants_get_count(const struct spdk_nvmf_ns *ns);
+ 

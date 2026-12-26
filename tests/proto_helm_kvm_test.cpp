@@ -193,7 +193,7 @@ BOOST_AUTO_TEST_CASE(are_pinned) {
     BOOST_TEST(proto::max_helm_group_guests == proto::max_helm_guests);
 }
 
-BOOST_AUTO_TEST_CASE(helm_guest_images_wait_for_the_helm_disk) {
+BOOST_AUTO_TEST_CASE(helm_guest_images_are_assigned_by_boot_image) {
     proto::HostImage h{.key_id = 1,
                        .image_version = 3,
                        .size = 40ULL << 20,
@@ -203,11 +203,14 @@ BOOST_AUTO_TEST_CASE(helm_guest_images_wait_for_the_helm_disk) {
     auto b = proto::encode_host_image(h);
     BOOST_REQUIRE(b.has_value());
     BOOST_TEST((proto::decode_host_image(*b).value().kind == proto::HostImageKind::helm_guest));
-    // Task 10 gives helm guest images their slots on the helm disk; until
-    // then helm cannot be assigned one.
+    // Task 10: the helm disk's slots give helm guest images a place to
+    // go, so boot_image may assign one.
     const proto::BootImage assignment{
         .key_id = 1, .server_id = server, .assignment_version = 1, .image = h, .signature = {}};
-    BOOST_TEST((proto::encode_boot_image(assignment).error() == DecodeError::unknown_value));
+    const auto bytes = proto::encode_boot_image(assignment);
+    BOOST_REQUIRE(bytes.has_value());
+    BOOST_TEST(
+        (proto::decode_boot_image(*bytes).value().image.kind == proto::HostImageKind::helm_guest));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

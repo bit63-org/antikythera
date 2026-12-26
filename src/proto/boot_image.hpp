@@ -106,15 +106,17 @@ namespace detail {
     if (auto ok = check_host_image(b.image); !ok) {
         return ok;
     }
-    // hull, or a card image (.kiro/specs/bluefield2-control-card/
+    // hull, a card image (.kiro/specs/bluefield2-control-card/
     // Requirement 4.5), which helm keeps apart from the host's assignment
-    // and writes to the card's inactive eMMC slot (that spec's task 6).
-    // The other kinds are assigned by kythira metal's boot layer, never
-    // through helm. A helm guest image waits for the helm disk's slots
-    // (.kiro/specs/helm-kvm-guests/ task 10), which give it a place to go,
-    // and a storage VM image waits for the same slots
+    // and writes to the card's inactive eMMC slot (that spec's task 6), or
+    // a helm guest image (.kiro/specs/helm-kvm-guests/ Requirement 8.2),
+    // which a kvm host's helm writes beside the hull UKI in the helm
+    // disk's inactive slot (helm/helm_disk.hpp). The other kinds are
+    // assigned by kythira metal's boot layer, never through helm. A
+    // storage VM image waits for the storage-VM spec's slots
     // (.kiro/specs/storage-vm-nvme/ task 6).
-    if (b.image.kind != HostImageKind::hull && b.image.kind != HostImageKind::card) {
+    if (b.image.kind != HostImageKind::hull && b.image.kind != HostImageKind::card &&
+        b.image.kind != HostImageKind::helm_guest) {
         return std::unexpected(DecodeError::unknown_value);
     }
     return {};

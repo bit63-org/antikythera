@@ -105,8 +105,9 @@ auto to_string(LayoutError e) noexcept -> const char* {
     return "unknown";
 }
 
-auto find_card_layout(const std::filesystem::path& sys_block, const std::filesystem::path& dev)
-    -> std::expected<CardLayout, LayoutProblem> {
+auto find_partitions(std::span<const std::string_view> labels,
+                     const std::filesystem::path& sys_block, const std::filesystem::path& dev)
+    -> std::expected<std::map<std::string, CardPartition, std::less<>>, LayoutProblem> {
     std::map<std::string, CardPartition, std::less<>> found;
     std::map<std::string, int, std::less<>> seen;
     std::error_code ec;
@@ -131,13 +132,8 @@ auto find_card_layout(const std::filesystem::path& sys_block, const std::filesys
         ++seen[*name];
         found[*name] = CardPartition{.device = dev / *devname, .size = sectors * 512};
     }
-    CardLayout layout;
-    const std::pair<std::string_view, CardPartition*> wanted[] = {
-        {card_esp_label, &layout.esp},       {card_root_label_a, &layout.root_a},
-        {card_root_label_b, &layout.root_b}, {card_store_label, &layout.store},
-        {card_state_label, &layout.state},   {card_cache_label, &layout.cache},
-    };
-    for (const auto& [label, part] : wanted) {
+    std::map<std::string, CardPartition, std::less<>> out;
+    for (const auto label : labels) {
         const auto f = found.find(label);
         if (f == found.end()) {
             return std::unexpected(LayoutProblem{.error = LayoutError::missing_partition,
@@ -147,7 +143,29 @@ auto find_card_layout(const std::filesystem::path& sys_block, const std::filesys
             return std::unexpected(LayoutProblem{.error = LayoutError::duplicate_partition,
                                                  .label = std::string{label}});
         }
-        *part = f->second;
+        out.emplace(f->first, f->second);
+    }
+    return out;
+}
+
+auto find_card_layout(const std::filesystem::path& sys_block, const std::filesystem::path& dev)
+    -> std::expected<CardLayout, LayoutProblem> {
+    CardLayout layout;
+    const std::pair<std::string_view, CardPartition*> wanted[] = {
+        {card_esp_label, &layout.esp},       {card_root_label_a, &layout.root_a},
+        {card_root_label_b, &layout.root_b}, {card_store_label, &layout.store},
+        {card_state_label, &layout.state},   {card_cache_label, &layout.cache},
+    };
+    std::vector<std::string_view> labels;
+    for (const auto& w : wanted) {
+        labels.push_back(w.first);
+    }
+    auto found = find_partitions(labels, sys_block, dev);
+    if (!found) {
+        return std::unexpected(found.error());
+    }
+    for (const auto& [label, part] : wanted) {
+        *part = found->find(label)->second;
     }
     if (layout.store.size < min_card_store_size) {
         return std::unexpected(LayoutProblem{.error = LayoutError::store_too_small,
@@ -163,7 +181,7 @@ auto to_string(BootControlError e) noexcept -> const char* {
         case BootControlError::efi:
             return "EFI variables unreadable or unwritable";
         case BootControlError::no_entries:
-            return "no ak-card-a and ak-card-b boot entries";
+            return "no boot entry for each slot";
         case BootControlError::foreign_boot:
             return "booted from an entry that is not a slot";
     }
@@ -194,10 +212,10 @@ auto CardBootControl::read() -> std::expected<CardBootState, BootControlError> {
         if (!option || !option->active()) {
             continue;
         }
-        if (option->description == card_entry_a && !a) {
+        if (option->description == _entries.a && !a) {
             a = n;
             first = first.value_or(proto::CardSlot::a);
-        } else if (option->description == card_entry_b && !b) {
+        } else if (option->description == _entries.b && !b) {
             b = n;
             first = first.value_or(proto::CardSlot::b);
         }
@@ -304,43 +322,57 @@ auto EmmcSlotStorage::write_root(proto::CardSlot slot, std::span<const std::byte
     return {};
 }
 
-auto EmmcSlotStorage::write_uki(proto::CardSlot slot, std::span<const std::byte> uki)
+auto write_esp_files(const std::filesystem::path& esp_device, const std::filesystem::path& esp_dir,
+                     bool mount_esp, std::span<const EspFile> files)
     -> std::expected<void, SlotWriteError> {
-    if (_mount_esp) {
+    if (mount_esp) {
         std::error_code ec;
-        std::filesystem::create_directories(_esp_dir, ec);
-        if (::mount(_layout.esp.device.c_str(), _esp_dir.c_str(), "vfat",
-                    MS_NOSUID | MS_NODEV | MS_NOEXEC, "umask=0077") != 0) {
+        std::filesystem::create_directories(esp_dir, ec);
+        if (::mount(esp_device.c_str(), esp_dir.c_str(), "vfat", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                    "umask=0077") != 0) {
             return std::unexpected(SlotWriteError::esp);
         }
     }
-    const auto rel = std::filesystem::path{slot == proto::CardSlot::a ? card_uki_a : card_uki_b};
-    const auto target = _esp_dir / rel;
-    const auto tmp = std::filesystem::path{target.string() + ".new"};
     bool ok = true;
-    {
-        std::error_code ec;
-        std::filesystem::create_directories(target.parent_path(), ec);
-        const Fd fd{::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)};
-        ok = !ec && fd.get() >= 0 && write_all(fd.get(), uki, 0) && ::fsync(fd.get()) == 0;
-    }
-    if (ok) {
-        // vfat has no atomic replace, but rename within a directory is the
-        // closest: the old UKI stays whole until the new one is complete,
-        // and the slot is not armed until this returns.
+    for (const auto& file : files) {
+        const auto target = esp_dir / file.path;
+        const auto tmp = std::filesystem::path{target.string() + ".new"};
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(target.parent_path(), ec);
+            const Fd fd{::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)};
+            ok =
+                !ec && fd.get() >= 0 && write_all(fd.get(), file.data, 0) && ::fsync(fd.get()) == 0;
+        }
+        if (!ok) {
+            break;
+        }
+        // vfat has no atomic replace, but rename within a directory is
+        // the closest: the old file stays whole until the new one is
+        // complete, and the slot is not armed until this returns.
         std::error_code ec;
         std::filesystem::rename(tmp, target, ec);
         ok = !ec;
         const Fd dir{::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
         ok = ok && dir.get() >= 0 && ::fsync(dir.get()) == 0;
+        if (!ok) {
+            break;
+        }
     }
-    if (_mount_esp && ::umount2(_esp_dir.c_str(), 0) != 0) {
+    if (mount_esp && ::umount2(esp_dir.c_str(), 0) != 0) {
         ok = false;
     }
     if (!ok) {
         return std::unexpected(SlotWriteError::esp);
     }
     return {};
+}
+
+auto EmmcSlotStorage::write_uki(proto::CardSlot slot, std::span<const std::byte> uki)
+    -> std::expected<void, SlotWriteError> {
+    const std::array files{
+        EspFile{.path = slot == proto::CardSlot::a ? card_uki_a : card_uki_b, .data = uki}};
+    return write_esp_files(_layout.esp.device, _esp_dir, _mount_esp, files);
 }
 
 // ---- updates -----------------------------------------------------------------

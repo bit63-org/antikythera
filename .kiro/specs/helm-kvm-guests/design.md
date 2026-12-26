@@ -136,7 +136,8 @@ tpm-proxy /dev/tpmrm0 nv-range 0x01c10000-0x01c100ff
   - `helm-guest` takes `cpus`, `memory`, and with `max 2` or `3` one
     `standby-cpus` list per standby separated by `/` (`1,49/2,50`) and
     one `standby-memory`; `image` names the delivered file (default
-    `/.extra/helm-guest.img`, descriptor beside it with `.akhi`). A guest
+    `/.extra/sysext/helm-guest.raw`, descriptor beside it with
+    `.akhi.raw`; task 10 moved it there from `/.extra/helm-guest.img`). A guest
     keeps its seat for life: a promoted standby stays on its own CPUs and
     the replacement takes the freed seat. Guest IDs are seat numbers
     1-3, and their VMMs use VM IDs `0xFFFFFFFFFFFFFF00 | id`, which
@@ -422,6 +423,27 @@ helm disk (dedicated drive, e.g. a Dell BOSS or an M.2 NVMe; >= 32 GB)
   the boot order (Redfish `Bios` where there is a BMC, `efivars`
   otherwise), checks IOMMU groups for the configured devices, and powers
   off. Secure Boot key enrollment stays an operator step.
+- As built (task 10a, `helm/helm_disk.hpp`): the partitions are
+  `ak-helm-esp`, `ak-helm-store`, `ak-helm-state` (ext4, helm's files as
+  on the card) and `ak-helm-cache`, named apart from the card's so a
+  disk is never taken for the other. There is no separate boot loader:
+  the host UEFI's own entries `ak-helm-a` and `ak-helm-b` load
+  `EFI/ak/hull-a.efi` or `hull-b.efi` directly, and the one-shot entry
+  is UEFI `BootNext`, as on the card (bluefield2-control-card task 6):
+  one try, then the primary again, instead of a three-try counter.
+  systemd-stub passes only `*.raw` extra files, into
+  `/.extra/sysext/` and PCR 13, so the slot holds
+  `hull-X.efi.extra.d/helm-guest.raw` and its descriptor
+  `helm-guest.raw.akhi.raw`, and hull's default image path moved there.
+  A slot is a pair: hull and helm guest images are written together to
+  the inactive slot (only when the pair differs from it, else it is
+  only armed again), recorded as two sealed-store descriptors (a slot
+  with one of them is unknown), and promoted only after keep_image has
+  named both digests within the trial, one policy at a time.
+  `boot_image` now accepts kind `helm_guest`, kept by its own
+  `BootImageKeeper` (`helm.helm-guest-image`). Left: wiring both
+  keepers to the updater in helm's daemon (once its `kvm` profile is
+  accepted, task 7b), and the installer (10b).
 
 ## Power
 

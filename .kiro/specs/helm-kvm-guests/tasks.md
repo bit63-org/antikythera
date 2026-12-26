@@ -142,6 +142,16 @@ processes.
   - VFIO control port on the active guest, moved on failover; IOMMU-group
     check; oar-net's fixed control-VLAN function from the provisioning
     file for single-port hosts, which helm cannot remove or give away
+  - 9a built (hull): `helm_functions()` gives the active guest the helm
+    disk and the control port, each PCI one required alone in its IOMMU
+    group, or oar-net's control function by its socket; they move with
+    promotion. `resolve_board_uplinks()` turns oar-net's uplink into
+    `--uplink vfio:BDF` (virtio), `dpdk:BDF` or the xdp netdev, and the
+    board's jail owns a VFIO uplink's group while it runs; a VLAN control
+    port adds `--control-vlan N --control-function <socket>`. hull.conf
+    is the provisioning file that carries it. Left: 9b, oar-net's
+    control function bridged to that VLAN; the hull-init and agent
+    wiring that calls these (with 5b)
   - _Requirements: 6.4, 6.5_
 
 - [ ] 10. Helm disk, boot slots and installer

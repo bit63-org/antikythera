@@ -75,6 +75,24 @@ BOOST_AUTO_TEST_CASE(command_line_paths_and_limits,
                 "/run/hull/boards/oar-net/function-1.sock", "--underlay-mtu", "9000"}),
         boost::test_tools::per_element());
     BOOST_TEST(ak::hull::board_argv(blk_rule(), config).front() == "/usr/sbin/ak-oar-blk");
+    // With its uplink resolved and the control port on a VLAN (task 9).
+    auto wired = net_rule();
+    wired.uplink = "vfio:0000:19:00.0";
+    wired.control_vlan = 10;
+    BOOST_TEST(
+        ak::hull::board_argv(wired, config) ==
+            (std::vector<std::string>{
+                "/usr/sbin/ak-oar-net", "--sideband", "/run/hull/boards/oar-net/sideband.sock",
+                "--function", "/run/hull/boards/oar-net/function-0.sock", "--function",
+                "/run/hull/boards/oar-net/function-1.sock", "--uplink", "vfio:0000:19:00.0",
+                "--control-vlan", "10", "--control-function",
+                "/run/hull/boards/oar-net/control.sock", "--underlay-mtu", "9000"}),
+        boost::test_tools::per_element());
+    // oar-blk takes neither.
+    auto bare = blk_rule();
+    bare.uplink = "x";
+    bare.control_vlan = 10;
+    BOOST_TEST(ak::hull::board_argv(bare, config).size() == 5U);
 
     const auto net = ak::hull::board_paths(net_rule(), config);
     auto has = [](const std::vector<ak::hull::PathRule>& v, std::string_view p, PathAccess a) {

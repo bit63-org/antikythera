@@ -138,6 +138,15 @@ struct BoardRule {
     std::uint8_t slot{0};
     std::uint16_t functions{0};
     std::vector<std::string> args;
+    // oar-net only. Set by finish() when the control port is a VLAN on
+    // oar-net's uplink (task 9): the board serves that port as a function
+    // of its own, bridged to the VLAN.
+    std::optional<std::uint16_t> control_vlan{};
+    // oar-net only, filled from sysfs by resolve_board_uplinks(): what
+    // --uplink names (vfio:BDF, dpdk:BDF, or the netdev for xdp) and, for
+    // a VFIO uplink, its IOMMU group, which the board's jail is given.
+    std::string uplink{};
+    std::optional<std::uint32_t> uplink_group{};
     friend auto operator==(const BoardRule&, const BoardRule&) -> bool = default;
 };
 

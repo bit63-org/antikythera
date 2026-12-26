@@ -10,10 +10,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <fstream>
 #include <iterator>
+#include <string>
 #include <system_error>
 
 #include "hull/device_inventory.hpp"
+#include "hull/host_setup.hpp"
 
 namespace ak::hull {
 
@@ -26,6 +29,8 @@ class JailedBoard final : public BoardProcess {
 public:
     JailedBoard(UidPool& uids, VmId id, fs::path dir)
         : _uids{&uids}, _id{id}, _dir{std::move(dir)} {}
+    // The uplink's VFIO group goes back to root once the board is gone.
+    fs::path _group_node;
     JailedBoard(const JailedBoard&) = delete;
     auto operator=(const JailedBoard&) -> JailedBoard& = delete;
     JailedBoard(JailedBoard&&) = delete;
@@ -36,6 +41,13 @@ public:
         if (_cgroup) {
             (void)_cgroup->remove();
             _cgroup.reset();
+        }
+        // Best effort: the node goes back to root, and a failure leaves
+        // it with a uid no process holds once the board's is released.
+        // glibc's fortify marks chown warn_unused_result, which a (void)
+        // cast does not silence in a release build.
+        if (!_group_node.empty() && ::chown(_group_node.c_str(), 0, 0) != 0) {
+            _group_node.clear();
         }
         std::error_code ec;
         fs::remove_all(_dir, ec);
@@ -81,6 +93,10 @@ auto board_sideband(const fs::path& dir, proto::SoftwareBoard board) -> fs::path
     return dir / board_name(board) / "sideband.sock";
 }
 
+auto board_control_socket(const fs::path& dir) -> fs::path {
+    return dir / board_name(proto::SoftwareBoard::oar_net) / "control.sock";
+}
+
 auto board_argv(const BoardRule& rule, const BoardLaunchConfig& config)
     -> std::vector<std::string> {
     std::vector<std::string> argv{board_program(rule, config).native(), "--sideband",
@@ -88,6 +104,18 @@ auto board_argv(const BoardRule& rule, const BoardLaunchConfig& config)
     for (std::uint16_t f = 0; f < rule.functions; ++f) {
         argv.emplace_back("--function");
         argv.push_back(vfio_user_socket(config.dir, rule.board, f).native());
+    }
+    if (rule.board == proto::SoftwareBoard::oar_net) {
+        if (!rule.uplink.empty()) {
+            argv.emplace_back("--uplink");
+            argv.push_back(rule.uplink);
+        }
+        if (rule.control_vlan) {
+            argv.emplace_back("--control-vlan");
+            argv.push_back(std::to_string(*rule.control_vlan));
+            argv.emplace_back("--control-function");
+            argv.push_back(board_control_socket(config.dir).native());
+        }
     }
     argv.insert(argv.end(), rule.args.begin(), rule.args.end());
     return argv;
@@ -105,6 +133,40 @@ auto board_paths(const BoardRule& rule, const BoardLaunchConfig& config) -> std:
     }
     paths.insert(paths.end(), config.extra_paths.begin(), config.extra_paths.end());
     return paths;
+}
+
+auto resolve_board_uplinks(std::vector<BoardRule>& boards, const fs::path& sysfs)
+    -> std::expected<void, std::string> {
+    constexpr std::string_view virtio_vendor = "0x1af4";
+    for (auto& b : boards) {
+        if (b.board != proto::SoftwareBoard::oar_net) {
+            continue;
+        }
+        const auto why = [&b](const SetupFailure& f) {
+            return "oar-net uplink " + b.uplink_bdf + ": " + f.step + ": " + f.detail;
+        };
+        if (b.driver == UplinkDriver::xdp) {
+            auto netdev = netdev_of(b.uplink_bdf, sysfs);
+            if (!netdev) {
+                return std::unexpected(why(netdev.error()));
+            }
+            b.uplink = std::move(*netdev);
+            b.uplink_group.reset();
+            continue;
+        }
+        const auto group = isolated_group(b.uplink_bdf, sysfs);
+        if (!group) {
+            return std::unexpected(why(group.error()));
+        }
+        std::ifstream in{sysfs / "bus" / "pci" / "devices" / b.uplink_bdf / "vendor"};
+        std::string vendor;
+        if (!(in >> vendor)) {
+            return std::unexpected("oar-net uplink " + b.uplink_bdf + ": no vendor ID");
+        }
+        b.uplink = (vendor == virtio_vendor ? "vfio:" : "dpdk:") + b.uplink_bdf;
+        b.uplink_group = *group;
+    }
+    return {};
 }
 
 auto board_limits(const BoardRule& rule, std::uint32_t pids_max) -> CgroupLimits {
@@ -145,6 +207,15 @@ auto JailedBoardLauncher::launch(const BoardRule& rule)
                                                  .sys_errno = cg.error().sys_errno});
         }
         board->_cgroup.emplace(std::move(*cg));
+    }
+
+    if (rule.uplink_group && !_config.vfio_dir.empty()) {
+        const auto node = _config.vfio_dir / std::to_string(*rule.uplink_group);
+        if (::chown(node.c_str(), ids->uid, ids->gid) != 0) {
+            return std::unexpected(LaunchFailure{
+                .error = LaunchError::run_dir, .detail = node.native(), .sys_errno = errno});
+        }
+        board->_group_node = node;
     }
 
     JailSpec spec;

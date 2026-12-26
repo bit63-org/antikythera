@@ -507,16 +507,19 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
     if (auto r = attach_storage_lines(cfg); !r) {
         return std::unexpected(std::move(r.error()));
     }
-    const auto* net = [&]() -> const BoardRule* {
-        for (const auto& b : cfg.boards) {
+    auto* net = [&]() -> BoardRule* {
+        for (auto& b : cfg.boards) {
             if (b.board == proto::SoftwareBoard::oar_net) {
                 return &b;
             }
         }
         return nullptr;
     }();
-    if (cfg.control_port.kind == ControlPortKind::oar_net_vlan && net == nullptr) {
-        return std::unexpected("helm-control-port oar-net needs board oar-net");
+    if (cfg.control_port.kind == ControlPortKind::oar_net_vlan) {
+        if (net == nullptr) {
+            return std::unexpected("helm-control-port oar-net needs board oar-net");
+        }
+        net->control_vlan = cfg.control_port.vlan;
     }
     // No CPU in two places.
     std::set<CpuId> seen;

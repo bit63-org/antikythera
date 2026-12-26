@@ -331,16 +331,67 @@ BOOST_AUTO_TEST_CASE(profile_names_and_transports) {
     }
 }
 
-// helm-kvm-guests task 1: the profile has its name and number, but helm
-// refuses it until its mailbox link, power and boot disk exist (tasks 2,
-// 10 and 11), as dpu-profiles Requirement 1.1 asks.
-BOOST_AUTO_TEST_CASE(kvm_profile_is_named_but_refused) {
+// helm-kvm-guests task 5b: helm runs as hull's guest, with its mailbox
+// on a vsock port and each board's sideband on another; hull runs the
+// boards and the host.
+const std::string kvm_base = R"(server-id 7
+controller 10.0.0.1:7443
+ca /etc/ak/ca.pem
+cert /etc/ak/helm.pem
+key /etc/ak/helm-key.pem
+audit-log /var/lib/helm/audit.log
+master-key ephemeral
+profile kvm
+)";
+
+BOOST_AUTO_TEST_CASE(kvm_profile_parses_vsock_mailbox_and_slots) {
     BOOST_TEST(static_cast<int>(proto::Profile::kvm) == 5);
     BOOST_TEST((helm::parse_profile("kvm") == proto::Profile::kvm));
-    BOOST_TEST(!helm::profile_supported(proto::Profile::kvm));
-    BOOST_TEST(
-        contains(error_of(base + "profile kvm\n"), "profile kvm is not supported by this build"));
+    BOOST_TEST(helm::profile_supported(proto::Profile::kvm));
+    const auto c = helm::parse_helm_config(kvm_base +
+                                           "mailbox-vsock 1024\n"
+                                           "slot 1 vsock:1025 0x08 0x10 8 9\n"
+                                           "slot 2 vsock:1026 0x08 0x11 8 10\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), c.error());
+    BOOST_TEST((c->profile == proto::Profile::kvm));
+    BOOST_TEST((c->mailbox_vsock == std::optional<std::uint32_t>{1024}));
+    BOOST_TEST(c->slots.size() == 2U);
+    BOOST_TEST((c->slots.at(1).vsock_port == std::optional<std::uint32_t>{1025}));
+    BOOST_TEST((c->slots.at(2).vsock_port == std::optional<std::uint32_t>{1026}));
+    BOOST_TEST(c->slots.at(1).process.argv.empty());
+    BOOST_TEST(c->slots.at(1).process.ready_path.empty());
     BOOST_TEST(contains(error_of(base + "profile kvm1\n"), "bluefield3 or kvm)"));
+}
+
+BOOST_AUTO_TEST_CASE(kvm_profile_refuses_what_drives_a_host) {
+    const std::string mb = "mailbox-vsock 1024\n";
+    const std::string slot = "slot 1 vsock:1025 0x08 0x10 8 9\n";
+    BOOST_TEST(contains(error_of(kvm_base + slot), "profile kvm without mailbox-vsock"));
+    BOOST_TEST(contains(error_of(kvm_base + mb + "slot 1 /run/s.sock 0x08 0x10 8 9 /bin/b\n"),
+                        "slot that is not vsock"));
+    BOOST_TEST(contains(error_of(kvm_base + mb + "slot 1 vsock:1024 0x08 0x10 8 9\n"),
+                        "reuses vsock port 1024"));
+    BOOST_TEST(contains(error_of(kvm_base + mb + slot + "slot 2 vsock:1025 0x08 0x11 8 10\n"),
+                        "reuses vsock port 1025"));
+    BOOST_TEST(contains(error_of(kvm_base + mb + "slot 1 vsock:1025 0x08 0x10 8 9 /bin/b\n"),
+                        "a vsock slot takes no ARGV"));
+    BOOST_TEST(contains(error_of(kvm_base + mb + "slot 1 vsock:0 0x08 0x10 8 9\n"),
+                        "bad sideband vsock port"));
+    BOOST_TEST(contains(error_of(kvm_base + mb + "slot 1 vsock:x 0x08 0x10 8 9\n"),
+                        "bad sideband vsock port"));
+    BOOST_TEST(contains(error_of(kvm_base + mb + "slot 1 vsock:4294967295 0x08 0x10 8 9\n"),
+                        "bad sideband vsock port"));
+    BOOST_TEST(
+        contains(error_of(kvm_base + mb + slot + "host /usr/bin/qemu\n"), "host with profile kvm"));
+    BOOST_TEST(contains(error_of(kvm_base + mb + slot + "mailbox /run/mb.sock\n"),
+                        "mailbox with profile kvm"));
+    BOOST_TEST(contains(error_of(kvm_base + mb + slot + "mailbox-link eth0\n"),
+                        "mailbox-link with profile kvm"));
+    BOOST_TEST(contains(error_of(kvm_base + "mailbox-vsock 0\n" + slot),
+                        "mailbox-vsock needs a port number"));
+    BOOST_TEST(contains(error_of(base + mb), "mailbox-vsock without profile kvm"));
+    BOOST_TEST(contains(error_of(base + "slot 2 vsock:1025 0x08 0x11 8 10\n"),
+                        "a vsock slot without profile kvm"));
 }
 
 // server-provisioning Requirement 2: helm enrolls itself.

@@ -9,9 +9,11 @@
 //
 //   server-id N                 this server's controller-assigned ID (non-zero)
 //   profile NAME                the board helm runs on: harbor (default),
-//                               backplane, bluefield2 or bluefield3
-//                               (dpu-profiles Requirement 1). A profile
-//                               this build cannot run is refused
+//                               backplane, bluefield2, bluefield3
+//                               (dpu-profiles Requirement 1) or kvm (a
+//                               guest of hull's on a host without a card,
+//                               helm-kvm-guests). A profile this build
+//                               cannot run is refused
 //   controller HOST:PORT        the controller, over helm's management NIC
 //   controller-name NAME        its certificate's DNS name or IP (default HOST)
 //   ca PATH                     PEM trust anchor for the controller's chain
@@ -100,6 +102,13 @@
 //                               2; harbor: a veth or tap end). hull is told
 //                               to use the Ethernet mailbox. Profiles
 //                               harbor and bluefield2; not with mailbox
+//   mailbox-vsock PORT          carry the mailbox as frames over a vsock
+//                               stream to the host (CID 2) on PORT, hull's
+//                               mailbox port (1024; helm-kvm-guests
+//                               Requirement 4). helm sends heartbeats on
+//                               it, takes the epoch from each hello and
+//                               relays host_power cycle and off to hull.
+//                               Required with profile kvm, and only there
 //   http-boot IFNAME            boot the host by UEFI HTTP Boot from helm on
 //                               IFNAME, the representor of the host port
 //                               (dpu-profiles Requirement 4; harbor: a veth
@@ -200,7 +209,11 @@
 //                               launch (ARGV, argv[0] an absolute path), the
 //                               SOCK_SEQPACKET sideband socket it listens on
 //                               once ready, and both ends' 7-bit bus
-//                               addresses and MCTP EIDs (helm's first)
+//                               addresses and MCTP EIDs (helm's first).
+//                               On profile kvm SOCKET is vsock:PORT, the
+//                               vsock port hull joins to that board
+//                               (1025 + its place in hull.conf), and there
+//                               is no ARGV: hull runs the board
 //   host ARGV...                the host process released after the slots
 //                               (harbor: the L1 QEMU); not with a BMC
 //   command-timeout-ms N        CommandRouter timeouts and sequencer timings,
@@ -238,6 +251,9 @@ namespace ak::helm {
 struct SlotEntry {
     LinkAddress address;
     ProcessSpec process;  // ready_path is the sideband socket
+    // kvm: the sideband is this vsock port on the host, and hull runs the
+    // board (process.argv is empty).
+    std::optional<std::uint32_t> vsock_port;
 };
 
 struct HelmConfig {
@@ -268,6 +284,7 @@ struct HelmConfig {
     proto::Profile profile{proto::Profile::harbor};
     std::optional<std::filesystem::path> mailbox;  // nullopt: no mailbox function
     std::optional<std::string> mailbox_link;       // nullopt: not the Ethernet mailbox
+    std::optional<std::uint32_t> mailbox_vsock;    // kvm: hull's mailbox port on the host
     std::optional<std::string> http_boot;          // nullopt: no HTTP Boot
     std::optional<std::array<std::uint8_t, 6>> http_boot_mac;
     std::optional<std::string> card_device;           // nullopt: no card tools

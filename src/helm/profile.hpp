@@ -49,14 +49,14 @@ namespace ak::helm {
 
 // Whether this build has every interface the profile needs (Requirement
 // 1.1). bluefield2 has its Ethernet mailbox, BMC power and HTTP Boot
-// (dpu-profiles tasks 3-5); bluefield3 waits for its paper checks (task
-// 9) and kvm for its vsock mailbox, power and helm disk
-// (.kiro/specs/helm-kvm-guests/ tasks 2, 10 and 11), so helm refuses them
-// rather than starting with pieces missing. An allow-list, so a profile
-// added later is refused until it is built.
+// (dpu-profiles tasks 3-5) and kvm its vsock mailbox, heartbeat, hull's
+// boards and the host_power relay (.kiro/specs/helm-kvm-guests/ tasks 2,
+// 4, 5 and 11); bluefield3 waits for its paper checks (task 9), so helm
+// refuses it rather than starting with pieces missing. An allow-list, so
+// a profile added later is refused until it is built.
 [[nodiscard]] constexpr auto profile_supported(proto::Profile p) noexcept -> bool {
     return p == proto::Profile::harbor || p == proto::Profile::backplane ||
-           p == proto::Profile::bluefield2;
+           p == proto::Profile::bluefield2 || p == proto::Profile::kvm;
 }
 
 // How hull reaches the mailbox on this profile, written into every boot's

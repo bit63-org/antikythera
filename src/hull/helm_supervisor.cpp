@@ -105,14 +105,14 @@ auto to_string(HelmImageError e) noexcept -> const char* {
     return "unknown";
 }
 
-auto verify_helm_guest_image(std::span<const std::byte> descriptor,
-                             std::span<const std::byte> image, const SignatureVerifier& image_keys)
+auto verify_host_image(proto::HostImageKind kind, std::span<const std::byte> descriptor,
+                       std::span<const std::byte> image, const SignatureVerifier& image_keys)
     -> std::expected<proto::HostImage, HelmImageError> {
     const auto d = proto::decode_host_image(descriptor);
     if (!d) {
         return std::unexpected(HelmImageError::undecodable);
     }
-    if (d->kind != proto::HostImageKind::helm_guest) {
+    if (d->kind != kind) {
         return std::unexpected(HelmImageError::wrong_kind);
     }
     if (auto ok = image_keys.verify(proto::host_image_signed_bytes(descriptor),
@@ -132,7 +132,14 @@ auto verify_helm_guest_image(std::span<const std::byte> descriptor,
     return *d;
 }
 
-auto load_helm_guest_image(const fs::path& image, const SignatureVerifier& image_keys)
+auto verify_helm_guest_image(std::span<const std::byte> descriptor,
+                             std::span<const std::byte> image, const SignatureVerifier& image_keys)
+    -> std::expected<proto::HostImage, HelmImageError> {
+    return verify_host_image(proto::HostImageKind::helm_guest, descriptor, image, image_keys);
+}
+
+auto load_host_image(proto::HostImageKind kind, const fs::path& image,
+                     const SignatureVerifier& image_keys)
     -> std::expected<proto::HostImage, HelmImageError> {
     auto descriptor_path = image;
     descriptor_path += helm_guest_descriptor_suffix;
@@ -141,7 +148,12 @@ auto load_helm_guest_image(const fs::path& image, const SignatureVerifier& image
     if (!descriptor || !bytes) {
         return std::unexpected(HelmImageError::unreadable);
     }
-    return verify_helm_guest_image(*descriptor, *bytes, image_keys);
+    return verify_host_image(kind, *descriptor, *bytes, image_keys);
+}
+
+auto load_helm_guest_image(const fs::path& image, const SignatureVerifier& image_keys)
+    -> std::expected<proto::HostImage, HelmImageError> {
+    return load_host_image(proto::HostImageKind::helm_guest, image, image_keys);
 }
 
 auto helm_seat_allocation(std::uint8_t guest, const HelmSeat& seat) -> Allocation {

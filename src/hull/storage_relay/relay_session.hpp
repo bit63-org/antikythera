@@ -17,8 +17,11 @@
 //     reported (Requirement 3.5).
 //   - DEVICE_SET_IRQS' eventfds stay here, numbered as notify slots; the
 //     storage VM gets the slot numbers in their place.
-//   - BAR0's sparse-mmap (the doorbells) is answered with hull's doorbell
-//     file; any other mmap offer is withdrawn, since no fd crosses vsock.
+//   - The doorbells' sparse-mmap is answered with hull's doorbell file:
+//     BAR0's for NVMe, BAR4's (the notification area) for virtio-blk,
+//     whichever the storage VM offers first, and only that one region per
+//     session. Any other mmap offer is withdrawn, since no fd crosses
+//     vsock.
 //   - CAP, VS, CC, CSTS, AQA, ASQ and ACQ are shadowed from the traffic
 //     already passing, with the config space the tenant has read. While
 //     the storage VM is away, reads are answered from the shadow with
@@ -94,7 +97,7 @@ struct SessionConfig {
     std::uint32_t controller{};
     WindowTable windows{};
     int doorbell_fd{-1};            // hull's doorbell file for this controller
-    std::uint64_t doorbell_size{};  // its size: BAR0 sparse areas must fit
+    std::uint64_t doorbell_size{};  // its size: the doorbell region's sparse areas must fit
 };
 
 // NVMe controller registers in BAR0 (NVMe base specification 3.1.4).
@@ -220,6 +223,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> _queued_config{};
     std::optional<std::vector<std::byte>> _device_info;
     std::map<std::uint32_t, CachedInfo> _region_info;
+    std::optional<std::uint32_t> _doorbell_region;  // BAR0 or BAR4, once offered
     std::map<std::uint32_t, std::vector<std::byte>> _irq_info;
     std::optional<std::vector<std::byte>> _version_body;  // the tenant's, for replay
     std::optional<std::vector<std::byte>> _held_version;  // a VERSION before any storage VM

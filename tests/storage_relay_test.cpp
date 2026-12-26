@@ -36,8 +36,8 @@ constexpr std::uint64_t mib = std::uint64_t{1} << 20;
 constexpr sr::FileId tenant_file{.dev = 0x801, .ino = 42};
 constexpr sr::FileId other_file{.dev = 0x801, .ino = 43};
 constexpr std::uint32_t window_id = 7;
-constexpr int doorbell_fd = 1000;  // borrowed: never closed by the session
-constexpr std::uint64_t doorbell_size = 0x2000;
+constexpr int doorbell_fd = 1000;                // borrowed: never closed by the session
+constexpr std::uint64_t doorbell_size = 0x4000;  // ak::hull::storage_vm_doorbell_size
 
 auto u32s(std::initializer_list<std::uint32_t> values) -> Bytes {
     Bytes out;
@@ -482,7 +482,8 @@ BOOST_AUTO_TEST_CASE(doorbells_come_from_hull, *boost::unit_test::timeout(unit_t
     BOOST_TEST(info.offset == 0U);
     BOOST_TEST(info.sparse == bar0.sparse);
 
-    // Any other mmap offer is withdrawn: there is no fd to give.
+    // Any other mmap offer is withdrawn: there is no fd to give. That
+    // includes BAR4 once BAR0 has the doorbells.
     out = s.from_tenant(command(3, sr::Command::device_get_region_info, request(4)), {});
     auto bar4 = bar0;
     bar4.index = 4;
@@ -497,9 +498,55 @@ BOOST_AUTO_TEST_CASE(doorbells_come_from_hull, *boost::unit_test::timeout(unit_t
     // A doorbell area bigger than hull's file is withdrawn too.
     out = s.from_tenant(command(4, sr::Command::device_get_region_info, request(0)), {});
     auto big = bar0;
-    big.sparse = {{.offset = 0x1000, .size = 0x3000}};
+    big.size = 0x8000;
+    big.sparse = {{.offset = 0x1000, .size = 0x4000}};
     out = s.from_storage(
         reply(4, sr::Command::device_get_region_info, sr::encode_region_info_reply(big)));
+    BOOST_TEST(out.to_tenant.at(0).fds.empty());
+}
+
+BOOST_AUTO_TEST_CASE(virtio_doorbells_are_bar4s, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    auto s = connected_session();
+    auto request = [](std::uint32_t index) {
+        return sr::encode_region_info_reply({.argsz = 256, .index = index});
+    };
+    // SPDK's virtio-blk endpoint: BAR4 with its notification area mappable.
+    const sr::RegionInfo bar4{
+        .flags = sr::region_flag_read | sr::region_flag_write | sr::region_flag_mmap,
+        .index = 4,
+        .size = 0x4000,
+        .offset = 0x9000,
+        .sparse = {{.offset = 0x3000, .size = 0x1000}}};
+    auto out = s.from_tenant(command(2, sr::Command::device_get_region_info, request(4)), {});
+    out = s.from_storage(
+        reply(2, sr::Command::device_get_region_info, sr::encode_region_info_reply(bar4)));
+    BOOST_TEST_REQUIRE(out.to_tenant.size() == 1U);
+    BOOST_TEST(out.to_tenant[0].fds == std::vector<int>{doorbell_fd});
+    auto info = sr::decode_region_info_reply(body_of(out.to_tenant[0].bytes)).value();
+    BOOST_TEST(info.offset == 0U);
+    BOOST_TEST(info.sparse == bar4.sparse);
+    // Asked again (a guest driver reloads), the same answer.
+    out = s.from_tenant(command(3, sr::Command::device_get_region_info, request(4)), {});
+    out = s.from_storage(
+        reply(3, sr::Command::device_get_region_info, sr::encode_region_info_reply(bar4)));
+    BOOST_TEST(out.to_tenant.at(0).fds == std::vector<int>{doorbell_fd});
+    // BAR0 is not a second doorbell region.
+    auto bar0 = bar4;
+    bar0.index = 0;
+    bar0.sparse = {{.offset = 0x1000, .size = 0x1000}};
+    out = s.from_tenant(command(4, sr::Command::device_get_region_info, request(0)), {});
+    out = s.from_storage(
+        reply(4, sr::Command::device_get_region_info, sr::encode_region_info_reply(bar0)));
+    BOOST_TEST_REQUIRE(out.to_tenant.size() == 1U);
+    BOOST_TEST(out.to_tenant[0].fds.empty());
+    info = sr::decode_region_info_reply(body_of(out.to_tenant[0].bytes)).value();
+    BOOST_TEST((info.flags & (sr::region_flag_mmap | sr::region_flag_caps)) == 0U);
+    // Nor is any other region.
+    auto bar2 = bar4;
+    bar2.index = 2;
+    out = s.from_tenant(command(5, sr::Command::device_get_region_info, request(2)), {});
+    out = s.from_storage(
+        reply(5, sr::Command::device_get_region_info, sr::encode_region_info_reply(bar2)));
     BOOST_TEST(out.to_tenant.at(0).fds.empty());
 }
 

@@ -452,9 +452,16 @@ auto RelaySession::storage_reply(const Message& m, Output& out) -> void {
             const bool fits = std::ranges::all_of(info->sparse, [&](const SparseArea& a) {
                 return a.offset + a.size <= _config.doorbell_size;
             });
-            if ((info->flags & region_flag_mmap) != 0 && info->index == bar0_region &&
-                !info->sparse.empty() && _config.doorbell_fd >= 0 && fits) {
-                info->offset = 0;  // the doorbell file mirrors BAR0's layout
+            // NVMe's doorbells are in BAR0, virtio-blk's notification
+            // area in BAR4; a controller is one or the other, so the
+            // first of them offered is the doorbell region for good.
+            const bool candidate = info->index == bar0_region || info->index == bar4_region;
+            const bool region_ok =
+                candidate && _doorbell_region.value_or(info->index) == info->index;
+            if ((info->flags & region_flag_mmap) != 0 && region_ok && !info->sparse.empty() &&
+                _config.doorbell_fd >= 0 && fits) {
+                info->offset = 0;  // the doorbell file mirrors the region's layout
+                _doorbell_region = info->index;
                 doorbell = true;
             } else {
                 // No fd crosses vsock: anything else the storage VM offers to

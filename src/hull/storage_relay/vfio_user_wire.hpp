@@ -189,6 +189,8 @@ auto encode_irq_set(const IrqSet& s) -> std::vector<std::byte>;
 inline constexpr std::size_t region_access_size = 16;
 inline constexpr std::uint32_t max_region_index = 16;
 inline constexpr std::uint32_t bar0_region = 0;
+// virtio-pci's BAR4 (SPDK's virtio-blk endpoint): its notification area.
+inline constexpr std::uint32_t bar4_region = 4;
 inline constexpr std::uint32_t config_region = 7;
 
 struct RegionAccess {

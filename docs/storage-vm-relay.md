@@ -53,10 +53,15 @@ with `EINVAL`.
 
 ## Storage VM replies and commands
 
-- `GET_REGION_INFO` for BAR0 with a sparse-mmap capability gets hull's
-  doorbell file as its fd, with the region offset set to 0: the doorbell
-  file mirrors BAR0's layout, so a sparse area at `0x1000` is at `0x1000`
-  in the file, and every area must fit in it. Any other mmap offer has its
+- `GET_REGION_INFO` for the doorbell region with a sparse-mmap
+  capability gets hull's doorbell file as its fd, with the region offset
+  set to 0: the doorbell file mirrors the region's layout, so a sparse
+  area at `0x1000` is at `0x1000` in the file, and every area must fit in
+  it. The doorbell region is BAR0 for an NVMe controller (its doorbells)
+  and BAR4 for a virtio-blk one (virtio-pci's notification area at
+  `0x3000`, which SPDK never reads: it polls the rings); the first of the
+  two the storage VM offers is the session's doorbell region, and the
+  other is treated as any region. Any other mmap offer has its
   `MMAP` and `CAPS` flags cleared, since no fd crosses vsock; the tenant
   then reads and writes those regions through messages.
 - The tenant's VMM gets the whole doorbell file through `SCM_RIGHTS` and
@@ -107,6 +112,11 @@ config space from the tenant's reads. While no storage VM is connected:
   succeed.
 - Info queries are answered from the cache.
 - Requests in flight when the storage VM went are answered the same way.
+
+The shadow is NVMe's. A virtio-blk controller's BAR4 reads return zeros
+while the storage VM is away, so its driver sees a device that has gone,
+not one that resets; making a virtio-blk restart as transparent is left
+to storage-vm-nvme task 11.
 
 ## Replay
 

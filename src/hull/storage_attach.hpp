@@ -11,12 +11,14 @@
 //   attach   the tenant's RAM files get the storage VM VMM's group, the
 //            supervisor adds them as windows (open_window), and the relay
 //            gets the controller: a listener at socket(entry), the
-//            function's doorbell file, and the window table. If the
+//            function's doorbell file, and the window table; page 0 of
+//            the doorbell file gets the window record the storage VM
+//            reads to know the tenant's windows. If the
 //            storage VM is up, hull connects to the controller's vsock
 //            port and hands the stream over (storage_up). VmSupervisor
 //            then gives the socket to the tenant's VMM.
-//   detach   the controller goes from the relay, then the tenant's
-//            windows with its last controller.
+//   detach   the controller goes from the relay, its window record is
+//            zeroed, then the tenant's windows go with its last controller.
 //   storage VM up      a notify listener on "<vsock>_2049" for the relay,
 //                      then storage_up for every controller.
 //   storage VM lost    storage_down for every controller; the relay keeps
@@ -52,6 +54,12 @@
 #include "hull/vm_supervisor.hpp"
 
 namespace ak::hull {
+
+// Writes the window record (proto/storage_vm_layout.hpp) for `windows`
+// into page 0 of a function's doorbell file, or zeroes it for none. False
+// if the list breaks the record's rules or the write fails.
+[[nodiscard]] auto write_window_record(int doorbell, std::span<const std::uint32_t> windows)
+    -> bool;
 
 // One running relay process.
 class RelayProcess {

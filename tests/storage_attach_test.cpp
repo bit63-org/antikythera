@@ -21,8 +21,10 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -246,6 +248,15 @@ struct Harness {
     }
 };
 
+// The doorbell file's window record, or nothing if it is zero or bad.
+auto read_record(const fs::path& db) -> std::vector<std::uint32_t> {
+    std::ifstream in{db, std::ios::binary};
+    std::vector<char> page(ak::proto::window_record_size);
+    in.read(page.data(), static_cast<std::streamsize>(page.size()));
+    auto r = ak::proto::decode_window_record(std::as_bytes(std::span{page}));
+    return r ? *r : std::vector<std::uint32_t>{};
+}
+
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(a_controller_goes_from_attach_to_detach,
@@ -261,6 +272,9 @@ BOOST_AUTO_TEST_CASE(a_controller_goes_from_attach_to_detach,
     // 3 MiB: two zones, two windows, and the files now the VMM's group.
     BOOST_TEST(h.vms.window_holders(1, 0x20) == 1U);
     BOOST_TEST(h.vm_launcher.live->windows == 2);
+    // Page 0 of the function's doorbell file names the tenant's windows.
+    const auto db = ak::hull::doorbell_file(h.tmp.path / "db", 1, 1);
+    BOOST_TEST((read_record(db) == std::vector<std::uint32_t>{1, 2}));
     // The storage VM's controller port for function 1.
     for (int i = 0; i < 100 && h.storage_vm.lines().empty(); ++i) {
         std::this_thread::sleep_for(10ms);
@@ -276,6 +290,7 @@ BOOST_AUTO_TEST_CASE(a_controller_goes_from_attach_to_detach,
     BOOST_TEST(!fs::exists(h.attach->socket(e)));
     BOOST_TEST(h.vms.window_holders(1, 0x20) == 0U);
     BOOST_TEST(h.vm_launcher.live->windows == 0);
+    BOOST_TEST(read_record(db).empty());
 }
 
 BOOST_AUTO_TEST_CASE(a_controller_waits_for_a_storage_vm_that_is_down,

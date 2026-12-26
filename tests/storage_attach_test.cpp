@@ -1,0 +1,297 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// .kiro/specs/storage-vm-nvme/ task 5: a tenant's storage-VM function
+// attached end to end on the hull side. The storage VM supervisor is the
+// real one over a fake VMM, the relay is the real one on a thread, and
+// the storage VM's vsock is a UNIX listener that answers CONNECT lines.
+
+#define BOOST_TEST_MODULE storage_attach_test
+#include <boost/test/unit_test.hpp>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "hull/storage_attach.hpp"
+#include "hull/storage_relay/relay.hpp"
+#include "test_support.hpp"
+
+namespace fs = std::filesystem;
+namespace mb = ak::helm::mailbox;
+using ak::hull::Fd;
+using ak::hull::InventoryEntry;
+using ak::hull::MemoryZone;
+using ak::hull::StorageAttach;
+using ak::hull::StorageVmRule;
+using ak::test::unit_timeout_seconds;
+using namespace std::chrono_literals;
+
+namespace {
+
+struct TempDir {
+    TempDir() : path{fs::temp_directory_path() / ("storage_attach_" + std::to_string(::getpid()))} {
+        fs::remove_all(path);
+        fs::create_directories(path);
+    }
+    TempDir(const TempDir&) = delete;
+    auto operator=(const TempDir&) -> TempDir& = delete;
+    TempDir(TempDir&&) = delete;
+    auto operator=(TempDir&&) -> TempDir& = delete;
+    ~TempDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+    fs::path path;
+};
+
+// The storage VM's vsock: accepts every connection, answers OK, and keeps
+// the streams.
+class FakeVsock {
+public:
+    explicit FakeVsock(const fs::path& socket)
+        : _listener{ak::hull::listen_unix(socket, SOCK_STREAM).value()},
+          _stop{::eventfd(0, EFD_CLOEXEC)},
+          _thread{[this] { serve(); }} {}
+    FakeVsock(const FakeVsock&) = delete;
+    auto operator=(const FakeVsock&) -> FakeVsock& = delete;
+    FakeVsock(FakeVsock&&) = delete;
+    auto operator=(FakeVsock&&) -> FakeVsock& = delete;
+    ~FakeVsock() {
+        static_cast<void>(::eventfd_write(_stop.get(), 1));
+        _thread.join();
+    }
+    auto lines() -> std::vector<std::string> {
+        const std::scoped_lock lock{_mutex};
+        return _lines;
+    }
+
+private:
+    auto serve() -> void {
+        for (;;) {
+            std::array<pollfd, 2> p{pollfd{.fd = _listener.get(), .events = POLLIN, .revents = 0},
+                                    pollfd{.fd = _stop.get(), .events = POLLIN, .revents = 0}};
+            if (::poll(p.data(), p.size(), 5000) <= 0 || p[1].revents != 0) {
+                return;
+            }
+            Fd peer{::accept4(_listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+            std::string line;
+            char c = 0;
+            while (::recv(peer.get(), &c, 1, 0) == 1 && c != '\n') {
+                line.push_back(c);
+            }
+            static_cast<void>(::send(peer.get(), "OK 1\n", 5, MSG_NOSIGNAL));
+            const std::scoped_lock lock{_mutex};
+            _lines.push_back(line);
+            _streams.push_back(std::move(peer));
+        }
+    }
+
+    Fd _listener;
+    Fd _stop;
+    std::mutex _mutex;
+    std::vector<std::string> _lines;
+    std::vector<Fd> _streams;
+    std::thread _thread;
+};
+
+// The relay on a thread; it ends when hull closes the control channel.
+class ThreadRelay final : public ak::hull::RelayProcess {
+public:
+    explicit ThreadRelay(int fd)
+        : _thread{[fd] {
+              ak::hull::storage_relay::Relay relay{fd};
+              relay.run();
+          }} {}
+    ThreadRelay(const ThreadRelay&) = delete;
+    auto operator=(const ThreadRelay&) -> ThreadRelay& = delete;
+    ThreadRelay(ThreadRelay&&) = delete;
+    auto operator=(ThreadRelay&&) -> ThreadRelay& = delete;
+    ~ThreadRelay() override { _thread.join(); }
+    [[nodiscard]] auto pidfd() const noexcept -> int override { return -1; }
+
+private:
+    std::thread _thread;
+};
+
+class ThreadRelayLauncher final : public ak::hull::RelayLauncher {
+public:
+    int launches{0};
+    auto launch(std::uint8_t /*number*/, const fs::path& control)
+        -> std::expected<std::unique_ptr<ak::hull::RelayProcess>, int> override {
+        ++launches;
+        const int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            return std::unexpected(errno);
+        }
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, control.c_str(), sizeof(addr.sun_path) - 1);
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return std::unexpected(errno);
+        }
+        return std::make_unique<ThreadRelay>(fd);
+    }
+};
+
+class FakeVm final : public ak::hull::StorageVm {
+public:
+    explicit FakeVm(fs::path vsock) : _vsock{std::move(vsock)}, _fd{::eventfd(0, EFD_CLOEXEC)} {}
+    [[nodiscard]] auto pidfd() const noexcept -> int override { return _fd.get(); }
+    [[nodiscard]] auto booted() -> bool override { return true; }
+    [[nodiscard]] auto add_window(std::uint32_t /*w*/, const fs::path& /*f*/, std::uint64_t /*s*/)
+        -> bool override {
+        ++windows;
+        return true;
+    }
+    [[nodiscard]] auto remove_window(std::uint32_t /*w*/) -> bool override {
+        --windows;
+        return true;
+    }
+    [[nodiscard]] auto set_memlock(std::uint64_t /*b*/) -> bool override { return true; }
+    [[nodiscard]] auto gid() const noexcept -> gid_t override { return ::getgid(); }
+    [[nodiscard]] auto vsock_socket() const -> fs::path override { return _vsock; }
+    auto revoke_all() -> void override {}
+    auto kill() -> void override {}
+    [[nodiscard]] auto wait() -> std::expected<int, int> override { return 0; }
+
+    int windows{0};
+
+private:
+    fs::path _vsock;
+    Fd _fd;
+};
+
+class FakeVmLauncher final : public ak::hull::StorageVmLauncher {
+public:
+    explicit FakeVmLauncher(fs::path vsock) : _vsock{std::move(vsock)} {}
+    FakeVm* live{nullptr};
+    auto launch(const StorageVmRule& /*rule*/, std::span<const ak::hull::HelmFunction> /*f*/)
+        -> std::expected<std::unique_ptr<ak::hull::StorageVm>, ak::hull::LaunchFailure> override {
+        auto vm = std::make_unique<FakeVm>(_vsock);
+        live = vm.get();
+        return vm;
+    }
+
+private:
+    fs::path _vsock;
+};
+
+auto entry(std::uint8_t storage_vm, std::uint16_t function) -> InventoryEntry {
+    return {.ref = {.slot = 10, .type = mb::DeviceType::blk_fn, .function = function},
+            .bdf = {},
+            .iommu_group = 0,
+            .reset = ak::hull::ResetMethod::bus,
+            .kind = ak::hull::FunctionKind::storage_vm,
+            .board = ak::proto::SoftwareBoard::oar_blk,
+            .board_function = 0,
+            .storage_vm = storage_vm};
+}
+
+struct Harness {
+    TempDir tmp;
+    StorageVmRule rule{.number = 1, .cpus = {6, 7, 8}, .slot = 10, .functions = 2};
+    fs::path vsock{tmp.path / "vsock"};
+    FakeVsock storage_vm{vsock};
+    FakeVmLauncher vm_launcher{vsock};
+    ak::hull::StorageVmSupervisor vms{{.vms = {{.rule = rule, .functions = {}}}}, vm_launcher};
+    ThreadRelayLauncher relay_launcher;
+    std::vector<MemoryZone> zones;
+    std::vector<std::uint8_t> numbers{1};
+    std::unique_ptr<StorageAttach> attach;
+
+    Harness() {
+        fs::create_directories(tmp.path / "db");
+        fs::create_directories(tmp.path / "mem");
+        BOOST_TEST_REQUIRE(
+            ak::hull::prepare_doorbells(tmp.path / "db", rule, ::getgid()).has_value());
+        zones = ak::hull::tenant_memory_plan(tmp.path / "mem", 0x20, 3U << 20U);
+        BOOST_TEST_REQUIRE(
+            ak::hull::create_tenant_memory(zones, ::getuid(), ::getgid()).has_value());
+        attach = std::make_unique<StorageAttach>(
+            ak::hull::StorageAttachConfig{.run_dir = tmp.path / "run",
+                                          .doorbell_dir = tmp.path / "db",
+                                          .connect_timeout = 2s},
+            vms, relay_launcher, numbers);
+    }
+    Harness(const Harness&) = delete;
+    auto operator=(const Harness&) -> Harness& = delete;
+    Harness(Harness&&) = delete;
+    auto operator=(Harness&&) -> Harness& = delete;
+    ~Harness() { attach.reset(); }
+
+    // Boots the storage VM and starts the relay.
+    auto up() -> void {
+        static_cast<void>(vms.poll());
+        static_cast<void>(vms.poll());
+        attach->poll();
+        for (const auto& e : vms.take_events()) {
+            attach->on_event(e);
+        }
+    }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_controller_goes_from_attach_to_detach,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    h.up();
+    BOOST_TEST(h.attach->stats().relay_starts == 1U);
+    const auto e = entry(1, 1);
+    BOOST_TEST(h.attach->socket(e) == h.tmp.path / "run" / "relay-1" / "fn-1.sock");
+    BOOST_TEST_REQUIRE(h.attach->open(e, 0x20, h.zones).has_value());
+    BOOST_TEST(h.attach->controllers(1) == 1U);
+    BOOST_TEST(fs::exists(h.attach->socket(e)));
+    // 3 MiB: two zones, two windows, and the files now the VMM's group.
+    BOOST_TEST(h.vms.window_holders(1, 0x20) == 1U);
+    BOOST_TEST(h.vm_launcher.live->windows == 2);
+    // The storage VM's controller port for function 1.
+    for (int i = 0; i < 100 && h.storage_vm.lines().empty(); ++i) {
+        std::this_thread::sleep_for(10ms);
+    }
+    BOOST_TEST((h.storage_vm.lines() == std::vector<std::string>{"CONNECT 4097"}));
+    BOOST_TEST(h.attach->stats().connects == 1U);
+
+    BOOST_TEST((h.attach->open(e, 0x21, h.zones).error() == mb::Status::conflict));
+    BOOST_TEST((h.attach->open(entry(3, 0), 0x20, h.zones).error() == mb::Status::unknown_device));
+
+    h.attach->close(e, 0x20);
+    BOOST_TEST(h.attach->controllers(1) == 0U);
+    BOOST_TEST(!fs::exists(h.attach->socket(e)));
+    BOOST_TEST(h.vms.window_holders(1, 0x20) == 0U);
+    BOOST_TEST(h.vm_launcher.live->windows == 0);
+}
+
+BOOST_AUTO_TEST_CASE(a_controller_waits_for_a_storage_vm_that_is_down,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    h.up();
+    h.attach->on_event(ak::hull::StorageVmLost{.number = 1});
+    const auto e = entry(1, 0);
+    BOOST_TEST_REQUIRE(h.attach->open(e, 0x20, h.zones).has_value());
+    BOOST_TEST(h.attach->stats().connects == 0U);
+    // Back: the notify listener and every controller's stream.
+    h.attach->on_event(
+        ak::hull::StorageVmUp{.number = 1, .restarted = true, .vsock_socket = h.vsock});
+    BOOST_TEST(h.attach->stats().connects == 1U);
+    BOOST_TEST(fs::exists(ak::hull::hybrid_vsock_port_path(h.vsock, 2049)));
+    h.attach->poll();
+    BOOST_TEST(h.attach->stats().relay_failures == 0U);
+    h.attach->close(e, 0x20);
+}

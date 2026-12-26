@@ -86,6 +86,8 @@ public:
     // The VMM's own GID: a tenant's memory files take a storage VM's as
     // their group (hull/tenant_memory.hpp). 0 where there is none.
     [[nodiscard]] virtual auto gid() const noexcept -> gid_t { return 0; }
+    // The VMM's own UID: a tenant's memory files are its (0 where none).
+    [[nodiscard]] virtual auto uid() const noexcept -> uid_t { return 0; }
     // Sets the running VMM's RLIMIT_MEMLOCK (prlimit): a storage VM's
     // grows with every memory window, since VFIO pins window pages too.
     [[nodiscard]] virtual auto set_memlock(std::uint64_t /*bytes*/) -> bool { return false; }

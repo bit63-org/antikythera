@@ -32,6 +32,12 @@
 // board restarts, replug_board() and poll_replugs() unplug and re-plug
 // each of its functions in the VMs holding them.
 //
+// On a host with storage VMs (storage-vm-nvme task 5) every tenant's RAM
+// is zone files, and a `vfio-user storage-vm` function attaches as a
+// vfio-user socket the relay serves (StorageFunctions, set by
+// set_storage_functions): its detach closes the controller instead of
+// resetting a device.
+//
 // Attach and detach (task 9, Requirement 7):
 //
 //   ATTACH_DEVICE / ATTACH_VOLUME
@@ -78,10 +84,13 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <expected>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "helm/mailbox.hpp"
@@ -89,9 +98,34 @@
 #include "hull/device_inventory.hpp"
 #include "hull/mailbox_client.hpp"
 #include "hull/resource_allocator.hpp"
+#include "hull/tenant_memory.hpp"
 #include "hull/vmm_launcher.hpp"
 
 namespace ak::hull {
+
+// The storage VMs' side of a tenant's `vfio-user storage-vm` function
+// (storage-vm-nvme task 5; hull/storage_attach.hpp implements it).
+class StorageFunctions {
+public:
+    StorageFunctions() = default;
+    StorageFunctions(const StorageFunctions&) = delete;
+    auto operator=(const StorageFunctions&) -> StorageFunctions& = delete;
+    StorageFunctions(StorageFunctions&&) = delete;
+    auto operator=(StorageFunctions&&) -> StorageFunctions& = delete;
+    virtual ~StorageFunctions() = default;
+
+    // Readies `entry` for tenant `vm_id`, whose RAM is `zones`: its windows
+    // in the storage VM and its controller at the relay. The relay's
+    // socket for it is then socket(entry), which the tenant's VMM adds.
+    [[nodiscard]] virtual auto open(const InventoryEntry& entry, VmId vm_id,
+                                    std::span<const MemoryZone> zones)
+        -> std::expected<void, helm::mailbox::Status> = 0;
+    // The tenant's VMM no longer holds it: the controller and, with the
+    // tenant's last, its windows go.
+    virtual auto close(const InventoryEntry& entry, VmId vm_id) -> void = 0;
+    [[nodiscard]] virtual auto socket(const InventoryEntry& entry) const
+        -> std::filesystem::path = 0;
+};
 
 struct SupervisorStats {
     std::uint64_t created{0};
@@ -155,6 +189,17 @@ public:
     auto set_vm_extras(VmExtras extras) -> void { _extras = std::move(extras); }
     auto set_user_device_dir(std::filesystem::path dir) -> void { _user_dir = std::move(dir); }
 
+    // A host with storage VMs (storage-vm-nvme task 5): every tenant's RAM
+    // is power-of-two zone files in `mem_dir` (hull/tenant_memory.hpp),
+    // owned by its VMM, so a storage VM can map them once one of its
+    // `vfio-user storage-vm` functions is attached; `storage` serves those
+    // functions. Without it they are refused as unsupported.
+    auto set_storage_functions(StorageFunctions* storage,
+                               std::filesystem::path mem_dir = default_memory_dir) -> void {
+        _storage = storage;
+        _mem_dir = std::move(mem_dir);
+    }
+
     // A software board restarted: its functions vanished under the VMs
     // holding them. Asks each VMM to remove every such function (the guest
     // sees a hot-unplug), then poll_replugs() adds each back once the VMM
@@ -200,6 +245,7 @@ private:
         std::vector<helm::mailbox::DeviceRef> devices;  // in attach order
         std::vector<PendingDetach> pending;
         std::vector<helm::mailbox::DeviceRef> replugs;  // removed, to add back
+        std::vector<MemoryZone> zones;                  // its RAM files, if any
     };
 
     // Resets and releases every function `vm` held (DEVICE_RELEASED each),
@@ -227,6 +273,8 @@ private:
     std::function<bool()> _start_gate;
     VmExtras _extras;
     std::filesystem::path _user_dir{"/run/hull/boards"};
+    StorageFunctions* _storage{nullptr};
+    std::filesystem::path _mem_dir{default_memory_dir};
 };
 
 // The exit reason and status VM_EXITED reports for a VMM wait status: a

@@ -1,0 +1,182 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// A tenant's `vfio-user storage-vm` functions (.kiro/specs/storage-vm-nvme/
+// task 5; design "Windows and the relay"). StorageAttach owns one relay
+// per storage VM and joins the storage VM supervisor's windows, the
+// relay's controllers and the storage VM's vsock ports:
+//
+//   attach   the tenant's RAM files get the storage VM VMM's group, the
+//            supervisor adds them as windows (open_window), and the relay
+//            gets the controller: a listener at socket(entry), the
+//            function's doorbell file, and the window table. If the
+//            storage VM is up, hull connects to the controller's vsock
+//            port and hands the stream over (storage_up). VmSupervisor
+//            then gives the socket to the tenant's VMM.
+//   detach   the controller goes from the relay, then the tenant's
+//            windows with its last controller.
+//   storage VM up      a notify listener on "<vsock>_2049" for the relay,
+//                      then storage_up for every controller.
+//   storage VM lost    storage_down for every controller; the relay keeps
+//                      the tenants' sessions and replays them on the next
+//                      storage_up (docs/storage-vm-relay.md "Replay").
+//   storage_lost       the relay dropped a stream (the storage VM's
+//                      controller hung up): hull connects again while the
+//                      storage VM is up.
+//
+// A tenant uses one storage VM: a function on a second one is refused
+// (conflict), since each window pins the tenant's whole RAM there.
+//
+// The relay process is started (RelayLauncher) when StorageAttach is
+// made and again whenever it exits, with every controller re-added. The
+// controllers' tenant sessions do not survive that: their VMMs see the
+// socket close, as when a software board restarts.
+
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <expected>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "hull/jail.hpp"
+#include "hull/storage_relay_host.hpp"
+#include "hull/storage_vm_supervisor.hpp"
+#include "hull/vm_supervisor.hpp"
+
+namespace ak::hull {
+
+// One running relay process.
+class RelayProcess {
+public:
+    RelayProcess() = default;
+    RelayProcess(const RelayProcess&) = delete;
+    auto operator=(const RelayProcess&) -> RelayProcess& = delete;
+    RelayProcess(RelayProcess&&) = delete;
+    auto operator=(RelayProcess&&) -> RelayProcess& = delete;
+    // Kills and reaps a relay that is still running.
+    virtual ~RelayProcess() = default;
+    // Readable once it has exited; -1 if there is none to watch.
+    [[nodiscard]] virtual auto pidfd() const noexcept -> int = 0;
+};
+
+class RelayLauncher {
+public:
+    RelayLauncher() = default;
+    RelayLauncher(const RelayLauncher&) = delete;
+    auto operator=(const RelayLauncher&) -> RelayLauncher& = delete;
+    RelayLauncher(RelayLauncher&&) = delete;
+    auto operator=(RelayLauncher&&) -> RelayLauncher& = delete;
+    virtual ~RelayLauncher() = default;
+    // Starts storage VM `number`'s relay, which connects to the
+    // SOCK_SEQPACKET listener at `control_socket`.
+    [[nodiscard]] virtual auto launch(std::uint8_t number,
+                                      const std::filesystem::path& control_socket)
+        -> std::expected<std::unique_ptr<RelayProcess>, int> = 0;
+};
+
+// The relay's UID: from the pool like a VMM's, under an ID no tenant or
+// helm guest uses.
+[[nodiscard]] constexpr auto storage_relay_vm_id(std::uint8_t number) noexcept -> VmId {
+    return helm_guest_vm_id_base | (0x20U + number);
+}
+
+// ak-storage-relay in relay_jail_spec's jail.
+class JailedRelayLauncher final : public RelayLauncher {
+public:
+    JailedRelayLauncher(UidPool& uids, std::filesystem::path executable, int stderr_fd = -1)
+        : _uids{&uids}, _executable{std::move(executable)}, _stderr_fd{stderr_fd} {}
+    [[nodiscard]] auto launch(std::uint8_t number, const std::filesystem::path& control_socket)
+        -> std::expected<std::unique_ptr<RelayProcess>, int> override;
+
+private:
+    UidPool* _uids;
+    std::filesystem::path _executable;
+    int _stderr_fd;
+};
+
+struct StorageAttachConfig {
+    std::filesystem::path run_dir{"/run/hull/storage"};  // relay-<n>/ per storage VM
+    std::filesystem::path doorbell_dir{default_doorbell_dir};
+    std::chrono::milliseconds connect_timeout{std::chrono::seconds{2}};
+};
+
+struct StorageAttachStats {
+    std::uint64_t relay_starts{0};
+    std::uint64_t relay_failures{0};  // a launch, accept or control send that failed
+    std::uint64_t connects{0};        // controller streams handed to a relay
+    std::uint64_t connect_failures{0};
+    std::uint64_t faults{0};  // relay fault reports
+    std::uint64_t tenant_closes{0};
+};
+
+class StorageAttach final : public StorageFunctions {
+public:
+    StorageAttach(StorageAttachConfig config, StorageVmSupervisor& storage_vms,
+                  RelayLauncher& launcher, std::span<const std::uint8_t> numbers);
+    StorageAttach(const StorageAttach&) = delete;
+    auto operator=(const StorageAttach&) -> StorageAttach& = delete;
+    StorageAttach(StorageAttach&&) = delete;
+    auto operator=(StorageAttach&&) -> StorageAttach& = delete;
+    ~StorageAttach() override = default;
+
+    [[nodiscard]] auto open(const InventoryEntry& entry, VmId vm_id,
+                            std::span<const MemoryZone> zones)
+        -> std::expected<void, helm::mailbox::Status> override;
+    auto close(const InventoryEntry& entry, VmId vm_id) -> void override;
+    [[nodiscard]] auto socket(const InventoryEntry& entry) const -> std::filesystem::path override;
+
+    // Storage VM events, from StorageVmSupervisor::take_events().
+    auto on_event(const StorageVmEvent& event) -> void;
+    // Starts relays that are not running, reads their reports, reaps any
+    // that exited. Call from the agent's loop when a relay fd is readable
+    // or on its timer.
+    auto poll() -> void;
+    // The relays' control sockets and pidfds, for the agent's poll set.
+    [[nodiscard]] auto fds() const -> std::vector<int>;
+
+    [[nodiscard]] auto controllers(std::uint8_t number) const -> std::size_t;
+    [[nodiscard]] auto stats() const noexcept -> const StorageAttachStats& { return _stats; }
+
+private:
+    struct Controller {
+        VmId tenant{0};
+        storage_relay::WindowTable windows;
+        Fd doorbell;
+    };
+    struct Relay {
+        std::uint8_t number{0};
+        std::filesystem::path dir;
+        std::unique_ptr<RelayProcess> process;
+        std::optional<StorageRelayHost> host;
+        std::map<std::uint16_t, Controller> controllers;  // by function
+        std::optional<std::filesystem::path> vsock;       // while the storage VM is up
+        Fd notify;
+    };
+
+    [[nodiscard]] auto socket_path(std::uint8_t number, std::uint16_t function) const
+        -> std::filesystem::path;
+    auto find(std::uint8_t number) -> Relay*;
+    [[nodiscard]] auto find(std::uint8_t number) const -> const Relay*;
+    auto start(Relay& r) -> bool;
+    auto stop(Relay& r) -> void;
+    auto add(Relay& r, std::uint16_t function, const Controller& c) -> bool;
+    auto connect(Relay& r, std::uint16_t function) -> void;
+    auto storage_up(Relay& r, const std::filesystem::path& vsock) -> void;
+
+    StorageAttachConfig _config;
+    StorageVmSupervisor* _storage_vms;
+    RelayLauncher* _launcher;
+    std::vector<Relay> _relays;
+    std::map<VmId, std::uint8_t> _tenant_vm;  // the storage VM each tenant uses
+    StorageAttachStats _stats;
+};
+
+}  // namespace ak::hull

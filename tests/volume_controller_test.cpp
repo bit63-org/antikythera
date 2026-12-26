@@ -1,0 +1,464 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// VolumeController (oar/blk/spdk/volume_controller.hpp) as a guest would
+// see it, with no VMM: the controller listens on NVMe/TCP loopback in
+// place of vfio-user (the subsystem is the same whatever the transport),
+// and SPDK's NVMe host driver, in the same app, connects to it. Every
+// host step is asynchronous and driven by a poller, since the target and
+// the host share the app's one reactor. The checks: Identify carries the
+// volume ID as serial and the fixed model; data goes through the AK bdev
+// and comes back; a read-only attachment reports the namespace write
+// protected and fails writes with Namespace Is Write Protected while
+// reads still work; refusals and teardown.
+
+#define BOOST_TEST_MODULE volume_controller_test
+#include <boost/test/unit_test.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "oar/blk/spdk/ak_bdev.hpp"
+#include "oar/blk/spdk/volume_controller.hpp"
+#include "oar/blk/volume_engine.hpp"
+#include "spdk_test_app.hpp"
+
+extern "C" {
+#include <spdk/env.h>
+#include <spdk/nvme.h>
+#include <spdk/nvme_spec.h>
+#include <spdk/thread.h>
+}
+
+namespace blk = ak::oar::blk;
+namespace sb = ak::oar::blk::spdk;
+using Kind = sb::ControllerFailure::Kind;
+using Bytes = std::vector<std::byte>;
+
+namespace {
+
+constexpr std::uint32_t bs = 4096;
+constexpr std::uint64_t blocks = 256;
+
+auto free_port() -> int {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        BOOST_FAIL("socket() failed");
+        return 0;
+    }
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(a);
+    const bool bound = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0 &&
+                       ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) == 0;
+    ::close(fd);
+    BOOST_REQUIRE(bound);
+    return ntohs(a.sin_port);
+}
+
+auto listen_on(int port) -> std::string {
+    return "trtype:TCP adrfam:IPv4 traddr:127.0.0.1 trsvcid:" + std::to_string(port);
+}
+
+constexpr std::string_view config = R"({"subsystems": [
+  {"subsystem": "nvmf", "config": [
+    {"method": "nvmf_create_transport",
+     "params": {"trtype": "TCP", "max_queue_depth": 32, "num_shared_buffers": 64}}
+  ]}
+]})";
+
+class MemoryBackend final : public blk::SyncBlockBackend {
+public:
+    explicit MemoryBackend(std::size_t bytes) : data(bytes) {}
+    [[nodiscard]] auto size_bytes() const noexcept -> std::uint64_t override { return data.size(); }
+    [[nodiscard]] auto read(std::uint64_t offset, std::span<std::byte> out)
+        -> blk::BackendResult override {
+        std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(offset), out.size(), out.begin());
+        return {};
+    }
+    [[nodiscard]] auto write(std::uint64_t offset, std::span<const std::byte> in)
+        -> blk::BackendResult override {
+        ++writes;
+        std::ranges::copy(in, data.begin() + static_cast<std::ptrdiff_t>(offset));
+        return {};
+    }
+    [[nodiscard]] auto flush() -> blk::BackendResult override { return {}; }
+
+    Bytes data;
+    std::atomic<int> writes{0};
+};
+
+struct Global {
+    std::unique_ptr<ak::test::SpdkApp> app;
+    std::unique_ptr<blk::BackendWorker> worker;
+    Global()
+        : app{std::make_unique<ak::test::SpdkApp>(std::string{config})},
+          worker{blk::BackendWorker::create()} {}
+    Global(const Global&) = delete;
+    auto operator=(const Global&) -> Global& = delete;
+    Global(Global&&) = delete;
+    auto operator=(Global&&) -> Global& = delete;
+    ~Global() {
+        app.reset();
+        worker.reset();
+    }
+};
+
+Global* g = nullptr;
+
+struct GlobalFixture {
+    Global global;
+    GlobalFixture() { g = &global; }
+    GlobalFixture(const GlobalFixture&) = delete;
+    auto operator=(const GlobalFixture&) -> GlobalFixture& = delete;
+    GlobalFixture(GlobalFixture&&) = delete;
+    auto operator=(GlobalFixture&&) -> GlobalFixture& = delete;
+    ~GlobalFixture() { g = nullptr; }
+};
+
+auto app() -> ak::test::SpdkApp& {
+    return *g->app;
+}
+
+// Runs `step` from a poller on the app thread until it returns true.
+// No Boost checks inside: the app thread cannot take an exception.
+auto poll_until(std::move_only_function<bool()> step) -> void {
+    struct Ctx {
+        std::move_only_function<bool()> step;
+        std::move_only_function<void(bool)> finish;
+        spdk_poller* poller{nullptr};
+    };
+    static_cast<void>(app().await<bool>([&step](std::move_only_function<void(bool)> finish) {
+        auto* ctx = new Ctx{.step = std::move(step), .finish = std::move(finish)};
+        ctx->poller = spdk_poller_register(
+            [](void* arg) -> int {
+                auto* c = static_cast<Ctx*>(arg);
+                if (!c->step()) {
+                    return SPDK_POLLER_IDLE;
+                }
+                spdk_poller_unregister(&c->poller);
+                auto f = std::move(c->finish);
+                delete c;
+                f(true);
+                return SPDK_POLLER_BUSY;
+            },
+            ctx, 0);
+    }));
+}
+
+auto volume_id(char last) -> std::string {
+    return std::string{"vol-0123456789abcdef"} + last;
+}
+
+// One volume: an AK bdev over memory (key delivered), and its controller.
+struct Volume {
+    std::string id;
+    std::string bdev;
+    MemoryBackend* backend{nullptr};
+    std::unique_ptr<sb::VolumeController> controller;
+    int port{0};
+
+    Volume(char last, bool read_only) : id{volume_id(last)}, bdev{"ak-" + id}, port{free_port()} {
+        auto mem = std::make_unique<MemoryBackend>(blocks * bs);
+        backend = mem.get();
+        for (std::size_t i = 0; i < mem->data.size(); ++i) {
+            mem->data[i] = static_cast<std::byte>(i % 251U);
+        }
+        bool made = false;
+        app().run([&] {
+            auto r = sb::AkBdev::create({.name = bdev,
+                                         .volume = {.block_size = bs, .num_blocks = blocks},
+                                         .read_only = read_only},
+                                        std::move(mem), *g->worker);
+            if (!r) {
+                return;
+            }
+            std::array<std::byte, blk::xts_key_size> key{};
+            for (std::size_t i = 0; i < key.size(); ++i) {
+                key[i] = static_cast<std::byte>(i + 1);
+            }
+            made = (*r)->engine().deliver_key(blk::XtsKey{key}).has_value();
+        });
+        BOOST_REQUIRE(made);
+        auto c = create({.volume_id = id, .bdev_name = bdev, .listen = listen_on(port)});
+        BOOST_REQUIRE_MESSAGE(c.has_value(),
+                              "create: " << (c ? "" : sb::to_string(c.error().kind)));
+        controller = std::move(*c);
+    }
+    Volume(const Volume&) = delete;
+    auto operator=(const Volume&) -> Volume& = delete;
+    Volume(Volume&&) = delete;
+    auto operator=(Volume&&) -> Volume& = delete;
+    ~Volume() {
+        if (controller) {
+            destroy();
+        }
+        static_cast<void>(app().await<int>([this](std::move_only_function<void(int)> finish) {
+            sb::AkBdev::destroy(bdev, std::move(finish));
+        }));
+    }
+
+    static auto create(const sb::ControllerParams& p) -> sb::VolumeController::Created {
+        return app().await<sb::VolumeController::Created>(
+            [&p](std::move_only_function<void(sb::VolumeController::Created)> finish) {
+                sb::VolumeController::create(p, std::move(finish));
+            });
+    }
+
+    auto destroy() -> void {
+        static_cast<void>(app().await<bool>([this](std::move_only_function<void(bool)> finish) {
+            sb::VolumeController::destroy(std::move(controller),
+                                          [f = std::move(finish)]() mutable { f(true); });
+        }));
+    }
+};
+
+// What a guest's driver learns, and the outcome of its I/O.
+struct Host {
+    spdk_nvme_ctrlr* ctrlr{nullptr};
+    spdk_nvme_qpair* qpair{nullptr};
+    spdk_nvme_ns* ns{nullptr};
+
+    static inline spdk_nvme_ctrlr* attached = nullptr;
+
+    // Connects to `port`; false if it could not.
+    auto connect(int port, std::string_view nqn) -> bool {
+        spdk_nvme_transport_id trid{};
+        const std::string s = listen_on(port) + " subnqn:" + std::string{nqn};
+        if (spdk_nvme_transport_id_parse(&trid, s.c_str()) != 0) {
+            return false;
+        }
+        spdk_nvme_probe_ctx* probe = nullptr;
+        bool failed = false;
+        attached = nullptr;
+        app().run([&] {
+            spdk_nvme_ctrlr_opts opts{};
+            spdk_nvme_ctrlr_get_default_ctrlr_opts(&opts, sizeof(opts));
+            probe = spdk_nvme_connect_async(
+                &trid, &opts,
+                [](void* /*ctx*/, const spdk_nvme_transport_id* /*t*/, spdk_nvme_ctrlr* c,
+                   const spdk_nvme_ctrlr_opts* /*o*/) { attached = c; });
+            failed = probe == nullptr;
+        });
+        if (failed) {
+            return false;
+        }
+        poll_until([probe] { return spdk_nvme_probe_poll_async(probe) != -EAGAIN; });
+        ctrlr = attached;
+        if (ctrlr == nullptr) {
+            return false;
+        }
+        app().run([this] {
+            ns = spdk_nvme_ctrlr_get_ns(ctrlr, 1);
+            spdk_nvme_io_qpair_opts q{};
+            spdk_nvme_ctrlr_get_default_io_qpair_opts(ctrlr, &q, sizeof(q));
+            q.async_mode = true;
+            qpair = spdk_nvme_ctrlr_alloc_io_qpair(ctrlr, &q, sizeof(q));
+        });
+        if (qpair == nullptr || ns == nullptr) {
+            return false;
+        }
+        bool ok = false;
+        poll_until([this, &ok] {
+            if (spdk_nvme_qpair_is_connected(qpair)) {
+                ok = true;
+                return true;
+            }
+            return spdk_nvme_qpair_process_completions(qpair, 0) < 0;
+        });
+        return ok;
+    }
+
+    auto disconnect() -> void {
+        if (ctrlr == nullptr) {
+            return;
+        }
+        spdk_nvme_detach_ctx* detach = nullptr;
+        app().run([this, &detach] {
+            if (qpair != nullptr) {
+                static_cast<void>(spdk_nvme_ctrlr_free_io_qpair(qpair));
+            }
+            static_cast<void>(spdk_nvme_detach_async(ctrlr, &detach));
+        });
+        if (detach != nullptr) {
+            poll_until([detach] { return spdk_nvme_detach_poll_async(detach) != -EAGAIN; });
+        }
+        ctrlr = nullptr;
+        qpair = nullptr;
+    }
+
+    Host() = default;
+    Host(const Host&) = delete;
+    auto operator=(const Host&) -> Host& = delete;
+    Host(Host&&) = delete;
+    auto operator=(Host&&) -> Host& = delete;
+    ~Host() { disconnect(); }
+
+    struct Status {
+        bool done{false};
+        std::uint16_t sct{0};
+        std::uint16_t sc{0};
+        [[nodiscard]] auto ok() const -> bool { return done && sct == 0 && sc == 0; }
+    };
+
+    // One read or write of `count` blocks at `lba` through `buf`.
+    auto io(bool write, std::uint64_t lba, std::uint32_t count, void* buf) -> Status {
+        Status st;
+        int rc = 0;
+        app().run([&] {
+            const auto cb = [](void* arg, const spdk_nvme_cpl* cpl) {
+                auto* s = static_cast<Status*>(arg);
+                s->sct = cpl->status.sct;
+                s->sc = cpl->status.sc;
+                s->done = true;
+            };
+            rc = write ? spdk_nvme_ns_cmd_write(ns, qpair, buf, lba, count, cb, &st, 0)
+                       : spdk_nvme_ns_cmd_read(ns, qpair, buf, lba, count, cb, &st, 0);
+        });
+        if (rc != 0) {
+            return st;
+        }
+        poll_until(
+            [this, &st] { return st.done || spdk_nvme_qpair_process_completions(qpair, 0) < 0; });
+        return st;
+    }
+};
+
+struct DmaBuffer {
+    void* p;
+    std::size_t size;
+    explicit DmaBuffer(std::size_t n) : p{spdk_dma_zmalloc(n, 4096, nullptr)}, size{n} {
+        BOOST_REQUIRE(p != nullptr);
+    }
+    DmaBuffer(const DmaBuffer&) = delete;
+    auto operator=(const DmaBuffer&) -> DmaBuffer& = delete;
+    DmaBuffer(DmaBuffer&&) = delete;
+    auto operator=(DmaBuffer&&) -> DmaBuffer& = delete;
+    ~DmaBuffer() { spdk_dma_free(p); }
+    [[nodiscard]] auto bytes() const -> std::span<std::byte> {
+        return {static_cast<std::byte*>(p), size};
+    }
+};
+
+auto field(const void* p, std::size_t n) -> std::string {
+    std::string s(static_cast<const char*>(p), n);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\0')) {
+        s.pop_back();
+    }
+    return s;
+}
+
+}  // namespace
+
+BOOST_TEST_GLOBAL_FIXTURE(GlobalFixture);
+
+BOOST_AUTO_TEST_CASE(app_starts) {
+    BOOST_TEST_REQUIRE(app().ok());
+}
+
+BOOST_AUTO_TEST_CASE(volume_ids_and_nqns) {
+    BOOST_TEST(sb::is_volume_id("vol-0123456789abcdef0"));
+    BOOST_TEST(!sb::is_volume_id("vol-0123456789abcdef"));    // 16 digits
+    BOOST_TEST(!sb::is_volume_id("vol-0123456789abcdef01"));  // 18
+    BOOST_TEST(!sb::is_volume_id("vol-0123456789ABCDEF0"));   // upper case
+    BOOST_TEST(!sb::is_volume_id("vox-0123456789abcdef0"));
+    BOOST_TEST(sb::volume_nqn("vol-0123456789abcdef0") ==
+               "nqn.2026-12.org.bit63.kythira:vol-0123456789abcdef0");
+    BOOST_TEST(sb::volume_serial("vol-0123456789abcdef0") == "vol0123456789abcdef0");
+}
+
+BOOST_AUTO_TEST_CASE(identify_names_the_volume_and_data_round_trips) {
+    BOOST_TEST_REQUIRE(app().ok());
+    Volume v{'1', false};
+    Host h;
+    BOOST_TEST_REQUIRE(h.connect(v.port, v.controller->nqn()));
+
+    const spdk_nvme_ctrlr_data* cd = spdk_nvme_ctrlr_get_data(h.ctrlr);
+    BOOST_TEST(field(cd->sn, sizeof(cd->sn)) == "vol0123456789abcdef1");
+    BOOST_TEST(field(cd->mn, sizeof(cd->mn)) == std::string{sb::volume_model});
+    const spdk_nvme_ns_data* nd = spdk_nvme_ns_get_data(h.ns);
+    BOOST_TEST(nd->nsze == blocks);
+    BOOST_TEST(spdk_nvme_ns_get_sector_size(h.ns) == bs);
+    BOOST_TEST(nd->nsattr.cwp == 0U);
+
+    DmaBuffer out{2 * bs};
+    for (std::size_t i = 0; i < out.size; ++i) {
+        out.bytes()[i] = static_cast<std::byte>(0xA5U ^ (i & 0xFFU));
+    }
+    BOOST_TEST(h.io(true, 10, 2, out.p).ok());
+    BOOST_TEST(v.backend->writes.load() > 0);
+    DmaBuffer in{2 * bs};
+    BOOST_TEST(h.io(false, 10, 2, in.p).ok());
+    BOOST_TEST(std::memcmp(in.p, out.p, out.size) == 0);
+}
+
+BOOST_AUTO_TEST_CASE(read_only_volume_is_write_protected) {
+    BOOST_TEST_REQUIRE(app().ok());
+    Volume v{'2', true};
+    Host h;
+    BOOST_TEST_REQUIRE(h.connect(v.port, v.controller->nqn()));
+
+    const spdk_nvme_ns_data* nd = spdk_nvme_ns_get_data(h.ns);
+    BOOST_TEST(nd->nsattr.cwp == 1U);
+
+    DmaBuffer buf{bs};
+    const auto w = h.io(true, 0, 1, buf.p);
+    BOOST_TEST(w.done);
+    BOOST_TEST(w.sct == SPDK_NVME_SCT_GENERIC);
+    BOOST_TEST(w.sc == SPDK_NVME_SC_COMMAND_NAMESPACE_IS_PROTECTED);
+    BOOST_TEST(v.backend->writes.load() == 0);
+    BOOST_TEST(h.io(false, 0, 1, buf.p).ok());
+}
+
+BOOST_AUTO_TEST_CASE(refusals) {
+    BOOST_TEST_REQUIRE(app().ok());
+    const auto kind = [](const sb::VolumeController::Created& c) {
+        return std::string{c ? "created" : sb::to_string(c.error().kind)};
+    };
+    BOOST_TEST(
+        kind(Volume::create({.volume_id = "vol-1", .bdev_name = "x", .listen = listen_on(1)})) ==
+        "bad_volume_id");
+    BOOST_TEST(kind(Volume::create({.volume_id = volume_id('3'),
+                                    .bdev_name = "x",
+                                    .listen = "no transport here"})) == "bad_listen");
+    BOOST_TEST(kind(Volume::create({.volume_id = volume_id('3'),
+                                    .bdev_name = "no-such-bdev",
+                                    .listen = listen_on(free_port())})) == "namespace_failed");
+    // The failed create left nothing behind: the same volume comes up.
+    Volume v{'3', false};
+    BOOST_TEST(kind(Volume::create(
+                   {.volume_id = v.id, .bdev_name = v.bdev, .listen = listen_on(free_port())})) ==
+               "exists");
+}
+
+BOOST_AUTO_TEST_CASE(destroy_takes_the_device_away) {
+    BOOST_TEST_REQUIRE(app().ok());
+    Volume v{'4', false};
+    {
+        Host h;
+        BOOST_TEST_REQUIRE(h.connect(v.port, v.controller->nqn()));
+    }
+    v.destroy();
+    Host late;
+    BOOST_TEST(!late.connect(v.port, sb::volume_nqn(v.id)));
+    // The NQN is free again.
+    auto again =
+        Volume::create({.volume_id = v.id, .bdev_name = v.bdev, .listen = listen_on(v.port)});
+    BOOST_TEST_REQUIRE(again.has_value());
+    v.controller = std::move(*again);
+}

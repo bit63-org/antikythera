@@ -275,7 +275,8 @@ The storage VM's TCP stack is its own kernel's; hull still has none.
   tenant's VMM resets the function, helm delivers the key. Detach runs it
   backwards, and the window goes after the last controller.
 - Identify data: serial = the volume ID (`vol-` and 17 hex digits, as
-  kythira shows it), model = `Kythira Block Volume` (fixed per release),
+  kythira shows it) without its dash, since the field is 20 bytes
+  (`vol0123456789abcdef0`, as EC2's EBS NVMe devices show it), model = `Kythira Block Volume` (fixed per release),
   firmware revision = the oar-blk release. PCI vendor and device IDs are
   open question 3; drivers bind by class code.
 - hull's inventory gets function kind `vfio-user storage-vm <n>`.

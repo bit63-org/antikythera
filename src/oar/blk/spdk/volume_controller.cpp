@@ -1,0 +1,243 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#include "oar/blk/spdk/volume_controller.hpp"
+
+#include <cerrno>
+#include <cstring>
+#include <utility>
+
+extern "C" {
+#include <spdk/nvme.h>
+#include <spdk/nvmf.h>
+}
+
+namespace ak::oar::blk::spdk {
+
+namespace {
+
+using Kind = ControllerFailure::Kind;
+
+constexpr std::string_view volume_id_prefix = "vol-";
+constexpr std::size_t volume_id_hex = 17;
+
+auto failure(Kind kind, int rc = 0) -> std::unexpected<ControllerFailure> {
+    return std::unexpected(ControllerFailure{.kind = kind, .rc = rc});
+}
+
+}  // namespace
+
+auto is_volume_id(std::string_view id) noexcept -> bool {
+    if (id.size() != volume_id_prefix.size() + volume_id_hex || !id.starts_with(volume_id_prefix)) {
+        return false;
+    }
+    for (const char c : id.substr(volume_id_prefix.size())) {
+        if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+auto volume_nqn(std::string_view volume_id) -> std::string {
+    std::string nqn{volume_nqn_prefix};
+    nqn += volume_id;
+    return nqn;
+}
+
+auto volume_serial(std::string_view volume_id) -> std::string {
+    std::string sn{"vol"};
+    sn += volume_id.substr(volume_id_prefix.size());
+    return sn;
+}
+
+auto to_string(ControllerFailure::Kind k) noexcept -> const char* {
+    switch (k) {
+        case Kind::bad_volume_id:
+            return "bad_volume_id";
+        case Kind::bad_listen:
+            return "bad_listen";
+        case Kind::no_target:
+            return "no_target";
+        case Kind::exists:
+            return "exists";
+        case Kind::create_failed:
+            return "create_failed";
+        case Kind::namespace_failed:
+            return "namespace_failed";
+        case Kind::listen_failed:
+            return "listen_failed";
+        case Kind::start_failed:
+            return "start_failed";
+    }
+    return "unknown";
+}
+
+struct VolumeController::Impl {
+    spdk_nvmf_tgt* target{nullptr};
+    spdk_nvmf_subsystem* subsystem{nullptr};
+    spdk_nvme_transport_id trid{};
+    bool listening{false};  // the target listens on trid for this controller
+    std::move_only_function<void(Created)> created;
+    std::move_only_function<void()> destroyed;
+    std::unique_ptr<VolumeController> self;  // held while create/destroy runs
+
+    // Undoes what create() got to, then reports `why`.
+    static auto fail(std::unique_ptr<VolumeController> c, ControllerFailure why) -> void {
+        auto done = std::move(c->_impl->created);
+        teardown(std::move(c),
+                 [done = std::move(done), why]() mutable { done(std::unexpected(why)); });
+    }
+
+    // Listener and subsystem away (the subsystem must be inactive).
+    static auto teardown(std::unique_ptr<VolumeController> c, std::move_only_function<void()> then)
+        -> void {
+        Impl& impl = *c->_impl;
+        if (impl.listening) {
+            static_cast<void>(spdk_nvmf_subsystem_remove_listener(impl.subsystem, &impl.trid));
+            static_cast<void>(spdk_nvmf_tgt_stop_listen(impl.target, &impl.trid));
+            impl.listening = false;
+        }
+        if (impl.subsystem == nullptr) {
+            then();
+            return;
+        }
+        impl.destroyed = std::move(then);
+        impl.self = std::move(c);
+        const int rc = spdk_nvmf_subsystem_destroy(
+            impl.subsystem,
+            [](void* arg) {
+                auto* i = static_cast<Impl*>(arg);
+                i->subsystem = nullptr;
+                auto next = std::move(i->destroyed);
+                i->self.reset();  // frees `i`
+                next();
+            },
+            &impl);
+        if (rc != -EINPROGRESS) {
+            // Destroyed at once (0), or it could not be (nothing more to do).
+            impl.subsystem = nullptr;
+            auto t = std::move(impl.destroyed);
+            impl.self.reset();
+            t();
+        }
+    }
+};
+
+VolumeController::VolumeController(ControllerParams params)
+    : _params(std::move(params)), _impl(std::make_unique<Impl>()) {}
+
+VolumeController::~VolumeController() = default;
+
+auto VolumeController::create(const ControllerParams& params,
+                              std::move_only_function<void(Created)> done) -> void {
+    if (!is_volume_id(params.volume_id)) {
+        done(failure(Kind::bad_volume_id));
+        return;
+    }
+    std::unique_ptr<VolumeController> c{new VolumeController(params)};
+    Impl& impl = *c->_impl;
+    if (spdk_nvme_transport_id_parse(&impl.trid, params.listen.c_str()) != 0) {
+        done(failure(Kind::bad_listen));
+        return;
+    }
+    impl.target = spdk_nvmf_get_tgt(nullptr);
+    if (impl.target == nullptr) {
+        done(failure(Kind::no_target));
+        return;
+    }
+    const std::string nqn = volume_nqn(params.volume_id);
+    if (spdk_nvmf_tgt_find_subsystem(impl.target, nqn.c_str()) != nullptr) {
+        done(failure(Kind::exists));
+        return;
+    }
+    impl.created = std::move(done);
+
+    spdk_nvmf_subsystem_opts opts{};
+    spdk_nvmf_subsystem_opts_init(SPDK_NVMF_SUBTYPE_NVME, &opts, sizeof(opts));
+    opts.max_namespaces = 1;
+    static_assert(volume_model.size() <= SPDK_NVME_CTRLR_MN_LEN);
+    const std::string sn = volume_serial(params.volume_id);
+    static_assert(3 + volume_id_hex == SPDK_NVME_CTRLR_SN_LEN);
+    std::memcpy(opts.sn, sn.data(), sn.size());
+    std::memcpy(opts.mn, volume_model.data(), volume_model.size());
+    impl.subsystem =
+        spdk_nvmf_subsystem_create_ext(impl.target, nqn.c_str(), SPDK_NVMF_SUBTYPE_NVME, &opts);
+    if (impl.subsystem == nullptr) {
+        Impl::fail(std::move(c), {.kind = Kind::create_failed});
+        return;
+    }
+    // The listener is the only way in: hull gives the vfio-user socket to
+    // one tenant's VMM, through the relay.
+    static_cast<void>(spdk_nvmf_subsystem_set_allow_any_host(impl.subsystem, true));
+
+    spdk_nvmf_ns_opts ns{};
+    spdk_nvmf_ns_opts_get_defaults(&ns, sizeof(ns));
+    ns.nsid = 1;
+    if (spdk_nvmf_subsystem_add_ns_ext(impl.subsystem, params.bdev_name.c_str(), &ns, sizeof(ns),
+                                       nullptr) == 0) {
+        Impl::fail(std::move(c), {.kind = Kind::namespace_failed});
+        return;
+    }
+
+    spdk_nvmf_listen_opts lopts{};
+    spdk_nvmf_listen_opts_init(&lopts, sizeof(lopts));
+    if (const int rc = spdk_nvmf_tgt_listen_ext(impl.target, &impl.trid, &lopts); rc != 0) {
+        Impl::fail(std::move(c), {.kind = Kind::listen_failed, .rc = rc});
+        return;
+    }
+    impl.listening = true;
+    impl.self = std::move(c);
+    spdk_nvmf_subsystem_add_listener(
+        impl.subsystem, &impl.trid,
+        [](void* arg, int status) {
+            auto* i = static_cast<Impl*>(arg);
+            auto me = std::move(i->self);
+            if (status != 0) {
+                Impl::fail(std::move(me), {.kind = Kind::listen_failed, .rc = status});
+                return;
+            }
+            i->self = std::move(me);
+            const int rc = spdk_nvmf_subsystem_start(
+                i->subsystem,
+                [](spdk_nvmf_subsystem* /*s*/, void* arg2, int st) {
+                    auto* j = static_cast<Impl*>(arg2);
+                    auto c2 = std::move(j->self);
+                    if (st != 0) {
+                        Impl::fail(std::move(c2), {.kind = Kind::start_failed, .rc = st});
+                        return;
+                    }
+                    auto done2 = std::move(j->created);
+                    done2(std::move(c2));
+                },
+                i);
+            if (rc != 0) {
+                Impl::fail(std::move(i->self), {.kind = Kind::start_failed, .rc = rc});
+            }
+        },
+        &impl);
+}
+
+auto VolumeController::destroy(std::unique_ptr<VolumeController> controller,
+                               std::move_only_function<void()> done) -> void {
+    Impl& impl = *controller->_impl;
+    impl.destroyed = std::move(done);
+    impl.self = std::move(controller);
+    const int rc = spdk_nvmf_subsystem_stop(
+        impl.subsystem,
+        [](spdk_nvmf_subsystem* /*s*/, void* arg, int /*status*/) {
+            auto* i = static_cast<Impl*>(arg);
+            auto c = std::move(i->self);
+            auto then = std::move(i->destroyed);
+            Impl::teardown(std::move(c), std::move(then));
+        },
+        &impl);
+    if (rc != 0) {
+        // Not running (a stop already in progress, say): tear down as is.
+        auto c = std::move(impl.self);
+        auto then = std::move(impl.destroyed);
+        Impl::teardown(std::move(c), std::move(then));
+    }
+}
+
+}  // namespace ak::oar::blk::spdk

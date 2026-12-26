@@ -60,6 +60,7 @@ public:
         return _process ? _process->pidfd() : -1;
     }
     [[nodiscard]] auto gid() const noexcept -> gid_t override { return _ids.gid; }
+    [[nodiscard]] auto uid() const noexcept -> uid_t override { return _ids.uid; }
     [[nodiscard]] auto set_memlock(std::uint64_t bytes) -> bool override {
         if (!_process) {
             return false;

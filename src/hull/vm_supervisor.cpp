@@ -46,9 +46,21 @@ auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
         (void)_allocator->release(cmd.vm_id);
         return mb::Status::internal_error;
     }
-    if (auto r = (*vmm)->api().create(vm_config_json(*allocation, _payload, _extras)); !r) {
+    std::vector<MemoryZone> zones;
+    auto extras = _extras;
+    if (_storage != nullptr) {
+        zones = tenant_memory_plan(_mem_dir, cmd.vm_id, allocation->memory_bytes());
+        if (!create_tenant_memory(zones, (*vmm)->uid(), (*vmm)->gid())) {
+            vmm->reset();
+            (void)_allocator->release(cmd.vm_id);
+            return mb::Status::internal_error;
+        }
+        extras.memory_zones = zones;
+    }
+    if (auto r = (*vmm)->api().create(vm_config_json(*allocation, _payload, extras)); !r) {
         ++_stats.api_failures;
         vmm->reset();  // kills and reaps the VMM, frees its cgroup and UID
+        remove_tenant_memory(zones);
         (void)_allocator->release(cmd.vm_id);
         return mb::Status::internal_error;
     }
@@ -57,7 +69,8 @@ auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
                                .state = mb::VmRunState::created,
                                .devices = {},
                                .pending = {},
-                               .replugs = {}});
+                               .replugs = {},
+                               .zones = std::move(zones)});
     ++_stats.created;
     return mb::Status::ok;
 }
@@ -83,6 +96,9 @@ auto VmSupervisor::release_vm(std::uint64_t vm_id, Vm& vm) -> void {
         release_function(vm_id, vm, vm.devices.front());
     }
     vm.vmm.reset();  // cgroup, run directory, UID
+    // Only now: no VMM maps the files any more, and every storage VM
+    // window of the tenant's was closed with its functions.
+    remove_tenant_memory(vm.zones);
     (void)_allocator->release(vm_id);
 }
 
@@ -95,7 +111,18 @@ auto VmSupervisor::release_function(std::uint64_t vm_id, Vm& vm, const mb::Devic
             (void)vm.vmm->revoke_socket(socket_of(*entry));
         }
     }
-    const bool ok = entry != nullptr && _resetter->reset(*entry);
+    bool ok = false;
+    if (entry != nullptr && entry->kind == FunctionKind::storage_vm) {
+        // The relay's controller is the function: closing it ends the
+        // tenant's session, and the storage VM's controller is reset by
+        // helm before the next attach (prepare_function).
+        if (_storage != nullptr) {
+            _storage->close(*entry, vm_id);
+            ok = true;
+        }
+    } else {
+        ok = entry != nullptr && _resetter->reset(*entry);
+    }
     if (!ok) {
         ++_stats.reset_failures;
     }
@@ -151,15 +178,22 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
     if (entry == nullptr) {
         return mb::Status::unknown_device;
     }
-    if (entry->kind == FunctionKind::storage_vm) {
-        // The relay socket and memory window come with the storage VM
-        // supervisor (storage-vm-nvme task 5b); until then, refused.
+    if (entry->kind == FunctionKind::storage_vm && _storage == nullptr) {
         return mb::Status::unsupported;
     }
     if (holder_of(ref) != nullptr) {
         return mb::Status::conflict;
     }
     auto& vm = it->second;
+    const bool storage = entry->kind == FunctionKind::storage_vm;
+    if (storage) {
+        if (vm.zones.empty()) {
+            return mb::Status::unsupported;  // created before storage VMs were set
+        }
+        if (auto opened = _storage->open(*entry, vm_id, vm.zones); !opened) {
+            return opened.error();
+        }
+    }
     auto& api = vm.vmm->api();
     const auto id = device_id(ref);
     const bool pci = entry->kind == FunctionKind::pci;
@@ -168,6 +202,9 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
             (void)vm.vmm->revoke_group(entry->iommu_group);
         } else {
             (void)vm.vmm->revoke_socket(socket_of(*entry));
+        }
+        if (storage) {
+            _storage->close(*entry, vm_id);
         }
     };
     if (pci ? !vm.vmm->grant_group(entry->iommu_group) : !vm.vmm->grant_socket(socket_of(*entry))) {
@@ -367,6 +404,9 @@ auto VmSupervisor::take_events() -> std::vector<mb::Body> {
 }
 
 auto VmSupervisor::socket_of(const InventoryEntry& e) const -> std::filesystem::path {
+    if (e.kind == FunctionKind::storage_vm && _storage != nullptr) {
+        return _storage->socket(e);
+    }
     return vfio_user_socket(_user_dir, e.board, e.board_function);
 }
 

@@ -155,6 +155,7 @@ ak_add_test(hull_kvm_test SOURCES hull_kvm_test.cpp LIBS ak::hull)
 ak_add_test(storage_vm_supervisor_test SOURCES storage_vm_supervisor_test.cpp LIBS ak::hull)
 ak_add_test(tenant_memory_test SOURCES tenant_memory_test.cpp LIBS ak::hull)
 ak_add_test(storage_relay_host_test SOURCES storage_relay_host_test.cpp LIBS ak::hull)
+ak_add_test(storage_attach_test SOURCES storage_attach_test.cpp LIBS ak::hull)
 # helm-kvm-guests task 4: software boards under hull, the sideband relay.
 ak_add_test(hull_boards_test SOURCES hull_boards_test.cpp LIBS ak::hull)
 ak_add_test(hull_tpm_proxy_test SOURCES hull_tpm_proxy_test.cpp LIBS ak::hull)

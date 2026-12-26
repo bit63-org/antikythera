@@ -115,8 +115,16 @@ oar-blk's block layer.
     4096 + function; `hull/storage_relay_host` (Cloud Hypervisor hybrid
     vsock CONNECT and `<socket>_<port>` listeners, the window table from
     zone files, and hull's end of the relay control channel).
-  - left (5c): the relay process per storage VM and attach of
-    `vfio-user storage-vm` functions through it, IOMMU group check of
+  - 5c-3 done: `hull/storage_attach` (one jailed ak-storage-relay per
+    storage VM, restarted with its controllers if it exits; attach =
+    files shared with the storage VM VMM's group, windows, relay
+    controller with its doorbell file and window table, CONNECT to vsock
+    port 4096 + function and storage_up; storage VM up = notify
+    listener and every controller's stream; lost = storage_down; a
+    tenant on one storage VM only); `VmSupervisor::set_storage_functions`
+    (every tenant's RAM as zone files on such a host, storage functions
+    attached by the relay's socket, released by closing the controller).
+  - left (5c): IOMMU group check of
     each drive at boot, storage role certificate, tenant pinned to its
     own storage VM, hull-init and agent wiring (waits on the helm KVM
     thread's hull-init work)

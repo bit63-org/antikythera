@@ -14,9 +14,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <expected>
+#include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -176,6 +180,8 @@ public:
         _log->calls.push_back("revoke " + p.native());
         return true;
     }
+    [[nodiscard]] auto uid() const noexcept -> uid_t override { return ::getuid(); }
+    [[nodiscard]] auto gid() const noexcept -> gid_t override { return ::getgid(); }
 
     auto exit_now(int wait_status) -> void {
         _status = wait_status;
@@ -863,8 +869,8 @@ BOOST_AUTO_TEST_CASE(vfio_user_functions_attach_by_socket,
 }
 
 // storage-vm-nvme task 5: a storage VM's emulated controller is in the
-// inventory, but attaching one needs the relay and windows (task 5b).
-BOOST_AUTO_TEST_CASE(storage_vm_controllers_are_refused_for_now,
+// inventory, but attaching one needs StorageFunctions.
+BOOST_AUTO_TEST_CASE(storage_vm_controllers_need_storage_functions,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     const auto topo = topology();
     ResourceAllocator allocator{topo, std::vector<ak::hull::CpuId>{0, 1, 2, 3}, 8};
@@ -889,6 +895,96 @@ BOOST_AUTO_TEST_CASE(storage_vm_controllers_are_refused_for_now,
         (supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
     BOOST_TEST((supervisor.attach(1, ctrl) == mb::Status::unsupported));
     BOOST_TEST((launcher.logs[1].calls == std::vector<std::string>{"create"}));
+}
+
+namespace {
+
+class FakeStorage final : public ak::hull::StorageFunctions {
+public:
+    std::vector<std::string> calls;
+    std::optional<mb::Status> refuse;
+    std::size_t zones_seen{0};
+
+    auto open(const InventoryEntry& e, ak::hull::VmId vm, std::span<const ak::hull::MemoryZone> z)
+        -> std::expected<void, mb::Status> override {
+        calls.push_back("open " + std::to_string(e.ref.function) + " vm " + std::to_string(vm));
+        zones_seen = z.size();
+        if (refuse) {
+            return std::unexpected(*refuse);
+        }
+        return {};
+    }
+    auto close(const InventoryEntry& e, ak::hull::VmId vm) -> void override {
+        calls.push_back("close " + std::to_string(e.ref.function) + " vm " + std::to_string(vm));
+    }
+    [[nodiscard]] auto socket(const InventoryEntry& e) const -> std::filesystem::path override {
+        return "/run/hull/storage/relay-1/fn-" + std::to_string(e.ref.function) + ".sock";
+    }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(storage_vm_controllers_attach_through_the_relay,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto mem = std::filesystem::temp_directory_path() /
+                     ("vm_supervisor_mem_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(mem);
+    std::filesystem::create_directories(mem);
+    const auto topo = topology();
+    ResourceAllocator allocator{topo, std::vector<ak::hull::CpuId>{0, 1, 2, 3}, 8};
+    constexpr mb::DeviceRef ctrl{.slot = 10, .type = mb::DeviceType::blk_fn, .function = 1};
+    DeviceInventory inventory{
+        std::vector<InventoryEntry>{{.ref = ctrl,
+                                     .bdf = {},
+                                     .iommu_group = 0,
+                                     .reset = ResetMethod::bus,
+                                     .kind = ak::hull::FunctionKind::storage_vm,
+                                     .board = ak::proto::SoftwareBoard::oar_blk,
+                                     .board_function = 0,
+                                     .storage_vm = 1}}};
+    FakeLauncher launcher;
+    FakeResetter resetter;
+    FakeStorage storage;
+    VmSupervisor supervisor{allocator,
+                            launcher,
+                            resetter,
+                            inventory,
+                            {.firmware = "/fw", .kernel = {}, .cmdline = {}, .initramfs = {}}};
+    supervisor.set_storage_functions(&storage, mem);
+    // 3 GiB of RAM: two zone files, the whole of it in the configuration.
+    BOOST_TEST_REQUIRE(
+        (supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 3072}) == mb::Status::ok));
+    BOOST_TEST(std::filesystem::file_size(mem / "vm-1" / "zone-0") == 2ULL << 30U);
+    BOOST_TEST(std::filesystem::file_size(mem / "vm-1" / "zone-1") == 1ULL << 30U);
+    BOOST_TEST(launcher.logs[1].config.find(R"("memory":{"size":0,"shared":true,"zones":[)") !=
+               std::string::npos);
+
+    BOOST_TEST((supervisor.attach(1, ctrl) == mb::Status::ok));
+    BOOST_TEST(storage.zones_seen == 2U);
+    BOOST_TEST((launcher.logs[1].calls ==
+                std::vector<std::string>{"create", "grant /run/hull/storage/relay-1/fn-1.sock",
+                                         "user ak-s10-blk-f1 /run/hull/storage/relay-1/fn-1.sock",
+                                         "boot"}));
+    BOOST_TEST((supervisor.attach(1, ctrl) == mb::Status::conflict));
+
+    // A refusal from the storage side reaches helm as it is.
+    BOOST_TEST_REQUIRE(
+        (supervisor.create({.vm_id = 2, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+    storage.refuse = mb::Status::insufficient_resources;
+    BOOST_TEST((supervisor.destroy({.vm_id = 1}) == mb::Status::ok));
+    BOOST_TEST((supervisor.attach(2, ctrl) == mb::Status::insufficient_resources));
+    BOOST_TEST((launcher.logs[2].calls == std::vector<std::string>{"create"}));
+
+    // Destroy closed the controller, released it, and removed the files.
+    BOOST_TEST((std::ranges::find(storage.calls, "close 1 vm 1") != storage.calls.end()));
+    const auto events = supervisor.take_events();
+    BOOST_TEST_REQUIRE(events.size() == 1U);
+    BOOST_TEST((std::get<mb::DeviceReleased>(events[0]).reset == mb::ResetResult::ok));
+    BOOST_TEST(resetter.resets.empty());
+    BOOST_TEST(!std::filesystem::exists(mem / "vm-1"));
+    BOOST_TEST((supervisor.destroy({.vm_id = 2}) == mb::Status::ok));
+    BOOST_TEST(!std::filesystem::exists(mem / "vm-2"));
+    std::filesystem::remove_all(mem);
 }
 
 BOOST_AUTO_TEST_CASE(a_board_restart_replugs_its_functions,

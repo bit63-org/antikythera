@@ -528,9 +528,12 @@ on 2026-12-25 against `main` and `helm-kvm-guests` task 1 (which took
 | oar-net storage target | 169.254.169.252 and fd00:ec2::252 (beside the metadata address; .253 and .123 stay free for the meanings AWS gives them), NVMe/TCP port 4420, iSCSI port 3260 |
 
 helm leaves `interface` unnamed until the controller chooses one per
-attachment (task 9), so a helm with this field still talks to an oar-blk
-without it. The controller's choice reaches helm with the attach command
-in task 9.
+attachment, so a helm with this field still talks to an oar-blk without
+it. The controller's choice reaches helm with the attach command:
+`ATTACH_VOLUME` takes an optional `interface u8 | rsvd [3]` after the
+device (24 bytes; 1 `virtio_blk` or 2 `nvme`, the two a function can
+emulate), and the 20-byte shape names none. helm passes it to
+`prepare_function` unchanged.
 
 ## Open questions
 

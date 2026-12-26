@@ -39,6 +39,7 @@ constexpr std::size_t create_volume_body_len = 20;
 constexpr std::size_t create_image_volume_body_len = create_volume_body_len + 4 + image_name_size;
 constexpr std::size_t delete_volume_body_len = 8;
 constexpr std::size_t attach_volume_body_len = 20;
+constexpr std::size_t attach_volume_interface_body_len = 24;
 constexpr std::size_t detach_volume_body_len = 24;
 constexpr std::size_t rewrap_volume_body_len = 24;
 constexpr std::size_t withdraw_detach_body_len = 20;
@@ -292,7 +293,11 @@ auto decode_delete_volume(const Message& msg) noexcept -> std::expected<DeleteVo
 }
 
 auto decode_attach_volume(const Message& msg) noexcept -> std::expected<AttachVolume, BodyError> {
-    auto r = check_shape(msg, Type::attach_volume, attach_volume_body_len);
+    // Two shapes: with the guest interface named, or without.
+    const bool named = msg.header.type == Type::attach_volume &&
+                       msg.header.body_len == attach_volume_interface_body_len;
+    auto r = check_shape(msg, Type::attach_volume,
+                         named ? attach_volume_interface_body_len : attach_volume_body_len);
     if (!r) {
         return std::unexpected(r.error());
     }
@@ -304,6 +309,16 @@ auto decode_attach_volume(const Message& msg) noexcept -> std::expected<AttachVo
         return invalid();
     }
     out.device = *dev;
+    if (named) {
+        out.interface = *r->u8();
+        const auto rsvd = *r->bytes(3);
+        // Named means named: 0 has the 20-byte shape.
+        if ((out.interface != volume_interface_virtio_blk &&
+             out.interface != volume_interface_nvme) ||
+            !all_zero(rsvd)) {
+            return invalid();
+        }
+    }
     return out;
 }
 
@@ -914,6 +929,11 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                        w.le64(b.volume_id);
                        w.le64(b.vm_id);
                        write_device(w, b.device);
+                       if (b.interface != volume_interface_none) {
+                           w.u8(b.interface);
+                           w.u8(reserved_byte);
+                           w.le16(0);
+                       }
                    },
                    [&](const DetachVolume& b) {
                        w.le64(b.volume_id);

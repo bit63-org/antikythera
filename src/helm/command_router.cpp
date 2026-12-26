@@ -15,6 +15,19 @@ namespace ak::helm {
 
 namespace {
 
+// The interface the controller named for an attachment, or none (an
+// oar-blk then serves virtio-blk, as before the field).
+auto guest_interface(const mailbox::AttachVolume& a) -> std::optional<proto::GuestBlockInterface> {
+    if (a.interface == mailbox::volume_interface_none) {
+        return std::nullopt;
+    }
+    return static_cast<proto::GuestBlockInterface>(a.interface);
+}
+static_assert(mailbox::volume_interface_virtio_blk ==
+              std::to_underlying(proto::GuestBlockInterface::virtio_blk));
+static_assert(mailbox::volume_interface_nvme ==
+              std::to_underlying(proto::GuestBlockInterface::nvme));
+
 constexpr std::size_t slot_type_offset = 0x06;
 
 // The message type in a slot header, read without decoding the slot, so a
@@ -1114,10 +1127,12 @@ auto CommandRouter::prepare(std::uint64_t seq, const mailbox::Body& body, Undo& 
         if (port == nullptr) {  // reserve() checked; say so to the optimizer
             return std::unexpected(Status::unknown_device);
         }
-        auto ok = port->prepare_function({.fn = a->device.function,
-                                          .type = FunctionType::blk_fn,
-                                          .vm_id = a->vm_id,
-                                          .config = oar::BlkConfig{.volume_id = a->volume_id}});
+        auto ok =
+            port->prepare_function({.fn = a->device.function,
+                                    .type = FunctionType::blk_fn,
+                                    .vm_id = a->vm_id,
+                                    .config = oar::BlkConfig{.volume_id = a->volume_id,
+                                                             .interface = guest_interface(*a)}});
         if (!ok) {
             return std::unexpected(link_status(ok.error()));
         }
@@ -1692,12 +1707,14 @@ auto CommandRouter::prepare_network_attach(const mailbox::AttachVolume& attach, 
     if (auto ok = port->replica_config(_network.at(attach.volume_id).frame); !ok) {
         return std::unexpected(link_status(ok.error()));
     }
-    auto ok = port->prepare_function({.fn = attach.device.function,
-                                      .type = FunctionType::blk_fn,
-                                      .vm_id = attach.vm_id,
-                                      .config = oar::BlkConfig{.volume_id = attach.volume_id,
-                                                               .attachment_id = att->attachment_id,
-                                                               .generation = att->generation}});
+    auto ok =
+        port->prepare_function({.fn = attach.device.function,
+                                .type = FunctionType::blk_fn,
+                                .vm_id = attach.vm_id,
+                                .config = oar::BlkConfig{.volume_id = attach.volume_id,
+                                                         .attachment_id = att->attachment_id,
+                                                         .generation = att->generation,
+                                                         .interface = guest_interface(attach)}});
     if (!ok) {
         return std::unexpected(link_status(ok.error()));
     }

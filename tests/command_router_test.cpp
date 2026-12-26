@@ -705,6 +705,22 @@ BOOST_AUTO_TEST_CASE(volume_lifecycle_delivers_the_key_and_cleans_on_detach,
     BOOST_TEST((path == std::vector{proto::FunctionState::assigned, proto::FunctionState::releasing,
                                     proto::FunctionState::cleaning, proto::FunctionState::free}));
 
+    // The controller names the guest interface (storage-vm-nvme
+    // Requirement 6.2): it reaches the storage role with the prepare.
+    const mb::AttachVolume nvme{.volume_id = vol_one,
+                                .vm_id = vm_one,
+                                .device = blk(fn_one),
+                                .interface = mb::volume_interface_nvme};
+    h.answer(h.send(nvme), nvme);
+    BOOST_REQUIRE(h.blk_role.prepared.size() == 2U);
+    BOOST_TEST((h.blk_role.prepared.at(1).config ==
+                oar::FunctionConfig{oar::BlkConfig{
+                    .volume_id = vol_one, .interface = proto::GuestBlockInterface::nvme}}));
+    h.run(detach);
+    h.router.on_host_slot(host_slot(
+        mb::DeviceReleased{.vm_id = vm_one, .device = blk(fn_one), .reset = mb::ResetResult::ok}));
+    BOOST_TEST((h.state(blk_slot, fn_one) == FunctionState::free));
+
     BOOST_TEST(h.blk_role.deleted.empty());
     h.run(mb::DeleteVolume{.volume_id = vol_one});
     BOOST_TEST(!h.keys.owner(vol_one).has_value());

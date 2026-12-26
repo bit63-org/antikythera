@@ -834,9 +834,12 @@ BOOST_AUTO_TEST_CASE(nat_out_and_back) {
     }
     BOOST_TEST(a.counters().rx_nat == 2U);
 
-    // Nothing comes back on a port no flow holds.
+    // Nothing comes back on a port no flow holds. The port stays inside
+    // host A's block: one past block_last belongs to no host, and the
+    // edge drops that before host A can count it.
+    const std::uint16_t unheld = s.sport == block_last ? s.sport - 1 : s.sport + 1;
     a.post(fn1);
-    f.from_internet(0, internet_udp(0, remote, pub_nat, remote_port, s.sport + 1));
+    f.from_internet(0, internet_udp(0, remote, pub_nat, remote_port, unheld));
     BOOST_TEST(!a.take(fn1).has_value());
     BOOST_TEST(a.counters().rx_drop_nat_no_flow == 1U);
     // nat_usage shows the flow on host A.

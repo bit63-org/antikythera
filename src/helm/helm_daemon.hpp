@@ -212,6 +212,7 @@
 #include <set>
 #include <span>
 #include <stop_token>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -535,6 +536,9 @@ struct DaemonStats {
     std::uint64_t standing_seeded{0};           // stored frames replayed before standing starts
     std::uint64_t instance_secrets{0};          // NICs given their standing instance's secrets
     std::uint64_t instance_secrets_refused{0};  // a secret did not open, or the role refused
+    // The storage target on a BlueField-2 card (dpu-profiles task 8).
+    std::uint64_t storage_access{0};          // a NIC's ports set on its net role
+    std::uint64_t storage_access_refused{0};  // the role refused or did not answer
     // Host images (cold-start Requirement 2, server-provisioning task 4).
     std::uint64_t boot_images{0};          // assignments verified, newer and kept
     std::uint64_t boot_images_refused{0};  // stale, unsigned, unstorable, or no keeper
@@ -674,6 +678,16 @@ public:
     // One pass: waits up to `wait` for queued traffic, handles it, polls
     // the router, runs a due check and republishes the inventory.
     auto run_once(std::chrono::milliseconds wait) -> void;
+    // The storage target on a BlueField-2 card (dpu-profiles task 8): the
+    // ports (oar::StoragePort bits) VM `vm`'s NICs may reach, from the
+    // interfaces of its network attachments (iSCSI, NVMe/TCP); 0 closes
+    // the target to them. Sent to each of the VM's NICs on its net role
+    // now and whenever the NIC is prepared again or its role reconnects.
+    // NVMe/TCP and iSCSI volumes have no function for the router to
+    // prepare, so the attachment flow that serves them calls this. Call
+    // it on the thread that calls run_once.
+    auto set_storage_ports(VmId vm, std::uint8_t ports) -> void;
+    [[nodiscard]] auto storage_ports(VmId vm) const -> std::uint8_t;
     // Holds the host and powers every slot off.
     auto shutdown() -> void;
 
@@ -1032,6 +1046,13 @@ private:
     auto keep_metadata(MetadataFrame& metadata) -> void;
     auto plug_metadata(SlotState& slot, oar::FunctionNumber fn, std::uint64_t nic_id) -> void;
     auto unplug_metadata(SlotNumber slot, oar::FunctionNumber fn) -> void;
+    // The storage target: the VM's NICs on net roles, each sent the VM's
+    // ports when they change, after its prepare and after its role
+    // reconnects.
+    auto storage_nic_prepared(SlotState& slot, const oar::PrepareFunction& request) -> void;
+    auto storage_nic_cleaned(SlotNumber slot, oar::FunctionNumber fn) -> void;
+    auto update_storage_access(VmId vm) -> void;
+    auto replay_storage_access(SlotState& slot) -> void;
     auto replay_metadata(SlotState& slot) -> void;
     auto count_metadata_refusal(const std::expected<void, LinkError>& r) -> void;
     // Block volumes: to every attached hold role.
@@ -1198,6 +1219,14 @@ private:
     std::optional<EdgeGroupFrame> _edge_group;                  // the server's, newest
     std::map<std::uint64_t, MetadataFrame> _metadata;           // the newest, by NIC ID
     std::map<std::uint64_t, MetadataHome> _metadata_homes;      // by NIC ID
+    // The storage target: each VM's ports (oar::StoragePort bits), and
+    // its NICs on net roles with the ports each was last sent.
+    struct StorageNic {
+        VmId vm{0};
+        std::uint8_t sent{0};
+    };
+    std::map<VmId, std::uint8_t> _storage_ports;
+    std::map<std::pair<SlotNumber, oar::FunctionNumber>, StorageNic> _storage_nics;
     GroupUsageReporter _groups;
     SecurityUsageReporter _security_usage;
     NatUsageReporter _nat_usage;

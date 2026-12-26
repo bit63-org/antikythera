@@ -270,7 +270,7 @@ enum class VendorType : std::uint8_t {
     role_identity = 0x20,
     sanitize = 0x21,
     // 0x22-0x2F: claimed by specs still being built (security groups,
-    // internet gateways). fleet-scale-networking owns 0x30-0x35. Security
+    // internet gateways, dpu-profiles). fleet-scale-networking owns 0x30-0x35. Security
     // groups take 0x25 and 0x26; the internet gateways take 0x22-0x24 and
     // 0x27 (edge_usage, nat_usage, edge_status, edge_mapping;
     // vpc-internet-gateways design "helm on an edge server"; nat_usage
@@ -281,6 +281,8 @@ enum class VendorType : std::uint8_t {
     security_policy = 0x25,
     security_usage = 0x26,
     edge_mapping = 0x27,
+    // dpu-profiles task 8: a NIC's storage target ports (net role).
+    storage_access = 0x28,
     vpc_stream = 0x30,
     vtep_credential = 0x31,
     credential_revocations = 0x32,

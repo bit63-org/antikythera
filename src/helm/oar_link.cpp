@@ -781,6 +781,15 @@ auto OarLink::volume_op(std::span<const std::byte> frame) -> std::expected<void,
     return expect_empty(transact(mctp::VendorType::volume_op, *body));
 }
 
+auto OarLink::storage_access(const oar::StorageAccessRequest& request)
+    -> std::expected<void, LinkError> {
+    auto body = oar::encode_storage_access(request);
+    if (!body) {
+        return std::unexpected(bad_request());
+    }
+    return expect_empty(transact(mctp::VendorType::storage_access, *body));
+}
+
 auto OarLink::lease_grant(const oar::LeaseGrant& grant) -> std::expected<void, LinkError> {
     auto body = oar::encode_lease_grant(grant);
     if (!body) {
@@ -1270,6 +1279,10 @@ auto OarEndpoint::dispatch(OarHandler& handler, mctp::VendorType type,
         case mctp::VendorType::lease_grant: {
             auto grant = oar::decode_lease_grant(body);
             return status_only(grant ? handler.lease_grant(*grant) : oar::Status::bad_request);
+        }
+        case mctp::VendorType::storage_access: {
+            auto req = oar::decode_storage_access(body);
+            return status_only(req ? handler.storage_access(*req) : oar::Status::bad_request);
         }
         case mctp::VendorType::hold_reports: {
             auto req = oar::decode_report_request(body);

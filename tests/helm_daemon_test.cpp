@@ -418,6 +418,18 @@ public:
         return oar::Status::ok;
     }
 
+    // A network role's storage target ports per NIC (dpu-profiles task 8).
+    std::atomic<oar::Status> storage_status{oar::Status::ok};
+    [[nodiscard]] auto storage() const -> std::vector<oar::StorageAccessRequest> {
+        const std::scoped_lock lock{_mutex};
+        return _storage;
+    }
+    auto storage_access(const oar::StorageAccessRequest& r) -> oar::Status override {
+        const std::scoped_lock lock{_mutex};
+        _storage.push_back(r);
+        return storage_status.load();
+    }
+
     // A network role's group policy and meters.
     [[nodiscard]] auto policies() const -> std::vector<std::vector<std::byte>> {
         const std::scoped_lock lock{_mutex};
@@ -618,6 +630,7 @@ private:
     std::vector<std::size_t> _vpc_prepares_before;
     std::vector<Metadata> _metadata;
     std::vector<oar::InstanceSecrets> _secrets;
+    std::vector<oar::StorageAccessRequest> _storage;
 };
 
 // One slot's board: every connect() opens a fresh in-process sideband and
@@ -1754,6 +1767,79 @@ BOOST_AUTO_TEST_CASE(instance_metadata_goes_to_the_nic_s_role_before_its_prepare
     r.daemon.on_instance_metadata(m4, frame4);
     r.daemon.run_once(0ms);
     BOOST_TEST(r.net.role.metadata().size() == 4U);
+}
+
+// dpu-profiles task 8: a VM's NICs reach the storage target on its
+// network attachments' ports, through every prepare and role restart.
+BOOST_AUTO_TEST_CASE(storage_ports_follow_the_vm_s_nics) {
+    using oar::StoragePort;
+    const auto iscsi = std::to_underlying(StoragePort::iscsi);
+    const auto both = static_cast<std::uint8_t>(iscsi | std::to_underlying(StoragePort::nvme_tcp));
+    Rig r;
+    (void)r.daemon.boot();
+    // Ports before the NIC exists are kept for it.
+    r.daemon.set_storage_ports(vm_one, iscsi);
+    BOOST_TEST(r.daemon.storage_ports(vm_one) == iscsi);
+    BOOST_TEST(r.net.role.storage().empty());
+
+    r.daemon.on_envelope(
+        envelope(1, mb::CreateVm{.vm_id = vm_one, .vcpus = vcpus, .memory_mib = memory_mib}));
+    r.daemon.run_once(0ms);
+    r.daemon.post_host_slot(response(1, mb::Type::create_vm));
+    const mb::DeviceRef device{.slot = net_slot, .type = mb::DeviceType::nic_vf, .function = 0};
+    mb::AttachDevice attach{
+        .vm_id = vm_one, .device = device, .vni = vni, .nic_id = nic_id, .mac = {}};
+    attach.mac[0] = std::byte{0x02};
+    r.daemon.on_envelope(envelope(2, attach));
+    r.daemon.run_once(0ms);
+    r.daemon.post_host_slot(response(2, mb::Type::attach_device));
+    r.daemon.run_once(0ms);
+    auto got = r.net.role.storage();
+    BOOST_REQUIRE(got.size() == 1U);  // right after its prepare
+    BOOST_TEST((got[0] == oar::StorageAccessRequest{.fn = 0, .ports = iscsi}));
+    BOOST_TEST(r.blk.role.storage().empty());
+
+    // A change goes out once; the same ports again send nothing.
+    r.daemon.set_storage_ports(vm_one, both);
+    r.daemon.set_storage_ports(vm_one, both);
+    r.daemon.set_storage_ports(vm_one + 1, both);  // no NIC of that VM here
+    got = r.net.role.storage();
+    BOOST_REQUIRE(got.size() == 2U);
+    BOOST_TEST((got[1] == oar::StorageAccessRequest{.fn = 0, .ports = both}));
+
+    // A refusal is counted and retried on the next change.
+    r.net.role.storage_status = oar::Status::failed;
+    r.daemon.set_storage_ports(vm_one, iscsi);
+    r.net.role.storage_status = oar::Status::ok;
+    r.daemon.set_storage_ports(vm_one, iscsi);
+    BOOST_TEST(r.net.role.storage().size() == 4U);
+    BOOST_TEST(r.daemon.stats().storage_access == 3U);
+    BOOST_TEST(r.daemon.stats().storage_access_refused == 1U);
+
+    // A restarted role gets the NIC's ports again.
+    r.backplane.dropped.insert(net_slot);
+    r.daemon.run_once(0ms);
+    BOOST_REQUIRE(r.net.connects.load() == 2);
+    got = r.net.role.storage();
+    BOOST_REQUIRE(got.size() == 5U);
+    BOOST_TEST((got[4] == oar::StorageAccessRequest{.fn = 0, .ports = iscsi}));
+
+    // Closing sends 0; after the NIC's detach nothing more goes out.
+    r.daemon.set_storage_ports(vm_one, 0);
+    got = r.net.role.storage();
+    BOOST_REQUIRE(got.size() == 6U);
+    BOOST_TEST(got[5].ports == 0U);
+    r.daemon.set_storage_ports(vm_one, iscsi);
+    BOOST_TEST(r.net.role.storage().size() == 7U);
+    r.daemon.on_envelope(envelope(3, mb::DetachDevice{.vm_id = vm_one, .device = device}));
+    r.daemon.run_once(0ms);
+    r.daemon.post_host_slot(response(3, mb::Type::detach_device));
+    r.daemon.run_once(0ms);
+    r.daemon.post_host_slot(
+        event(mb::DeviceReleased{.vm_id = vm_one, .device = device, .reset = mb::ResetResult::ok}));
+    r.daemon.run_once(0ms);
+    r.daemon.set_storage_ports(vm_one, both);
+    BOOST_TEST(r.net.role.storage().size() == 7U);
 }
 
 BOOST_AUTO_TEST_CASE(block_volume_frames_reach_hold_roles_only) {

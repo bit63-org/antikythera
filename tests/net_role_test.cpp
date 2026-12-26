@@ -435,7 +435,7 @@ enum class Encryption : std::uint8_t {
 struct Board {
     explicit Board(std::uint64_t server, std::uint8_t tail, Encryption enc = Encryption::none,
                    bool metadata = false, net::security::FlowTableConfig flows = {},
-                   net::NetRoleConfig::Budgets budgets = {}) {
+                   net::NetRoleConfig::Budgets budgets = {}, bool storage = false) {
         std::optional<net::NetRoleConfig::Metadata> plumbing;
         if (metadata) {
             // The role's TUN is one end of a datagram pair; the test is the kernel.
@@ -443,6 +443,13 @@ struct Board {
             BOOST_REQUIRE(::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, fds.data()) == 0);
             plumbing = net::NetRoleConfig::Metadata{.tun_fd = fds[0], .listen_fd = -1};
             kernel = fds[1];
+        }
+        int storage_tun = -1;
+        if (storage) {
+            std::array<int, 2> fds{};
+            BOOST_REQUIRE(::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, fds.data()) == 0);
+            storage_tun = fds[0];
+            storage_kernel = fds[1];
         }
         auto plan = net::plan_mtu(underlay_mtu,
                                   enc == Encryption::wireguard
@@ -466,6 +473,7 @@ struct Board {
              .mtu_grace = {},
              .clock = {},
              .metadata = plumbing,
+             .storage_tun_fd = storage_tun,
              .flows = flows,
              .budgets = budgets},
             raw, verifier(), wire, nullptr);
@@ -524,13 +532,16 @@ struct Board {
     Board(Board&&) = delete;
     auto operator=(Board&&) -> Board& = delete;
     ~Board() {
-        if (kernel >= 0) {
-            ::close(kernel);
+        for (const int fd : {kernel, storage_kernel}) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
         }
     }
 
     std::array<FakeTransport, function_count> transports;
-    int kernel{-1};  // the metadata TUN's other end
+    int kernel{-1};          // the metadata TUN's other end
+    int storage_kernel{-1};  // the storage target TUN's other end
     Wire wire;
     std::unique_ptr<net::NetRole> role;
     std::array<std::unique_ptr<VirtioDriver>, function_count> drivers;
@@ -2901,6 +2912,45 @@ BOOST_AUTO_TEST_CASE(an_appliance_applies_its_own_rules_to_routed_traffic,
 
 // fleet-scale-networking task 10: the role enrolls for the client
 // certificate its bulk channel presents, naming its control address.
+// dpu-profiles task 8: helm opens a NIC's storage target ports.
+BOOST_AUTO_TEST_CASE(helm_sets_a_nics_storage_target_ports,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    using oar::StoragePort;
+    const auto both = static_cast<std::uint8_t>(std::to_underlying(StoragePort::iscsi) |
+                                                std::to_underlying(StoragePort::nvme_tcp));
+    {
+        One plain;  // no storage target on this role
+        BOOST_REQUIRE((plain.prepare(0, nic_a) == Status::ok));
+        BOOST_TEST((plain.role->storage_access({.fn = 0, .ports = both}) == Status::unsupported));
+    }
+    Board b{server_one, self_tail, Encryption::none, false, {}, {}, true};
+    BOOST_REQUIRE(b.role->storage_tap() != nullptr);
+    // Not a NIC yet, and no such function at all.
+    BOOST_TEST((b.role->storage_access({.fn = 0, .ports = both}) == Status::unknown_function));
+    BOOST_TEST((b.role->storage_access({.fn = 0xFFFF, .ports = both}) == Status::unknown_function));
+    BOOST_REQUIRE((b.prepare(0, nic_a) == Status::ok));
+    const auto nic = net::geneve::NicId{nic_a};
+    BOOST_TEST(!b.role->vswitch().storage_access(nic).any());
+    BOOST_TEST((b.role->storage_access(
+                    {.fn = 0, .ports = std::to_underlying(StoragePort::iscsi)}) == Status::ok));
+    auto access = b.role->vswitch().storage_access(nic);
+    BOOST_TEST(access.iscsi);
+    BOOST_TEST(!access.nvme_tcp);
+    BOOST_TEST((b.role->storage_access({.fn = 0, .ports = both}) == Status::ok));
+    access = b.role->vswitch().storage_access(nic);
+    BOOST_TEST((access.iscsi && access.nvme_tcp));
+    BOOST_TEST((b.role->storage_access({.fn = 0, .ports = 0}) == Status::ok));
+    BOOST_TEST(!b.role->vswitch().storage_access(nic).any());
+    // Cleaning the NIC closes the target; its next prepare starts closed.
+    BOOST_TEST((b.role->storage_access({.fn = 0, .ports = both}) == Status::ok));
+    BOOST_REQUIRE((b.role->clean_function(
+                       {.fn = 0, .action = ak::helm::CleaningAction::reset_nic_vf}) == Status::ok));
+    BOOST_TEST(!b.role->vswitch().storage_access(nic).any());
+    BOOST_TEST((b.role->storage_access({.fn = 0, .ports = both}) == Status::unknown_function));
+    BOOST_REQUIRE((b.prepare(0, nic_a) == Status::ok));
+    BOOST_TEST(!b.role->vswitch().storage_access(nic).any());
+}
+
 BOOST_AUTO_TEST_CASE(a_network_role_enrolls_for_its_bulk_channel,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     One b;

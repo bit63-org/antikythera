@@ -1901,6 +1901,67 @@ public:
 
 }  // namespace
 
+namespace {
+
+// A network role with a storage target (dpu-profiles task 8), as far as
+// storage_access goes: function 0 is its one NIC.
+struct StorageNetRole final : OarHandler {
+    auto function_inventory() -> std::expected<oar::Inventory, oar::Status> override {
+        return oar::Inventory{.role = oar::Role::net, .vtep = {}, .functions = {}};
+    }
+    auto prepare_function(const oar::PrepareFunction& /*r*/) -> oar::Status override {
+        return oar::Status::ok;
+    }
+    auto clean_function(const oar::CleanFunction& /*r*/) -> oar::Status override {
+        return oar::Status::ok;
+    }
+    auto deliver_key(const oar::DeliverKey& /*r*/) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto drop_key(const oar::DropKey& /*r*/) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto map_update(std::span<const std::byte> /*f*/) -> oar::Status override {
+        return oar::Status::ok;
+    }
+    auto health() -> std::expected<oar::Health, oar::Status> override { return oar::Health{}; }
+    auto storage_access(const oar::StorageAccessRequest& r) -> oar::Status override {
+        seen.push_back(r);
+        return r.fn == 0 ? oar::Status::ok : oar::Status::unknown_function;
+    }
+    std::vector<oar::StorageAccessRequest> seen;
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(storage_access_reaches_the_net_role) {
+    auto [helm_b, oar_b] = InProcessBinding::make_pair();
+    StorageNetRole role;
+    OarEndpoint endpoint{*oar_b, oar_config()};
+    OarLink link{*helm_b, config()};
+    {
+        const Server server{endpoint, role};
+        BOOST_TEST(link.storage_access({.fn = 0, .ports = 0x01}).has_value());
+        BOOST_TEST(link.storage_access({.fn = 0, .ports = 0}).has_value());
+        BOOST_TEST((link.storage_access({.fn = 4, .ports = 0x02}).error().status ==
+                    oar::Status::unknown_function));
+        BOOST_TEST((link.storage_access({.fn = 0, .ports = 0x04}).error().code ==
+                    LinkErrc::bad_request));  // never sent
+    }
+    BOOST_REQUIRE(role.seen.size() == 3U);
+    BOOST_TEST((role.seen[0] == oar::StorageAccessRequest{.fn = 0, .ports = 0x01}));
+    BOOST_TEST((role.seen[2] == oar::StorageAccessRequest{.fn = 4, .ports = 0x02}));
+
+    // A role that predates it (the default handler) says unsupported.
+    auto [helm_c, oar_c] = InProcessBinding::make_pair();
+    EjectingRole old;
+    OarEndpoint old_endpoint{*oar_c, oar_config()};
+    OarLink old_link{*helm_c, config()};
+    const Server server{old_endpoint, old};
+    BOOST_TEST((old_link.storage_access({.fn = 0, .ports = 0x01}).error().status ==
+                oar::Status::unsupported));
+}
+
 BOOST_AUTO_TEST_CASE(eject_requests_and_answers_cross) {
     auto [helm_b, oar_b] = InProcessBinding::make_pair();
     EjectingRole role;

@@ -73,6 +73,9 @@
 //   self_test           (empty)
 //   role_identity       (empty)
 //   sanitize            0  op u8 (SanitizeOp) | 1  reserved [7]
+//   storage_access      0  fn u16 | 2  ports u8 (StoragePort bits) | 3  reserved u8:
+//                          the storage target ports a net role's NIC function
+//                          may reach (dpu-profiles task 8; 0 closes them)
 //   instance_secrets    0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
 //                          InstanceSecrets frame (below), for the net role
 //   security_policy     0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
@@ -1468,6 +1471,51 @@ struct RoleIdentity {
 // An identity a role can answer with: a serial, valid text, drives in
 // serial order (what parse_identity_option builds once --serial is given).
 [[nodiscard]] auto valid_role_identity(const RoleIdentity& identity) -> bool;
+
+// The storage target on a BlueField-2 card (.kiro/specs/dpu-profiles/
+// design "Guest volumes on a BlueField-2"): helm tells the net role which
+// of the target's ports a guest NIC may reach, from the interfaces of the
+// volumes attached to the NIC's VM (iSCSI for iscsi, NVMe/TCP for
+// nvme_tcp). Each request replaces the NIC's ports; 0 closes the target
+// to it. The answer is the status alone: unknown_function when the
+// function is not a NIC the role serves, unsupported from a role without
+// a storage target.
+enum class StoragePort : std::uint8_t {
+    iscsi = 0x01,     // 3260
+    nvme_tcp = 0x02,  // 4420
+};
+inline constexpr std::uint8_t storage_port_mask = 0x03;
+inline constexpr std::size_t storage_access_request_size = 4;
+
+struct StorageAccessRequest {
+    FunctionNumber fn{0};
+    std::uint8_t ports{0};  // StoragePort bits
+
+    [[nodiscard]] auto allows(StoragePort p) const noexcept -> bool {
+        return (ports & std::to_underlying(p)) != 0;
+    }
+    friend auto operator==(const StorageAccessRequest&, const StorageAccessRequest&)
+        -> bool = default;
+};
+
+// The storage port a guest block interface needs, or 0 for one served
+// without the storage target (virtio-blk, NVMe).
+[[nodiscard]] constexpr auto storage_port_of(proto::GuestBlockInterface i) noexcept
+    -> std::uint8_t {
+    switch (i) {
+        case proto::GuestBlockInterface::iscsi:
+            return std::to_underlying(StoragePort::iscsi);
+        case proto::GuestBlockInterface::nvme_tcp:
+            return std::to_underlying(StoragePort::nvme_tcp);
+        default:
+            return 0;
+    }
+}
+
+[[nodiscard]] auto encode_storage_access(const StorageAccessRequest& r)
+    -> std::expected<std::vector<std::byte>, BodyError>;
+[[nodiscard]] auto decode_storage_access(std::span<const std::byte> body) noexcept
+    -> std::expected<StorageAccessRequest, BodyError>;
 
 // Media sanitize (.kiro/specs/server-provisioning/ Requirement 5.3): helm
 // asks each storage role to sanitize every drive it serves (NVMe Sanitize

@@ -29,6 +29,12 @@ iSCSI target.
   client, and its install step runs `uv pip install`, which needs uv on
   the build host and would put a Python package in the prefix. Keep it
   across releases.
+- **Patch `0004`:** ours, meant for upstream: a namespace whose bdev
+  takes no writes is write protected. Identify Namespace reports
+  `NSATTR.CWP`, and Write, Write Uncorrectable, Write Zeroes, Dataset
+  Management and Copy fail with Namespace is Write Protected before
+  reaching the bdev. The storage VM's read-only attachments are AK bdevs
+  without writes (storage-vm-nvme Requirement 2.7).
 - **Options:** `configure-options.cmake`, shared with
   `.github/scripts/build-spdk.sh`. Everything that needs hardware or
   libraries the storage VM does not have is off (RDMA, FC, io_uring, Ceph,
@@ -52,5 +58,5 @@ portfile carries no antikythera copyright notice.
 
 To bump SPDK, change the three `*_REF` lines together (DPDK and ISA-L to
 the commits the new release's tree pins), set `version-string`, check
-whether patches `0001` and `0002` are upstream, refresh `0003`, and re-run
+whether patches `0001`, `0002` and `0004` are upstream, refresh `0003`, and re-run
 `.github/scripts/build-spdk.sh` and `spdk_link_test`.

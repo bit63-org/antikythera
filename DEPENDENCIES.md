@@ -90,7 +90,8 @@ build also works against system packages. See
   (`vcpkg install --x-feature=spdk`), or built without vcpkg by
   `.github/scripts/build-spdk.sh PREFIX`. Linux x64 only. `AK_HAS_SPDK`
   is ON when CMake finds `spdk_nvmf.pc`, `spdk_env_dpdk.pc`,
-  `spdk_event.pc`, `spdk_event_bdev.pc` and `spdk_syslibs.pc` (put the prefix's `lib/pkgconfig` on
+  `spdk_event.pc`, `spdk_event_bdev.pc`, `spdk_event_nvmf.pc` and
+  `spdk_syslibs.pc` (put the prefix's `lib/pkgconfig` on
   `PKG_CONFIG_PATH`) and libvfio-user has the storage VM's patches
   (`AK_HAS_VFU_WINDOWS`). Otherwise nothing that needs it is built.
 - **Purpose**: the storage VM (`.kiro/specs/storage-vm-nvme/`): SPDK's
@@ -98,8 +99,10 @@ build also works against system packages. See
   (the emulated controllers) and TCP, and its iSCSI target.
 - **Version**: **v26.09** (`0bbb7fe4dccfb31e8d446da8822360704949d1e9`),
   from the overlay port in `vcpkg-overlays/spdk/`, with its DPDK and
-  ISA-L submodule commits, and with two upstream SPDK commits from master
-  that move it to libvfio-user v0.8. It builds against the libvfio-user
+  ISA-L submodule commits, with two upstream SPDK commits from master
+  that move it to libvfio-user v0.8, and with a patch of ours that
+  write-protects a namespace whose bdev takes no writes (read-only
+  attachments). It builds against the libvfio-user
   port's commit and patches, not its own submodule copy. Static.
 - **Prerequisites**: `nasm`, `python3-pyelftools`, `python3-tabulate`,
   `libaio-dev`, `libnuma-dev`, `uuid-dev`, `autoconf`, `automake`,

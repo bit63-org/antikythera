@@ -88,6 +88,7 @@ struct AkBdev::Impl {
     std::string product = "AK oar-blk volume";
     spdk_thread* destruct_thread{nullptr};
     AkBdev* owner{nullptr};
+    bool read_only{false};
 
     static auto destruct(void* ctx) -> int;
     static auto submit_request(spdk_io_channel* ch, spdk_bdev_io* io) -> void;
@@ -158,6 +159,7 @@ auto AkBdev::create(const AkBdevParams& params, std::unique_ptr<BlockBackend> ba
     self->_engine = std::move(*engine);
     Impl& impl = *self->_impl;
     impl.name = params.name;
+    impl.read_only = params.read_only;
     const VolumeParams& v = params.volume;
     spdk_bdev& b = impl.bdev;
     b.name = impl.name.data();
@@ -213,6 +215,13 @@ auto AkBdev::destroy(std::string_view name, std::move_only_function<void(int)> d
 
 auto AkBdev::Impl::submit_request(spdk_io_channel* /*ch*/, spdk_bdev_io* io) -> void {
     auto& self = *static_cast<AkBdev*>(io->bdev->ctxt);
+    if (self._impl->read_only && io->type != SPDK_BDEV_IO_TYPE_READ &&
+        io->type != SPDK_BDEV_IO_TYPE_FLUSH) {
+        // The bdev layer does not check io_type_supported for every
+        // type; a read-only volume refuses changes here too.
+        spdk_bdev_io_complete(io, SPDK_BDEV_IO_STATUS_FAILED);
+        return;
+    }
     switch (io->type) {
         case SPDK_BDEV_IO_TYPE_READ:
             // The bdev layer may hand a read no buffer of its own.
@@ -248,12 +257,13 @@ auto AkBdev::Impl::io_type_supported(void* ctx, spdk_bdev_io_type type) -> bool 
     const auto& self = *static_cast<AkBdev*>(ctx);
     switch (type) {
         case SPDK_BDEV_IO_TYPE_READ:
-        case SPDK_BDEV_IO_TYPE_WRITE:
         case SPDK_BDEV_IO_TYPE_FLUSH:
             return true;
+        case SPDK_BDEV_IO_TYPE_WRITE:
+            return !self._impl->read_only;
         case SPDK_BDEV_IO_TYPE_UNMAP:
         case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
-            return self._engine->params().trim;
+            return !self._impl->read_only && self._engine->params().trim;
         default:
             return false;
     }

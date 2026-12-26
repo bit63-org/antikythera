@@ -297,6 +297,7 @@ add_library(ak_hull
   hull/jail.cpp
   hull/json.cpp
   hull/kvm_config.cpp
+  hull/kvm_host.cpp
   hull/mailbox_client.cpp
   hull/mailbox_transport.cpp
   hull/ethernet_transport.cpp
@@ -338,6 +339,7 @@ configure_file(hull/controller_keys.hpp.in
 # hull-init: mounts, binds the allow-listed functions to vfio-pci, checks
 # their IOMMU groups, writes the inventory and execs hull-agent (task 3).
 add_executable(hull-init hull/init_main.cpp)
+target_include_directories(hull-init PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(hull-init PRIVATE ak::hull ak::warnings ak::hardening)
 # hull-agent: the mailbox loop over the VM supervisor (tasks 3, 4, 8, 9).
 add_executable(hull-agent hull/agent_main.cpp)

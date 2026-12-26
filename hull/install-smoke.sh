@@ -166,8 +166,10 @@ expect "${work}/boot.log" "hull-init: helm guest image version .* matches its de
 pcr13="$(tr -d '\r' <"${work}/boot.log" | sed -n 's/.*hull-init: PCR 13 sha256 \([0-9a-f]*\).*/\1/p' | head -n 1)"
 [[ -n "${pcr13}" && "${pcr13}" != "$(printf '0%.0s' $(seq 64))" ]] ||
     die "PCR 13 does not measure the helm guest image (${pcr13:-not printed})"
-expect "${work}/boot.log" "profile kvm: this hull-init does not start the helm group yet" \
-    "hull-init did not stop at the kvm profile"
+# A build without helm image keys (CI's) stops there; with them, hull-init
+# goes on to the agent, which this disk's guest-less QEMU cannot satisfy.
+expect "${work}/boot.log" "profile kvm: no helm image keys compiled in" \
+    "hull-init did not stop at the kvm profile for want of helm image keys"
 log "the disk boots slot A; the helm guest image is delivered, matched and in PCR 13 ${pcr13}"
 
 read -r store _ < <(part 2)

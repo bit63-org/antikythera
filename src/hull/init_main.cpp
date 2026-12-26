@@ -5,9 +5,9 @@
 // task 3, Requirements 3.1, 4.4, 5.1, 5.2, 5.3; design.md "Init"). A C++
 // program, because the image has no shell.
 //
-//   1. mount /proc, /sys, /dev, /run, /dev/hugepages (1 GiB pages) and the
-//      cgroup v2 hierarchy, and enable the controllers the per-VM cgroups
-//      use at its root; print PCR 11, the UKI's measurement (task 10);
+//   1. mount /proc, /sys, /dev, /run, /dev/hugepages and /run/hull/mem (1 GiB
+//      pages) and the cgroup v2 hierarchy, and enable the controllers the
+//      per-VM cgroups use at its root; print PCR 11, the UKI's measurement (task 10);
 //   2. read the allow-list (/etc/hull/hull.conf, host_setup.hpp), and for
 //      each SR-IOV board bind its PF to vfio-pci and set its VF count
 //      (Requirement 5.3), so the VFs exist before step 3 looks for them;
@@ -111,6 +111,10 @@ auto mount_all() -> void {
     mount_or_die("devtmpfs", "/dev", "devtmpfs", MS_NOSUID | MS_NOEXEC, "mode=0755");
     mount_or_die("tmpfs", "/run", "tmpfs", secure, "mode=0755");
     mount_or_die("hugetlbfs", "/dev/hugepages", "hugetlbfs", secure, "pagesize=1G,mode=0700");
+    // Tenants' RAM as files a storage VM's VMM maps too (hull/tenant_memory.hpp):
+    // 0711, so a VMM can open a file it is told of but list nothing.
+    ::mkdir("/run/hull", 0755);
+    mount_or_die("hugetlbfs", "/run/hull/mem", "hugetlbfs", secure, "pagesize=1G,mode=0711");
     mount_or_die("cgroup2", "/sys/fs/cgroup", "cgroup2", secure, nullptr);
     std::ofstream ctl{"/sys/fs/cgroup/cgroup.subtree_control"};
     ctl << "+cpuset +hugetlb +pids +memory";

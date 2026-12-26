@@ -60,8 +60,15 @@ struct VsockDevice {
     friend auto operator==(const VsockDevice&, const VsockDevice&) -> bool = default;
 };
 
+struct MemoryZone {
+    std::string id;
+    std::filesystem::path file;
+    std::uint64_t size{0};
+    friend auto operator==(const MemoryZone&, const MemoryZone&) -> bool = default;
+};
+
 struct VmExtras {
-    std::optional<VsockDevice> vsock;
+    std::optional<VsockDevice> vsock{};
     bool prefault{false};
     // Guest memory a vfio-user server may map (memfd, `shared`): a tenant
     // on `kvm`, whose NIC and disks are software boards' functions
@@ -70,6 +77,14 @@ struct VmExtras {
     // A virtual TPM (CRB) whose backend is the swtpm control socket at
     // this path: hull's TPM proxy (task 6).
     std::optional<std::filesystem::path> tpm{};
+    // RAM as file-backed memory zones on hugetlbfs (storage-vm-nvme task
+    // 5, hull/tenant_memory.hpp), shared, whose sizes add up to the
+    // allocation's memory: a tenant with a storage-VM volume. Empty: one
+    // anonymous region as above.
+    std::vector<MemoryZone> memory_zones{};
+    // PCI segments (Cloud Hypervisor's platform.num_pci_segments): a
+    // storage VM puts its windows on segments 1 and up. 1 is the default.
+    std::uint16_t pci_segments{1};
     friend auto operator==(const VmExtras&, const VmExtras&) -> bool = default;
 };
 

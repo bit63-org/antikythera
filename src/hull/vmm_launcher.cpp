@@ -5,6 +5,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -15,6 +16,7 @@
 #include <thread>
 #include <utility>
 
+#include "hull/tenant_memory.hpp"
 #include "hull/vm_cgroup.hpp"
 
 namespace ak::hull {
@@ -56,6 +58,14 @@ public:
 
     [[nodiscard]] auto pidfd() const noexcept -> int override {
         return _process ? _process->pidfd() : -1;
+    }
+    [[nodiscard]] auto gid() const noexcept -> gid_t override { return _ids.gid; }
+    [[nodiscard]] auto set_memlock(std::uint64_t bytes) -> bool override {
+        if (!_process) {
+            return false;
+        }
+        const rlimit limit{.rlim_cur = bytes, .rlim_max = bytes};
+        return ::prlimit(_process->pid(), RLIMIT_MEMLOCK, &limit, nullptr) == 0;
     }
     [[nodiscard]] auto api() -> VmmApi& override { return _api; }
     [[nodiscard]] auto grant_group(std::uint32_t group) -> bool override {
@@ -153,6 +163,9 @@ auto default_vmm_paths() -> std::vector<PathRule> {
         {.path = "/dev/vfio", .access = PathAccess::device_rw},
         {.path = "/dev/urandom", .access = PathAccess::read_only},
         {.path = "/sys", .access = PathAccess::read_only},
+        // Tenants' RAM files, for a tenant's VMM and a storage VM's alike;
+        // file modes keep each to its own (hull/tenant_memory.hpp).
+        memory_dir_rule(default_memory_dir),
     };
 }
 

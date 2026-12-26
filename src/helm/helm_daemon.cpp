@@ -309,9 +309,78 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
         }
         _card_status.emplace(std::move(c), *this);
     }
+    if (_config.disk_boot != nullptr) {
+        _config.disk_boot->set_post([this](const mailbox::HelmDiskBoot& request) {
+            _router.relay_helm_disk_boot(
+                request,
+                [this](mailbox::Status st, const std::optional<mailbox::HelmDiskBootState>& state) {
+                    on_disk_boot(st, state, false);
+                });
+            return true;
+        });
+    }
 }
 
 HelmDaemon::~HelmDaemon() = default;
+
+// The helm disk's boot entries are hull's to read (task 5b). The first
+// answer boots the updater; until then helm asks again every few seconds
+// (hull may not have attached yet).
+auto HelmDaemon::read_disk_boot() -> void {
+    if (_config.disk_boot == nullptr || _config.disk_boot->known() || _disk_read_pending) {
+        return;
+    }
+    constexpr std::chrono::seconds retry{5};
+    if (_disk_read_at && now() - *_disk_read_at < retry) {
+        return;
+    }
+    _disk_read_at = now();
+    _disk_read_pending = true;
+    _router.relay_helm_disk_boot(
+        {.op = mailbox::HelmDiskBootOp::read, .slot = 0},
+        [this](mailbox::Status st, const std::optional<mailbox::HelmDiskBootState>& state) {
+            on_disk_boot(st, state, true);
+        });
+}
+
+auto HelmDaemon::on_disk_boot(mailbox::Status status,
+                              const std::optional<mailbox::HelmDiskBootState>& state, bool read)
+    -> void {
+    if (read) {
+        _disk_read_pending = false;
+    }
+    const bool was_known = _config.disk_boot->known();
+    _config.disk_boot->answered(status, state);
+    if (was_known || !_config.disk_boot->known() || _config.helm_disk == nullptr) {
+        return;
+    }
+    if (!_config.helm_disk->boot(now())) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.helm_disk_unread;
+        return;
+    }
+    apply_helm_disk();  // an assignment that arrived first
+}
+
+// Both images of the pair are needed before anything is written: a slot
+// holds a hull UKI and the helm guest image it starts, never one alone.
+auto HelmDaemon::apply_helm_disk() -> void {
+    if (_config.helm_disk == nullptr || _config.helm_guest_images == nullptr ||
+        _config.boot_images == nullptr || !_config.boot_images->current() ||
+        !_config.helm_guest_images->current()) {
+        return;
+    }
+    const auto r = _config.helm_disk->apply(
+        _config.boot_images->descriptor(), _config.helm_guest_images->descriptor(),
+        objstore::ObjectStore::Clock::now() + _config.card_fetch_timeout);
+    if (r == DiskUpdateResult::not_booted) {
+        return;  // applied once hull's entries arrive
+    }
+    const bool ok = r == DiskUpdateResult::written || r == DiskUpdateResult::rearmed ||
+                    r == DiskUpdateResult::current;
+    const std::scoped_lock lock{_inbox_mutex};
+    ++(ok ? _stats.helm_disk_images : _stats.helm_disk_images_refused);
+}
 
 auto HelmDaemon::now() const -> Clock::time_point {
     return _config.clock ? _config.clock() : Clock::now();
@@ -1141,6 +1210,9 @@ auto HelmDaemon::run_once(std::chrono::milliseconds wait) -> void {
         step_decommission();  // before anything else (Requirement 5.5)
     }
     boot_if_due();
+    if (_booted) {
+        read_disk_boot();
+    }
     _router.poll();
     check_host_start();
     check_boot_release();
@@ -1563,7 +1635,14 @@ auto HelmDaemon::handle(Item& item) -> void {
             !proto::detail::all_zero(power->policy.keep_image)) {
             card_kept = _config.card_updater->keep(power->policy.keep_image, now());
         }
-        if (kept && !card_kept && _config.images != nullptr &&
+        // A kvm host's running helm disk slot next: its digests are a
+        // hull UKI's and a helm guest image's.
+        std::optional<bool> disk_kept;
+        if (kept && !card_kept && _config.helm_disk != nullptr &&
+            !proto::detail::all_zero(power->policy.keep_image)) {
+            disk_kept = _config.helm_disk->keep(power->policy.keep_image, now());
+        }
+        if (kept && !card_kept && !disk_kept && _config.images != nullptr &&
             !proto::detail::all_zero(power->policy.keep_image)) {
             auto p = _config.images->promote(power->policy.keep_image);
             promoted = p.has_value();
@@ -1578,6 +1657,9 @@ auto HelmDaemon::handle(Item& item) -> void {
         }
         if (card_kept) {
             ++(*card_kept ? _stats.card_promotions : _stats.card_promotions_refused);
+        }
+        if (disk_kept) {
+            ++(*disk_kept ? _stats.helm_disk_promotions : _stats.helm_disk_promotions_refused);
         }
     } else if (const auto* card = std::get_if<BootImageFrame>(&item);
                card != nullptr && card->assignment.image.kind == proto::HostImageKind::card) {
@@ -1595,6 +1677,21 @@ auto HelmDaemon::handle(Item& item) -> void {
         }
         const std::scoped_lock lock{_inbox_mutex};
         ++(ok ? _stats.card_images : _stats.card_images_refused);
+    } else if (const auto* guest = std::get_if<BootImageFrame>(&item);
+               guest != nullptr &&
+               guest->assignment.image.kind == proto::HostImageKind::helm_guest) {
+        // A kvm host's helm guest image (task 5b): kept beside the hull
+        // assignment, and the pair goes to the helm disk's inactive slot.
+        // Nothing restarts now: the slot runs at the next power cycle.
+        const bool kept = _config.helm_disk != nullptr && _config.helm_guest_images != nullptr &&
+                          _config.helm_guest_images->offer(guest->assignment, guest->frame) ==
+                              PolicyVerdict::kept;
+        if (kept) {
+            apply_helm_disk();
+        } else {
+            const std::scoped_lock lock{_inbox_mutex};
+            ++_stats.helm_disk_images_refused;
+        }
     } else if (const auto* assigned = std::get_if<BootImageFrame>(&item)) {
         // Kept for the next host boot; a running host is not rebooted for
         // it (the controller sends host_power cycle when it wants that).
@@ -1605,6 +1702,9 @@ auto HelmDaemon::handle(Item& item) -> void {
         {
             const std::scoped_lock lock{_inbox_mutex};
             ++(kept ? _stats.boot_images : _stats.boot_images_refused);
+        }
+        if (kept && _config.helm_disk != nullptr) {
+            apply_helm_disk();
         }
         if (kept && _booted && !_sequencer.host_released() && _config.host_booter != nullptr &&
             _host_override != HostPowerOverride::hold && fill_boot_function(std::nullopt) &&

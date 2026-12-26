@@ -359,11 +359,60 @@ auto CommandRouter::on_power_response(mailbox::Status status) -> void {
     }
 }
 
+auto CommandRouter::relay_helm_disk_boot(const mailbox::HelmDiskBoot& request, DiskBootDone done)
+    -> void {
+    _disk_boot.push_back({.body = request, .done = std::move(done), .posted = false});
+    pump();
+}
+
+auto CommandRouter::disk_boot_step() -> bool {
+    if (_disk_boot.empty() || _disk_boot.front().posted) {
+        return false;
+    }
+    auto& front = _disk_boot.front();
+    const auto seq = post_helm_command(front.body);
+    if (!seq) {
+        on_disk_boot_response(mailbox::Status::internal_error, {});
+        return true;
+    }
+    front.posted = true;
+    _in_flight = InFlight{.seq = *seq,
+                          .body = front.body,
+                          .undo = {},
+                          .deadline = now() + _config.command_timeout,
+                          .standing_entry = std::nullopt,
+                          .steps = {}};
+    return true;
+}
+
+auto CommandRouter::on_disk_boot_response(mailbox::Status status,
+                                          std::span<const std::byte> payload) -> void {
+    if (_disk_boot.empty()) {
+        return;
+    }
+    auto done = std::move(_disk_boot.front().done);
+    _disk_boot.pop_front();
+    std::optional<mailbox::HelmDiskBootState> state;
+    if (status == mailbox::Status::ok) {
+        if (auto s = mailbox::decode_helm_disk_boot_state(payload)) {
+            state = *s;
+        } else {
+            status = mailbox::Status::malformed;  // hull's answer, not the request
+        }
+    }
+    if (done) {
+        done(status, state);
+    }
+}
+
 auto CommandRouter::pump() -> void {
     while (!_in_flight && !_waiting) {
         // A power order goes first: nothing queued behind it would
         // outlive it.
         if (power_relay_step()) {
+            continue;
+        }
+        if (disk_boot_step()) {
             continue;
         }
         if (cell_key_step()) {
@@ -1858,6 +1907,11 @@ auto CommandRouter::on_response(const mailbox::Message& msg) -> void {
             pump();
             return;
         }
+        if (rsp.command == mailbox::Type::helm_disk_boot) {
+            on_disk_boot_response(rsp.status, rsp.payload_bytes());
+            pump();
+            return;
+        }
         if (mailbox::is_helm_command(rsp.command)) {
             on_standing_response(std::move(done), rsp.status);
             pump();
@@ -2013,6 +2067,9 @@ auto CommandRouter::poll() -> void {
             pump();
         } else if (std::holds_alternative<mailbox::HostPowerRelay>(done.body)) {
             on_power_response(mailbox::Status::timed_out);
+            pump();
+        } else if (std::holds_alternative<mailbox::HelmDiskBoot>(done.body)) {
+            on_disk_boot_response(mailbox::Status::timed_out, {});
             pump();
         } else {
             on_standing_response(std::move(done), mailbox::Status::timed_out);

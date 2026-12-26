@@ -593,6 +593,14 @@ public:
     // frame of the wrong size or while another relay waits.
     using PowerRelayDone = std::function<void(mailbox::Status)>;
     auto relay_host_power(std::span<const std::byte> frame, PowerRelayDone done) -> bool;
+    // HELM_DISK_BOOT (helm-kvm-guests task 5b): helm's own requests about
+    // the helm disk's boot entries, which hull sets for it. Queued in
+    // order behind a power relay; `done` gets hull's status and, on ok,
+    // the entries as they are after the request (`timed_out` after the
+    // command timeout).
+    using DiskBootDone =
+        std::function<void(mailbox::Status, std::optional<mailbox::HelmDiskBootState>)>;
+    auto relay_helm_disk_boot(const mailbox::HelmDiskBoot& request, DiskBootDone done) -> void;
     // Standing starts are held, running or may still retry.
     [[nodiscard]] auto standing() const noexcept -> bool { return _standing.has_value(); }
     // oar-net applied a mapping version (reported and kept for inventory).
@@ -827,6 +835,8 @@ private:
     auto cell_key_step() -> bool;
     auto power_relay_step() -> bool;
     auto on_power_response(mailbox::Status status) -> void;
+    auto disk_boot_step() -> bool;
+    auto on_disk_boot_response(mailbox::Status status, std::span<const std::byte> payload) -> void;
     auto on_cell_key_response(const InFlight& done, mailbox::Status status) -> void;
     auto queue_cell_keys() -> void;
     // The first envelope is dispatched: whatever has not started is left
@@ -890,6 +900,12 @@ private:
         bool posted{false};
     };
     std::optional<PowerRelay> _power_relay;
+    struct DiskBootRequest {
+        mailbox::HelmDiskBoot body;
+        DiskBootDone done;
+        bool posted{false};
+    };
+    std::deque<DiskBootRequest> _disk_boot;
 
     RouterStats _stats;
 };

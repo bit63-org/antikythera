@@ -95,11 +95,17 @@ processes.
     through `VsockBinding`; helm's backplane on kvm powers nothing
     (`HullBackplane`) and `relay_host_power` is on. kvm refuses a host
     process, a boot function, HTTP Boot, the vfio-user and Ethernet
-    mailboxes and a BMC. Left: the helm disk in helm's daemon (both
-    keepers to `HelmDiskUpdater`; helm in a guest cannot reach the
-    host's UEFI variables, so `BootNext`/`BootOrder` need a carrier),
-    a BMC fallback for the power relay, `server-id mailbox` on kvm,
-    standby images and the handover, `helm_group_status`.
+    mailboxes and a BMC. Left: a BMC fallback for the power relay,
+    `server-id mailbox` on kvm, standby images and the handover,
+    `helm_group_status`.
+  - Built (5b-3, the helm disk in helm's daemon): HELM_DISK_BOOT (mailbox
+    0x0063) has hull set BootNext and the two slots' order in BootOrder
+    for helm (`hull/helm_disk_boot`, efivarfs mounted by hull-init,
+    `CONFIG_EFIVAR_FS` in hull's kernel); helm's `RelayedBootControl`
+    drives `HelmDiskUpdater` through it, and the daemon feeds the pair
+    from the hull and helm guest keepers, keep_image included. ak-helm
+    finds the disk by its partition names and refuses helm guest images
+    without it or a store.
 
 - [ ] 6. Host TPM proxy
   - TPM 2.0 command filter (allow-list from the design; NV index range;

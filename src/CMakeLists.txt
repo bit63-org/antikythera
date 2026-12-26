@@ -192,6 +192,7 @@ add_library(ak_helm
   helm/card_placement.cpp
   helm/card_slots.cpp
   helm/helm_disk.cpp
+  helm/helm_disk_boot.cpp
   helm/card_status.cpp
   helm/efi_vars.cpp
   helm/host_firmware_policy.cpp
@@ -305,6 +306,7 @@ add_library(ak_hull
   hull/cpu_topology.cpp
   hull/device_inventory.cpp
   hull/helm_supervisor.cpp
+  hull/helm_disk_boot.cpp
   hull/storage_vm_supervisor.cpp
   hull/storage_attach.cpp
   hull/storage_relay_host.cpp

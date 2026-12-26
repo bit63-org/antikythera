@@ -175,7 +175,7 @@ public:
 
     // `store` may be null (descriptors then live in memory only). None of
     // the references is owned.
-    HelmDiskUpdater(SealedStore* store, CardBootControl& boot, HelmDiskStorage& storage,
+    HelmDiskUpdater(SealedStore* store, SlotBootControl& boot, HelmDiskStorage& storage,
                     ImageFetch fetch, std::chrono::seconds trial = default_helm_disk_trial)
         : _store{store},
           _boot{&boot},
@@ -211,7 +211,7 @@ private:
         -> std::expected<std::vector<std::byte>, DiskUpdateResult>;
 
     SealedStore* _store;
-    CardBootControl* _boot;
+    SlotBootControl* _boot;
     HelmDiskStorage* _storage;
     ImageFetch _fetch;
     std::chrono::seconds _trial;

@@ -3543,6 +3543,134 @@ BOOST_AUTO_TEST_CASE(card_images_go_to_the_inactive_slot_and_keep_image_promotes
         (efi.vars.at("BootOrder") == helm::encode_boot_order(std::vector<std::uint16_t>{1, 0})));
 }
 
+// helm-kvm-guests task 5b: on a kvm host helm asks hull for the helm
+// disk's boot entries once it boots, and only then can the updater run;
+// a hull image and a helm guest image together go to the inactive slot,
+// which hull arms. Nothing restarts.
+BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
+    struct AcceptAll final : helm::RecordVerifier {
+        [[nodiscard]] auto verify(std::span<const std::byte> /*message*/,
+                                  std::span<const std::byte, proto::ed25519_signature_size> sig,
+                                  std::uint16_t /*key_id*/) const -> bool override {
+            return sig[0] == std::byte{1};
+        }
+    } verifier;
+    struct Storage final : helm::HelmDiskStorage {
+        auto write_slot(helm::DiskSlot slot, const helm::SlotPair& /*pair*/)
+            -> std::expected<void, helm::SlotWriteError> override {
+            written.push_back(slot);
+            return {};
+        }
+        std::vector<helm::DiskSlot> written;
+    } storage;
+    std::map<proto::ImageDigest, std::vector<std::byte>> layer;
+    const auto make = [&](proto::HostImageKind kind, std::uint8_t fill) {
+        const std::vector<std::byte> img(64, std::byte{fill});
+        proto::HostImage d{.key_id = 1,
+                           .image_version = 1,
+                           .size = img.size(),
+                           .kind = kind,
+                           .digest = {},
+                           .signature = {}};
+        SHA256(reinterpret_cast<const unsigned char*>(img.data()), img.size(),
+               reinterpret_cast<unsigned char*>(d.digest.data()));
+        d.signature.fill(std::byte{1});
+        layer[d.digest] = img;
+        proto::BootImage a{
+            .key_id = 1, .server_id = server, .assignment_version = 1, .image = d, .signature = {}};
+        a.signature.fill(std::byte{1});
+        return a;
+    };
+    helm::RelayedBootControl disk_boot;
+    helm::HelmDiskUpdater updater{
+        nullptr, disk_boot, storage,
+        [&layer](const proto::HostImage& img,
+                 auto) -> std::expected<std::vector<std::byte>, ak::objstore::FetchError> {
+            return layer.at(img.digest);
+        }};
+    helm::BootImageKeeper hulls{server, nullptr, &verifier, &verifier};
+    helm::BootImageKeeper guests{server, nullptr, &verifier, &verifier,
+                                 proto::HostImageKind::helm_guest};
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [&](helm::DaemonConfig& c) {
+              c.boot_images = &hulls;
+              c.helm_guest_images = &guests;
+              c.helm_disk = &updater;
+              c.disk_boot = &disk_boot;
+          }};
+    // The disk requests hull got, oldest first.
+    std::size_t seen = 0;
+    const auto next_request = [&]() -> std::pair<std::uint64_t, mb::HelmDiskBoot> {
+        while (seen < r.host.posted.size()) {
+            const auto msg = mb::decode(r.host.posted[seen++]);
+            BOOST_REQUIRE(msg.has_value());
+            if (msg->header.type == mb::Type::helm_disk_boot) {
+                BOOST_TEST(msg->header.key_id == mb::no_key_id);
+                const auto body = mb::decode_body(*msg);
+                BOOST_REQUIRE(body.has_value());
+                return {msg->header.seq, std::get<mb::HelmDiskBoot>(*body)};
+            }
+        }
+        BOOST_FAIL("no HELM_DISK_BOOT posted");
+        return {};
+    };
+    const auto answer = [&](std::uint64_t seq, mb::HelmDiskBootState state) {
+        mb::Response rsp{
+            .in_reply_to = seq, .command = mb::Type::helm_disk_boot, .status = mb::Status::ok};
+        const auto p = mb::encode_helm_disk_boot_state(state);
+        rsp.payload_len = static_cast<std::uint8_t>(p.size());
+        std::ranges::copy(p, rsp.payload.begin());
+        const auto bytes = mb::encode_body(rsp);
+        const auto slot = mb::encode({.type = mb::Type::response,
+                                      .seq = 0,
+                                      .body_len = static_cast<std::uint16_t>(bytes.size()),
+                                      .key_id = mb::no_key_id},
+                                     bytes, std::array<std::byte, mb::signature_size>{});
+        BOOST_REQUIRE(slot.has_value());
+        r.daemon.post_host_slot(*slot);
+        r.daemon.run_once(0ms);
+    };
+
+    BOOST_REQUIRE(r.daemon.boot().host_released);
+    r.daemon.run_once(0ms);
+    const auto [read_seq, read] = next_request();
+    BOOST_TEST((read.op == mb::HelmDiskBootOp::read));
+    BOOST_TEST(!updater.status().has_value());  // not before hull answers
+    answer(read_seq, {.running = 1, .primary = 1, .next = 0});
+    BOOST_REQUIRE(updater.status().has_value());
+    BOOST_TEST((updater.status()->running == helm::DiskSlot::a));
+    BOOST_TEST(r.daemon.stats().helm_disk_unread == 0U);
+
+    // The hull image alone writes nothing; with its guest image, the pair
+    // goes to slot B and hull is asked to arm it.
+    const auto hull_image = make(proto::HostImageKind::hull, 0x11);
+    r.daemon.on_boot_image(hull_image, proto::encode_boot_image(hull_image).value());
+    r.daemon.run_once(0ms);
+    BOOST_TEST(storage.written.empty());
+    const auto guest_image = make(proto::HostImageKind::helm_guest, 0x22);
+    r.daemon.on_boot_image(guest_image, proto::encode_boot_image(guest_image).value());
+    r.daemon.run_once(0ms);
+    BOOST_TEST((storage.written == std::vector<helm::DiskSlot>{helm::DiskSlot::b}));
+    BOOST_TEST(r.daemon.stats().helm_disk_images == 1U);
+    BOOST_TEST(r.daemon.stats().boot_images == 1U);
+    const auto [arm_seq, arm] = next_request();
+    BOOST_TEST((arm.op == mb::HelmDiskBootOp::arm_next));
+    BOOST_TEST(arm.slot == 2U);
+    answer(arm_seq, {.running = 1, .primary = 1, .next = 2});
+    BOOST_TEST((disk_boot.state()->next == 2U));
+    BOOST_TEST(disk_boot.stats().refused == 0U);
+    BOOST_TEST(r.backplane.host);  // nothing restarted
+}
+
 // bluefield2-control-card task 8: on a card, every poll pets the
 // watchdog and card_status goes out from the files the card has, with
 // the slots from card_updater unless given.

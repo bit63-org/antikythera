@@ -107,6 +107,24 @@ auto mount_or_die(const char* source, const char* target, const char* type, unsi
     }
 }
 
+// The host's UEFI variables, for the helm disk's boot entries on kvm
+// (helm-kvm-guests task 5b): hull-agent sets BootNext and BootOrder for
+// helm. Not fatal: a host booted without UEFI variables keeps running,
+// and helm's image updates are refused instead.
+auto mount_efivars(const std::filesystem::path& sysfs) -> void {
+    const auto dir = sysfs / "firmware/efi/efivars";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        std::printf("hull-init: no UEFI variables; helm disk updates are refused\n");
+        return;
+    }
+    constexpr unsigned long secure = MS_NOSUID | MS_NOEXEC | MS_NODEV;
+    if (::mount("efivarfs", dir.c_str(), "efivarfs", secure, nullptr) != 0 && errno != EBUSY) {
+        std::printf("hull-init: mount %s: %s; helm disk updates are refused\n", dir.c_str(),
+                    std::strerror(errno));
+    }
+}
+
 auto mount_all() -> void {
     constexpr unsigned long secure = MS_NOSUID | MS_NOEXEC | MS_NODEV;
     mount_or_die("proc", "/proc", "proc", secure, "hidepid=2");
@@ -257,6 +275,9 @@ auto main(int argc, char** argv) -> int {
             // The mailbox is a helm guest's vsock, which only the agent
             // opens: asking helm for the frame there is not built yet.
             die("profile kvm: server-id mailbox is not supported yet");
+        }
+        if (opt.mount) {
+            mount_efivars(opt.sysfs);
         }
     }
 

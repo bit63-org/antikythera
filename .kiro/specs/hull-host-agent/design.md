@@ -278,7 +278,7 @@ Checked against `main` and open PRs on 2026-12-08:
 | Space | Numbers |
 |---|---|
 | Host image kinds | 8 `service_vm` (5 `card`, 6 `helm_guest`, 7 `storage_vm` reserved by earlier specs) |
-| Mailbox commands | 0x0062 `service_vm` (0x0060 `host_power`, 0x0061 `helm_group` reserved by `helm-kvm-guests`) |
+| Mailbox commands | 0x0062 `service_vm` (0x0060 `host_power`, 0x0061 `helm_group`, 0x0063 `helm_disk_boot` reserved by `helm-kvm-guests`) |
 | Provisioning file keys | `service-vm`, `service-vm-mixed` |
 
 The first task re-checks them against `main`.

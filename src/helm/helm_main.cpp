@@ -98,6 +98,8 @@
 #include "helm/release_fetch.hpp"
 #include "helm/sealed_store.hpp"
 #include "helm/secure_element.hpp"
+#include "helm/helm_disk.hpp"
+#include "helm/helm_disk_boot.hpp"
 #include "helm/sideband_binding.hpp"
 #include "helm/vsock_binding.hpp"
 #include "helm/store_anchor.hpp"
@@ -863,6 +865,43 @@ auto run(const helm::HelmConfig& cfg) -> int {
                     : helm::release_fetch(card_stores, image_verifier.get(), &fetch_stats));
             daemon_config.card_images = &*card_images;
             daemon_config.card_updater = &*card_updater;
+        }
+    }
+    // A kvm host's helm disk (helm-kvm-guests tasks 10 and 5b): its
+    // partitions are this guest's (the disk is passed through whole),
+    // its boot entries the host's, set by hull. Without the disk, or a
+    // store to keep the slots' descriptors in, helm guest images are
+    // refused and the host keeps running what it has.
+    helm::RelayedBootControl disk_boot;
+    std::unique_ptr<helm::EspHelmDiskStorage> disk_storage;
+    std::optional<helm::BootImageKeeper> helm_guest_images;
+    std::optional<helm::HelmDiskUpdater> helm_disk;
+    if (cfg.profile == ak::proto::Profile::kvm) {
+        auto layout = helm::find_helm_disk_layout();
+        if (!layout) {
+            std::println(stderr, "{}: helm disk: {} {}; helm guest images are refused", log_name,
+                         helm::to_string(layout.error().error), layout.error().label);
+        } else if (!store) {
+            std::println(stderr, "{}: helm disk: no store; helm guest images are refused",
+                         log_name);
+        } else {
+            disk_storage =
+                std::make_unique<helm::EspHelmDiskStorage>(layout->esp.device, "/run/ak-helm/esp");
+            helm_guest_images.emplace(cfg.server_id, &*store, verifier.get(), image_verifier.get(),
+                                      ak::proto::HostImageKind::helm_guest);
+            if (const auto v = helm_guest_images->load();
+                v != helm::PolicyVerdict::kept && v != helm::PolicyVerdict::none) {
+                std::println(stderr, "{}: stored helm guest image assignment: {}", log_name,
+                             helm::to_string(v));
+            }
+            helm_disk.emplace(
+                &*store, disk_boot, *disk_storage,
+                card_stores.empty()
+                    ? helm::ImageFetch{}
+                    : helm::release_fetch(card_stores, image_verifier.get(), &fetch_stats));
+            daemon_config.helm_disk = &*helm_disk;
+            daemon_config.helm_guest_images = &*helm_guest_images;
+            daemon_config.disk_boot = &disk_boot;
         }
     }
     std::optional<helm::CardWatchdog> card_watchdog;

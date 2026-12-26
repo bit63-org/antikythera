@@ -3,8 +3,8 @@
 
 // Fuzzes the mailbox slot decoder and every body decoder, and checks that an
 // accepted slot, and an accepted body, re-encode to identical bytes. The
-// same input also feeds the LIST_VMS and VM_STATUS payload decoders, which
-// must round-trip too.
+// same input also feeds the LIST_VMS, VM_STATUS and HELM_DISK_BOOT payload
+// decoders, which must round-trip too.
 
 #include <algorithm>
 #include <cstddef>
@@ -22,6 +22,11 @@ auto fuzz_payloads(std::span<const std::byte> in) -> void {
     const auto payload = in.first(std::min(in.size(), mb::max_response_payload));
     if (auto st = mb::decode_vm_status_payload(payload)) {
         if (!std::ranges::equal(mb::encode_vm_status_payload(*st), payload)) {
+            std::abort();
+        }
+    }
+    if (auto disk = mb::decode_helm_disk_boot_state(payload)) {
+        if (!std::ranges::equal(mb::encode_helm_disk_boot_state(*disk), payload)) {
             std::abort();
         }
     }

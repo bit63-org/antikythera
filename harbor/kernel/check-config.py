@@ -58,6 +58,8 @@ REQUIRED = [
     "CONFIG_TCG_TPM",
     "CONFIG_TCG_CRB",
     "CONFIG_TCG_TIS",
+    # helm-kvm-guests task 5b: the helm disk's boot entries, set for helm.
+    "CONFIG_EFIVAR_FS",
     "CONFIG_SECURITY_LOCKDOWN_LSM",
     "CONFIG_SECURITY_LOCKDOWN_LSM_EARLY",
     "CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY",

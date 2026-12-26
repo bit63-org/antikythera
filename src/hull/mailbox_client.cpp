@@ -22,7 +22,7 @@ constexpr std::size_t header_type_offset = 0x06;
 constexpr std::size_t header_seq_offset = 0x08;
 
 auto takes_payload(mb::Type t) -> bool {
-    return t == mb::Type::list_vms || t == mb::Type::vm_status;
+    return t == mb::Type::list_vms || t == mb::Type::vm_status || t == mb::Type::helm_disk_boot;
 }
 
 // The type and sequence number a slot claims, read straight from their fixed
@@ -40,7 +40,7 @@ auto known_command(std::uint16_t raw) -> std::optional<mb::Type> {
         detach_device, create_volume,   delete_volume,  attach_volume,  detach_volume,
         rewrap_volume, withdraw_detach, convert_volume, create_network, delete_network,
         gpu_vf_config, standing_chunk,  standing_start, cell_key_chunk, host_power,
-        helm_group};
+        helm_group,    helm_disk_boot};
     const auto* const it = std::ranges::find(commands, static_cast<mb::Type>(raw));
     if (it == commands.end()) {
         return std::nullopt;
@@ -245,6 +245,18 @@ auto MailboxClient::service_helm_command(const mb::Message& msg) -> void {
         }
         ++_stats.commands;
         reply(_host_power->apply_power(*power));
+        return;
+    }
+    // HELM_DISK_BOOT (helm-kvm-guests task 5b): helm's own request, which
+    // touches only the helm disk's two boot entries.
+    if (const auto* boot = std::get_if<mb::HelmDiskBoot>(&*body)) {
+        if (_helm_disk_boot == nullptr) {
+            ++_stats.unsupported;
+            reply(mb::Status::unsupported);
+            return;
+        }
+        ++_stats.commands;
+        respond(msg.header.seq, msg.header.type, _helm_disk_boot->helm_disk_boot(*boot));
         return;
     }
     if (_standing == nullptr) {

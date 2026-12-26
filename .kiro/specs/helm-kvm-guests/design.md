@@ -462,9 +462,29 @@ helm disk (dedicated drive, e.g. a Dell BOSS or an M.2 NVMe; >= 32 GB)
   with one of them is unknown), and promoted only after keep_image has
   named both digests within the trial, one policy at a time.
   `boot_image` now accepts kind `helm_guest`, kept by its own
-  `BootImageKeeper` (`helm.helm-guest-image`). Left: wiring both
-  keepers to the updater in helm's daemon (once its `kvm` profile is
-  accepted, task 7b).
+  `BootImageKeeper` (`helm.helm-guest-image`). Both keepers feed the
+  updater in helm's daemon since task 5b.
+- As built (task 5b, `hull/helm_disk_boot.hpp`, `helm/helm_disk_boot.hpp`):
+  a helm guest cannot reach its host's UEFI variables, so hull sets the
+  helm disk's boot entries for it. Chosen by the coordinator on
+  2026-12-26 (Clark may change it; the alternatives were Redfish only,
+  which leaves hosts without a BMC unable to update, and no in-place
+  updates at all). helm sends HELM_DISK_BOOT (mailbox 0x0063, one of
+  helm's own unsigned commands): `read`, `arm_next` (BootNext = the
+  slot's entry) or `make_primary` (the slot's entry first of the two in
+  BootOrder). hull does exactly that through `CardBootControl` with the
+  `ak-helm-a`/`ak-helm-b` names on efivarfs, which hull-init mounts on
+  kvm (the strict hull kernel gains `CONFIG_EFIVAR_FS`, a pseudo
+  filesystem), and touches nothing else. No controller signature is
+  needed: helm already writes both slots' images, and the firmware and
+  hull check their signatures before running them. Every answer carries
+  the entries as they are after it. helm's `RelayedBootControl` stands
+  in for `CardBootControl` under `HelmDiskUpdater`: its state is hull's
+  last answer, so the updater boots only once hull has answered a
+  `read` (asked again every 5 s until then), and arm and promote
+  requests succeed once queued; a refusal leaves the host as it was (an
+  unarmed slot is not tried, an unpromoted one falls back). On kvm the
+  rack caches and the boot layer feed the helm disk.
 - As built (task 10b, `ak-host-install`): the card installer's code
   with the helm disk's names (`card::InstallProfile`). The ESP is 3 GiB:
   two slots of two images of up to 512 MiB, and room for one more being

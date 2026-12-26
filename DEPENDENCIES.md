@@ -223,6 +223,9 @@ build also works against system packages. See
   `e2fsprogs` (`mke2fs`, staged into the installer) and `gdisk`
   (`sgdisk`, to read the written table back), and the host-installer
   kernel variant.
+- A kvm host's helm guest image (`hull/build-helm-guest.sh`,
+  `hull/helm-guest-smoke.sh`, helm-kvm-guests task 12) needs the
+  helm-guest kernel variant and the same QEMU; nothing new.
 
 ### NVIDIA virtio-net controller — vendored into the card image
 - **Status**: not yet vendored. `card/vendor.manifest` lists vendored

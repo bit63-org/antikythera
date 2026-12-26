@@ -189,7 +189,11 @@ auto slurp(const fs::path& p) -> std::string {
     const int fd = ::open(procs.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0 || ::write(fd, "0", 1) != 1) {
         constexpr std::string_view msg = "ak-card-init: cannot join cgroup\n";
-        (void)::write(2, msg.data(), msg.size());
+        // Best effort on the way out; a (void) cast does not silence
+        // warn_unused_result under _FORTIFY_SOURCE in a release build.
+        if (::write(2, msg.data(), msg.size()) < 0) {
+            ::_exit(126);
+        }
         ::_exit(126);
     }
     ::close(fd);

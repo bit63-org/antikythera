@@ -118,6 +118,22 @@ class CheckTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             cc.check(card_config(**full), [], "host-installer", "arm64")
 
+    def test_helm_guest_needs_the_pvh_entry_vsock_and_tpm(self):
+        # helm-kvm-guests task 12: the x86_64 card installer plus what a
+        # Cloud Hypervisor guest needs; never for arm64.
+        base = dict(CONFIG_BLK_DEV_INITRD="y", CONFIG_RD_GZIP="y")
+        full = dict(base, **{name: "y" for name in cc.REQUIRED_HELM_GUEST})
+        self.assertEqual(cc.check(card_config("x86_64", **full), [], "helm-guest", "x86_64"), [])
+        problems = cc.check(card_config("x86_64", **dict(full, CONFIG_VIRTIO_VSOCKETS="n")), [],
+                            "helm-guest", "x86_64")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("CONFIG_VIRTIO_VSOCKETS: required built in (helm-guest)", problems[0])
+        problems = cc.check(card_config("x86_64", **dict(full, CONFIG_MODULES="y")), [],
+                            "helm-guest", "x86_64")
+        self.assertIn("CONFIG_MODULES: forbidden", problems[0])
+        with self.assertRaises(ValueError):
+            cc.check(card_config(**full), [], "helm-guest", "arm64")
+
     def test_dropped_fragment_option_is_reported(self):
         problems = cc.check(full_config(), [{"CONFIG_NEW": "y"}], "hull",
                             "x86_64")
@@ -230,6 +246,13 @@ class CardFragmentTest(unittest.TestCase):
         merged.update(load("card-installer.config"))
         merged.update(load("host-installer.config"))
         for name in cc.REQUIRED_HOST_INSTALLER:
+            self.assertEqual(merged.get(name), "y", name)
+
+    def test_helm_guest_fragment_adds_the_guest_devices(self):
+        merged = self.fragments("x86_64")
+        merged.update(load("card-installer.config"))
+        merged.update(load("helm-guest.config"))
+        for name in cc.REQUIRED_HELM_GUEST + cc.INSTALLER_CARD:
             self.assertEqual(merged.get(name), "y", name)
 
     def fragments(self, arch):

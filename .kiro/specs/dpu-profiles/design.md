@@ -146,6 +146,41 @@ is the first step; offloading established flows to the eswitch (TC
 flower with Geneve encap, which ConnectX-6 Dx supports) is a later task
 that changes no wire format.
 
+Built (task 7, `src/oar/net/guest_port.hpp`):
+
+- A guest NIC on the card is a `GuestPort`: the representor read as a
+  `FramePort` (AF_XDP, or AF_PACKET where AF_XDP will not attach; mlx5
+  representors have no native XDP, so AF_XDP runs in generic mode) and
+  the NIC's `RxPort` in the VSwitch. NetRole numbers guest ports after
+  its virtio-net functions, so helm sees `nic_vf` functions either way
+  and prepares and cleans them as before. `ak-oar-net --guest-port
+  REP,vf | REP,virtio-net,PF[.VF]` names each one.
+- The MAC is set from the card on prepare and set back to the function's
+  placeholder on clean and at role start: `devlink port function set PORT
+  hw_addr MAC` for a VF (PORT looked up once with `devlink -j port show
+  REP`), `virtnet modify -p PF [-v VF] device -m MAC` for an emulated
+  function. A function that refuses its MAC is not attached. devlink and
+  virtnet come from the BFB through `card/vendor.manifest`, like
+  mlxconfig and flint.
+- Spoof check and VLAN need no setting of their own: with nothing
+  offloaded, every frame a function sends reaches oar-net through its
+  representor, and the VSwitch already drops a source MAC or IP address
+  that is not the NIC's, and tags nothing. The flow offload, when it
+  comes, matches the NIC's MAC and addresses.
+- The NIC kind (Requirement 6.5) is the card's: helm reads `virtnet
+  version` with the other card checks and reports a version as
+  `card_virtio_net` and the card's emulation text in
+  `hardware_identity`; no version means the card's guest NICs are VFs.
+- Emulated functions are static PFs (and their VFs), set in the card's
+  firmware (`VIRTIO_NET_EMULATION_NUM_PF`), so the host sees them at boot
+  and hull passes them through like VFs; hot-plug would need PCIe
+  hot-plug on the host. Their representors are fixed, so oar-net opens
+  them once at start.
+- harbor's stand-in is a veth pair, the guest's end in the guest's
+  namespace, its MAC set with `ip -n NS link set` (`REP,veth,NS:IF`);
+  `tests/guest_port_netns.sh` runs DHCP, routed and cross-role traffic
+  and a changed guest MAC over it.
+
 hull's open question on VF tokens (hull SR-IOV, PR #135) applies here:
 VFs of a vfio-pci PF need a token. On a BlueField-2 the PF stays on
 mlx5_core and only its VFs go to vfio-pci, so no token is needed.

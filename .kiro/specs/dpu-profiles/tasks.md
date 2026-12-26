@@ -62,12 +62,20 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
     "helm's files: `ak-state`". Open: the enrollment window and
     placement flag are kythira metal's side.
 
-- [ ] 7. Guest NICs on VFs
+- [x] 7. Guest NICs on VFs
   - oar-net guest port on a representor (AF_XDP); guest NICs from the
     card's virtio-net controller (preferred) or VFs of PF1 (fallback),
     MAC and spoof check from the card; NIC kind in inventory; harbor
     stand-in with veth
   - _Requirements: 6.1-6.5_
+  - Done: `oar/net/guest_port` (GuestPort on a FramePort, AF_XDP or
+    AF_PACKET; DevlinkVfControl, VirtnetControl, LinkAddressControl),
+    NetRole guest-port functions after its virtio-net ones,
+    `ak-oar-net --guest-port`, the card's `virtnet version` as
+    hardware_identity's `card_virtio_net` flag and emulation text, and
+    `tests/guest_port_netns.sh` on veth pairs (design "Guest networking
+    on a BlueField-2", "Built"). The commands' output formats are
+    checked on the bench card (task 10).
 
 - [ ] 8. Guest volumes on a BlueField-2
   - iSCSI and NVMe/TCP front ends for oar-blk, eswitch

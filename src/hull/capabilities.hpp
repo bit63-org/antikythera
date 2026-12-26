@@ -27,6 +27,9 @@ namespace ak::hull {
 
 // The set above, as CAP_* numbers.
 [[nodiscard]] auto agent_capabilities() -> std::span<const int>;
+// On kvm, those and CAP_SYS_BOOT: hull reboots or powers off the host
+// for a relayed host_power order (helm-kvm-guests task 11).
+[[nodiscard]] auto kvm_agent_capabilities() -> std::span<const int>;
 
 // Keeps exactly `keep` (those the process has) and drops the rest from
 // every set. Returns errno on failure, in which case the process should

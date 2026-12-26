@@ -50,10 +50,12 @@
 #include <vector>
 
 #include "helm/frame_link.hpp"
+#include "helm/image_keys.hpp"
 #include "helm/mailbox_frame.hpp"
 #include "hull/cell_keys.hpp"
 #include "hull/helm_supervisor.hpp"
 #include "hull/host_setup.hpp"
+#include "hull/kvm_config.hpp"
 #include "hull/measured_boot.hpp"
 #include "hull/packet_port.hpp"
 #include "hull/provision_fetch.hpp"
@@ -239,10 +241,17 @@ auto main(int argc, char** argv) -> int {
             std::printf("hull-init: PCR %u sha256 %s\n", unsigned{helm_guest_pcr}, pcr->c_str());
         }
         std::fflush(stdout);
-        // The helm supervisor (hull/helm_supervisor.hpp) joins hull-init
-        // with failover (helm-kvm-guests task 5); until then a kvm image
-        // stops here rather than looking for a mailbox it does not have.
-        die("profile kvm: this hull-init does not start the helm group yet");
+        // hull-agent checks the signature before it boots a guest from it
+        // (task 5b); without a key to check it with there is no helm.
+        const auto keys = parse_controller_keys(ak::helm::compiled_image_keys());
+        if (!keys || keys->empty()) {
+            die("profile kvm: no helm image keys compiled in (AK_HELM_IMAGE_KEYS)");
+        }
+        if (config->server_id_source == ServerIdSource::mailbox) {
+            // The mailbox is a helm guest's vsock, which only the agent
+            // opens: asking helm for the frame there is not built yet.
+            die("profile kvm: server-id mailbox is not supported yet");
+        }
     }
 
     for (const auto& rule : config->sriov) {
@@ -274,11 +283,24 @@ auto main(int argc, char** argv) -> int {
     // (dpu-profiles Requirement 2, fallback): not vfio-pci's, and not in
     // the inventory, so its IOMMU group is the kernel's business.
     std::vector<std::string> all;
-    if (!config->mailbox_packet) {
+    if (!config->mailbox_packet && !config->kvm) {
         all.push_back(found->mailbox_bdf);
     }
     for (const auto& f : found->functions) {
         all.push_back(f.bdf);
+    }
+    // On kvm, the helm group's functions and a VFIO uplink go to vfio-pci
+    // too: hull hands them to the active guest and oar-net (task 5b).
+    if (config->kvm) {
+        all.push_back(config->kvm->helm_disk);
+        if (config->kvm->control_port.kind == ak::hull::ControlPortKind::pci) {
+            all.push_back(config->kvm->control_port.bdf);
+        }
+        for (const auto& b : config->kvm->boards) {
+            if (!b.uplink_bdf.empty() && b.driver == ak::hull::UplinkDriver::vfio) {
+                all.push_back(b.uplink_bdf);
+            }
+        }
     }
     for (const auto& bdf : all) {
         if (auto b = bind_to_vfio(bdf, opt.sysfs); !b) {
@@ -317,8 +339,10 @@ auto main(int argc, char** argv) -> int {
                                           : std::string{}));
         }
         mailbox_interface = std::move(*name);
-    } else if (auto g = isolated_group(found->mailbox_bdf, opt.sysfs); !g) {
-        die(g.error().detail);
+    } else if (!config->kvm) {
+        if (auto g = isolated_group(found->mailbox_bdf, opt.sysfs); !g) {
+            die(g.error().detail);
+        }
     }
 
     // The server ID, and with helm's provisioning frame the boot epoch and
@@ -383,11 +407,15 @@ auto main(int argc, char** argv) -> int {
     // BAR0 mailbox, or on a BlueField-2 the virtio-net function the
     // Ethernet mailbox runs on (task 3); both are vfio-pci's by now.
     // A `packet` mailbox carries the same frames over the kernel's NIC.
-    const bool frames = provisioning->mailbox == ak::proto::MailboxTransport::ethernet;
+    const bool frames =
+        config->kvm || provisioning->mailbox == ak::proto::MailboxTransport::ethernet;
     if (config->mailbox_packet && !frames) {
         die("mailbox " + found->mailbox_bdf + " is a packet port, but helm's mailbox is BAR0");
     }
-    const char* const transport = config->mailbox_packet ? "packet" : frames ? "ethernet" : "bar0";
+    const char* const transport = config->kvm              ? "vsock"
+                                  : config->mailbox_packet ? "packet"
+                                  : frames                 ? "ethernet"
+                                                           : "bar0";
     const auto server_id = provisioning->server_id;
 
     std::error_code ec;
@@ -410,19 +438,18 @@ auto main(int argc, char** argv) -> int {
         static_cast<unsigned long long>(provisioning->sequence_floor));
     std::fflush(stdout);
 
-    std::vector<std::string> args{opt.agent.string(),
-                                  "--mailbox",
-                                  found->mailbox_bdf,
-                                  "--mailbox-transport",
-                                  transport,
-                                  "--inventory",
-                                  inventory.string(),
-                                  "--server-id",
-                                  std::to_string(server_id),
-                                  "--boot-epoch",
-                                  std::to_string(provisioning->boot_epoch),
-                                  "--sequence-floor",
-                                  std::to_string(provisioning->sequence_floor)};
+    std::vector<std::string> args{opt.agent.string()};
+    if (config->kvm) {
+        // The agent reads the kvm lines itself, from the same file.
+        args.insert(args.end(), {"--hull-conf", opt.config.string()});
+    } else {
+        args.insert(args.end(),
+                    {"--mailbox", found->mailbox_bdf, "--mailbox-transport", transport});
+    }
+    args.insert(args.end(),
+                {"--inventory", inventory.string(), "--server-id", std::to_string(server_id),
+                 "--boot-epoch", std::to_string(provisioning->boot_epoch), "--sequence-floor",
+                 std::to_string(provisioning->sequence_floor)});
     if (!mailbox_interface.empty()) {
         args.insert(args.end(), {"--mailbox-interface", mailbox_interface});
     }

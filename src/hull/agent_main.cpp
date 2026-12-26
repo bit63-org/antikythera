@@ -38,6 +38,13 @@
 //              [--run-dir <dir>] [--cgroup <dir>] [--uid-base <n>]
 //              [--uid-count <n>] [--sysfs <dir>] [--vmm-stderr] [--cell-id <n>]
 //
+// With --hull-conf naming a hull.conf with `profile kvm` (helm-kvm-guests
+// task 5b) there is no --mailbox: the agent starts the helm group from
+// the helm guest image it verifies against the compiled-in helm image
+// keys (AK_HELM_IMAGE_KEYS), the software boards beside it, and runs
+// KvmHost, whose mailbox is the active guest's vsock. --board-dir,
+// --oar-net and --oar-blk say where the boards' sockets and programs are.
+//
 // --cell-id (kythira fleet-cells Requirement 5; hull-init passes the one in
 // helm's provisioning file) also trusts the keys the compiled-in root keys
 // certify for that cell, which helm sends with CELL_KEY_CHUNK. Without it
@@ -69,7 +76,13 @@
 #include "hull/controller_keys.hpp"
 #include "hull/cpu_topology.hpp"
 #include "hull/ethernet_transport.hpp"
+#include "helm/image_keys.hpp"
+#include "hull/helm_supervisor.hpp"
 #include "hull/host_setup.hpp"
+#include "hull/hull_power.hpp"
+#include "hull/kvm_config.hpp"
+#include "hull/kvm_host.hpp"
+#include "hull/software_board.hpp"
 #include "hull/jail.hpp"
 #include "hull/mailbox_client.hpp"
 #include "hull/mailbox_transport.hpp"
@@ -115,6 +128,8 @@ struct Options {
     fs::path sysfs{"/sys"};
     bool vmm_stderr{false};
     std::optional<std::uint32_t> cell_id;
+    fs::path hull_conf;  // kvm
+    BoardLaunchConfig boards;
 };
 
 [[noreturn]] auto die(const std::string& what) -> void {
@@ -186,6 +201,14 @@ auto parse_args(int argc, char** argv) -> Options {
             o.uid_count = number<std::uint32_t>(value(), "--uid-count");
         } else if (a == "--sysfs") {
             o.sysfs = value();
+        } else if (a == "--hull-conf") {
+            o.hull_conf = value();
+        } else if (a == "--board-dir") {
+            o.boards.dir = value();
+        } else if (a == "--oar-net") {
+            o.boards.oar_net = value();
+        } else if (a == "--oar-blk") {
+            o.boards.oar_blk = value();
         } else if (a == "--vmm-stderr") {
             o.vmm_stderr = true;
         } else if (a == cell_id_option) {
@@ -196,8 +219,12 @@ auto parse_args(int argc, char** argv) -> Options {
             die("unknown argument " + std::string{a});
         }
     }
-    if (!valid_bdf(o.mailbox) || o.inventory.empty() || o.server_id == mb::no_server_id) {
-        die("--mailbox, --inventory and --server-id are required");
+    if (o.inventory.empty() || o.server_id == mb::no_server_id) {
+        die("--inventory and --server-id are required");
+    }
+    // A kvm host's mailbox is a guest's vsock: hull.conf instead.
+    if (o.hull_conf.empty() == !valid_bdf(o.mailbox)) {
+        die("exactly one of --mailbox and --hull-conf");
     }
     if (o.packet == o.mailbox_interface.empty()) {
         die("--mailbox-interface goes with --mailbox-transport packet, and only with it");
@@ -237,6 +264,149 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     return fd;
 }
 
+// The kvm host (helm-kvm-guests task 5b): the helm group, the boards and
+// the tenants, with the mailbox following the active guest. Never returns.
+[[noreturn]] auto run_kvm(const Options& opt, SignatureVerifier& verifier) -> void {
+    const auto config = parse_host_config(slurp(opt.hull_conf));
+    if (!config) {
+        die(opt.hull_conf.string() + ":" + std::to_string(config.error().line) + ": " +
+            config.error().reason);
+    }
+    if (!config->kvm) {
+        die(opt.hull_conf.string() + " is not profile kvm");
+    }
+    const auto& kvm = *config->kvm;
+
+    // The image the helm group boots: the slot's, measured into PCR 13 by
+    // the boot loader, and signed by a helm image key.
+    const auto image_keys = parse_controller_keys(ak::helm::compiled_image_keys());
+    if (!image_keys || image_keys->empty()) {
+        die("no helm image keys compiled in (AK_HELM_IMAGE_KEYS): the helm guest image "
+            "cannot be verified");
+    }
+    auto image_verifier = SignatureVerifier::create(*image_keys);
+    if (!image_verifier) {
+        die(std::string{"helm image keys: "} + to_string(image_verifier.error()));
+    }
+    const auto image = load_helm_guest_image(kvm.helm.image, *image_verifier);
+    if (!image) {
+        die(kvm.helm.image.string() + ": " + to_string(image.error()));
+    }
+
+    auto entries = parse_inventory(slurp(opt.inventory));
+    if (!entries) {
+        die(opt.inventory.string() + ":" + std::to_string(entries.error().line) + ": " +
+            entries.error().reason);
+    }
+    for (auto& e : kvm_board_inventory(kvm)) {
+        entries->push_back(std::move(e));
+    }
+    const DeviceInventory inventory{*entries};
+
+    // Tenants get what the helm seats and boards leave.
+    const auto topology = load_cpu_topology(opt.sysfs);
+    const auto isolated = load_isolated_cpus(opt.sysfs);
+    const auto pages = load_free_1g_hugepages(opt.sysfs);
+    if (!topology || !isolated || !pages) {
+        die("cannot read the CPU topology, isolated CPUs or 1 GiB pages from sysfs");
+    }
+    const auto helm_pages = kvm_helm_hugepages(kvm);
+    if (*pages < helm_pages) {
+        die("fewer free 1 GiB pages than the helm seats need");
+    }
+    ResourceAllocator allocator{*topology, kvm_tenant_cpus(*isolated, kvm), *pages - helm_pages};
+
+    const int cgroup_parent = vm_cgroup_parent(opt.cgroup);
+    std::error_code ec;
+    fs::create_directories(opt.run_dir, ec);
+    fs::create_directories(opt.boards.dir, ec);
+
+    UidPool uids{opt.uid_base, opt.uid_count};
+    VmmLaunchConfig tenant_launch;
+    tenant_launch.cloud_hypervisor = opt.cloud_hypervisor;
+    tenant_launch.payload = opt.payload;
+    tenant_launch.run_dir = opt.run_dir;
+    tenant_launch.cgroup_parent_fd = cgroup_parent;
+    tenant_launch.stderr_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
+    JailedVmmLauncher tenant_vmms{tenant_launch, uids};
+    SysfsFunctionResetter resetter{opt.sysfs};
+    VmSupervisor tenants{allocator, tenant_vmms, resetter, inventory, opt.payload};
+    AgentHandler handler{tenants};
+
+    // The helm group: the image as each guest's kernel.
+    const BootPayload helm_payload{
+        .firmware = {}, .kernel = kvm.helm.image, .cmdline = {}, .initramfs = {}};
+    VmmLaunchConfig helm_launch = tenant_launch;
+    helm_launch.payload = helm_payload;
+    JailedVmmLauncher helm_vmms{helm_launch, uids};
+    JailedHelmGuestLauncher guests{helm_vmms, helm_payload, opt.run_dir, helm_tpm(kvm)};
+    auto functions = helm_functions(kvm, opt.sysfs, opt.boards.dir);
+    if (!functions) {
+        die(functions.error());
+    }
+    HelmSupervisor helm{{.seats = kvm_seats(kvm),
+                         .functions = std::move(*functions),
+                         .measured_image = image->digest},
+                        guests};
+
+    // The software boards.
+    auto rules = kvm.boards;
+    if (auto r = resolve_board_uplinks(rules, opt.sysfs); !r) {
+        die(r.error());
+    }
+    std::vector<fs::path> sidebands;
+    sidebands.reserve(rules.size());
+    for (const auto& b : rules) {
+        sidebands.push_back(board_sideband(opt.boards.dir, b.board));
+    }
+    BoardLaunchConfig board_launch = opt.boards;
+    board_launch.cgroup_parent_fd = cgroup_parent;
+    board_launch.stderr_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
+    JailedBoardLauncher board_launcher{board_launch, uids};
+    BoardSupervisor boards{std::move(rules), board_launcher};
+
+    SequenceTracker sequence{opt.sequence_floor};
+    SupervisorPowerTargets targets{&tenants, &boards, &helm};
+    SystemPowerSwitch power_switch;
+    HullPower power{{}, targets, power_switch};
+    std::optional<CellKeyReceiver> cell_keys;
+    if (opt.cell_id) {
+        cell_keys.emplace(verifier);
+    }
+    KvmHost host{{.server_id = opt.server_id, .board_sidebands = std::move(sidebands)},
+                 helm,
+                 tenants,
+                 handler,
+                 verifier,
+                 sequence,
+                 &boards,
+                 &power,
+                 cell_keys ? &*cell_keys : nullptr};
+
+    if (auto d = drop_capabilities_except(kvm_agent_capabilities()); !d) {
+        die(std::string{"dropping capabilities: "} + std::strerror(d.error()));
+    }
+    std::printf(
+        "hull-agent: kvm, server %llu, helm guest image version %llu, %u seat(s), %zu board(s), "
+        "%zu guest core(s), %u page(s)\n",
+        static_cast<unsigned long long>(opt.server_id),
+        static_cast<unsigned long long>(image->image_version), unsigned{kvm.helm.max()},
+        kvm.boards.size(), allocator.guest_cores(), allocator.total_hugepages());
+    std::fflush(stdout);
+
+    for (;;) {
+        host.step();
+        std::vector<pollfd> fds;
+        for (const int fd : host.fds()) {
+            fds.push_back({.fd = fd, .events = POLLIN, .revents = 0});
+        }
+        const int r = ::poll(fds.data(), fds.size(), static_cast<int>(host.timeout().count()));
+        if (r < 0 && errno != EINTR) {
+            die(std::string{"poll: "} + std::strerror(errno));
+        }
+    }
+}
+
 // Sends every queued event (after the responses they follow).
 auto flush(VmSupervisor& sup, MailboxClient& client) -> void {
     for (const auto& e : sup.take_events()) {
@@ -256,6 +426,10 @@ auto main(int argc, char** argv) -> int {
     auto verifier = make_controller_verifier(*keys, opt.cell_id);
     if (!verifier) {
         die(std::string{"controller keys: "} + to_string(verifier.error()));
+    }
+
+    if (!opt.hull_conf.empty()) {
+        run_kvm(opt, *verifier);
     }
 
     const auto inventory_entries = parse_inventory(slurp(opt.inventory));

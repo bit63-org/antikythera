@@ -485,7 +485,8 @@ auto discover(const HostConfig& config, const fs::path& sysfs)
             break;
         }
     }
-    if (out.mailbox_bdf.empty()) {
+    // On kvm the mailbox is the active helm guest's vsock: no function.
+    if (out.mailbox_bdf.empty() && !config.kvm) {
         return fail("mailbox", "no function with the mailbox's ID");
     }
     return out;

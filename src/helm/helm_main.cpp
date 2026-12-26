@@ -789,8 +789,8 @@ auto run(const helm::HelmConfig& cfg) -> int {
             daemon_config.host_start_timeout = std::chrono::milliseconds{0};
         }
         daemon_config.on_host_boot =
-            [&ethernet_mailbox,
-             &fetch_stats](const std::expected<helm::HostBoot, helm::HostBootFailure>& b) {
+            [&ethernet_mailbox, &fetch_stats,
+             &images](const std::expected<helm::HostBoot, helm::HostBootFailure>& b) {
                 if (fetch_stats.releases + fetch_stats.whole_images + fetch_stats.bad_releases +
                         fetch_stats.bad_manifests !=
                     0) {
@@ -805,8 +805,19 @@ auto run(const helm::HelmConfig& cfg) -> int {
                     ethernet_mailbox->set_provisioning({});  // never the last boot's
                 }
                 if (!b) {
-                    std::println(stderr, "{}: boot function: {}; the host stays held", log_name,
-                                 helm::to_string(b.error().error));
+                    std::string why;
+                    if (b.error().fetch_error) {
+                        why += std::string{"; fetch: "} +
+                               ak::objstore::to_string(*b.error().fetch_error);
+                    }
+                    if (b.error().image_error) {
+                        why += std::string{"; image: "} + helm::to_string(*b.error().image_error);
+                        if (*b.error().image_error == helm::ImageError::store) {
+                            why += std::string{" ("} + helm::to_string(images->store_error()) + ")";
+                        }
+                    }
+                    std::println(stderr, "{}: boot function: {}{}; the host stays held", log_name,
+                                 helm::to_string(b.error().error), why);
                     return;
                 }
                 std::println(stderr, "{}: boot function: hull {} ({}) from {}, boot epoch {}{}",

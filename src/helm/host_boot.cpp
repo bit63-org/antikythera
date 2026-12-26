@@ -198,18 +198,24 @@ auto HostBooter::prepare(const std::optional<proto::ImageDigest>& failed)
     HostBoot out;
     auto choice = choose(failed, out);
     if (!choice) {
-        return std::unexpected(HostBootFailure{.error = HostBootError::no_image});
+        return std::unexpected(HostBootFailure{.error = HostBootError::no_image,
+                                               .fetch_error = out.fetch_error,
+                                               .image_error = out.image_error});
     }
     auto provisioning = begin_host_boot(*_store, *_anchor, _config.server_id);
     if (!provisioning) {
         return std::unexpected(HostBootFailure{.error = HostBootError::boot_state,
-                                               .boot_state = provisioning.error()});
+                                               .boot_state = provisioning.error(),
+                                               .fetch_error = {},
+                                               .image_error = {}});
     }
     provisioning->mailbox = _config.mailbox;
     provisioning->cell_id = _config.cell_id;
     if (auto ok = _write(choice->uki, *provisioning); !ok) {
-        return std::unexpected(
-            HostBootFailure{.error = HostBootError::boot_disk, .boot_disk = ok.error()});
+        return std::unexpected(HostBootFailure{.error = HostBootError::boot_disk,
+                                               .boot_disk = ok.error(),
+                                               .fetch_error = {},
+                                               .image_error = {}});
     }
     const auto& held = _images->slot(choice->slot);
     out.source = choice->source;

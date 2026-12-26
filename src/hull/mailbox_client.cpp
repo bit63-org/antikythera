@@ -211,10 +211,40 @@ auto MailboxClient::service_helm_command(const mb::Message& msg) -> void {
         reply(_helm_group->apply_group(*group));
         return;
     }
-    // HOST_POWER waits for HullPower (task 11); until then hull refuses it.
-    if (std::holds_alternative<mb::HostPowerRelay>(*body)) {
-        ++_stats.unsupported;
-        reply(mb::Status::unsupported);
+    // HOST_POWER (helm-kvm-guests task 11): as HELM_GROUP, and the
+    // record's seq must also clear the sequence floor, because it comes
+    // from the envelope space: a replayed power order is refused like a
+    // replayed command. The floor moves only once the signature verifies.
+    if (const auto* relay = std::get_if<mb::HostPowerRelay>(&*body)) {
+        if (_host_power == nullptr) {
+            ++_stats.unsupported;
+            reply(mb::Status::unsupported);
+            return;
+        }
+        const auto power = proto::decode_host_power(relay->frame);
+        if (!power) {
+            ++_stats.malformed;
+            reply(mb::Status::malformed);
+            return;
+        }
+        if (power->server_id != _server_id) {
+            ++_stats.wrong_server;
+            reply(mb::Status::wrong_server);
+            return;
+        }
+        if (!_verifier->verify(proto::host_lifecycle_signed_bytes(relay->frame),
+                               Signature{power->signature}, power->key_id)) {
+            ++_stats.bad_signature;
+            reply(mb::Status::bad_signature);
+            return;
+        }
+        if (!_sequence->accept(power->seq)) {
+            ++_stats.replayed;
+            reply(mb::Status::stale_sequence);
+            return;
+        }
+        ++_stats.commands;
+        reply(_host_power->apply_power(*power));
         return;
     }
     if (_standing == nullptr) {

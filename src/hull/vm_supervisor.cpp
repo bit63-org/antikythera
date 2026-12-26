@@ -78,6 +78,18 @@ auto VmSupervisor::destroy(const mb::DestroyVm& cmd) -> mb::Status {
     return mb::Status::ok;
 }
 
+auto VmSupervisor::stop_all() -> std::size_t {
+    const auto n = _vms.size();
+    for (auto& [id, vm] : _vms) {
+        vm.vmm->kill();
+        (void)vm.vmm->wait();
+        release_vm(id, vm);
+        ++_stats.destroyed;
+    }
+    _vms.clear();
+    return n;
+}
+
 auto VmSupervisor::release_vm(std::uint64_t vm_id, Vm& vm) -> void {
     while (!vm.devices.empty()) {
         release_function(vm_id, vm, vm.devices.front());

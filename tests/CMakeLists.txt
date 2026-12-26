@@ -151,6 +151,7 @@ ak_add_test(vm_supervisor_test SOURCES vm_supervisor_test.cpp LIBS ak::hull)
 ak_add_test(host_setup_test   SOURCES host_setup_test.cpp   LIBS ak::hull)
 # helm-kvm-guests task 3: hull.conf's kvm lines, the helm supervisor.
 ak_add_test(hull_kvm_test SOURCES hull_kvm_test.cpp LIBS ak::hull)
+ak_add_test(hull_power_test SOURCES hull_power_test.cpp LIBS ak::hull)
 # helm-kvm-guests task 4: software boards under hull, the sideband relay.
 ak_add_test(hull_boards_test SOURCES hull_boards_test.cpp LIBS ak::hull)
 ak_add_test(hull_tpm_proxy_test SOURCES hull_tpm_proxy_test.cpp LIBS ak::hull)

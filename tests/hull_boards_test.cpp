@@ -225,6 +225,22 @@ BOOST_AUTO_TEST_CASE(failed_starts_wait_out_the_pause,
     BOOST_TEST(boards.stats().launch_failures == 1U);
 }
 
+// helm-kvm-guests task 11: before a power order, every board stops and
+// none comes back.
+BOOST_AUTO_TEST_CASE(stopped_boards_stay_down, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    FakeLauncher launcher;
+    ak::hull::BoardSupervisor boards{{blk_rule(), net_rule()}, launcher, std::chrono::seconds{1}};
+    BOOST_TEST(boards.poll());
+    BOOST_TEST(launcher.alive == 2);
+    boards.stop();
+    BOOST_TEST(boards.stopped());
+    BOOST_TEST(launcher.alive == 0);
+    BOOST_TEST(boards.exit_fds().empty());
+    BOOST_TEST(!boards.poll());
+    BOOST_TEST(launcher.launches.size() == 2U);
+    BOOST_TEST(boards.take_events().empty());  // not a restart
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(relay)

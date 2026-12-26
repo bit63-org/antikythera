@@ -363,8 +363,20 @@ auto HelmSupervisor::fence(std::uint8_t guest) -> bool {
     return true;
 }
 
+auto HelmSupervisor::stop() -> std::size_t {
+    _stopped = true;
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < _guests.size(); ++i) {
+        if (_guests[i].vm) {
+            reap(static_cast<std::uint8_t>(i + 1), _guests[i]);
+            ++n;
+        }
+    }
+    return n;
+}
+
 auto HelmSupervisor::resize(std::uint8_t size) -> bool {
-    if (size == 0 || size > _guests.size()) {
+    if (_stopped || size == 0 || size > _guests.size()) {
         return false;
     }
     _size = size;
@@ -442,6 +454,9 @@ auto HelmSupervisor::fill() -> bool {
 }
 
 auto HelmSupervisor::poll() -> bool {
+    if (_stopped) {
+        return false;
+    }
     bool changed = false;
     // 1. Exits: a VMM whose pidfd is readable has exited.
     for (std::size_t i = 0; i < _guests.size(); ++i) {

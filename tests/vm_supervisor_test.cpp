@@ -350,6 +350,23 @@ BOOST_AUTO_TEST_CASE(destroy_kills_and_frees, *boost::unit_test::timeout(unit_ti
     BOOST_TEST((h.supervisor.destroy({.vm_id = 1}) == mb::Status::unknown_vm));
 }
 
+// helm-kvm-guests task 11: a power order stops every tenant the way
+// DESTROY_VM does, and reports nothing.
+BOOST_AUTO_TEST_CASE(stop_all_destroys_every_vm, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    BOOST_TEST(
+        (h.supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+    BOOST_TEST(
+        (h.supervisor.create({.vm_id = 2, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+    BOOST_TEST(h.supervisor.stop_all() == 2U);
+    BOOST_TEST(h.supervisor.vm_count() == 0U);
+    BOOST_TEST(h.launcher.logs[1].killed);
+    BOOST_TEST(h.launcher.logs[2].destroyed);
+    BOOST_TEST(h.allocator.free_cores() == 4U);
+    BOOST_TEST(h.supervisor.take_events().empty());
+    BOOST_TEST(h.supervisor.stop_all() == 0U);
+}
+
 BOOST_AUTO_TEST_CASE(unexpected_exit_reports_vm_exited,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     Harness h;

@@ -254,7 +254,21 @@ BoardSupervisor::BoardSupervisor(std::vector<BoardRule> boards, BoardLauncher& l
     }
 }
 
+auto BoardSupervisor::stop() -> void {
+    _stopped = true;
+    for (auto& b : _boards) {
+        if (b.process) {
+            b.process->kill();
+            (void)b.process->wait();
+            b.process.reset();
+        }
+    }
+}
+
 auto BoardSupervisor::poll() -> bool {
+    if (_stopped) {
+        return false;
+    }
     bool changed = false;
     const auto now = _now();
     for (auto& b : _boards) {

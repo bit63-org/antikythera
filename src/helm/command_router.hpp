@@ -585,6 +585,14 @@ public:
     // Cell keys (see above): every frame helm keeps, in the order hull
     // should install them.
     auto set_cell_keys(std::vector<std::vector<std::byte>> frames) -> void;
+
+    // HOST_POWER (helm-kvm-guests Requirement 9.2, task 11): relays a
+    // controller-signed host_power frame to hull, ahead of anything
+    // queued, and calls `done` once with hull's answer, or `timed_out`
+    // after the command timeout. False, and `done` never called, for a
+    // frame of the wrong size or while another relay waits.
+    using PowerRelayDone = std::function<void(mailbox::Status)>;
+    auto relay_host_power(std::span<const std::byte> frame, PowerRelayDone done) -> bool;
     // Standing starts are held, running or may still retry.
     [[nodiscard]] auto standing() const noexcept -> bool { return _standing.has_value(); }
     // oar-net applied a mapping version (reported and kept for inventory).
@@ -817,6 +825,8 @@ private:
     // Cell keys: one chunk of the next frame (true if it did something),
     // the answer to one, and queueing every frame hull lacks.
     auto cell_key_step() -> bool;
+    auto power_relay_step() -> bool;
+    auto on_power_response(mailbox::Status status) -> void;
     auto on_cell_key_response(const InFlight& done, mailbox::Status status) -> void;
     auto queue_cell_keys() -> void;
     // The first envelope is dispatched: whatever has not started is left
@@ -874,6 +884,12 @@ private:
     std::set<std::vector<std::byte>> _cell_keys_held;
     std::deque<std::vector<std::byte>> _cell_keys_pending;
     std::optional<CellKeyTransfer> _cell_key_transfer;
+    struct PowerRelay {
+        mailbox::HostPowerRelay body;
+        PowerRelayDone done;
+        bool posted{false};
+    };
+    std::optional<PowerRelay> _power_relay;
 
     RouterStats _stats;
 };

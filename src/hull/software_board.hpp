@@ -173,6 +173,12 @@ public:
     // changed.
     auto poll() -> bool;
 
+    // Kills and reaps every board and starts none again, before the host
+    // powers off or reboots (helm-kvm-guests task 11). Reaped this way, a
+    // board is not counted as a restart.
+    auto stop() -> void;
+    [[nodiscard]] auto stopped() const noexcept -> bool { return _stopped; }
+
     [[nodiscard]] auto running(proto::SoftwareBoard board) const noexcept -> bool;
     [[nodiscard]] auto exit_fds() const -> std::vector<int>;
     [[nodiscard]] auto take_events() -> std::vector<BoardRestarted>;
@@ -193,6 +199,7 @@ private:
     std::vector<Board> _boards;
     BoardLauncher* _launcher;
     std::chrono::milliseconds _retry;
+    bool _stopped{false};
     std::deque<BoardRestarted> _events;
     BoardSupervisorStats _stats;
     std::function<Clock::time_point()> _now{[] { return Clock::now(); }};

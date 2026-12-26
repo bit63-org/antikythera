@@ -12,7 +12,9 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <chrono>
 #include <deque>
 #include <map>
@@ -23,6 +25,7 @@
 #include "ed25519_test_support.hpp"
 #include "hull/measured_boot.hpp"
 #include "hull/storage_vm_supervisor.hpp"
+#include "hull/tenant_memory.hpp"
 #include "proto/host_image.hpp"
 #include "test_support.hpp"
 
@@ -32,6 +35,7 @@ using ak::hull::HelmFunction;
 using ak::hull::HelmImageError;
 using ak::hull::LaunchError;
 using ak::hull::LaunchFailure;
+using ak::hull::MemoryZone;
 using ak::hull::StorageVmLost;
 using ak::hull::StorageVmRule;
 using ak::hull::StorageVmSupervisor;
@@ -108,7 +112,15 @@ BOOST_AUTO_TEST_CASE(numbers, *boost::unit_test::timeout(unit_timeout_seconds)) 
             BOOST_TEST(id != ak::hull::helm_guest_vm_id(g));
         }
     }
-    BOOST_TEST(ak::hull::window_device_id(0x1234) == "ak-win-0000000000001234");
+    BOOST_TEST(ak::hull::window_device_id(7) == "ak-win-7");
+    // Windows sit past segment 0, the storage VM's own devices, one per
+    // device slot after each segment's host bridge.
+    using ak::hull::WindowAddress;
+    BOOST_TEST((ak::hull::window_address(1) == WindowAddress{.segment = 1, .device = 1}));
+    BOOST_TEST((ak::hull::window_address(31) == WindowAddress{.segment = 1, .device = 31}));
+    BOOST_TEST((ak::hull::window_address(32) == WindowAddress{.segment = 2, .device = 1}));
+    BOOST_TEST((ak::hull::window_address(ak::hull::max_storage_vm_windows) ==
+                WindowAddress{.segment = ak::hull::storage_vm_pci_segments - 1, .device = 31}));
     const StorageVmRule rule{.number = 2, .cpus = {6, 7, 8}, .memory_mib = 3000};
     const auto a = ak::hull::storage_vm_allocation(rule);
     BOOST_TEST(a.vm_id == ak::hull::storage_vm_vm_id(2));
@@ -124,6 +136,7 @@ namespace {
 
 struct VmLog {
     std::vector<std::string> calls;
+    std::uint64_t memlock{0};
 };
 
 class FakeVm final : public ak::hull::StorageVm {
@@ -141,18 +154,35 @@ public:
 
     bool up{false};
     bool refuse_windows{false};
+    bool refuse_memlock{false};
+    std::size_t refuse_after{SIZE_MAX};  // adds that succeed before refusing
 
     [[nodiscard]] auto pidfd() const noexcept -> int override { return _fd; }
     [[nodiscard]] auto booted() -> bool override { return up; }
-    [[nodiscard]] auto add_window(const std::string& id, const fs::path& file, std::uint64_t size)
+    [[nodiscard]] auto add_window(std::uint32_t window, const fs::path& file, std::uint64_t size)
         -> bool override {
-        _log->calls.push_back("add " + id + " " + file.string() + " " + std::to_string(size));
+        _log->calls.push_back("add " + std::to_string(window) + " " + file.string() + " " +
+                              std::to_string(size));
+        if (refuse_after == 0) {
+            return false;
+        }
+        if (refuse_after != SIZE_MAX) {
+            --refuse_after;
+        }
         return !refuse_windows;
     }
-    [[nodiscard]] auto remove_window(const std::string& id) -> bool override {
-        _log->calls.push_back("remove " + id);
+    [[nodiscard]] auto remove_window(std::uint32_t window) -> bool override {
+        _log->calls.push_back("remove " + std::to_string(window));
         return !refuse_windows;
     }
+    [[nodiscard]] auto set_memlock(std::uint64_t bytes) -> bool override {
+        if (refuse_memlock) {
+            return false;
+        }
+        _log->memlock = bytes;
+        return true;
+    }
+    [[nodiscard]] auto gid() const noexcept -> gid_t override { return 3000 + _n; }
     [[nodiscard]] auto vsock_socket() const -> fs::path override {
         return "/run/hull/storage-" + std::to_string(_n) + "/vsock";
     }
@@ -196,6 +226,12 @@ public:
 constexpr std::uint64_t gib = 1ULL << 30U;
 constexpr ak::hull::VmId tenant_a = 0x10;
 constexpr ak::hull::VmId tenant_b = 0x11;
+// Storage VM 1's memlock with no windows: its 4 GiB and the margin.
+constexpr std::uint64_t base_memlock = 4 * gib + ak::hull::storage_vm_memlock_margin;
+
+auto one(const char* file, std::uint64_t size) -> std::vector<MemoryZone> {
+    return {MemoryZone{.id = "ak-mem0", .file = file, .size = size}};
+}
 
 struct Harness {
     Harness()
@@ -248,56 +284,116 @@ BOOST_AUTO_TEST_CASE(a_window_lives_from_the_first_controller_to_the_last,
     Harness h;
     static_cast<void>(h.supervisor.poll());
     h.boot(1);
-    auto& calls = h.launcher.logs.at(1)->calls;
-    BOOST_TEST(h.supervisor.open_window(1, tenant_a, "/run/hull/mem/16/ram", 4 * gib).has_value());
-    BOOST_TEST(h.supervisor.open_window(1, tenant_a, "/run/hull/mem/16/ram", 4 * gib).has_value());
+    auto& log = *h.launcher.logs.at(1);
+    // 12 GiB of tenant RAM: two zones, two windows.
+    const auto zones = ak::hull::tenant_memory_plan("/run/hull/mem", tenant_a, 12 * gib);
+    const auto ids = h.supervisor.open_window(1, tenant_a, zones);
+    BOOST_TEST_REQUIRE(ids.has_value());
+    BOOST_TEST((*ids == std::vector<std::uint32_t>{1, 2}));
+    BOOST_TEST((h.supervisor.open_window(1, tenant_a, zones) == ids));
     BOOST_TEST(h.supervisor.window_holders(1, tenant_a) == 2U);
-    BOOST_TEST((calls == std::vector<std::string>{
-                             "add ak-win-0000000000000010 /run/hull/mem/16/ram 4294967296"}));
+    BOOST_TEST(
+        (log.calls == std::vector<std::string>{"add 1 /run/hull/mem/vm-16/zone-0 8589934592",
+                                               "add 2 /run/hull/mem/vm-16/zone-1 4294967296"}));
+    BOOST_TEST(log.memlock == base_memlock + 12 * gib);
+    // Another tenant takes the next free IDs.
+    BOOST_TEST(
+        (h.supervisor.open_window(1, tenant_b, one("/b", gib)) == std::vector<std::uint32_t>{3}));
+    BOOST_TEST(log.memlock == base_memlock + 13 * gib);
     BOOST_TEST(h.supervisor.close_window(1, tenant_a).has_value());
-    BOOST_TEST(calls.size() == 1U);  // one controller still holds it
+    BOOST_TEST(log.calls.size() == 3U);  // one controller still holds it
     BOOST_TEST(h.supervisor.close_window(1, tenant_a).has_value());
-    BOOST_TEST(calls.back() == "remove ak-win-0000000000000010");
+    BOOST_TEST((std::vector<std::string>{log.calls.end() - 2, log.calls.end()} ==
+                std::vector<std::string>{"remove 2", "remove 1"}));
+    BOOST_TEST(log.memlock == base_memlock + gib);
     BOOST_TEST(h.supervisor.window_holders(1, tenant_a) == 0U);
     BOOST_TEST((h.supervisor.close_window(1, tenant_a).error() == WindowError::not_open));
+    // Freed IDs are reused.
+    BOOST_TEST(
+        (h.supervisor.open_window(1, tenant_a, one("/a", gib)) == std::vector<std::uint32_t>{1}));
+    BOOST_TEST((h.supervisor.memory_gid(1) == std::optional<gid_t>{3001}));
+    BOOST_TEST((h.supervisor.memory_gid(9) == std::nullopt));
 }
 
 BOOST_AUTO_TEST_CASE(windows_are_checked, *boost::unit_test::timeout(unit_timeout_seconds)) {
     Harness h;
     static_cast<void>(h.supervisor.poll());
     h.boot(1);
-    BOOST_TEST((h.supervisor.open_window(9, tenant_a, "/f", gib).error() ==
+    BOOST_TEST((h.supervisor.open_window(9, tenant_a, one("/f", gib)).error() ==
                 WindowError::unknown_storage_vm));
+    BOOST_TEST((h.supervisor.open_window(1, tenant_a, one("/f", 3 * gib)).error() ==
+                WindowError::bad_size));
     BOOST_TEST(
-        (h.supervisor.open_window(1, tenant_a, "/f", 3 * gib).error() == WindowError::bad_size));
-    BOOST_TEST((h.supervisor.open_window(1, tenant_a, "/f", 0).error() == WindowError::bad_size));
-    BOOST_TEST(h.supervisor.open_window(1, tenant_a, "/f", gib).has_value());
-    BOOST_TEST((h.supervisor.open_window(1, tenant_a, "/g", gib).error() == WindowError::mismatch));
+        (h.supervisor.open_window(1, tenant_a, one("/f", 0)).error() == WindowError::bad_size));
+    BOOST_TEST((h.supervisor.open_window(1, tenant_a, std::vector<MemoryZone>{}).error() ==
+                WindowError::bad_size));
+    const std::vector<MemoryZone> many(17, MemoryZone{.id = "z", .file = "/z", .size = gib});
+    BOOST_TEST((h.supervisor.open_window(1, tenant_a, many).error() == WindowError::bad_size));
+    BOOST_TEST(h.supervisor.open_window(1, tenant_a, one("/f", gib)).has_value());
     BOOST_TEST(
-        (h.supervisor.open_window(1, tenant_a, "/f", 2 * gib).error() == WindowError::mismatch));
+        (h.supervisor.open_window(1, tenant_a, one("/g", gib)).error() == WindowError::mismatch));
+    BOOST_TEST((h.supervisor.open_window(1, tenant_a, one("/f", 2 * gib)).error() ==
+                WindowError::mismatch));
     // A VMM that refuses: nothing is counted.
     h.launcher.live.at(1)->refuse_windows = true;
-    BOOST_TEST((h.supervisor.open_window(1, tenant_b, "/b", gib).error() == WindowError::vmm));
+    BOOST_TEST((h.supervisor.open_window(1, tenant_b, one("/b", gib)).error() == WindowError::vmm));
     BOOST_TEST(h.supervisor.window_holders(1, tenant_b) == 0U);
     BOOST_TEST(h.supervisor.stats().window_failures == 1U);
     // One it will not remove stays, unheld, and is reused.
     BOOST_TEST((h.supervisor.close_window(1, tenant_a).error() == WindowError::vmm));
     h.launcher.live.at(1)->refuse_windows = false;
-    BOOST_TEST(h.supervisor.open_window(1, tenant_a, "/f", gib).has_value());
+    BOOST_TEST(h.supervisor.open_window(1, tenant_a, one("/f", gib)).has_value());
     BOOST_TEST(h.supervisor.window_holders(1, tenant_a) == 1U);
-    BOOST_TEST(std::ranges::count(h.launcher.logs.at(1)->calls,
-                                  "add ak-win-0000000000000010 /f 1073741824") == 1);
+    BOOST_TEST(std::ranges::count(h.launcher.logs.at(1)->calls, "add 1 /f 1073741824") == 1);
+}
+
+BOOST_AUTO_TEST_CASE(a_tenant_gets_all_its_windows_or_none,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    static_cast<void>(h.supervisor.poll());
+    h.boot(1);
+    auto& vm = *h.launcher.live.at(1);
+    auto& log = *h.launcher.logs.at(1);
+    const auto zones = ak::hull::tenant_memory_plan("/m", tenant_a, 12 * gib);
+    // The second window is refused: the first comes out again.
+    vm.refuse_after = 1;
+    BOOST_TEST((h.supervisor.open_window(1, tenant_a, zones).error() == WindowError::vmm));
+    BOOST_TEST(
+        (log.calls == std::vector<std::string>{"add 1 /m/vm-16/zone-0 8589934592",
+                                               "add 2 /m/vm-16/zone-1 4294967296", "remove 1"}));
+    BOOST_TEST(log.memlock == base_memlock);
+    // No memlock, no windows.
+    vm.refuse_after = SIZE_MAX;
+    vm.refuse_memlock = true;
+    log.calls.clear();
+    BOOST_TEST((h.supervisor.open_window(1, tenant_a, zones).error() == WindowError::vmm));
+    BOOST_TEST(log.calls.empty());
+    vm.refuse_memlock = false;
+    BOOST_TEST((h.supervisor.open_window(1, tenant_a, zones) == std::vector<std::uint32_t>{1, 2}));
+}
+
+BOOST_AUTO_TEST_CASE(window_ids_run_out, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    static_cast<void>(h.supervisor.poll());
+    h.boot(1);
+    const std::vector<MemoryZone> sixteen(16, MemoryZone{.id = "z", .file = "/z", .size = gib});
+    for (ak::hull::VmId t = 0x20; t < 0x23; ++t) {
+        BOOST_TEST(h.supervisor.open_window(1, t, sixteen).has_value());  // 48 used
+    }
+    BOOST_TEST((h.supervisor.open_window(1, 0x23, sixteen).error() == WindowError::full));
+    BOOST_TEST((h.supervisor.open_window(1, 0x23, std::span{sixteen}.first(14)).value().back() ==
+                ak::hull::max_storage_vm_windows));
 }
 
 BOOST_AUTO_TEST_CASE(a_window_opened_while_booting_is_added_once_up,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     Harness h;
     static_cast<void>(h.supervisor.poll());
-    BOOST_TEST(h.supervisor.open_window(1, tenant_a, "/f", gib).has_value());
+    BOOST_TEST(h.supervisor.open_window(1, tenant_a, one("/f", gib)).has_value());
     BOOST_TEST(h.launcher.logs.at(1)->calls.empty());
     h.boot(1);
-    BOOST_TEST((h.launcher.logs.at(1)->calls ==
-                std::vector<std::string>{"add ak-win-0000000000000010 /f 1073741824"}));
+    BOOST_TEST((h.launcher.logs.at(1)->calls == std::vector<std::string>{"add 1 /f 1073741824"}));
+    BOOST_TEST(h.launcher.logs.at(1)->memlock == base_memlock + gib);
 }
 
 BOOST_AUTO_TEST_CASE(an_exit_is_reaped_and_restarted_with_its_windows,
@@ -305,16 +401,15 @@ BOOST_AUTO_TEST_CASE(an_exit_is_reaped_and_restarted_with_its_windows,
     Harness h;
     static_cast<void>(h.supervisor.poll());
     h.boot(1);
-    BOOST_TEST(h.supervisor.open_window(1, tenant_a, "/f", gib).has_value());
+    BOOST_TEST(h.supervisor.open_window(1, tenant_a, one("/f", gib)).has_value());
     static_cast<void>(h.supervisor.take_events());
     auto* first = h.launcher.logs.at(1);
 
     h.launcher.live.at(1)->exit_now();
     BOOST_TEST(h.supervisor.poll());
     // Killed, reaped, and only then the drives' groups back.
-    BOOST_TEST(
-        (first->calls == std::vector<std::string>{"add ak-win-0000000000000010 /f 1073741824",
-                                                  "kill", "wait", "revoke", "gone"}));
+    BOOST_TEST((first->calls ==
+                std::vector<std::string>{"add 1 /f 1073741824", "kill", "wait", "revoke", "gone"}));
     BOOST_TEST(!h.supervisor.state(1).has_value());
     auto events = h.supervisor.take_events();
     BOOST_TEST_REQUIRE(events.size() == 1U);
@@ -337,8 +432,7 @@ BOOST_AUTO_TEST_CASE(an_exit_is_reaped_and_restarted_with_its_windows,
     h.boot(1);
     // Back, recovering, with the tenant's window there again.
     BOOST_TEST((h.supervisor.state(1) == std::optional{State::recovering}));
-    BOOST_TEST((h.launcher.logs.at(1)->calls ==
-                std::vector<std::string>{"add ak-win-0000000000000010 /f 1073741824"}));
+    BOOST_TEST((h.launcher.logs.at(1)->calls == std::vector<std::string>{"add 1 /f 1073741824"}));
     events = h.supervisor.take_events();
     BOOST_TEST_REQUIRE(events.size() == 1U);
     BOOST_TEST(std::get<StorageVmUp>(events[0]).restarted);

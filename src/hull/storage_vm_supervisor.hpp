@@ -20,24 +20,28 @@
 //   boot it is given its drives and its network function when that is a
 //   PCI function, all cold-plugged (task 2's rule: drives before
 //   windows, so their BARs are placed first).
-// - Windows. A tenant with one of its volumes attached has its RAM file
-//   added as a memory window (Cloud Hypervisor's ivshmem device, patch
-//   0001) before its first controller, and removed after its last:
-//   open_window() and close_window() count controllers per tenant. A
-//   window is a power-of-two size (task 2: one memory zone each).
+// - Windows. A tenant with one of its volumes attached has each of its
+//   RAM files (hull/tenant_memory.hpp: power-of-two zones) added as a
+//   memory window (Cloud Hypervisor's ivshmem device, patch 0001) before
+//   its first controller, and removed after its last: open_window() and
+//   close_window() count controllers per tenant. Window n of a storage
+//   VM sits at a fixed PCI address (window_address), which is how its
+//   agent finds it; the relay's window table names the same n. Before
+//   adding windows the VMM's RLIMIT_MEMLOCK is raised to cover them,
+//   since VFIO pins window pages as it pins the VM's own.
 // - Restart. A storage VM whose VMM exits is reaped (its drives' groups
 //   back with root) and started again after `retry`; it comes back
 //   `recovering` with its windows re-added once it has booted, and helm
 //   re-prepares its functions and keys. hull reports the exit as a host
 //   fault; the agent does that from take_events().
 //
-// What this does not do yet (task 5b's rest): the tenant-side RAM file
-// and its sharing between the two VMMs' jails, the relay process per
-// storage VM, and hull-init wiring.
+// What this does not do yet: the relay process per storage VM and the
+// attach of its controllers, and hull-init wiring.
 //
 // Single-threaded, like HelmSupervisor: the agent's loop calls poll()
 // whenever a storage VM's pidfd is readable or its retry timer fires.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -89,8 +93,22 @@ inline constexpr std::uint32_t storage_vm_relay_port = 2048;
 inline constexpr std::uint32_t storage_vm_notify_port = 2049;
 inline constexpr std::uint32_t storage_vm_sideband_port = 2050;
 
-// The VMM device ID of tenant `tenant`'s window: "ak-win-<16 hex>".
-[[nodiscard]] auto window_device_id(VmId tenant) -> std::string;
+// Window IDs run from 1 to max_storage_vm_windows; window n is VMM device
+// "ak-win-<n>" at PCI segment 1 + (n - 1) / 31, device 1 + (n - 1) % 31
+// (device 0 of a segment is its host bridge). A storage VM has
+// storage_vm_pci_segments segments: its own devices on 0.
+inline constexpr std::uint32_t max_storage_vm_windows = 62;
+inline constexpr std::uint16_t storage_vm_pci_segments = 3;
+inline constexpr std::uint64_t storage_vm_memlock_margin = std::uint64_t{256} << 20U;
+
+[[nodiscard]] auto window_device_id(std::uint32_t window) -> std::string;
+
+struct WindowAddress {
+    std::uint16_t segment{0};
+    std::uint8_t device{0};
+    friend auto operator==(const WindowAddress&, const WindowAddress&) -> bool = default;
+};
+[[nodiscard]] auto window_address(std::uint32_t window) -> WindowAddress;
 
 // --- The VM -----------------------------------------------------------------------
 
@@ -106,10 +124,14 @@ public:
 
     [[nodiscard]] virtual auto pidfd() const noexcept -> int = 0;
     [[nodiscard]] virtual auto booted() -> bool = 0;
-    // Hot-adds `file` (`size` bytes) as window `id`; removes it.
-    [[nodiscard]] virtual auto add_window(const std::string& id, const std::filesystem::path& file,
+    // Hot-adds `file` (`size` bytes) as window `window`; removes it.
+    [[nodiscard]] virtual auto add_window(std::uint32_t window, const std::filesystem::path& file,
                                           std::uint64_t size) -> bool = 0;
-    [[nodiscard]] virtual auto remove_window(const std::string& id) -> bool = 0;
+    [[nodiscard]] virtual auto remove_window(std::uint32_t window) -> bool = 0;
+    // RLIMIT_MEMLOCK of the VMM.
+    [[nodiscard]] virtual auto set_memlock(std::uint64_t bytes) -> bool = 0;
+    // The VMM's GID, which the tenants' memory files are shared with.
+    [[nodiscard]] virtual auto gid() const noexcept -> gid_t = 0;
     [[nodiscard]] virtual auto vsock_socket() const -> std::filesystem::path = 0;
     // Gives every cold-plugged function's group back to root. Only after
     // the VMM is reaped.
@@ -186,11 +208,14 @@ struct StorageVmStats {
 
 enum class WindowError : std::uint8_t {
     unknown_storage_vm,
-    bad_size,  // not a power of two, or zero
-    mismatch,  // the tenant's window is open with another file or size
+    bad_size,  // no zones, more than 16, or one not a power of two
+    mismatch,  // the tenant's windows are open with other zones
+    full,      // no free window IDs
     not_open,  // close_window with no controller open
-    vmm,       // the VMM refused the window
+    vmm,       // the VMM refused a window or its memlock
 };
+
+[[nodiscard]] auto to_string(WindowError e) noexcept -> const char*;
 
 class StorageVmSupervisor {
 public:
@@ -204,12 +229,16 @@ public:
     auto poll() -> bool;
 
     // A controller of `tenant`'s is about to be attached on storage VM
-    // `number`: the tenant's RAM `file` (`size` bytes) must be a window
-    // there. The first open adds it; later ones count. While the VM is
-    // down the window is kept and added once it is back.
+    // `number`: the tenant's RAM `zones` must be windows there. The first
+    // open adds them, all or none; later ones count. While the VM is down
+    // the windows are kept and added once it is back. The window IDs, in
+    // zone order, for the relay's window table.
     [[nodiscard]] auto open_window(std::uint8_t number, VmId tenant,
-                                   const std::filesystem::path& file, std::uint64_t size)
-        -> std::expected<void, WindowError>;
+                                   std::span<const MemoryZone> zones)
+        -> std::expected<std::vector<std::uint32_t>, WindowError>;
+    // The GID tenants' memory files must have for storage VM `number`'s
+    // VMM to open them, or nullopt while it is down.
+    [[nodiscard]] auto memory_gid(std::uint8_t number) const -> std::optional<gid_t>;
     // A controller of `tenant`'s is gone; the last close removes the window.
     [[nodiscard]] auto close_window(std::uint8_t number, VmId tenant)
         -> std::expected<void, WindowError>;
@@ -231,10 +260,13 @@ public:
 
 private:
     struct Window {
-        std::filesystem::path file;
-        std::uint64_t size{0};
+        std::vector<MemoryZone> zones;
+        std::vector<std::uint32_t> ids;  // one per zone
+        std::vector<bool> in_vm;         // one per zone: added to the running VM
         std::uint32_t holders{0};
-        bool added{false};  // in the running VM
+        [[nodiscard]] auto added() const -> bool {
+            return std::ranges::all_of(in_vm, [](bool b) { return b; });
+        }
     };
     struct Vm {
         StorageVmPlan plan;
@@ -250,6 +282,13 @@ private:
     [[nodiscard]] auto find(std::uint8_t number) const -> const Vm*;
     auto reap(Vm& v) -> void;
     auto add_windows(Vm& v) -> void;
+    // Adds those of `w`'s windows the running VM lacks, all or none.
+    auto add(Vm& v, Window& w) -> bool;
+    // The memlock the VM needs with every window it holds plus `extra`.
+    [[nodiscard]] auto memlock_for(const Vm& v, std::uint64_t extra) const -> std::uint64_t;
+    // `count` free window IDs of `v`, or none if there are not enough.
+    [[nodiscard]] auto free_ids(const Vm& v, std::size_t count) const
+        -> std::optional<std::vector<std::uint32_t>>;
 
     std::vector<Vm> _vms;
     StorageVmLauncher* _launcher;

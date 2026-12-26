@@ -92,11 +92,14 @@ public:
     [[nodiscard]] virtual auto remove_device(std::string_view id) -> Result = 0;
     // A shared-memory device over `file` (`size` bytes), for a storage
     // VM's memory window (storage-vm-nvme task 5): vm.add-ivshmem, which
-    // only hull's patched Cloud Hypervisor has (patch 0001). Removed with
-    // remove_device. A VMM without it refuses.
+    // only hull's patched Cloud Hypervisor has (patch 0001), at PCI
+    // segment `segment`, device `device`, so the guest finds window n at
+    // a fixed address. Removed with remove_device. A VMM without it
+    // refuses.
     [[nodiscard]] virtual auto add_ivshmem(std::string_view /*id*/,
                                            const std::filesystem::path& /*file*/,
-                                           std::uint64_t /*size*/) -> Result {
+                                           std::uint64_t /*size*/, std::uint16_t /*segment*/,
+                                           std::uint8_t /*device*/) -> Result {
         return std::unexpected(VmmApiFailure{.error = VmmApiError::refused, .http_status = 404});
     }
     [[nodiscard]] virtual auto info() -> std::expected<VmmInfo, VmmApiFailure> = 0;
@@ -156,7 +159,8 @@ public:
         -> Result override;
     [[nodiscard]] auto remove_device(std::string_view id) -> Result override;
     [[nodiscard]] auto add_ivshmem(std::string_view id, const std::filesystem::path& file,
-                                   std::uint64_t size) -> Result override;
+                                   std::uint64_t size, std::uint16_t segment, std::uint8_t device)
+        -> Result override;
     [[nodiscard]] auto info() -> std::expected<VmmInfo, VmmApiFailure> override;
     [[nodiscard]] auto shutdown_vmm() -> Result override;
     // vmm.ping: the VMM's API is up (a VM need not exist yet).

@@ -98,8 +98,17 @@ oar-blk's block layer.
     before boot; windows counted per tenant, added once the VM is up,
     re-added after a restart, which comes back `recovering`);
     `VmmApi::add_ivshmem` (vm.add-ivshmem of CH patch 0001).
-  - left (5c): the tenant's RAM as a file shared by the tenant's and the
-    storage VM's jails, the relay process per storage VM and attach of
+  - 5c-1 done: `hull/tenant_memory` (tenant RAM as power-of-two zones,
+    one file each in `/run/hull/mem/vm-<id>/`, a hugetlbfs mount hull-init
+    makes; directory 0711, files 0660 owned by the tenant VMM and shared
+    with the storage VM VMM's group; every VMM's Landlock allows the
+    directory); `VmExtras.memory_zones` (Cloud Hypervisor file-backed
+    shared zones) and `pci_segments`; windows per zone with IDs 1-62 per
+    storage VM at fixed PCI addresses (segment 1 + (n-1)/31, device
+    1 + (n-1)%31, the storage VM has 3 segments), all of a tenant's or
+    none; the storage VM VMM's RLIMIT_MEMLOCK raised before windows are
+    added and lowered after they go (`VmmHandle::set_memlock`).
+  - left (5c): the relay process per storage VM and attach of
     `vfio-user storage-vm` functions through it, IOMMU group check of
     each drive at boot, storage role certificate, tenant pinned to its
     own storage VM, hull-init and agent wiring (waits on the helm KVM

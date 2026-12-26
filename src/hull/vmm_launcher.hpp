@@ -35,6 +35,8 @@
 // as long as the VM holds the function), and the VMM has no capabilities,
 // so the rule lets it open only its own functions' groups.
 
+#include <sys/types.h>
+
 #include <chrono>
 #include <cstdint>
 #include <expected>
@@ -81,6 +83,12 @@ public:
     // Blocks until the VMM exits and reaps it: its wait status in
     // waitpid(2) form. Call once.
     [[nodiscard]] virtual auto wait() -> std::expected<int, int> = 0;
+    // The VMM's own GID: a tenant's memory files take a storage VM's as
+    // their group (hull/tenant_memory.hpp). 0 where there is none.
+    [[nodiscard]] virtual auto gid() const noexcept -> gid_t { return 0; }
+    // Sets the running VMM's RLIMIT_MEMLOCK (prlimit): a storage VM's
+    // grows with every memory window, since VFIO pins window pages too.
+    [[nodiscard]] virtual auto set_memlock(std::uint64_t /*bytes*/) -> bool { return false; }
 };
 
 enum class LaunchError : std::uint8_t {

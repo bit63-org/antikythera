@@ -393,9 +393,12 @@ auto ChApiClient::add_user_device(std::string_view id, const std::filesystem::pa
 }
 
 auto ChApiClient::add_ivshmem(std::string_view id, const std::filesystem::path& file,
-                              std::uint64_t size) -> Result {
+                              std::uint64_t size, std::uint16_t segment, std::uint8_t device)
+    -> Result {
     const auto body = "{\"path\":" + json::quote(file.native()) +
-                      ",\"size\":" + std::to_string(size) + ",\"id\":" + json::quote(id) + "}";
+                      ",\"size\":" + std::to_string(size) + ",\"id\":" + json::quote(id) +
+                      ",\"pci_segment\":" + std::to_string(segment) +
+                      ",\"pci_device_id\":" + std::to_string(device) + "}";
     return drop_body(call("PUT", "vm.add-ivshmem", body));
 }
 

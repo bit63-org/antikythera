@@ -25,15 +25,35 @@ auto vm_config_json(const Allocation& allocation, const BootPayload& payload,
         j += "{\"vcpu\":" + std::to_string(i) + ",\"host_cpus\":[" +
              std::to_string(allocation.cpus[i]) + "]}";
     }
-    j += "]},\"memory\":{\"size\":";
-    j += std::to_string(allocation.memory_bytes());
-    j += ",\"hugepages\":true,\"hugepage_size\":";
-    j += std::to_string(hugepage_bytes);
-    j += extras.shared_memory ? ",\"shared\":true" : ",\"shared\":false";
-    if (extras.prefault) {
-        j += ",\"prefault\":true";
+    if (extras.memory_zones.empty()) {
+        j += "]},\"memory\":{\"size\":";
+        j += std::to_string(allocation.memory_bytes());
+        j += ",\"hugepages\":true,\"hugepage_size\":";
+        j += std::to_string(hugepage_bytes);
+        j += extras.shared_memory ? ",\"shared\":true" : ",\"shared\":false";
+        if (extras.prefault) {
+            j += ",\"prefault\":true";
+        }
+        j += "}";
+    } else {
+        // All RAM in the zones, each a file on hull's hugetlbfs memory mount
+        // (the pages are the file system's; hugepage_size only aligns).
+        j += "]},\"memory\":{\"size\":0,\"shared\":true,\"zones\":[";
+        for (std::size_t i = 0; i < extras.memory_zones.size(); ++i) {
+            const auto& z = extras.memory_zones[i];
+            j += i == 0 ? "" : ",";
+            j += "{\"id\":" + json::quote(z.id) + ",\"size\":" + std::to_string(z.size) +
+                 ",\"file\":" + json::quote(z.file.native()) +
+                 ",\"shared\":true,\"hugepages\":true,\"hugepage_size\":" +
+                 std::to_string(hugepage_bytes) + (extras.prefault ? ",\"prefault\":true" : "") +
+                 "}";
+        }
+        j += "]}";
     }
-    j += "},\"payload\":{";
+    if (extras.pci_segments > 1) {
+        j += ",\"platform\":{\"num_pci_segments\":" + std::to_string(extras.pci_segments) + "}";
+    }
+    j += ",\"payload\":{";
     if (!payload.firmware.empty()) {
         j += "\"firmware\":" + json::quote(payload.firmware.native());
     } else {

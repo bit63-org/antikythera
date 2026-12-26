@@ -5,13 +5,14 @@
 
 #include <poll.h>
 
-#include <array>
+#include <algorithm>
 #include <bit>
-#include <cstdio>
+#include <cstddef>
 #include <iterator>
 #include <utility>
 
 #include "hull/device_inventory.hpp"
+#include "hull/storage_relay/window_table.hpp"
 
 namespace ak::hull {
 
@@ -32,14 +33,23 @@ public:
         return info && info->state == VmmState::running;
     }
 
-    [[nodiscard]] auto add_window(const std::string& id, const fs::path& file, std::uint64_t size)
+    [[nodiscard]] auto add_window(std::uint32_t window, const fs::path& file, std::uint64_t size)
         -> bool override {
-        return _vmm->api().add_ivshmem(id, file, size).has_value();
+        const auto at = window_address(window);
+        return _vmm->api()
+            .add_ivshmem(window_device_id(window), file, size, at.segment, at.device)
+            .has_value();
     }
 
-    [[nodiscard]] auto remove_window(const std::string& id) -> bool override {
-        return _vmm->api().remove_device(id).has_value();
+    [[nodiscard]] auto remove_window(std::uint32_t window) -> bool override {
+        return _vmm->api().remove_device(window_device_id(window)).has_value();
     }
+
+    [[nodiscard]] auto set_memlock(std::uint64_t bytes) -> bool override {
+        return _vmm->set_memlock(bytes);
+    }
+
+    [[nodiscard]] auto gid() const noexcept -> gid_t override { return _vmm->gid(); }
 
     [[nodiscard]] auto vsock_socket() const -> fs::path override { return _socket; }
 
@@ -76,11 +86,33 @@ auto load_storage_vm_image(const fs::path& image, const SignatureVerifier& image
     return load_host_image(proto::HostImageKind::storage_vm, image, image_keys);
 }
 
-auto window_device_id(VmId tenant) -> std::string {
-    std::array<char, 24> buf{};
-    std::snprintf(buf.data(), buf.size(), "ak-win-%016llx",
-                  static_cast<unsigned long long>(tenant));
-    return buf.data();
+auto window_device_id(std::uint32_t window) -> std::string {
+    return "ak-win-" + std::to_string(window);
+}
+
+auto window_address(std::uint32_t window) -> WindowAddress {
+    constexpr std::uint32_t per_segment = 31;
+    const auto n = window - 1;
+    return WindowAddress{.segment = static_cast<std::uint16_t>(1 + (n / per_segment)),
+                         .device = static_cast<std::uint8_t>(1 + (n % per_segment))};
+}
+
+auto to_string(WindowError e) noexcept -> const char* {
+    switch (e) {
+        case WindowError::unknown_storage_vm:
+            return "unknown storage VM";
+        case WindowError::bad_size:
+            return "bad memory zones";
+        case WindowError::mismatch:
+            return "windows open with other zones";
+        case WindowError::full:
+            return "no free window IDs";
+        case WindowError::not_open:
+            return "window not open";
+        case WindowError::vmm:
+            return "VMM refused the window";
+    }
+    return "unknown";
 }
 
 auto storage_vm_allocation(const StorageVmRule& rule) -> Allocation {
@@ -105,7 +137,8 @@ auto JailedStorageVmLauncher::launch(const StorageVmRule& rule,
     const auto dir = _run_dir / ("vm-" + std::to_string(allocation.vm_id));
     auto socket = dir / "vsock";
     const VmExtras extras{.vsock = VsockDevice{.cid = storage_vm_cid, .socket = socket},
-                          .prefault = true};
+                          .prefault = true,
+                          .pci_segments = storage_vm_pci_segments};
     auto& api = (*vmm)->api();
     if (!api.create(vm_config_json(allocation, payload->second, extras))) {
         return exited("vm.create");
@@ -180,20 +213,83 @@ auto StorageVmSupervisor::reap(Vm& v) -> void {
     v.booted = false;
     std::erase_if(v.windows, [](const auto& kv) { return kv.second.holders == 0; });
     for (auto& [_, w] : v.windows) {
-        w.added = false;
+        std::ranges::fill(w.in_vm, false);
     }
     v.retry_at = _now() + _retry;
     ++_stats.exits;
     _events.emplace_back(StorageVmLost{.number = v.plan.rule.number});
 }
 
-auto StorageVmSupervisor::add_windows(Vm& v) -> void {
-    for (auto& [tenant, w] : v.windows) {
-        if (!w.added) {
-            w.added = v.vm->add_window(window_device_id(tenant), w.file, w.size);
-            if (!w.added) {
-                ++_stats.window_failures;
+auto StorageVmSupervisor::memlock_for(const Vm& v, std::uint64_t extra) const -> std::uint64_t {
+    std::uint64_t bytes =
+        (std::uint64_t{v.plan.rule.memory_mib} << 20U) + storage_vm_memlock_margin + extra;
+    for (const auto& [_, w] : v.windows) {
+        for (std::size_t i = 0; i < w.zones.size(); ++i) {
+            if (w.in_vm[i]) {
+                bytes += w.zones[i].size;
             }
+        }
+    }
+    return bytes;
+}
+
+auto StorageVmSupervisor::free_ids(const Vm& v, std::size_t count) const
+    -> std::optional<std::vector<std::uint32_t>> {
+    std::vector<bool> used(max_storage_vm_windows + 1, false);
+    for (const auto& [_, w] : v.windows) {
+        for (const auto id : w.ids) {
+            used[id] = true;
+        }
+    }
+    std::vector<std::uint32_t> out;
+    for (std::uint32_t id = 1; id <= max_storage_vm_windows && out.size() < count; ++id) {
+        if (!used[id]) {
+            out.push_back(id);
+        }
+    }
+    if (out.size() < count) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+auto StorageVmSupervisor::add(Vm& v, Window& w) -> bool {
+    std::uint64_t missing = 0;
+    for (std::size_t i = 0; i < w.zones.size(); ++i) {
+        if (!w.in_vm[i]) {
+            missing += w.zones[i].size;
+        }
+    }
+    // The limit first: the VMM pins a window's pages as it maps it.
+    if (!v.vm->set_memlock(memlock_for(v, missing))) {
+        ++_stats.window_failures;
+        return false;
+    }
+    std::vector<std::size_t> added;
+    for (std::size_t i = 0; i < w.zones.size(); ++i) {
+        if (w.in_vm[i]) {
+            continue;
+        }
+        if (!v.vm->add_window(w.ids[i], w.zones[i].file, w.zones[i].size)) {
+            ++_stats.window_failures;
+            for (const auto j : added) {
+                if (v.vm->remove_window(w.ids[j])) {
+                    w.in_vm[j] = false;
+                }
+            }
+            (void)v.vm->set_memlock(memlock_for(v, 0));
+            return false;
+        }
+        w.in_vm[i] = true;
+        added.push_back(i);
+    }
+    return true;
+}
+
+auto StorageVmSupervisor::add_windows(Vm& v) -> void {
+    for (auto& [_, w] : v.windows) {
+        if (!w.added()) {
+            (void)add(v, w);
         }
     }
 }
@@ -240,33 +336,54 @@ auto StorageVmSupervisor::poll() -> bool {
     return changed;
 }
 
-auto StorageVmSupervisor::open_window(std::uint8_t number, VmId tenant, const fs::path& file,
-                                      std::uint64_t size) -> std::expected<void, WindowError> {
+auto StorageVmSupervisor::open_window(std::uint8_t number, VmId tenant,
+                                      std::span<const MemoryZone> zones)
+    -> std::expected<std::vector<std::uint32_t>, WindowError> {
     Vm* v = find(number);
     if (v == nullptr) {
         return std::unexpected(WindowError::unknown_storage_vm);
     }
-    if (size == 0 || !std::has_single_bit(size)) {
+    if (zones.empty() || zones.size() > storage_relay::max_windows ||
+        std::ranges::any_of(zones, [](const auto& z) { return !std::has_single_bit(z.size); })) {
         return std::unexpected(WindowError::bad_size);
     }
     const auto it = v->windows.find(tenant);
     if (it != v->windows.end()) {
-        if (it->second.file != file || it->second.size != size) {
+        if (!std::ranges::equal(it->second.zones, zones, [](const auto& a, const auto& b) {
+                return a.file == b.file && a.size == b.size;
+            })) {
             return std::unexpected(WindowError::mismatch);
         }
-        ++it->second.holders;
-        return {};
-    }
-    Window w{.file = file, .size = size, .holders = 1, .added = false};
-    if (v->vm && v->booted) {
-        if (!v->vm->add_window(window_device_id(tenant), file, size)) {
-            ++_stats.window_failures;
+        // Windows left in the VM by a close it refused are reused; any it
+        // did let go are added again.
+        if (v->vm && v->booted && !it->second.added() && !add(*v, it->second)) {
             return std::unexpected(WindowError::vmm);
         }
-        w.added = true;
+        ++it->second.holders;
+        return it->second.ids;
     }
+    auto ids = free_ids(*v, zones.size());
+    if (!ids) {
+        return std::unexpected(WindowError::full);
+    }
+    Window w{.zones = {zones.begin(), zones.end()},
+             .ids = std::move(*ids),
+             .in_vm = std::vector<bool>(zones.size(), false),
+             .holders = 1};
+    if (v->vm && v->booted && !add(*v, w)) {
+        return std::unexpected(WindowError::vmm);
+    }
+    auto out = w.ids;
     v->windows.emplace(tenant, std::move(w));
-    return {};
+    return out;
+}
+
+auto StorageVmSupervisor::memory_gid(std::uint8_t number) const -> std::optional<gid_t> {
+    const Vm* v = find(number);
+    if (v == nullptr || !v->vm) {
+        return std::nullopt;
+    }
+    return v->vm->gid();
 }
 
 auto StorageVmSupervisor::close_window(std::uint8_t number, VmId tenant)
@@ -276,23 +393,33 @@ auto StorageVmSupervisor::close_window(std::uint8_t number, VmId tenant)
         return std::unexpected(WindowError::unknown_storage_vm);
     }
     const auto it = v->windows.find(tenant);
-    if (it == v->windows.end()) {
-        return std::unexpected(WindowError::not_open);
-    }
-    if (it->second.holders == 0) {
+    if (it == v->windows.end() || it->second.holders == 0) {
         return std::unexpected(WindowError::not_open);
     }
     if (--it->second.holders > 0) {
         return {};
     }
-    if (!it->second.added || !v->vm) {
+    auto& w = it->second;
+    if (!v->vm) {
         v->windows.erase(it);
         return {};
     }
-    if (!v->vm->remove_window(window_device_id(tenant))) {
-        // The VMM still has it (the guest has not let go). It stays, with
-        // no holder: a later open for the same file reuses it, and a
-        // restart drops it.
+    bool all = true;
+    for (std::size_t i = w.zones.size(); i-- > 0;) {
+        if (!w.in_vm[i]) {
+            continue;
+        }
+        if (v->vm->remove_window(w.ids[i])) {
+            w.in_vm[i] = false;
+        } else {
+            all = false;
+        }
+    }
+    (void)v->vm->set_memlock(memlock_for(*v, 0));
+    if (!all) {
+        // The VMM still has some (the guest has not let go). They stay,
+        // with no holder and their IDs kept: a later open for the same
+        // zones reuses them, and a restart drops them.
         ++_stats.window_failures;
         return std::unexpected(WindowError::vmm);
     }

@@ -160,6 +160,20 @@ tpm-proxy /dev/tpmrm0 nv-range 0x01c10000-0x01c100ff
     signed command or a verified standing set
     (`MailboxClientStats::signed_accepted`).
 
+- As built (task 5b, `hull/kvm_host.hpp`): hull-init on `kvm` refuses
+  to go on without helm image keys compiled in (AK_HELM_IMAGE_KEYS,
+  the keys ak-helm checks boot images with) and with `server-id
+  mailbox`, which would need the vsock before the agent exists; it
+  binds the helm disk, a PCI control port and a VFIO uplink to
+  vfio-pci and execs hull-agent with `--hull-conf`. The agent verifies
+  the image, starts the group and the boards, and its loop is KvmHost:
+  hull listens on the active guest's ports only, and a fence of the
+  active guest closes the mailbox and every sideband before anything
+  else is joined. The sequence floor belongs to the agent, not to a
+  guest's mailbox, so a command relayed to a fenced guest's helm cannot
+  be replayed through the next. Events with no helm connected are
+  dropped; the next helm hears agent_restarted and lists the VMs.
+
 ### Active, standby and fencing
 
 ```

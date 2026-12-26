@@ -1,0 +1,341 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// .kiro/specs/helm-kvm-guests/ task 5b: KvmHost, hull-agent's loop on
+// `kvm`. The mailbox and the sidebands follow the active helm guest: hull
+// listens only on the active guest's vsock ports, says hello on the
+// mailbox with the promotion's epoch, takes helm's heartbeats to the
+// supervisor, joins each sideband port to its board, and drops all of it
+// the moment the active guest is fenced. Tenants wait for a signed
+// command.
+
+#define BOOST_TEST_MODULE kvm_host_test
+#include <boost/test/unit_test.hpp>
+
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "ed25519_test_support.hpp"
+#include "helm/mailbox.hpp"
+#include "helm/mailbox_frame.hpp"
+#include "helm/vsock_link.hpp"
+#include "hull/agent_handler.hpp"
+#include "hull/cpu_topology.hpp"
+#include "hull/device_inventory.hpp"
+#include "hull/helm_supervisor.hpp"
+#include "hull/kvm_host.hpp"
+#include "hull/resource_allocator.hpp"
+#include "hull/sequence_tracker.hpp"
+#include "hull/signature_verifier.hpp"
+#include "hull/vm_supervisor.hpp"
+#include "hull/vmm_launcher.hpp"
+#include "test_support.hpp"
+
+namespace fs = std::filesystem;
+namespace mb = ak::helm::mailbox;
+namespace frame = ak::helm::mailbox_frame;
+using ak::helm::VsockLink;
+using ak::hull::HelmFunction;
+using ak::hull::HelmGuestVm;
+using ak::hull::HelmSeat;
+using ak::hull::HelmSupervisor;
+using ak::hull::KvmHost;
+using ak::hull::LaunchError;
+using ak::hull::LaunchFailure;
+using ak::test::unit_timeout_seconds;
+
+namespace {
+
+constexpr mb::ServerId this_server = 7;
+
+struct TempDir {
+    fs::path path;
+    TempDir() {
+        std::string tmpl = (fs::temp_directory_path() / "ak-kvm-host-XXXXXX").string();
+        BOOST_REQUIRE(::mkdtemp(tmpl.data()) != nullptr);
+        path = tmpl;
+    }
+    TempDir(const TempDir&) = delete;
+    auto operator=(const TempDir&) -> TempDir& = delete;
+    TempDir(TempDir&&) = delete;
+    auto operator=(TempDir&&) -> TempDir& = delete;
+    ~TempDir() { fs::remove_all(path); }
+};
+
+// A helm guest that is only its pidfd and its vsock socket's path.
+class FakeGuest final : public HelmGuestVm {
+public:
+    explicit FakeGuest(fs::path vsock) : _vsock{std::move(vsock)}, _fd{::eventfd(0, EFD_CLOEXEC)} {}
+    FakeGuest(const FakeGuest&) = delete;
+    auto operator=(const FakeGuest&) -> FakeGuest& = delete;
+    FakeGuest(FakeGuest&&) = delete;
+    auto operator=(FakeGuest&&) -> FakeGuest& = delete;
+    ~FakeGuest() override { ::close(_fd); }
+    bool up{false};
+    [[nodiscard]] auto pidfd() const noexcept -> int override { return _fd; }
+    [[nodiscard]] auto booted() -> bool override { return up; }
+    [[nodiscard]] auto attach(const HelmFunction& /*f*/) -> bool override { return true; }
+    auto revoke(const HelmFunction& /*f*/) -> void override {}
+    [[nodiscard]] auto vsock_socket() const -> fs::path override { return _vsock; }
+    auto kill() -> void override {}
+    [[nodiscard]] auto wait() -> std::expected<int, int> override { return 0; }
+
+private:
+    fs::path _vsock;
+    int _fd;
+};
+
+class FakeGuests final : public ak::hull::HelmGuestLauncher {
+public:
+    explicit FakeGuests(fs::path dir) : _dir{std::move(dir)} {}
+    std::map<std::uint8_t, FakeGuest*> live;
+    auto launch(std::uint8_t guest, const HelmSeat& /*seat*/)
+        -> std::expected<std::unique_ptr<HelmGuestVm>, LaunchFailure> override {
+        auto g = std::make_unique<FakeGuest>(_dir / ("vm-" + std::to_string(guest) + ".vsock"));
+        live[guest] = g.get();
+        return g;
+    }
+
+private:
+    fs::path _dir;
+};
+
+// Tenants are not started here: every launch fails.
+class NoVmms final : public ak::hull::VmmLauncher {
+public:
+    auto launch(const ak::hull::Allocation& /*a*/)
+        -> std::expected<std::unique_ptr<ak::hull::VmmHandle>, LaunchFailure> override {
+        return std::unexpected(LaunchFailure{.error = LaunchError::exited, .detail = {}});
+    }
+};
+
+class NoResets final : public ak::hull::FunctionResetter {
+public:
+    auto reset(const ak::hull::InventoryEntry& /*f*/) -> bool override { return true; }
+};
+
+auto make_verifier() -> ak::hull::SignatureVerifier {
+    const std::array keys{ak::test::controller_key(1, ak::test::rfc_test1_public)};
+    return std::move(ak::hull::SignatureVerifier::create(keys).value());
+}
+
+// A board's sideband: a listening SOCK_SEQPACKET socket.
+auto listen_seqpacket(const fs::path& path) -> int {
+    const int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        throw std::runtime_error("socket");
+    }
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+    BOOST_REQUIRE(::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    BOOST_REQUIRE(::listen(fd, 4) == 0);
+    return fd;
+}
+
+struct Harness {
+    Harness()
+        : guests{dir.path},
+          helm{{.seats = {{.cpus = {0}, .memory_mib = 1024}, {.cpus = {1}, .memory_mib = 1024}},
+                .functions = {},
+                .measured_image = {},
+                .retry = std::chrono::seconds{1}},
+               guests},
+          topo{ak::hull::CpuTopology::from_cores({{2, 3}}).value()},
+          allocator{topo, std::vector<ak::hull::CpuId>{2, 3}, 2},
+          inventory{std::vector<ak::hull::InventoryEntry>{}},
+          tenants{allocator,
+                  vmms,
+                  resets,
+                  inventory,
+                  {.firmware = "/fw", .kernel = {}, .cmdline = {}, .initramfs = {}}},
+          handler{tenants},
+          board_socket{dir.path / "oar-net.sock"},
+          board_listener{listen_seqpacket(board_socket)},
+          host{{.server_id = this_server, .board_sidebands = {board_socket}},
+               helm,
+               tenants,
+               handler,
+               verifier,
+               sequence} {}
+    Harness(const Harness&) = delete;
+    auto operator=(const Harness&) -> Harness& = delete;
+    Harness(Harness&&) = delete;
+    auto operator=(Harness&&) -> Harness& = delete;
+    ~Harness() { ::close(board_listener); }
+
+    [[nodiscard]] auto port(std::uint8_t guest, std::uint32_t p) const -> std::string {
+        return (dir.path / ("vm-" + std::to_string(guest) + ".vsock")).string() + "_" +
+               std::to_string(p);
+    }
+    // Boots guest 1 and lets the host promote it.
+    auto promote_first() -> void {
+        host.step();
+        guests.live.at(1)->up = true;
+        host.step();
+        BOOST_REQUIRE(helm.active() == std::optional<std::uint8_t>{1});
+    }
+    // Every frame waiting on the guest's end of the mailbox.
+    static auto frames(VsockLink& link) -> std::vector<frame::Frame> {
+        std::vector<frame::Frame> out;
+        std::array<std::byte, 1600> buf{};
+        while (auto n = link.receive(buf)) {
+            auto f = frame::decode(std::span{buf}.first(*n));
+            BOOST_REQUIRE(f.has_value());
+            out.push_back(*f);
+        }
+        return out;
+    }
+    static auto send(VsockLink& link, const frame::Frame& f) -> void {
+        BOOST_REQUIRE(link.send(frame::encode(f)));
+    }
+
+    TempDir dir;
+    FakeGuests guests;
+    HelmSupervisor helm;
+    ak::hull::CpuTopology topo;
+    ak::hull::ResourceAllocator allocator;
+    ak::hull::DeviceInventory inventory;
+    NoVmms vmms;
+    NoResets resets;
+    ak::hull::VmSupervisor tenants;
+    ak::hull::AgentHandler handler;
+    ak::hull::SignatureVerifier verifier = make_verifier();
+    ak::hull::SequenceTracker sequence;
+    fs::path board_socket;
+    int board_listener;
+    KvmHost host;
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_active_guest_gets_the_mailbox_and_hello,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    h.host.step();
+    // Booting is not active: nothing listens for it.
+    BOOST_TEST(!VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port)));
+    h.guests.live.at(1)->up = true;
+    h.host.step();
+    BOOST_TEST(h.host.stats().promotions == 1U);
+    BOOST_TEST(h.host.epoch() == 1U);
+    BOOST_TEST(h.host.client() == nullptr);
+
+    auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(guest.has_value());
+    h.host.step();
+    BOOST_TEST(h.host.stats().mailbox_connections == 1U);
+    BOOST_REQUIRE(h.host.client() != nullptr);
+    auto got = Harness::frames(**guest);
+    BOOST_REQUIRE(!got.empty());
+    BOOST_TEST((got[0].kind == frame::FrameKind::hello));
+    BOOST_TEST(got[0].epoch == 1U);
+    // agent_restarted right behind it.
+    const auto event = std::ranges::find_if(
+        got, [](const frame::Frame& f) { return f.kind == frame::FrameKind::event; });
+    BOOST_REQUIRE(event != got.end());
+    const auto msg = mb::decode(event->slot);
+    BOOST_REQUIRE(msg.has_value());
+    const auto body = mb::decode_body(*msg);
+    BOOST_REQUIRE(body.has_value());
+    BOOST_TEST((std::get<mb::HostFault>(*body).code == mb::FaultCode::agent_restarted));
+
+    // helm acknowledges, and its heartbeats reach the supervisor.
+    Harness::send(**guest, {.kind = frame::FrameKind::ack,
+                            .epoch = 1,
+                            .doorbell = 0,
+                            .acked = frame::FrameKind::hello});
+    Harness::send(**guest, {.kind = frame::FrameKind::heartbeat,
+                            .epoch = 1,
+                            .doorbell = 1,
+                            .acked = frame::FrameKind::command});
+    h.host.step();
+    BOOST_TEST(h.helm.heartbeat_deadline().has_value());
+    BOOST_TEST(h.host.stats().heartbeats == 1U);
+
+    // No tenant before a signed command.
+    BOOST_TEST(
+        (h.tenants.create({.vm_id = 1, .vcpus = 1, .memory_mib = 1024}) == mb::Status::conflict));
+}
+
+BOOST_AUTO_TEST_CASE(sidebands_join_the_board, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    h.promote_first();
+    auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_sideband_vsock_port));
+    BOOST_REQUIRE(guest.has_value());
+    h.host.step();
+    BOOST_TEST(h.host.stats().sideband_connections == 1U);
+    BOOST_TEST(h.host.relays() == 1U);
+    const int board = ::accept4(h.board_listener, nullptr, nullptr, SOCK_CLOEXEC);
+    if (board < 0) {
+        BOOST_FAIL("the board saw no connection");
+        return;
+    }
+    const std::array<std::byte, 3> packet{std::byte{1}, std::byte{2}, std::byte{3}};
+    BOOST_REQUIRE((*guest)->send(packet));
+    h.host.step();
+    std::array<std::byte, 16> in{};
+    const auto n = ::recv(board, in.data(), in.size(), MSG_DONTWAIT);
+    BOOST_TEST(n == 3);
+    ::close(board);
+}
+
+BOOST_AUTO_TEST_CASE(fencing_the_active_drops_everything,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    h.promote_first();
+    auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(guest.has_value());
+    h.host.step();
+    BOOST_REQUIRE(h.host.client() != nullptr);
+    BOOST_REQUIRE(h.helm.fence(1));
+    h.host.step();
+    BOOST_TEST(h.host.client() == nullptr);
+    BOOST_TEST(!VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port)));
+    // The seat restarts in place; once it boots it is the next active,
+    // with the next epoch and its own sockets.
+    h.host.step();
+    h.guests.live.at(1)->up = true;
+    h.host.step();
+    BOOST_TEST(h.host.stats().promotions == 2U);
+    BOOST_TEST(h.host.epoch() == 2U);
+    auto again = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(again.has_value());
+    h.host.step();
+    const auto got = Harness::frames(**again);
+    BOOST_REQUIRE(!got.empty());
+    BOOST_TEST(got[0].epoch == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(a_closed_mailbox_waits_for_a_reconnect,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    h.promote_first();
+    {
+        auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+        BOOST_REQUIRE(guest.has_value());
+        h.host.step();
+        BOOST_REQUIRE(h.host.client() != nullptr);
+    }  // the guest hangs up
+    h.host.step();
+    BOOST_TEST(h.host.client() == nullptr);
+    BOOST_TEST(h.host.stats().mailbox_closes == 1U);
+    auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(guest.has_value());
+    h.host.step();
+    BOOST_TEST(h.host.client() != nullptr);
+    BOOST_TEST(h.host.stats().mailbox_connections == 2U);
+}

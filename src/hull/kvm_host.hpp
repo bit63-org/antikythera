@@ -1,0 +1,150 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// KvmHost: hull-agent's loop body on `kvm` (.kiro/specs/helm-kvm-guests/
+// task 5b, Requirements 3, 5 and 10; design "hull's helm supervisor",
+// "Mailbox and sidebands").
+//
+// On a host with a helm card the mailbox is a device that is always
+// there. On `kvm` it is a vsock port of whichever helm guest is active,
+// so the mailbox, and every sideband, follow promotion:
+//
+//   - On HelmPromoted, everything joined to the previous active guest is
+//     dropped and hull listens on the new guest's mailbox port
+//     (`<vsock socket>_1024`) and on one sideband port per software board
+//     (`_1025` + the board's index in hull.conf), and on nothing else, so
+//     a standby reaches no socket at all.
+//   - A connection on the mailbox port becomes a VsockLink under an
+//     EthernetTransport numbered with the promotion's epoch, and a new
+//     MailboxClient over it: its attach() says hello, then the agent's
+//     usual agent_restarted, because this helm cannot know what the last
+//     one left. The sequence floor is the agent's and outlives every
+//     guest, so a command relayed to a fenced guest's helm cannot be
+//     replayed through the next.
+//   - A connection on a sideband port is joined to its board's
+//     SOCK_SEQPACKET socket (SidebandRelay).
+//   - helm's heartbeats reach the supervisor (note_heartbeat), which
+//     fences an active guest that misses them; a guest whose VMM exits is
+//     fenced too. On HelmFenced of the active guest the mailbox and the
+//     sidebands close at once: the next active guest gets fresh ones.
+//   - Tenants start only once a guest is active and the agent has seen a
+//     signed command (VmSupervisor's start gate on tenants_allowed()).
+//   - A board restart is replugged under its tenants and reported as
+//     HOST_FAULT device_lost, as on any board. Events with no helm to take
+//     them are dropped: a helm that connects later hears agent_restarted
+//     and asks hull for its VMs, as after any agent restart.
+//   - A relayed host_power order (HullPower) is stepped after the mailbox
+//     answered it.
+//
+// Not thread-safe: the agent's loop owns it.
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "helm/mailbox.hpp"
+#include "helm/vsock_link.hpp"
+#include "hull/ethernet_transport.hpp"
+#include "hull/mailbox_client.hpp"
+#include "hull/sequence_tracker.hpp"
+#include "hull/sideband_relay.hpp"
+#include "hull/signature_verifier.hpp"
+
+namespace ak::hull {
+
+class BoardSupervisor;
+class CellKeyReceiver;
+class HelmSupervisor;
+class HullPower;
+class VmSupervisor;
+
+struct KvmHostConfig {
+    helm::mailbox::ServerId server_id{0};
+    // Each board's sideband socket, in hull.conf's board order: board i is
+    // reached on vsock port helm_sideband_vsock_port + i.
+    std::vector<std::filesystem::path> board_sidebands;
+    std::chrono::milliseconds resend{EthernetTransport::default_resend};
+};
+
+struct KvmHostStats {
+    std::uint64_t promotions{0};
+    std::uint64_t mailbox_connections{0};
+    std::uint64_t mailbox_closes{0};  // the guest hung up or broke the framing
+    std::uint64_t heartbeats{0};      // passed to the supervisor
+    std::uint64_t sideband_connections{0};
+    std::uint64_t sideband_failures{0};  // the board's socket refused
+    std::uint64_t listen_failures{0};
+    std::uint64_t board_restarts{0};
+};
+
+class KvmHost {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    // Every reference outlives the host. `boards`, `power` and `cell_keys`
+    // may be null. Sets `tenants`' start gate.
+    KvmHost(KvmHostConfig config, HelmSupervisor& helm, VmSupervisor& tenants,
+            CommandHandler& handler, const SignatureVerifier& verifier, SequenceTracker& sequence,
+            BoardSupervisor* boards = nullptr, HullPower* power = nullptr,
+            CellKeyReceiver* cell_keys = nullptr);
+    KvmHost(const KvmHost&) = delete;
+    auto operator=(const KvmHost&) -> KvmHost& = delete;
+    KvmHost(KvmHost&&) = delete;
+    auto operator=(KvmHost&&) -> KvmHost& = delete;
+    ~KvmHost();
+
+    // One pass over everything (see above). Call it whenever any of fds()
+    // is readable, and at least every timeout().
+    auto step() -> void;
+
+    // What the loop polls: every VMM's and board's pidfd, the listeners,
+    // the links, the relays and the TPM proxies.
+    [[nodiscard]] auto fds() const -> std::vector<int>;
+    [[nodiscard]] auto timeout() const -> std::chrono::milliseconds;
+
+    // The active guest's mailbox, once it has connected (tests, the
+    // agent's log).
+    [[nodiscard]] auto client() const noexcept -> const MailboxClient* { return _client.get(); }
+    [[nodiscard]] auto relays() const noexcept -> std::size_t { return _relays.size(); }
+    [[nodiscard]] auto epoch() const noexcept -> std::uint32_t { return _epoch; }
+    [[nodiscard]] auto stats() const noexcept -> const KvmHostStats& { return _stats; }
+
+private:
+    auto on_promoted(std::uint32_t epoch, const std::filesystem::path& vsock) -> void;
+    auto drop_guest() -> void;
+    auto accept_mailbox() -> void;
+    auto accept_sidebands() -> void;
+    auto service_mailbox() -> void;
+    auto send_events() -> void;
+
+    KvmHostConfig _config;
+    HelmSupervisor* _helm;
+    VmSupervisor* _tenants;
+    CommandHandler* _handler;
+    const SignatureVerifier* _verifier;
+    SequenceTracker* _sequence;
+    BoardSupervisor* _boards;
+    HullPower* _power;
+    CellKeyReceiver* _cell_keys;
+
+    std::uint32_t _epoch{0};
+    std::unique_ptr<helm::VsockListener> _mailbox_listener;
+    std::vector<std::unique_ptr<helm::VsockListener>> _sideband_listeners;  // per board
+    // In this order so the client goes before the transport it points at,
+    // and the transport before its link.
+    std::unique_ptr<helm::VsockLink> _link;
+    std::unique_ptr<EthernetTransport> _transport;
+    std::unique_ptr<MailboxClient> _client;
+    std::vector<std::unique_ptr<SidebandRelay>> _relays;
+    std::optional<Clock::time_point> _heard;  // the transport's last heartbeat
+    KvmHostStats _stats;
+};
+
+}  // namespace ak::hull

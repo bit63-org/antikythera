@@ -1,0 +1,238 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#include "hull/kvm_host.hpp"
+
+#include <algorithm>
+#include <string>
+#include <utility>
+#include <variant>
+
+#include "hull/helm_supervisor.hpp"
+#include "hull/hull_power.hpp"
+#include "hull/software_board.hpp"
+#include "hull/vm_supervisor.hpp"
+
+namespace ak::hull {
+
+namespace mb = helm::mailbox;
+namespace fs = std::filesystem;
+
+namespace {
+
+// Cloud Hypervisor's hybrid vsock: the guest's connection to host port P
+// arrives on the Unix socket "<vsock socket>_<P>".
+auto port_socket(const fs::path& vsock, std::uint32_t port) -> std::string {
+    return vsock.string() + "_" + std::to_string(port);
+}
+
+}  // namespace
+
+KvmHost::KvmHost(KvmHostConfig config, HelmSupervisor& helm, VmSupervisor& tenants,
+                 CommandHandler& handler, const SignatureVerifier& verifier,
+                 SequenceTracker& sequence, BoardSupervisor* boards, HullPower* power,
+                 CellKeyReceiver* cell_keys)
+    : _config{std::move(config)},
+      _helm{&helm},
+      _tenants{&tenants},
+      _handler{&handler},
+      _verifier{&verifier},
+      _sequence{&sequence},
+      _boards{boards},
+      _power{power},
+      _cell_keys{cell_keys} {
+    _tenants->set_start_gate([this] { return _helm->tenants_allowed(); });
+}
+
+KvmHost::~KvmHost() {
+    _tenants->set_start_gate({});
+}
+
+auto KvmHost::drop_guest() -> void {
+    _relays.clear();
+    _client.reset();
+    _transport.reset();
+    _link.reset();
+    _heard.reset();
+    _mailbox_listener.reset();
+    _sideband_listeners.clear();
+}
+
+auto KvmHost::on_promoted(std::uint32_t epoch, const fs::path& vsock) -> void {
+    drop_guest();
+    ++_stats.promotions;
+    _epoch = epoch;
+    auto mailbox = helm::VsockListener::listen(port_socket(vsock, helm_mailbox_vsock_port));
+    if (!mailbox) {
+        // The guest can never reach helm's mailbox: without heartbeats the
+        // supervisor fences it and tries the next.
+        ++_stats.listen_failures;
+        return;
+    }
+    _mailbox_listener = std::move(*mailbox);
+    for (std::size_t i = 0; i < _config.board_sidebands.size(); ++i) {
+        auto listener = helm::VsockListener::listen(
+            port_socket(vsock, helm_sideband_vsock_port + static_cast<std::uint32_t>(i)));
+        if (!listener) {
+            ++_stats.listen_failures;
+            _sideband_listeners.emplace_back();
+            continue;
+        }
+        _sideband_listeners.push_back(std::move(*listener));
+    }
+}
+
+auto KvmHost::accept_mailbox() -> void {
+    if (!_mailbox_listener) {
+        return;
+    }
+    while (auto link = _mailbox_listener->accept()) {
+        // A new connection replaces the last: the guest reconnected after
+        // closing it (or after a bad length closed it).
+        _client.reset();
+        _transport.reset();
+        _link = std::move(*link);
+        ++_stats.mailbox_connections;
+        _transport = std::make_unique<EthernetTransport>(*_link, _epoch, _config.resend);
+        _client = std::make_unique<MailboxClient>(*_transport, _config.server_id, *_verifier,
+                                                  *_sequence, *_handler);
+        _client->set_helm_group(_helm);
+        _client->set_host_power(_power);
+        _client->set_cell_keys(_cell_keys);
+        if (!_client->attach()) {
+            _client.reset();
+            _transport.reset();
+            _link.reset();
+            continue;
+        }
+        (void)_client->send_event(mb::HostFault{
+            .code = mb::FaultCode::agent_restarted, .slot = mb::no_slot, .detail = 0});
+    }
+}
+
+auto KvmHost::accept_sidebands() -> void {
+    for (std::size_t i = 0; i < _sideband_listeners.size(); ++i) {
+        if (!_sideband_listeners[i]) {
+            continue;
+        }
+        while (auto link = _sideband_listeners[i]->accept()) {
+            auto relay = SidebandRelay::connect(std::move(*link), _config.board_sidebands[i]);
+            if (!relay) {
+                ++_stats.sideband_failures;  // the board is restarting: helm retries
+                continue;
+            }
+            ++_stats.sideband_connections;
+            _relays.push_back(std::move(*relay));
+        }
+    }
+    std::erase_if(_relays, [](const std::unique_ptr<SidebandRelay>& r) { return !r->pump(); });
+}
+
+auto KvmHost::service_mailbox() -> void {
+    if (!_client) {
+        return;
+    }
+    while (_client->service()) {
+        send_events();
+    }
+    if (_client->stats().signed_accepted > 0) {
+        _helm->note_controller_signed();
+    }
+    if (const auto heard = _transport->last_heartbeat(); heard && heard != _heard) {
+        _heard = heard;
+        ++_stats.heartbeats;
+        _helm->note_heartbeat();
+    }
+    if (_link->closed()) {
+        ++_stats.mailbox_closes;
+        _client.reset();
+        _transport.reset();
+        _link.reset();
+        _heard.reset();
+    }
+}
+
+auto KvmHost::send_events() -> void {
+    for (const auto& e : _tenants->take_events()) {
+        if (_client) {
+            (void)_client->send_event(e);
+        }
+    }
+}
+
+auto KvmHost::step() -> void {
+    // 1. The group: exits, boots, promotions, replacements.
+    _helm->poll();
+    (void)_helm->check_heartbeats();
+    for (const auto& e : _helm->take_events()) {
+        if (const auto* p = std::get_if<HelmPromoted>(&e)) {
+            on_promoted(p->epoch, p->vsock_socket);
+        } else if (std::get<HelmFenced>(e).was_active) {
+            drop_guest();  // nothing of the fenced guest's stays joined
+        }
+    }
+    _helm->pump_tpm();
+    // 2. The boards: a restart is a re-plug under the tenants.
+    if (_boards != nullptr) {
+        _boards->poll();
+        for (const auto& r : _boards->take_events()) {
+            ++_stats.board_restarts;
+            (void)_tenants->replug_board(r.board);
+            if (_client) {
+                (void)_client->send_event(host_fault_for(r));
+            }
+        }
+    }
+    // 3. The active guest's connections, then its commands.
+    accept_mailbox();
+    accept_sidebands();
+    service_mailbox();
+    // 4. The tenants, and a power order once its answer is out.
+    _tenants->poll_exits();
+    _tenants->poll_detaches();
+    _tenants->poll_replugs();
+    send_events();
+    if (_power != nullptr) {
+        (void)_power->poll();
+    }
+}
+
+auto KvmHost::fds() const -> std::vector<int> {
+    std::vector<int> fds = _helm->exit_fds();
+    const auto add = [&](const std::vector<int>& more) {
+        fds.insert(fds.end(), more.begin(), more.end());
+    };
+    add(_helm->tpm_fds());
+    add(_tenants->exit_fds());
+    if (_boards != nullptr) {
+        add(_boards->exit_fds());
+    }
+    if (_mailbox_listener) {
+        fds.push_back(_mailbox_listener->fd());
+    }
+    for (const auto& l : _sideband_listeners) {
+        if (l) {
+            fds.push_back(l->fd());
+        }
+    }
+    if (_link && _link->fd() >= 0) {
+        fds.push_back(_link->fd());
+    }
+    for (const auto& r : _relays) {
+        fds.push_back(r->guest_fd());
+        fds.push_back(r->board_fd());
+    }
+    std::erase(fds, -1);
+    return fds;
+}
+
+auto KvmHost::timeout() const -> std::chrono::milliseconds {
+    // The mailbox resends on a short timer; the rest (launch retries,
+    // heartbeats, a power order's grace, pending detaches) is coarser.
+    if (_client) {
+        return _config.resend;
+    }
+    return std::chrono::milliseconds{250};
+}
+
+}  // namespace ak::hull

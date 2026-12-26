@@ -74,6 +74,18 @@ processes.
     hello per promotion, sideband relays, board supervisor, tenant start
     gate), which waits for the BlueField-2 hull PRs that change those
     files.
+  - Built (5b-1, hull side): `hull/kvm_host` (KvmHost: the mailbox and
+    one sideband per board follow promotion, a hello with each
+    promotion's epoch then agent_restarted, heartbeats to the
+    supervisor, everything dropped when the active guest is fenced,
+    the tenant start gate, board replugs, HullPower), hull-agent's
+    `--hull-conf` kvm mode (helm guest image checked against the
+    compiled-in helm image keys, AK_HELM_IMAGE_KEYS; tenant CPUs and
+    pages net of the seats; CAP_SYS_BOOT kept), and hull-init binding
+    the helm group's functions and a VFIO uplink and exec'ing it. Left:
+    ak-helm on `kvm` (5b-2), `server-id mailbox` on kvm (the frame over
+    the vsock), standby images and the planned handover, and
+    `helm_group_status` to helm.
 
 - [ ] 6. Host TPM proxy
   - TPM 2.0 command filter (allow-list from the design; NV index range;

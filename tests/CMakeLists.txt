@@ -75,6 +75,7 @@ ak_add_test(virtio_blk_function_test SOURCES virtio_blk_function_test.cpp LIBS a
 ak_add_test(virtio_blk_async_test    SOURCES virtio_blk_async_test.cpp    LIBS ak::oar_blk)
 # storage-vm-nvme task 7: the volume engine behind the AK bdev.
 ak_add_test(volume_engine_test       SOURCES volume_engine_test.cpp       LIBS ak::oar_blk)
+ak_add_test(drive_health_test        SOURCES drive_health_test.cpp        LIBS ak::oar_blk)
 ak_add_test(file_backend_test        SOURCES file_backend_test.cpp        LIBS ak::oar_blk)
 ak_add_test(net_role_test            SOURCES net_role_test.cpp            LIBS ak::oar_net_role ak::hull OpenSSL::Crypto)
 ak_add_test(blk_role_test            SOURCES blk_role_test.cpp            LIBS ak::oar_blk_role ak::hold_server)
@@ -480,6 +481,10 @@ if(AK_HAS_SPDK)
   ak_add_test(lvol_backend_test SOURCES lvol_backend_test.cpp
               LIBS ak::oar_blk_spdk)
   target_compile_options(lvol_backend_test PRIVATE -Wno-pedantic)
+  # Task 8: drive admin commands, against an NVMe/TCP loopback drive (the
+  # test's own NVMe-oF target over a malloc bdev).
+  ak_add_test(drive_admin_test SOURCES drive_admin_test.cpp LIBS ak::oar_blk_spdk)
+  target_compile_options(drive_admin_test PRIVATE -Wno-pedantic)
 endif()
 
 # vpc-security-groups task 10: the SecurityEngine's cost in one VSwitch.

@@ -691,10 +691,11 @@ if(AK_HAS_VFU_WINDOWS)
   endif()
 endif()
 # The AK bdev (storage-vm-nvme task 7): oar-blk volumes as SPDK bdevs, over
-# the volume engine in ak_oar_blk; and local volumes on drives (task 8).
+# the volume engine in ak_oar_blk; local volumes on drives (task 8); and
+# one guest-facing NVMe controller per volume (task 9).
 if(AK_HAS_SPDK)
   add_library(ak_oar_blk_spdk oar/blk/spdk/ak_bdev.cpp oar/blk/spdk/drive_admin.cpp
-    oar/blk/spdk/lvol_backend.cpp)
+    oar/blk/spdk/lvol_backend.cpp oar/blk/spdk/volume_controller.cpp)
   add_library(ak::oar_blk_spdk ALIAS ak_oar_blk_spdk)
   target_link_libraries(ak_oar_blk_spdk
     PUBLIC ak::oar_blk ak::spdk

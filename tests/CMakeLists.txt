@@ -490,6 +490,11 @@ if(AK_HAS_SPDK)
   # test's own NVMe-oF target over a malloc bdev).
   ak_add_test(drive_admin_test SOURCES drive_admin_test.cpp LIBS ak::oar_blk_spdk)
   target_compile_options(drive_admin_test PRIVATE -Wno-pedantic)
+  # Task 9: a volume's NVMe controller as a guest sees it (NVMe/TCP
+  # loopback in place of vfio-user; SPDK's host driver as the guest).
+  ak_add_test(volume_controller_test SOURCES volume_controller_test.cpp
+              LIBS ak::oar_blk_spdk)
+  target_compile_options(volume_controller_test PRIVATE -Wno-pedantic)
 endif()
 
 # vpc-security-groups task 10: the SecurityEngine's cost in one VSwitch.

@@ -150,6 +150,18 @@ oar-blk's block layer.
     oar-blk sideband over vsock; `prepare_function` interface field;
     attach and detach order with windows
   - _Requirements: 2.1-2.7, 6.1-6.3_
+  - 9a done: `oar/blk/spdk/volume_controller` (subsystem
+    `nqn.2026-12.org.bit63.kythira:<volume ID>`, one namespace on the AK
+    bdev, one listener; serial = volume ID without its dash, as the
+    field is 20 bytes; model `Kythira Block Volume`); AK bdev
+    `read_only`; SPDK patch 0004 reports a namespace whose bdev takes no
+    writes as write protected and fails writes with Namespace Is Write
+    Protected. Tested over NVMe/TCP loopback with SPDK's host driver.
+  - left: firmware revision = oar-blk release (SPDK sets FR from its own
+    version: needs a subsystem option, another patch); queue cap and
+    shadow doorbells on the vfio-user transport options; virtio-blk
+    option; oar-blk sideband over vsock; `prepare_function` interface
+    field; attach and detach order with windows (with task 5)
 
 - [ ] 10. Network and image back ends in the storage VM
   - storage network function (oar-net infrastructure NIC by default,

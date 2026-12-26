@@ -862,6 +862,35 @@ BOOST_AUTO_TEST_CASE(vfio_user_functions_attach_by_socket,
                 calls.end()));
 }
 
+// storage-vm-nvme task 5: a storage VM's emulated controller is in the
+// inventory, but attaching one needs the relay and windows (task 5b).
+BOOST_AUTO_TEST_CASE(storage_vm_controllers_are_refused_for_now,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto topo = topology();
+    ResourceAllocator allocator{topo, std::vector<ak::hull::CpuId>{0, 1, 2, 3}, 8};
+    constexpr mb::DeviceRef ctrl{.slot = 10, .type = mb::DeviceType::blk_fn, .function = 0};
+    DeviceInventory inventory{
+        std::vector<InventoryEntry>{{.ref = ctrl,
+                                     .bdf = {},
+                                     .iommu_group = 0,
+                                     .reset = ResetMethod::bus,
+                                     .kind = ak::hull::FunctionKind::storage_vm,
+                                     .board = ak::proto::SoftwareBoard::oar_blk,
+                                     .board_function = 0,
+                                     .storage_vm = 1}}};
+    FakeLauncher launcher;
+    FakeResetter resetter;
+    VmSupervisor supervisor{allocator,
+                            launcher,
+                            resetter,
+                            inventory,
+                            {.firmware = "/fw", .kernel = {}, .cmdline = {}, .initramfs = {}}};
+    BOOST_TEST_REQUIRE(
+        (supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+    BOOST_TEST((supervisor.attach(1, ctrl) == mb::Status::unsupported));
+    BOOST_TEST((launcher.logs[1].calls == std::vector<std::string>{"create"}));
+}
+
 BOOST_AUTO_TEST_CASE(a_board_restart_replugs_its_functions,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     KvmHarness h;

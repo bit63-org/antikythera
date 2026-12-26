@@ -673,6 +673,10 @@ auto format_inventory(const std::vector<InventoryEntry>& entries) -> std::string
             out << "vfio-user " << board_name(e.board) << ' ' << e.board_function << '\n';
             continue;
         }
+        if (e.kind == FunctionKind::storage_vm) {
+            out << "vfio-user storage-vm " << unsigned{e.storage_vm} << '\n';
+            continue;
+        }
         out << e.bdf << ' ' << e.iommu_group << ' ' << (e.reset == ResetMethod::flr ? "flr" : "bus")
             << '\n';
     }
@@ -693,7 +697,8 @@ auto parse_inventory(std::string_view text)
             if (w.size() != 6) {
                 return bad(n,
                            "<slot> <type> <function> <bdf> <group> <reset> | "
-                           "<slot> <type> <function> vfio-user <board> <n>");
+                           "<slot> <type> <function> vfio-user <board> <n> | "
+                           "<slot> blk_fn <function> vfio-user storage-vm <n>");
             }
             const auto slot = decimal<unsigned>(w[0], 0xFE);
             const auto type = device_type(w[1]);
@@ -705,7 +710,14 @@ auto parse_inventory(std::string_view text)
             e.ref = {.slot = static_cast<std::uint8_t>(*slot),
                      .type = *type,
                      .function = static_cast<std::uint16_t>(*fn)};
-            if (w[3] == "vfio-user") {
+            if (w[3] == "vfio-user" && w[4] == "storage-vm") {
+                const auto vm = decimal<unsigned>(w[5], max_storage_vms);
+                if (!vm || *vm == 0 || *type != helm::mailbox::DeviceType::blk_fn) {
+                    return bad(n, "bad field");
+                }
+                e.kind = FunctionKind::storage_vm;
+                e.storage_vm = static_cast<std::uint8_t>(*vm);
+            } else if (w[3] == "vfio-user") {
                 const auto board = w[4] == "oar-net" ? std::optional{proto::SoftwareBoard::oar_net}
                                    : w[4] == "oar-blk"
                                        ? std::optional{proto::SoftwareBoard::oar_blk}
@@ -732,6 +744,8 @@ auto parse_inventory(std::string_view text)
                 const bool same_board_fn =
                     e.kind == FunctionKind::vfio_user && x.kind == FunctionKind::vfio_user &&
                     x.board == e.board && x.board_function == e.board_function;
+                // A storage VM's controllers are told apart by their
+                // backplane name alone (slot, function), checked below.
                 if (same_pci || same_board_fn ||
                     (x.ref.slot == e.ref.slot && x.ref.function == e.ref.function)) {
                     return bad(n, "function, address or group listed twice");

@@ -83,6 +83,20 @@ oar-blk's block layer.
     tenant pinned to its own; storage VM given only its sideband and
     storage role certificate
   - _Requirements: 1.1, 1.2, 1.4, 4.1, 4.2, 6.3, 8.1, 8.2, 8.4, 9.2, 9.3_
+  - 5a done: `storage-vm <n> cpus <list> [memory <MiB>] slot <n>
+    functions <n> [image <path>]`, `storage-vm-drive <n> pci <bdf>`,
+    `storage-vm-net <n> pci <bdf> | oar-net vlan <v>` in
+    `hull/kvm_config` (at most 8, at least 3 vCPUs, 4096 MiB default,
+    never with board oar-blk, nothing in two places); storage VM cores in
+    `kvm_reserved_cpus`, pages in `kvm_storage_vm_hugepages`; inventory
+    kind `vfio-user storage-vm <n>`, which the supervisor refuses to
+    attach until 5b.
+  - left (5b): start the storage VM (image check, pinned vCPUs, locked
+    pages, VFIO drives, vsock, IOMMU group check of each drive),
+    file-backed tenant RAM, window add and remove around controllers,
+    attach through the relay, capacity report, storage role certificate,
+    tenant pinned to its own storage VM, hull-init wiring (waits on the
+    helm KVM thread's hull-init work)
 
 - [ ] 6. Storage VM image
   - minimal kernel (virtio, vsock, no NVMe driver), agent that maps

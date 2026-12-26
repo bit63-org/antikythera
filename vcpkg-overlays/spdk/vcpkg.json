@@ -1,0 +1,14 @@
+{
+  "name": "spdk",
+  "version-string": "26.09",
+  "description": "Storage Performance Development Kit: the storage VM's NVMe driver, bdev layer and NVMe-oF (TCP, vfio-user) and iSCSI targets",
+  "homepage": "https://spdk.io",
+  "license": "BSD-3-Clause",
+  "supports": "linux & x64",
+  "dependencies": [
+    "cmocka",
+    "json-c",
+    "libvfio-user",
+    "openssl"
+  ]
+}

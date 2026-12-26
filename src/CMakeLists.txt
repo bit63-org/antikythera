@@ -634,6 +634,42 @@ else()
 endif()
 # ak-helm refuses a `mailbox` directive when built without libvfio-user.
 target_compile_definitions(ak-helm PRIVATE AK_HAS_LIBVFIO_USER=$<BOOL:${AK_HAS_LIBVFIO_USER}>)
+
+# SPDK (storage-vm-nvme task 3): the storage VM's NVMe driver, bdev layer
+# and NVMe-oF and iSCSI targets, from vcpkg-overlays/spdk/ (the `spdk`
+# vcpkg feature) or .github/scripts/build-spdk.sh. QUIET optional: without
+# it nothing that needs it is built and AK_HAS_SPDK is OFF. It needs the
+# storage VM's libvfio-user (AK_HAS_VFU_WINDOWS): SPDK's vfio-user
+# transport calls it and does not install a copy of its own.
+set(AK_HAS_SPDK OFF CACHE INTERNAL "SPDK found")
+if(AK_HAS_VFU_WINDOWS)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(SPDK_WHOLE QUIET spdk_nvmf spdk_env_dpdk)
+    pkg_check_modules(SPDK_SYS QUIET spdk_syslibs)
+  endif()
+  if(SPDK_WHOLE_FOUND AND SPDK_SYS_FOUND)
+    # SPDK and DPDK register transports, bdev modules and drivers from
+    # constructors in their static archives, so those link whole. The
+    # system libraries follow; libvfio-user comes from ak_libvfio_user
+    # (same commit and patches) rather than by name.
+    set(_ak_spdk_sys ${SPDK_SYS_STATIC_LDFLAGS})
+    list(REMOVE_ITEM _ak_spdk_sys -lvfio-user)
+    add_library(ak_spdk INTERFACE)
+    add_library(ak::spdk ALIAS ak_spdk)
+    target_include_directories(ak_spdk SYSTEM INTERFACE ${SPDK_WHOLE_INCLUDE_DIRS})
+    target_link_libraries(ak_spdk INTERFACE
+      "-Wl,--whole-archive" ${SPDK_WHOLE_LDFLAGS} "-Wl,--no-whole-archive"
+      ak_libvfio_user ${_ak_spdk_sys})
+    unset(_ak_spdk_sys)
+    set(AK_HAS_SPDK ON CACHE INTERNAL "SPDK found")
+    message(STATUS "SPDK (${SPDK_WHOLE_INCLUDE_DIRS}): building the storage VM's parts")
+  endif()
+endif()
+if(NOT AK_HAS_SPDK)
+  message(STATUS "SPDK not found (or libvfio-user lacks the storage VM's patches): "
+                 "the storage VM's parts are not built")
+endif()
 unset(_ak_vfio_user_required)
 unset(_ak_vfio_user_reason)
 unset(_ak_vfio_user_via)

@@ -11,6 +11,7 @@
     }
   ],
   "overlay-ports": [
-    "./vcpkg-overlays/libvfio-user"
+    "./vcpkg-overlays/libvfio-user",
+    "./vcpkg-overlays/spdk"
   ]
 }

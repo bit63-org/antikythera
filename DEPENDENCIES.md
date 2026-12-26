@@ -83,6 +83,35 @@ build also works against system packages. See
   only through `src/oar/vfu/libvfio_user.hpp`, which maps the headers' C11
   `_Static_assert` to `static_assert` for the include.
 
+### SPDK — the storage VM
+- **Status**: Optional, QUIET. Enabled by the `spdk` vcpkg feature
+  (`vcpkg install --x-feature=spdk`), or built without vcpkg by
+  `.github/scripts/build-spdk.sh PREFIX`. Linux x64 only. `AK_HAS_SPDK`
+  is ON when CMake finds `spdk_nvmf.pc`, `spdk_env_dpdk.pc` and
+  `spdk_syslibs.pc` (put the prefix's `lib/pkgconfig` on
+  `PKG_CONFIG_PATH`) and libvfio-user has the storage VM's patches
+  (`AK_HAS_VFU_WINDOWS`). Otherwise nothing that needs it is built.
+- **Purpose**: the storage VM (`.kiro/specs/storage-vm-nvme/`): SPDK's
+  NVMe driver, bdev layer and lvol, its NVMe-oF target over vfio-user
+  (the emulated controllers) and TCP, and its iSCSI target.
+- **Version**: **v26.09** (`0bbb7fe4dccfb31e8d446da8822360704949d1e9`),
+  from the overlay port in `vcpkg-overlays/spdk/`, with its DPDK and
+  ISA-L submodule commits, and with two upstream SPDK commits from master
+  that move it to libvfio-user v0.8. It builds against the libvfio-user
+  port's commit and patches, not its own submodule copy. Static.
+- **Prerequisites**: `nasm`, `python3-pyelftools`, `python3-tabulate`,
+  `libaio-dev`, `libnuma-dev`, `uuid-dev`, `autoconf`, `automake`,
+  `libtool`, plus what libvfio-user needs. libuuid comes from the
+  system (`uuid-dev`, util-linux), not vcpkg: vcpkg's `libuuid` port is
+  the old standalone 1.0.3 release, which lacks `uuid_generate_sha1`. About 75 seconds on four
+  cores (DPDK is built with only what SPDK uses).
+- **Notes**: `ak::spdk` links SPDK's and DPDK's archives whole, because
+  their transports, bdev modules and drivers register from constructors,
+  then libvfio-user (from `ak_libvfio_user`, since SPDK installs no copy)
+  and the system libraries. `tests/spdk_link_test.cpp` checks that the
+  vfio-user and TCP transports are registered. CI runs it in
+  `.github/workflows/vfio-user.yml`.
+
 ### libbpf — AF_XDP ports
 - **Status**: Optional, QUIET, from the system for now (Ubuntu's
   `libbpf-dev`, which CI installs). Linux only. `AK_XDP=OFF` skips the

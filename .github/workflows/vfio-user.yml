@@ -7,6 +7,8 @@
 # patch, runs upstream's unit tests on it, then builds the vfio-user
 # servers and runs the tests that need them: the mailbox smoke and the
 # storage VM's vsock transport and memory windows (storage-vm-nvme task 3).
+# Then builds SPDK as its overlay port does, against that libvfio-user,
+# and checks it links with its vfio-user and TCP transports.
 #
 # On a GitHub-hosted VM so it can load vsock_loopback (an ARC runner pod
 # cannot), and only when vfio-user code changes. A workflow of its own so
@@ -26,6 +28,9 @@ on:
       - "tests/mailbox_vfu*"
       - "harbor/mailbox_smoke.py"
       - ".github/scripts/build-libvfio-user.sh"
+      - "vcpkg-overlays/spdk/**"
+      - ".github/scripts/build-spdk.sh"
+      - "tests/spdk_*"
       - ".github/workflows/vfio-user.yml"
   push:
     branches: [main]
@@ -38,6 +43,9 @@ on:
       - "tests/mailbox_vfu*"
       - "harbor/mailbox_smoke.py"
       - ".github/scripts/build-libvfio-user.sh"
+      - "vcpkg-overlays/spdk/**"
+      - ".github/scripts/build-spdk.sh"
+      - "tests/spdk_*"
       - ".github/workflows/vfio-user.yml"
   workflow_dispatch:
 
@@ -65,14 +73,21 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             g++-14 cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config \
-            meson libjson-c-dev libcmocka-dev python3
+            meson libjson-c-dev libcmocka-dev python3 \
+            libaio-dev uuid-dev libnuma-dev nasm python3-pyelftools python3-tabulate \
+            autoconf automake libtool
           # vsock loopback (CID 1) for the vsock transport's tests.
           sudo modprobe vsock_loopback
 
       - name: libvfio-user (overlay port's commit and patches)
         run: .github/scripts/build-libvfio-user.sh "$RUNNER_TEMP/libvfio-user" --test
 
+      - name: SPDK (overlay port's commits and patches)
+        run: .github/scripts/build-spdk.sh "$RUNNER_TEMP/spdk"
+
       - name: Build
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/spdk/lib/pkgconfig
         run: |
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
@@ -81,10 +96,12 @@ jobs:
             -DAK_VFIO_USER=ON \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user"
           grep -q '^AK_HAS_VFU_WINDOWS:INTERNAL=1' build/CMakeCache.txt
+          grep -q '^AK_HAS_SPDK:INTERNAL=ON' build/CMakeCache.txt
           cmake --build build --parallel "$(nproc)" --target \
-            ak-testdev ak-helm ak-oar-net ak-oar-blk mailbox_vfu_probe vfu_storage_test
+            ak-testdev ak-helm ak-oar-net ak-oar-blk mailbox_vfu_probe vfu_storage_test \
+            spdk_link_test
 
       - name: Test
         env:
           AK_REQUIRE_VSOCK_LOOPBACK: "1"
-        run: ctest --test-dir build --output-on-failure -R '^(mailbox_vfu_smoke|vfu_storage_test)$'
+        run: ctest --test-dir build --output-on-failure -R '^(mailbox_vfu_smoke|vfu_storage_test|spdk_link_test)$'

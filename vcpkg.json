@@ -25,6 +25,19 @@
           "platform": "linux"
         }
       ]
+    },
+    "spdk": {
+      "description": "Build the storage VM's parts on SPDK (NVMe driver, bdev layer, NVMe-oF over vfio-user and TCP, iSCSI target). Pulls in SPDK from vcpkg-overlays/spdk, and libvfio-user, whose storage VM patches it needs. Linux x64 only. Backs AK_HAS_SPDK.",
+      "dependencies": [
+        {
+          "name": "libvfio-user",
+          "platform": "linux"
+        },
+        {
+          "name": "spdk",
+          "platform": "linux & x64"
+        }
+      ]
     }
   }
 }

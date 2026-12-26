@@ -148,7 +148,21 @@ if(AK_HAS_DPDK)
   # SYSTEM: DPDK's inline headers do not build under our warnings.
   target_include_directories(ak_oar_net_dpdk SYSTEM PRIVATE ${LIBDPDK_INCLUDE_DIRS})
   target_compile_options(ak_oar_net_dpdk PRIVATE ${LIBDPDK_CFLAGS_OTHER})
-  target_link_libraries(ak_oar_net PRIVATE ${LIBDPDK_LDFLAGS})
+  # A DPDK built static only (SPDK's bundled copy, which the vfio-user
+  # job puts on PKG_CONFIG_PATH) needs its private libraries (libnuma
+  # among them) and its drivers linked whole: libdpdk.pc lists both
+  # under Libs.private, which only a static query returns.
+  pkg_get_variable(_ak_dpdk_libdir libdpdk libdir)
+  find_library(_ak_dpdk_eal_so NAMES librte_eal.so PATHS ${_ak_dpdk_libdir}
+    NO_DEFAULT_PATH NO_CACHE)
+  unset(_ak_dpdk_libdir)
+  if(_ak_dpdk_eal_so)
+    target_link_libraries(ak_oar_net PRIVATE ${LIBDPDK_LDFLAGS})
+  else()
+    message(STATUS "DPDK has no shared libraries: linking it static")
+    target_link_libraries(ak_oar_net PRIVATE ${LIBDPDK_STATIC_LDFLAGS})
+  endif()
+  unset(_ak_dpdk_eal_so)
 endif()
 target_sources(ak_oar_net PRIVATE $<TARGET_OBJECTS:ak_oar_net_dpdk>)
 target_compile_definitions(ak_oar_net PUBLIC AK_HAS_DPDK=$<BOOL:${AK_HAS_DPDK}>)

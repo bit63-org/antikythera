@@ -181,10 +181,15 @@ processes.
     slots written, `ak-helm-a`/`-b` first in BootOrder by `efivars`),
     sharing the card installer's GPT, boot entry and store rules through
     `InstallProfile` and its /init helpers (`card/install_support`).
-    Left: the installer image build and its QEMU smoke test (as
-    `card/build-installer.sh` and `install-smoke.sh`, after #265),
-    Redfish boot order where the firmware resets `efivars`, and the
-    metal boot layer's marked-host rule (kythira)
+    Left: Redfish boot order where the firmware resets `efivars`, and
+    the metal boot layer's marked-host rule (kythira)
+  - 10c built: `hull/build-installer.sh` (installer UKI on the new
+    x86_64 `host-installer` kernel variant: the card installer kernel
+    plus NVMe and AHCI), `hull/install-smoke.sh` in CI's hull-image job
+    (OVMF: the installer writes a blank disk and its boot entries, the
+    disk then boots slot A through them), and hull-init on `kvm`
+    matching the delivered helm guest image to its descriptor and
+    printing PCR 13 before it stops for task 5b
   - _Requirements: 8.1-8.7_
 
 - [ ] 11. `HullPower`

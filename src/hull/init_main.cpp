@@ -52,6 +52,7 @@
 #include "helm/frame_link.hpp"
 #include "helm/mailbox_frame.hpp"
 #include "hull/cell_keys.hpp"
+#include "hull/helm_supervisor.hpp"
 #include "hull/host_setup.hpp"
 #include "hull/measured_boot.hpp"
 #include "hull/packet_port.hpp"
@@ -223,6 +224,21 @@ auto main(int argc, char** argv) -> int {
             config.error().reason);
     }
     if (config->kvm) {
+        // The slot's helm guest image (helm-kvm-guests task 10c): the boot
+        // loader's extra file, measured into PCR 13 by systemd-stub. Its
+        // signature is checked when the supervisor starts a guest from it.
+        const auto image = inspect_helm_guest_image(config->kvm->helm.image);
+        if (!image) {
+            die(config->kvm->helm.image.string() + ": " + to_string(image.error()));
+        }
+        std::printf(
+            "hull-init: helm guest image version %llu, %llu bytes, matches its descriptor\n",
+            static_cast<unsigned long long>(image->image_version),
+            static_cast<unsigned long long>(image->size));
+        if (const auto pcr = read_pcr_sha256(opt.sysfs, helm_guest_pcr)) {
+            std::printf("hull-init: PCR %u sha256 %s\n", unsigned{helm_guest_pcr}, pcr->c_str());
+        }
+        std::fflush(stdout);
         // The helm supervisor (hull/helm_supervisor.hpp) joins hull-init
         // with failover (helm-kvm-guests task 5); until then a kvm image
         // stops here rather than looking for a mailbox it does not have.

@@ -272,6 +272,39 @@ BOOST_AUTO_TEST_CASE(bluefield2_checks_read_the_card_through_its_tools) {
     BOOST_TEST(proto::identity_text_view(f->nic_firmware) == "24.35.1012");
     BOOST_TEST(proto::identity_text_view(f->atf) == "v2.2(release):4.2.0-21-g8b2e7b3");
     BOOST_TEST(proto::identity_text_view(f->uefi) == "4.2.0-37-g1d2d5e1");
+    // No virtio-net controller scripted: guest NICs are VFs.
+    BOOST_TEST(proto::identity_text_view(f->emulation).empty());
+}
+
+BOOST_AUTO_TEST_CASE(the_virtio_net_emulation_version_is_read_when_it_runs) {
+    // dpu-profiles Requirement 6.5: the server says which guest NIC kind
+    // it offers.
+    BOOST_TEST(helm::parse_virtnet_version("{\n  \"controller\": \"1.6.18\",\n}\n") == "1.6.18");
+    BOOST_TEST(helm::parse_virtnet_version("Version: 22.01.0-25 (port 1)\n") == "22.01.0");
+    BOOST_TEST(helm::parse_virtnet_version("3 devices, version 1.10.\n") == "1.10");
+    BOOST_TEST(helm::parse_virtnet_version("controller not running\n").empty());
+    BOOST_TEST(helm::parse_virtnet_version("").empty());
+
+    TempDir dir;
+    ScriptedRunner runner;
+    good_card(runner);
+    runner.on("virtnet version", "{\n  \"controller\": \"1.6.18\"\n}\n");
+    helm::Bluefield2CardChecks checks{
+        {.device = std::string{device}, .cpuinfo = dir.write("cpuinfo", arm_cpuinfo)}, runner};
+    const auto f = checks.read();
+    BOOST_REQUIRE(f.has_value());
+    BOOST_TEST(proto::identity_text_view(f->emulation) == "1.6.18");
+    const auto card =
+        gate(*f, proto::HostRestriction::restricted).identity(proto::CardUse::combined);
+    BOOST_REQUIRE(card.has_value());
+    BOOST_TEST((card->flags & proto::card_virtio_net) != 0);
+    BOOST_TEST(proto::identity_text_view(card->emulation) == "1.6.18");
+
+    // The controller stopped: the card still reads, without emulation.
+    runner.on("virtnet version", "", 1);
+    const auto stopped = checks.read();
+    BOOST_REQUIRE(stopped.has_value());
+    BOOST_TEST(proto::identity_text_view(stopped->emulation).empty());
 }
 
 BOOST_AUTO_TEST_CASE(bluefield2_checks_fail_on_what_they_cannot_read) {
@@ -340,9 +373,11 @@ model MBF2M345A-HECOT
 serial MT2133X00001
 psid MT_0000000765
 uefi 4.2.0 with spaces
+emulation 1.6.18
 future-key ignored
 )");
     BOOST_REQUIRE(f.has_value());
+    BOOST_TEST(proto::identity_text_view(f->emulation) == "1.6.18");
     BOOST_TEST((f->mode == proto::CardMode::dpu));
     BOOST_TEST(f->crypto);
     BOOST_TEST(proto::identity_text_view(f->uefi) == "4.2.0 with spaces");
@@ -411,7 +446,8 @@ BOOST_AUTO_TEST_CASE(the_gate_names_the_card_for_the_identity_report) {
     BOOST_REQUIRE(card.has_value());
     BOOST_TEST((card->use == proto::CardUse::control));
     BOOST_TEST(!card->slot.has_value());
-    BOOST_TEST(card->flags == proto::card_crypto);
+    BOOST_TEST(card->flags == proto::card_crypto);  // no emulation: VFs
+    BOOST_TEST(proto::identity_text_view(card->emulation).empty());
     BOOST_TEST((card->restriction == proto::HostRestriction::restricted));
     BOOST_TEST(proto::identity_text_view(card->serial) == "MT2133X00001");
 

@@ -29,8 +29,10 @@
 //                --disable_counter_rd --disable_port_owner` to restrict and
 //                `mlxprivhost -d DEV q` to read back, `flint -d DEV q` for
 //                the PSID and NIC firmware, `mlxvpd -d DEV` for the model
-//                and serial, `bfver` for ATF and UEFI, and /proc/cpuinfo
-//                for the extensions. The output formats are NVIDIA's as
+//                and serial, `bfver` for ATF and UEFI, `virtnet version`
+//                for the virtio-net emulation (dpu-profiles Requirement
+//                6.5: without it guest NICs are ConnectX VFs), and
+//                /proc/cpuinfo for the extensions. The output formats are NVIDIA's as
 //                documented for MLNX_OFED / DOCA on BlueField-2; bench run
 //                1 (task 13) checks them on the pinned firmware.
 //   harbor       files the test controls (Requirement 9.4): a facts file
@@ -82,6 +84,10 @@ struct CardFacts {
     proto::IdentityText nic_firmware{};
     proto::IdentityText atf{};
     proto::IdentityText uefi{};
+    // The virtio-net emulation controller's version; empty without it
+    // (the controller is not running, or this BlueField OS has none), so
+    // guest NICs are ConnectX VFs (dpu-profiles Requirement 6.5).
+    proto::IdentityText emulation{};
     friend auto operator==(const CardFacts&, const CardFacts&) -> bool = default;
 };
 
@@ -149,6 +155,9 @@ struct Bluefield2CardConfig {
 // Boot), else SecureBoot == 1 and SetupMode == 0.
 class EfiVariables;
 [[nodiscard]] auto read_secure_boot(EfiVariables& vars) -> std::optional<bool>;
+// The first version number (digits and dots, starting with a digit) in
+// `virtnet version`'s output; empty when there is none.
+[[nodiscard]] auto parse_virtnet_version(std::string_view output) -> std::string;
 // True when the command line has the word ak.debug.
 [[nodiscard]] auto cmdline_debug(std::string_view cmdline) -> bool;
 

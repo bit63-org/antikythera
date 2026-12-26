@@ -85,6 +85,18 @@
 // full-size frames would not, which is a misconfigured underlay helm
 // should hear about rather than a silent black hole.
 //
+// Guest ports (dpu-profiles Requirement 6, task 7, guest_port.hpp). On a
+// BlueField-2 card a guest NIC is a host function whose representor the
+// role reads as a netdev, not a virtio-net function it serves. The role's
+// functions are then its transports' virtio-net functions first and its
+// guest ports after them, numbered on; helm sees nic_vf functions either
+// way. prepare_function sets the host function's MAC from the card
+// (GuestFunctionControl) before the port joins the VSwitch, and
+// clean_function detaches it and sets the placeholder MAC back; create()
+// sets every port's placeholder MAC first, so nothing a previous run left
+// on a function survives a restart. Frames from a port that is not
+// attached are dropped before the VSwitch.
+//
 // Functions are created once, on their transports, and live as long as the
 // role, because the client (L0 QEMU in harbor) attaches at boot. Between
 // attachments a function carries a placeholder identity that is never
@@ -202,6 +214,7 @@
 #include "helm/role_enrollment.hpp"
 #include "oar/net/bulk_channel.hpp"
 #include "oar/net/bulk_fetch.hpp"
+#include "oar/net/guest_port.hpp"
 #include "oar/net/mapping_table.hpp"
 #include "oar/net/metadata_server.hpp"
 #include "oar/net/metadata_store.hpp"
@@ -421,10 +434,14 @@ public:
     // underlay (a UdpEndpoint in ak-oar-net); `observer` may be null. Every
     // transport, `sender` and `observer` must outlive the role. `verifier`
     // checks the controller's map_update and tunnel_peers signatures.
+    //
+    // `guest_ports` (each outliving the role) come after the transports'
+    // functions, numbered on from transports.size().
     [[nodiscard]] static auto create(NetRoleConfig config,
                                      const std::vector<NetTransport*>& transports,
                                      MapVerifier verifier, DatagramSender& sender,
-                                     PeerObserver* observer)
+                                     PeerObserver* observer,
+                                     const std::vector<GuestPort*>& guest_ports = {})
         -> std::expected<std::unique_ptr<NetRole>, std::string>;
 
     NetRole(const NetRole&) = delete;
@@ -491,6 +508,8 @@ public:
     // Appends the bulk and lookup workers' eventfds, so the caller's poll
     // wakes for finished fetches and lookups; poll() then takes them.
     auto bulk_poll_fds(std::vector<pollfd>& out) const -> void;
+    // Appends the guest ports' descriptors; poll() reads them.
+    auto guest_poll_fds(std::vector<pollfd>& out) const -> void;
     // Lookup VNIs (task 13): the role asks `worker` (made with the bulk
     // channel's stores by start_bulk, or a test's) about destinations its
     // lookup VNIs do not hold, caches the verified answers and puts the
@@ -561,7 +580,10 @@ public:
     [[nodiscard]] auto function_count() const noexcept -> std::size_t { return _slots.size(); }
     // The NIC ID function `fn` serves, if it is attached.
     [[nodiscard]] auto attached(helm::oar::FunctionNumber fn) const -> std::optional<geneve::NicId>;
+    // Null for a guest port.
     [[nodiscard]] auto function(helm::oar::FunctionNumber fn) -> VirtioNetFunction*;
+    // Null for a virtio-net function.
+    [[nodiscard]] auto guest_port(helm::oar::FunctionNumber fn) -> GuestPort*;
     [[nodiscard]] auto mappings() -> MappingTable& { return _mappings; }
     [[nodiscard]] auto vswitch() -> VSwitch& { return *_vswitch; }
     [[nodiscard]] auto vtep() -> Vtep& { return *_vtep; }
@@ -584,8 +606,10 @@ public:
     auto metadata_poll_fds(std::vector<pollfd>& out) const -> void;
 
 private:
+    // A virtio-net function the role serves, or a guest port.
     struct Slot {
         std::unique_ptr<VirtioNetFunction> function;
+        GuestPort* port{nullptr};
         std::optional<geneve::NicId> nic;
     };
 

@@ -165,6 +165,31 @@ auto parse_privhost(std::string_view mlxprivhost) -> proto::HostRestriction {
     return restricted ? proto::HostRestriction::restricted : proto::HostRestriction::unrestricted;
 }
 
+auto parse_virtnet_version(std::string_view output) -> std::string {
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    std::size_t i = 0;
+    while (i < output.size()) {
+        if (!digit(output[i]) || (i > 0 && (digit(output[i - 1]) || output[i - 1] == '.'))) {
+            ++i;
+            continue;
+        }
+        std::size_t end = i;
+        while (end < output.size() && (digit(output[end]) || output[end] == '.')) {
+            ++end;
+        }
+        auto v = output.substr(i, end - i);
+        while (!v.empty() && v.back() == '.') {
+            v.remove_suffix(1);
+        }
+        // A bare number (a count, a port) is not a version.
+        if (v.find('.') != std::string_view::npos) {
+            return std::string{v};
+        }
+        i = end;
+    }
+    return {};
+}
+
 auto parse_card_facts(std::string_view text_in) -> std::expected<CardFacts, CardCheckError> {
     CardFacts f;
     bool have_mode = false;
@@ -199,6 +224,8 @@ auto parse_card_facts(std::string_view text_in) -> std::expected<CardFacts, Card
             f.atf = text(value);
         } else if (key == "uefi") {
             f.uefi = text(value);
+        } else if (key == "emulation") {
+            f.emulation = text(value);
         }
     });
     if (bad || !have_mode) {
@@ -262,6 +289,12 @@ auto Bluefield2CardChecks::read() -> std::expected<CardFacts, CardCheckError> {
         // after the first colon, which may itself hold colons.
         f.atf = text(colon_field(*ver, "ATF").value_or(""));
         f.uefi = text(colon_field(*ver, "UEFI").value_or(""));
+    }
+    // No controller (the tool is missing, or exits non-zero because the
+    // controller is not running) is an answer, not a failed check: the
+    // card's guest NICs are then VFs.
+    if (auto ver = output({"virtnet", "version"})) {
+        f.emulation = text(parse_virtnet_version(*ver));
     }
     return f;
 }
@@ -343,22 +376,23 @@ auto CardGate::identity(proto::CardUse use) const -> std::optional<proto::Identi
     if (!facts || facts->model[0] == '\0' || facts->psid[0] == '\0' || facts->serial[0] == '\0') {
         return std::nullopt;
     }
-    return proto::IdentityCard{
-        .use = use,
-        .slot = std::nullopt,
-        .mode = facts->mode,
-        .restriction = restriction,
-        .flags = static_cast<std::uint8_t>((facts->crypto ? proto::card_crypto : 0U) |
-                                           (facts->secure_boot ? proto::card_secure_boot : 0U) |
-                                           (facts->debug_image ? proto::card_debug_image : 0U)),
-        .image_digest = {},
-        .model = facts->model,
-        .psid = facts->psid,
-        .serial = facts->serial,
-        .nic_firmware = facts->nic_firmware,
-        .atf = facts->atf,
-        .uefi = facts->uefi,
-        .emulation = {}};
+    return proto::IdentityCard{.use = use,
+                               .slot = std::nullopt,
+                               .mode = facts->mode,
+                               .restriction = restriction,
+                               .flags = static_cast<std::uint8_t>(
+                                   (facts->crypto ? proto::card_crypto : 0U) |
+                                   (facts->secure_boot ? proto::card_secure_boot : 0U) |
+                                   (facts->debug_image ? proto::card_debug_image : 0U) |
+                                   (facts->emulation[0] != '\0' ? proto::card_virtio_net : 0U)),
+                               .image_digest = {},
+                               .model = facts->model,
+                               .psid = facts->psid,
+                               .serial = facts->serial,
+                               .nic_firmware = facts->nic_firmware,
+                               .atf = facts->atf,
+                               .uefi = facts->uefi,
+                               .emulation = facts->emulation};
 }
 
 auto read_secure_boot(EfiVariables& vars) -> std::optional<bool> {

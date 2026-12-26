@@ -59,6 +59,21 @@
 // without the tunnel (Geneve in the clear), for rigs that test the Vtep on
 // its own; any other value must leave room for WireGuard's 32 bytes.
 //
+// On a BlueField-2 card (dpu-profiles task 7, guest_port.hpp) a guest NIC
+// is a host function whose representor this process reads:
+//
+//   --guest-port REP,vf | REP,virtio-net,PF[.VF] | REP,veth,[NS:]IF
+//   --guest-port-io automatic|packet|xdp
+//
+// Each --guest-port is one more function, numbered after the --function
+// ones (a card has none of those): REP is the representor netdev, and the
+// rest says how the host function's MAC is set from the card (devlink for
+// a ConnectX VF, virtnet for a function of the virtio-net emulation, `ip
+// link` on the guest's end of harbor's veth stand-in). The representor is
+// read with AF_XDP, or AF_PACKET where AF_XDP will not attach
+// (--guest-port-io, default automatic); it needs CAP_NET_ADMIN and
+// CAP_NET_RAW, and devlink and virtnet on PATH.
+//
 // Function i is the i-th --function: L0 QEMU attaches to its socket with
 // vfio-user-pci when the L1 host boots, the L1 host binds it to vfio-pci
 // and Cloud Hypervisor hands it to an L2 guest. Until helm prepares it the
@@ -142,6 +157,7 @@
 #include "oar/net/vfio_virtio_uplink.hpp"
 #include "oar/net/xdp_endpoint.hpp"
 #include "oar/net/mtu.hpp"
+#include "oar/net/guest_port.hpp"
 #include "oar/net/net_role.hpp"
 #include "oar/net/udp_endpoint.hpp"
 #include "oar/net/virtio_net.hpp"
@@ -405,6 +421,8 @@ constexpr std::string_view arg_control_function = "--control-function";
 constexpr std::string_view arg_control_mac = "--control-mac";
 constexpr std::string_view arg_control_addr = "--control-addr";
 constexpr std::string_view arg_storage_port = "--storage-port";
+constexpr std::string_view arg_guest_port = "--guest-port";
+constexpr std::string_view arg_guest_port_io = "--guest-port-io";
 constexpr std::size_t max_storage_ports = 8;  // hull's storage VMs
 constexpr std::string_view arg_role_ca = "--role-ca";
 constexpr std::string_view arg_role_cert = "--role-cert";
@@ -430,6 +448,8 @@ auto role_usage() -> int {
         "        [--uplink-gateway ADDR]\n"
         "        [--control-vlan N --control-function SOCKET [--control-mac MAC]]\n"
         "        [--storage-port VLAN:SOCKET ...]]\n"
+        "       [--guest-port REP,vf|REP,virtio-net,PF[.VF]|REP,veth,[NS:]IF ...\n"
+        "        [--guest-port-io automatic|packet|xdp]]\n"
         "       [{} ADDR {} FILE {} FILE {} FILE [{} HOST:PORT ...]]\n"
         "       (or --edge CONFIG for the functions)\n"
         "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
@@ -548,6 +568,9 @@ struct RoleOptions {
     // --storage-port: a storage VM's network function on a VLAN of the
     // uplink (storage-vm-nvme task 5), served like the control port.
     std::vector<std::pair<std::uint16_t, std::string>> storage_ports;
+    // --guest-port: guest NICs on card representors (dpu-profiles task 7).
+    std::vector<net::GuestPortSpec> guest_ports;
+    std::optional<net::edge::EdgeIo> guest_port_io;
     ak::helm::oar::RoleIdentity identity;  // --serial, --firmware, --drive-serial
     bool has_identity{false};
     // The bulk channel's identity (task 10): all or none.
@@ -675,6 +698,23 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
                 return std::nullopt;
             }
             o.storage_ports.emplace_back(static_cast<std::uint16_t>(*v), value.substr(colon + 1));
+        } else if (arg == arg_guest_port) {
+            auto spec = net::parse_guest_port_spec(value);
+            if (!spec) {
+                std::println(stderr, "{}: {}: {}", role_log, arg_guest_port, spec.error());
+                return std::nullopt;
+            }
+            o.guest_ports.push_back(std::move(*spec));
+        } else if (arg == arg_guest_port_io) {
+            if (value == "automatic") {
+                o.guest_port_io = net::edge::EdgeIo::automatic;
+            } else if (value == "packet") {
+                o.guest_port_io = net::edge::EdgeIo::packet;
+            } else if (value == "xdp") {
+                o.guest_port_io = net::edge::EdgeIo::xdp;
+            } else {
+                return std::nullopt;
+            }
         } else if (arg == arg_metadata) {
             if (value.empty() || value.size() >= IFNAMSIZ) {
                 return std::nullopt;
@@ -725,7 +765,11 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
     }
     // A host role serves functions; an edge role serves none and no
     // metadata.
-    if (o.edge ? (!o.functions.empty() || o.metadata.has_value()) : o.functions.empty()) {
+    if (o.edge ? (!o.functions.empty() || !o.guest_ports.empty() || o.metadata.has_value())
+               : o.functions.empty() && o.guest_ports.empty()) {
+        return std::nullopt;
+    }
+    if (o.guest_port_io && o.guest_ports.empty()) {
         return std::nullopt;
     }
     // Cell keys need root keys to certify them.
@@ -1062,6 +1106,24 @@ auto run_role(const RoleOptions& opts) -> int {
         transports.push_back(std::make_unique<VfuTransport>(std::move(*b)));
         raw.push_back(transports.back().get());
     }
+    // Guest ports on representors (dpu-profiles task 7), after the
+    // functions in number.
+    ak::helm::SpawnRunner runner;
+    std::vector<std::unique_ptr<net::GuestPort>> guest_ports;
+    std::vector<net::GuestPort*> raw_ports;
+    for (const auto& spec : opts.guest_ports) {
+        auto p =
+            net::open_guest_port(spec, opts.guest_port_io.value_or(net::edge::EdgeIo::automatic),
+                                 plan->guest_mtu, runner);
+        if (!p) {
+            std::println(stderr, "{}: guest port {}: {}", role_log, spec.representor, p.error());
+            return EXIT_FAILURE;
+        }
+        std::println(stderr, "{}: function {}: {}", role_log, transports.size() + raw_ports.size(),
+                     p->description);
+        guest_ports.push_back(std::move(p->port));
+        raw_ports.push_back(guest_ports.back().get());
+    }
     PeerLog peer_log;
     const bool tunnel = opts.tunnel_overhead != 0;
     std::optional<net::NetRoleConfig::Metadata> metadata;
@@ -1098,7 +1160,7 @@ auto run_role(const RoleOptions& opts) -> int {
         raw,
         [verifier](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
                    std::uint16_t key_id) { return verifier->verify(msg, sig, key_id).has_value(); },
-        *udp, &peer_log);
+        *udp, &peer_log, raw_ports);
     if (!role) {
         std::println(stderr, "{}: {}", role_log, role.error());
         return EXIT_FAILURE;
@@ -1131,10 +1193,11 @@ auto run_role(const RoleOptions& opts) -> int {
                                 .timeout = {}};
     std::unique_ptr<helm::SocketBinding> sideband;
     std::unique_ptr<helm::OarEndpoint> endpoint;
-    std::println(
-        stderr, "{}: {} function(s), guest MTU {} (underlay {}, tunnel {}), {}, sideband {}",
-        role_log, transports.size(), plan->guest_mtu, plan->underlay_mtu, plan->tunnel_overhead,
-        tunnel ? "WireGuard, waiting for keys from helm" : "no tunnel", opts.sideband);
+    std::println(stderr,
+                 "{}: {} function(s), guest MTU {} (underlay {}, tunnel {}), {}, sideband {}",
+                 role_log, transports.size() + raw_ports.size(), plan->guest_mtu,
+                 plan->underlay_mtu, plan->tunnel_overhead,
+                 tunnel ? "WireGuard, waiting for keys from helm" : "no tunnel", opts.sideband);
 
     std::vector<std::byte> datagram(udp_buffer_size);
     auto next_tick = net::VtepClock::now();
@@ -1154,7 +1217,8 @@ auto run_role(const RoleOptions& opts) -> int {
             fds[i + fixed] = {
                 .fd = transports[i]->binding().poll_fd(), .events = POLLIN, .revents = 0};
         }
-        (*role)->metadata_poll_fds(fds);  // after the rest: served by poll() below
+        (*role)->guest_poll_fds(fds);  // after the rest: read by poll() below
+        (*role)->metadata_poll_fds(fds);
         (*role)->bulk_poll_fds(fds);
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(next_tick - net::VtepClock::now());

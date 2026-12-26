@@ -16,6 +16,7 @@
 //   vpc_netns_role --role N --vtep1 ADDR --vtep2 ADDR [--vtep3 ADDR]
 //                  [--control FIFO] [--security on]
 //                  [--tap NAME=NIC_ID,MAC[@NETNS] ...]
+//                  [--guest-port REP,veth,NS:IF=NIC_ID ...]
 //
 // --role (1 or 2, or 3 with --vtep3) picks this role's VTEP and server ID;
 // the others are its WireGuard peers. Each --tap opens an existing TAP device NAME in this
@@ -24,6 +25,13 @@
 // With @NETNS the TAP is already in that named namespace, configured: the
 // role opens it there and leaves its MAC and MTU alone (a restarted role,
 // or a TAP the script set up in its guest's namespace).
+// Each --guest-port (dpu-profiles task 7, tests/guest_port_netns.sh) is
+// the card's way to a guest NIC instead: REP is a representor stand-in,
+// one end of a veth pair whose other end IF is in the guest's namespace
+// NS, and the role reads it as a GuestPort, one more function after its
+// idle virtio-net one. Once the frames are applied the process prepares
+// that function for NIC_ID as helm would, so the role sets IF's MAC from
+// the "card" (ip link) and attaches the port.
 // Once everything is applied it prints "ready MTU" (the guest MTU) on
 // stdout, then runs until SIGTERM or SIGINT and prints the VSwitch's
 // non-zero counters on stderr as it exits, with each TAP's security meter.
@@ -983,6 +991,7 @@ struct Options {
         std::string netns;  // empty: this process's namespace
     };
     std::vector<Tap> taps;
+    std::vector<std::pair<net::GuestPortSpec, std::uint64_t>> guest_ports;
 };
 
 auto parse(int argc, char** argv) -> std::optional<Options> {
@@ -1021,6 +1030,20 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
                 return std::nullopt;
             }
             o.security = true;
+        } else if (arg == "--guest-port") {
+            const auto eq = value.rfind('=');
+            if (eq == std::string::npos) {
+                return std::nullopt;
+            }
+            auto spec = net::parse_guest_port_spec(std::string_view{value}.substr(0, eq));
+            const std::string id = value.substr(eq + 1);
+            char* end = nullptr;
+            const auto nic = std::strtoull(id.c_str(), &end, 0);
+            if (!spec || spec->kind != net::GuestNicKind::veth || end == id.c_str() ||
+                *end != '\0') {
+                return std::nullopt;
+            }
+            o.guest_ports.emplace_back(std::move(*spec), nic);
         } else if (arg == "--tap") {
             const auto eq = value.find('=');
             const auto comma = value.find(',');
@@ -1095,6 +1118,25 @@ auto main(int argc, char** argv) -> int {
     }
     IdleTransport idle;
     std::vector<net::NetTransport*> transports{&idle};
+    ak::helm::SpawnRunner runner;
+    std::vector<std::unique_ptr<net::GuestPort>> guest_ports;
+    std::vector<net::GuestPort*> raw_ports;
+    for (const auto& [spec, nic] : opts->guest_ports) {
+        const auto* n = std::ranges::find(nics, nic, &Nic::id);
+        if (n == nics.end() || n->role != opts->role) {
+            std::println(stderr, "{}: {} is not one of role {}'s NICs", log_name, nic, opts->role);
+            return exit_usage;
+        }
+        auto p = net::open_guest_port(spec, net::edge::EdgeIo::automatic,
+                                      static_cast<std::uint16_t>(plan->guest_mtu), runner);
+        if (!p) {
+            std::println(stderr, "{}: guest port {}: {}", log_name, spec.representor, p.error());
+            return EXIT_FAILURE;
+        }
+        std::println(stderr, "{}: guest port {}", log_name, p->description);
+        guest_ports.push_back(std::move(p->port));
+        raw_ports.push_back(guest_ports.back().get());
+    }
     auto role = net::NetRole::create(
         {.vtep = self,
          .server_id = server,
@@ -1110,7 +1152,7 @@ auto main(int argc, char** argv) -> int {
         transports,
         [shared](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
                  std::uint16_t id) { return shared->verify(msg, sig, id).has_value(); },
-        **udp, nullptr);
+        **udp, nullptr, raw_ports);
     if (!role) {
         std::println(stderr, "{}: {}", log_name, role.error());
         return EXIT_FAILURE;
@@ -1179,6 +1221,22 @@ auto main(int argc, char** argv) -> int {
                                            static_cast<std::uint16_t>(plan->guest_mtu));
         if (!a) {
             std::println(stderr, "{}: attach {} failed", log_name, t.name);
+            return EXIT_FAILURE;
+        }
+    }
+
+    // helm's prepare_function for each guest port: function 1 on.
+    for (std::size_t i = 0; i < opts->guest_ports.size(); ++i) {
+        const auto nic = opts->guest_ports[i].second;
+        const auto fn = static_cast<ak::helm::oar::FunctionNumber>(transports.size() + i);
+        const auto st = (*role)->prepare_function(
+            {.fn = fn,
+             .type = ak::helm::FunctionType::nic_vf,
+             .vm_id = 1,
+             .config = ak::helm::oar::NicConfig{.nic_id = nic, .vni = vni, .mac = mac_of(nic)}});
+        if (st != Status::ok) {
+            std::println(stderr, "{}: prepare_function {} for NIC {:#x} refused", log_name, fn,
+                         nic);
             return EXIT_FAILURE;
         }
     }
@@ -1382,6 +1440,7 @@ auto main(int argc, char** argv) -> int {
         for (const auto& t : taps) {
             fds.push_back({.fd = t->fd, .events = POLLIN, .revents = 0});
         }
+        (*role)->guest_poll_fds(fds);
         (*role)->bulk_poll_fds(fds);  // after the TAPs, before the control FIFO
         if (control >= 0) {
             fds.push_back({.fd = control, .events = POLLIN, .revents = 0});
@@ -1447,6 +1506,11 @@ auto main(int argc, char** argv) -> int {
         if (const auto m = (*role)->vswitch().security_meter(net::geneve::NicId{t->nic})) {
             print_meter(t->nic, *m);
         }
+    }
+    for (std::size_t i = 0; i < guest_ports.size(); ++i) {
+        const auto& c = guest_ports[i]->counters();
+        std::println(stderr, "{}: guest port {} rx {} rx_unattached {} tx {} tx_queue_full {}",
+                     log_name, i, c.rx_frames, c.rx_unattached, c.tx_frames, c.tx_queue_full);
     }
     for (const auto& t : taps) {
         ::close(t->fd);

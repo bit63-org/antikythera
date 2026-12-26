@@ -143,6 +143,13 @@ jobs:
       - name: Frames and streams in network namespaces
         run: sudo tests/stream_netns.sh build/tests/vpc_netns_role
 
+      # tests/guest_port_netns.sh: guest NICs as representors, veth pairs
+      # standing in for a BlueField-2's host functions; the role sets each
+      # function's MAC and switches DHCP, routed and cross-role traffic
+      # (dpu-profiles task 7).
+      - name: Guest ports on representors in network namespaces
+        run: sudo tests/guest_port_netns.sh build/tests/vpc_netns_role
+
       # tests/bulk_netns.sh: a network role with a frame store moves from
       # SMBus-only frames to the bulk channel and back as transfers are cut
       # and the store's link goes down (fleet-scale-networking task 12a).

@@ -34,6 +34,8 @@ constexpr std::uint64_t placeholder_nic_base = 0xFFFF'FFFE'0000'0000;
 constexpr std::chrono::seconds vswitch_poll_interval{1};
 // Metadata packets read from the TUN per poll().
 constexpr std::size_t metadata_budget = 64;
+// Frames read from one guest port per poll().
+constexpr std::size_t guest_port_budget = 64;
 
 // The nat_usage epoch: non-zero and fresh each time the role starts, so
 // helm tells a restart (counters from zero) from a reading.
@@ -244,9 +246,11 @@ NetRole::NetRole(NetRoleConfig config, MapVerifier verifier)
 NetRole::~NetRole() = default;
 
 auto NetRole::create(NetRoleConfig config, const std::vector<NetTransport*>& transports,
-                     MapVerifier verifier, DatagramSender& sender, PeerObserver* observer)
+                     MapVerifier verifier, DatagramSender& sender, PeerObserver* observer,
+                     const std::vector<GuestPort*>& guest_ports)
     -> std::expected<std::unique_ptr<NetRole>, std::string> {
-    if (transports.empty() || transports.size() > std::numeric_limits<oar::FunctionNumber>::max()) {
+    const std::size_t function_count = transports.size() + guest_ports.size();
+    if (function_count == 0 || function_count > std::numeric_limits<oar::FunctionNumber>::max()) {
         return std::unexpected("need between 1 and 65535 functions");
     }
     if (!verifier) {
@@ -334,11 +338,11 @@ auto NetRole::create(NetRoleConfig config, const std::vector<NetTransport*>& tra
                                                         .frame = {p.inner.begin(), p.inner.end()}});
              }});
     role->_started = role->_config.clock();
-    role->_slots.resize(transports.size());
+    role->_slots.resize(function_count);
     // One record per NIC the role can host; the same controller keys sign
     // MapUpdates and InstanceMetadata frames.
-    role->_metadata = std::make_unique<MetadataStore>(role->_config.server_id, transports.size(),
-                                                      role->_verifier);
+    role->_metadata =
+        std::make_unique<MetadataStore>(role->_config.server_id, function_count, role->_verifier);
     if (role->_config.metadata) {
         if (auto r = role->start_metadata(); !r) {
             return std::unexpected(std::format("metadata: {}", r.error()));
@@ -364,6 +368,21 @@ auto NetRole::create(NetRoleConfig config, const std::vector<NetTransport*>& tra
             return std::unexpected(std::format("function {}: {}", i, ok.error()));
         }
     }
+    for (std::size_t i = 0; i < guest_ports.size(); ++i) {
+        const std::size_t n = transports.size() + i;
+        GuestPort* p = guest_ports[i];
+        if (p == nullptr) {
+            return std::unexpected(std::format("function {}: no guest port", n));
+        }
+        const auto fn = static_cast<oar::FunctionNumber>(n);
+        if (auto ok = p->control().set_mac(placeholder_identity(fn, role->_config.mtu.guest_mtu,
+                                                                role->_config.placeholder_board)
+                                               .mac);
+            !ok) {
+            return std::unexpected(std::format("function {}: placeholder MAC: {}", n, ok.error()));
+        }
+        role->_slots[n].port = p;
+    }
     return role;
 }
 
@@ -378,6 +397,19 @@ auto NetRole::attached(oar::FunctionNumber fn) const -> std::optional<geneve::Ni
 auto NetRole::function(oar::FunctionNumber fn) -> VirtioNetFunction* {
     Slot* s = slot(fn);
     return s == nullptr ? nullptr : s->function.get();
+}
+
+auto NetRole::guest_port(oar::FunctionNumber fn) -> GuestPort* {
+    Slot* s = slot(fn);
+    return s == nullptr ? nullptr : s->port;
+}
+
+auto NetRole::guest_poll_fds(std::vector<pollfd>& out) const -> void {
+    for (const auto& s : _slots) {
+        if (s.port != nullptr) {
+            out.push_back({.fd = s.port->poll_fd(), .events = POLLIN, .revents = 0});
+        }
+    }
 }
 
 auto NetRole::function_inventory() -> std::expected<oar::Inventory, oar::Status> {
@@ -409,6 +441,26 @@ auto NetRole::prepare_function(const oar::PrepareFunction& request) -> oar::Stat
     const NicIdentity identity{.nic_id = nic, .mac = cfg->mac, .mtu = _config.mtu.guest_mtu};
     if (!validate(identity)) {
         return oar::Status::bad_request;
+    }
+    if (s->port != nullptr) {
+        // The host function takes helm's MAC before any frame of the NIC's
+        // is switched; a failure leaves the placeholder in place.
+        if (!s->port->control().set_mac(identity.mac)) {
+            static_cast<void>(s->port->control().set_mac(
+                placeholder_identity(request.fn, _config.mtu.guest_mtu, _config.placeholder_board)
+                    .mac));
+            return oar::Status::failed;
+        }
+        if (!_vswitch->attach(nic, *s->port, _config.mtu.guest_mtu)) {
+            static_cast<void>(s->port->control().set_mac(
+                placeholder_identity(request.fn, _config.mtu.guest_mtu, _config.placeholder_board)
+                    .mac));
+            return oar::Status::failed;
+        }
+        s->nic = nic;
+        _nic_vnis.insert_or_assign(cfg->nic_id, cfg->vni);
+        _security_nic_vnis.insert_or_assign(cfg->nic_id, cfg->vni);
+        return oar::Status::ok;
     }
     if (!s->function->reassign(identity)) {
         return oar::Status::failed;
@@ -516,11 +568,16 @@ auto NetRole::release(oar::FunctionNumber fn, Slot& s) -> bool {
         }
         s.nic.reset();
     }
+    const auto placeholder =
+        placeholder_identity(fn, _config.mtu.guest_mtu, _config.placeholder_board);
+    if (s.port != nullptr) {
+        // The host function goes back to its placeholder MAC, attached or
+        // not: cleaning is how helm gets a known-empty function.
+        return s.port->control().set_mac(placeholder.mac).has_value();
+    }
     // Resets the function (queues, interrupts, driver state) even if it was
     // never attached: cleaning is how helm gets a known-empty function.
-    return s.function
-        ->reassign(placeholder_identity(fn, _config.mtu.guest_mtu, _config.placeholder_board))
-        .has_value();
+    return s.function->reassign(placeholder).has_value();
 }
 
 auto NetRole::clean_function(const oar::CleanFunction& request) -> oar::Status {
@@ -1500,12 +1557,23 @@ auto NetRole::poll() -> bool {
         take_lookups();
     }
     for (auto& s : _slots) {
+        if (s.port != nullptr) {
+            more = s.port->pump(*_vswitch, s.nic, guest_port_budget) == guest_port_budget || more;
+            continue;
+        }
         more = s.function->pci().poll() || more;
     }
     if (_md_tap) {
         // The kernel's replies first, then the connections they feed.
         more = _md_tap->poll(metadata_budget) || more;
         _md_server->run_once(_config.clock(), std::chrono::milliseconds::zero());
+    }
+    // Last: whatever the underlay, the ports and the metadata service
+    // delivered this pass goes out together.
+    for (auto& s : _slots) {
+        if (s.port != nullptr) {
+            s.port->flush();
+        }
     }
     return more;
 }

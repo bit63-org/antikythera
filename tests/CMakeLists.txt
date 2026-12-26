@@ -80,6 +80,7 @@ ak_add_test(volume_engine_test       SOURCES volume_engine_test.cpp       LIBS a
 ak_add_test(drive_health_test        SOURCES drive_health_test.cpp        LIBS ak::oar_blk)
 ak_add_test(file_backend_test        SOURCES file_backend_test.cpp        LIBS ak::oar_blk)
 ak_add_test(net_role_test            SOURCES net_role_test.cpp            LIBS ak::oar_net_role ak::hull OpenSSL::Crypto)
+ak_add_test(guest_port_test          SOURCES guest_port_test.cpp          LIBS ak::oar_net_role ak::hull OpenSSL::Crypto)
 ak_add_test(blk_role_test            SOURCES blk_role_test.cpp            LIBS ak::oar_blk_role ak::hold_server)
 ak_add_test(image_manifest_test      SOURCES image_manifest_test.cpp      LIBS ak::objstore)
 ak_add_test(host_image_pack_test     SOURCES host_image_pack_test.cpp     LIBS ak::objstore)
@@ -385,6 +386,12 @@ set_tests_properties(certified_netns PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 add_test(NAME stream_netns
          COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/stream_netns.sh $<TARGET_FILE:vpc_netns_role>)
 set_tests_properties(stream_netns PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+# Guest ports on representors (dpu-profiles task 7): veth pairs stand in
+# for a BlueField-2's host functions and their representors. Root only,
+# like vpc_netns; CI runs tests/guest_port_netns.sh under sudo.
+add_test(NAME guest_port_netns
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/guest_port_netns.sh $<TARGET_FILE:vpc_netns_role>)
+set_tests_properties(guest_port_netns PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 # The bulk channel's fallback (fleet-scale-networking task 12a): a role
 # with a frame store moves from SMBus-only frames to the bulk channel and
 # back as the store cuts transfers and its link goes down. Root only;

@@ -149,9 +149,15 @@ processes.
     `--uplink vfio:BDF` (virtio), `dpdk:BDF` or the xdp netdev, and the
     board's jail owns a VFIO uplink's group while it runs; a VLAN control
     port adds `--control-vlan N --control-function <socket>`. hull.conf
-    is the provisioning file that carries it. Left: 9b, oar-net's
-    control function bridged to that VLAN; the hull-init and agent
-    wiring that calls these (with 5b)
+    is the provisioning file that carries it
+  - 9b built (oar-net): `ControlPort` bridges a virtio-net function of
+    the role's own to the control VLAN on its `UplinkEndpoint` (guest
+    frames tagged on the way out, that VLAN's frames untagged on the
+    way in, guest-tagged 802.1Q/802.1ad frames dropped);
+    `ak-oar-net --control-vlan N --control-function SOCKET
+    [--control-mac MAC]`, only with `--uplink`. The function is outside
+    the VSwitch, so no helm mapping names it. Left: the hull-init and
+    agent wiring that calls 9a (with 5b)
   - _Requirements: 6.4, 6.5_
 
 - [ ] 10. Helm disk, boot slots and installer

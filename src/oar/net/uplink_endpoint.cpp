@@ -117,6 +117,25 @@ auto UplinkEndpoint::send_to(const Ipv6Address& dst, std::uint16_t dst_port,
     return true;
 }
 
+auto UplinkEndpoint::set_vlan_tap(std::uint16_t vid, std::function<void(std::span<std::byte>)> tap)
+    -> void {
+    _tap_vid = vid;
+    _tap = std::move(tap);
+}
+
+auto UplinkEndpoint::clear_vlan_tap() -> void {
+    _tap = nullptr;
+}
+
+auto UplinkEndpoint::send_frame(std::span<const std::byte> frame) -> bool {
+    if (!_port->send(frame)) {
+        return false;
+    }
+    _port->flush();
+    ++_counters.tx_frames;
+    return true;
+}
+
 auto UplinkEndpoint::receive(std::span<std::byte> buffer) -> std::optional<Datagram> {
     maybe_tick();
     std::optional<Datagram> out;
@@ -125,6 +144,12 @@ auto UplinkEndpoint::receive(std::span<std::byte> buffer) -> std::optional<Datag
     // One frame at a time, until a datagram or nothing is left.
     for (;;) {
         const auto got = _port->receive(1, [&](std::span<std::byte> f) {
+            if (_tap && f.size() >= eth_size + 4 && get16(f, 12) == 0x8100 &&
+                (get16(f, 14) & 0x0FFFU) == _tap_vid) {
+                ++_counters.rx_vlan;
+                _tap(f);
+                return;
+            }
             if (_link->receive(f, now)) {
                 ++_counters.rx_neighbor;
                 return;

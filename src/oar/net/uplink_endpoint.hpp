@@ -39,6 +39,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -76,6 +77,8 @@ struct UplinkEndpointCounters {
     std::uint64_t rx_neighbor{0};  // ARP and ND, consumed by the link
     std::uint64_t rx_other{0};     // not IPv6 UDP to the VTEP's port
     std::uint64_t rx_checksum{0};  // UDP checksum missing or wrong
+    std::uint64_t rx_vlan{0};      // tagged for the VLAN tap, handed to it
+    std::uint64_t tx_frames{0};    // raw frames sent for the tap's owner
 };
 
 class UplinkEndpoint final : public DatagramEndpoint {
@@ -104,6 +107,13 @@ public:
         return _counters;
     }
     [[nodiscard]] auto link() const noexcept -> const edge::OutsideLink& { return *_link; }
+
+    // The control port's VLAN (task 9b): frames tagged with `vid` go to
+    // `tap`, tag and all, instead of being dropped; one tap at a time.
+    auto set_vlan_tap(std::uint16_t vid, std::function<void(std::span<std::byte>)> tap) -> void;
+    auto clear_vlan_tap() -> void;
+    // Sends one whole Ethernet frame as given, at once.
+    [[nodiscard]] auto send_frame(std::span<const std::byte> frame) -> bool;
     [[nodiscard]] auto port() noexcept -> UplinkPort& { return *_port; }
 
 private:
@@ -115,6 +125,8 @@ private:
     std::unique_ptr<edge::OutsideLink> _link;
     edge::LinkClock::time_point _last_tick{};
     UplinkEndpointCounters _counters{};
+    std::uint16_t _tap_vid{0};
+    std::function<void(std::span<std::byte>)> _tap;
 };
 
 }  // namespace ak::oar::net

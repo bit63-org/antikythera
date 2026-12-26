@@ -22,7 +22,8 @@
 //     2 remove_controller body: none
 //     3 storage_up        body: none; fds: the stream to the storage VM's
 //                         vfio-user port for this controller
-//     4 storage_down      body: none (hull fenced the storage VM)
+//     4 storage_down      body: none (hull fenced the storage VM; one per
+//                         controller)
 //     5 notify_listener   controller 0, body: none; fds: the listening
 //                         socket the storage VM's notify connections reach
 //   relay -> hull

@@ -16,6 +16,7 @@
 #include <array>
 #include <cstdint>
 #include <chrono>
+#include <cstdio>
 #include <deque>
 #include <map>
 #include <memory>
@@ -120,12 +121,74 @@ BOOST_AUTO_TEST_CASE(numbers, *boost::unit_test::timeout(unit_timeout_seconds)) 
     BOOST_TEST((ak::hull::window_address(31) == WindowAddress{.segment = 1, .device = 31}));
     BOOST_TEST((ak::hull::window_address(32) == WindowAddress{.segment = 2, .device = 1}));
     BOOST_TEST((ak::hull::window_address(ak::hull::max_storage_vm_windows) ==
-                WindowAddress{.segment = ak::hull::storage_vm_pci_segments - 1, .device = 31}));
+                WindowAddress{.segment = 2, .device = 31}));
+    // Doorbells after them, up to the last segment, for 64 functions.
+    BOOST_TEST(ak::hull::doorbell_device_id(5) == "ak-db-5");
+    BOOST_TEST((ak::hull::doorbell_address(0) == WindowAddress{.segment = 3, .device = 1}));
+    BOOST_TEST((ak::hull::doorbell_address(31) == WindowAddress{.segment = 4, .device = 1}));
+    BOOST_TEST((ak::hull::doorbell_address(63) ==
+                WindowAddress{.segment = ak::hull::storage_vm_pci_segments - 1, .device = 2}));
+    BOOST_TEST(ak::hull::storage_vm_controller_port(3) == 4099U);
+    BOOST_TEST(ak::hull::storage_vm_controller_port(0) > ak::hull::storage_vm_sideband_port);
     const StorageVmRule rule{.number = 2, .cpus = {6, 7, 8}, .memory_mib = 3000};
     const auto a = ak::hull::storage_vm_allocation(rule);
     BOOST_TEST(a.vm_id == ak::hull::storage_vm_vm_id(2));
     BOOST_TEST(a.vcpus == 3U);
     BOOST_TEST(a.hugepages == 3U);
+}
+
+BOOST_AUTO_TEST_CASE(doorbells_are_made_once_and_kept,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto dir = fs::temp_directory_path() / ("storage_vm_db_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const StorageVmRule rule{.number = 2, .cpus = {6, 7, 8}, .slot = 4, .functions = 2};
+    const auto devices = ak::hull::prepare_doorbells(dir, rule, ::getgid());
+    BOOST_TEST_REQUIRE(devices.has_value());
+    BOOST_TEST_REQUIRE(devices->size() == 2U);
+    const auto& d1 = (*devices)[1];
+    BOOST_TEST(d1.id == "ak-db-1");
+    BOOST_TEST(d1.file == dir / "sv-2" / "fn-1");
+    BOOST_TEST(d1.size == ak::hull::storage_vm_doorbell_size);
+    BOOST_TEST(d1.segment == 3U);
+    BOOST_TEST(d1.device == 2U);
+    BOOST_TEST(fs::file_size(d1.file) == ak::hull::storage_vm_doorbell_size);
+    BOOST_TEST(((fs::status(d1.file).permissions() & fs::perms::mask) ==
+                (fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read |
+                 fs::perms::group_write)));
+    // A tenant's doorbell survives the storage VM's next launch.
+    {
+        std::FILE* f = std::fopen(d1.file.c_str(), "r+b");
+        BOOST_TEST_REQUIRE(f != nullptr);
+        BOOST_TEST(std::fputs("db", f) >= 0);
+        BOOST_TEST(std::fclose(f) == 0);
+    }
+    BOOST_TEST_REQUIRE(ak::hull::prepare_doorbells(dir, rule, ::getgid()).has_value());
+    std::array<char, 2> head{};
+    {
+        std::FILE* f = std::fopen(d1.file.c_str(), "rb");
+        BOOST_TEST_REQUIRE(f != nullptr);
+        BOOST_TEST(std::fread(head.data(), 1, head.size(), f) == head.size());
+        BOOST_TEST(std::fclose(f) == 0);
+    }
+    BOOST_TEST((head == std::array<char, 2>{'d', 'b'}));
+    BOOST_TEST(fs::file_size(d1.file) == ak::hull::storage_vm_doorbell_size);
+    fs::remove_all(dir);
+}
+
+BOOST_AUTO_TEST_CASE(doorbells_are_in_the_configuration,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const ak::hull::Allocation a{.vm_id = 1, .vcpus = 1, .cpus = {4}, .hugepages = 1};
+    const ak::hull::BootPayload payload{
+        .firmware = {}, .kernel = "/k", .cmdline = {}, .initramfs = {}};
+    const auto j = ak::hull::vm_config_json(
+        a, payload,
+        {.ivshmem = {{.id = "ak-db-0", .file = "/d/0", .size = 16384, .segment = 3, .device = 1},
+                     {.id = "ak-db-1", .file = "/d/1", .size = 16384, .segment = 3, .device = 2}}});
+    BOOST_TEST(j.find(R"(,"ivshmem":[{"path":"/d/0","size":16384,"id":"ak-db-0","pci_segment":3,)"
+                      R"("pci_device_id":1},{"path":"/d/1","size":16384,"id":"ak-db-1",)"
+                      R"("pci_segment":3,"pci_device_id":2}])") != std::string::npos,
+               j);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

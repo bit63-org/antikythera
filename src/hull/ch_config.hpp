@@ -67,6 +67,17 @@ struct MemoryZone {
     friend auto operator==(const MemoryZone&, const MemoryZone&) -> bool = default;
 };
 
+// A memory window present from boot (Cloud Hypervisor's ivshmem, patch
+// 0001): a storage VM's doorbell pages.
+struct IvshmemDevice {
+    std::string id;
+    std::filesystem::path file;
+    std::uint64_t size{0};
+    std::uint16_t segment{0};
+    std::uint8_t device{0};
+    friend auto operator==(const IvshmemDevice&, const IvshmemDevice&) -> bool = default;
+};
+
 struct VmExtras {
     std::optional<VsockDevice> vsock{};
     bool prefault{false};
@@ -85,6 +96,8 @@ struct VmExtras {
     // PCI segments (Cloud Hypervisor's platform.num_pci_segments): a
     // storage VM puts its windows on segments 1 and up. 1 is the default.
     std::uint16_t pci_segments{1};
+    // ivshmem devices in the configuration, so they exist at boot.
+    std::vector<IvshmemDevice> ivshmem{};
     friend auto operator==(const VmExtras&, const VmExtras&) -> bool = default;
 };
 

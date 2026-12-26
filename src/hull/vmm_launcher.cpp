@@ -166,6 +166,8 @@ auto default_vmm_paths() -> std::vector<PathRule> {
         // Tenants' RAM files, for a tenant's VMM and a storage VM's alike;
         // file modes keep each to its own (hull/tenant_memory.hpp).
         memory_dir_rule(default_memory_dir),
+        // Storage VMs' doorbell pages; again modes keep each VMM to its own.
+        {.path = default_doorbell_dir, .access = PathAccess::read_write},
     };
 }
 

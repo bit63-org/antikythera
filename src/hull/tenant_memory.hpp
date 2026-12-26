@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "hull/ch_config.hpp"
@@ -37,6 +38,8 @@ namespace ak::hull {
 
 // hull-init mounts hugetlbfs (1 GiB pages) here.
 inline constexpr std::string_view default_memory_dir = "/run/hull/mem";
+// Storage VMs' doorbell pages (hull/storage_vm_supervisor.hpp), on /run's tmpfs.
+inline constexpr std::string_view default_doorbell_dir = "/run/hull/doorbell";
 
 // `bytes` as power-of-two pieces, largest first; nothing for 0.
 [[nodiscard]] auto power_of_two_zones(std::uint64_t bytes) -> std::vector<std::uint64_t>;

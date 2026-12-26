@@ -66,6 +66,18 @@ auto vm_config_json(const Allocation& allocation, const BootPayload& payload,
         }
     }
     j += "},\"serial\":{\"mode\":\"Off\"},\"console\":{\"mode\":\"Off\"}";
+    if (!extras.ivshmem.empty()) {
+        j += ",\"ivshmem\":[";
+        for (std::size_t i = 0; i < extras.ivshmem.size(); ++i) {
+            const auto& d = extras.ivshmem[i];
+            j += i == 0 ? "{" : ",{";
+            j += "\"path\":" + json::quote(d.file.native()) +
+                 ",\"size\":" + std::to_string(d.size) + ",\"id\":" + json::quote(d.id) +
+                 ",\"pci_segment\":" + std::to_string(d.segment) +
+                 ",\"pci_device_id\":" + std::to_string(d.device) + "}";
+        }
+        j += "]";
+    }
     if (extras.tpm) {
         j += ",\"tpm\":{\"socket\":" + json::quote(extras.tpm->native()) + "}";
     }

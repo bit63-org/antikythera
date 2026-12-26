@@ -52,6 +52,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <string>
 #include <variant>
 #include <vector>
@@ -60,6 +61,7 @@
 #include "hull/helm_supervisor.hpp"
 #include "hull/kvm_config.hpp"
 #include "hull/resource_allocator.hpp"
+#include "hull/tenant_memory.hpp"
 #include "hull/vmm_launcher.hpp"
 #include "proto/host_image.hpp"
 #include "proto/report.hpp"
@@ -86,19 +88,27 @@ namespace ak::hull {
 }
 
 inline constexpr std::uint32_t storage_vm_cid = 3;
-// The vsock ports the storage VM listens on: the relay's control
-// channel, the relay's notify channel, and the oar-blk sideband helm
-// reaches through hull.
-inline constexpr std::uint32_t storage_vm_relay_port = 2048;
+// vsock ports. The storage VM's controller for function f listens on
+// storage_vm_controller_port(f) (libvfio-user's vsock transport, one
+// port per controller), where hull connects for the relay. The storage
+// VM connects out to the notify port (hull's listener, handed to the
+// relay) and listens on the oar-blk sideband port helm reaches through
+// hull.
 inline constexpr std::uint32_t storage_vm_notify_port = 2049;
 inline constexpr std::uint32_t storage_vm_sideband_port = 2050;
+inline constexpr std::uint32_t storage_vm_controller_port_base = 4096;
+[[nodiscard]] constexpr auto storage_vm_controller_port(std::uint16_t function) noexcept
+    -> std::uint32_t {
+    return storage_vm_controller_port_base + function;
+}
 
 // Window IDs run from 1 to max_storage_vm_windows; window n is VMM device
 // "ak-win-<n>" at PCI segment 1 + (n - 1) / 31, device 1 + (n - 1) % 31
-// (device 0 of a segment is its host bridge). A storage VM has
-// storage_vm_pci_segments segments: its own devices on 0.
+// (device 0 of a segment is its host bridge). Function f's doorbell page
+// is device "ak-db-<f>" at segment 3 + f / 31, device 1 + f % 31. A
+// storage VM has storage_vm_pci_segments segments: its own devices on 0.
 inline constexpr std::uint32_t max_storage_vm_windows = 62;
-inline constexpr std::uint16_t storage_vm_pci_segments = 3;
+inline constexpr std::uint16_t storage_vm_pci_segments = 6;
 inline constexpr std::uint64_t storage_vm_memlock_margin = std::uint64_t{256} << 20U;
 
 [[nodiscard]] auto window_device_id(std::uint32_t window) -> std::string;
@@ -109,6 +119,24 @@ struct WindowAddress {
     friend auto operator==(const WindowAddress&, const WindowAddress&) -> bool = default;
 };
 [[nodiscard]] auto window_address(std::uint32_t window) -> WindowAddress;
+
+// Doorbell pages (design "Doorbells"): one file per function, mirroring
+// NVMe BAR0 as SPDK's vfio-user transport lays it out (16 KiB, doorbells
+// from 0x1000). The relay gives the file to the tenant as BAR0's
+// sparse-mmap area and the storage VM has it from boot as a window, so a
+// doorbell write is a store its reactor sees. The files outlive storage
+// VM restarts, since a tenant keeps its mapping: <dir>/sv-<n>/fn-<f>,
+// directory 0711, files 0660 owned by root with the VMM's group.
+inline constexpr std::uint64_t storage_vm_doorbell_size = 0x4000;
+[[nodiscard]] auto doorbell_device_id(std::uint16_t function) -> std::string;
+[[nodiscard]] auto doorbell_address(std::uint16_t function) -> WindowAddress;
+[[nodiscard]] auto doorbell_file(const std::filesystem::path& dir, std::uint8_t number,
+                                 std::uint16_t function) -> std::filesystem::path;
+// Creates storage VM `rule.number`'s doorbell files, or keeps those that
+// exist (their contents too), and gives them group `gid`: the ivshmem
+// devices for its configuration. The errno on failure.
+[[nodiscard]] auto prepare_doorbells(const std::filesystem::path& dir, const StorageVmRule& rule,
+                                     gid_t gid) -> std::expected<std::vector<IvshmemDevice>, int>;
 
 // --- The VM -----------------------------------------------------------------------
 
@@ -164,8 +192,12 @@ public:
 class JailedStorageVmLauncher final : public StorageVmLauncher {
 public:
     JailedStorageVmLauncher(VmmLauncher& vmm, std::map<std::uint8_t, BootPayload> payloads,
-                            std::filesystem::path run_dir)
-        : _vmm{&vmm}, _payloads{std::move(payloads)}, _run_dir{std::move(run_dir)} {}
+                            std::filesystem::path run_dir,
+                            std::filesystem::path doorbell_dir = default_doorbell_dir)
+        : _vmm{&vmm},
+          _payloads{std::move(payloads)},
+          _run_dir{std::move(run_dir)},
+          _doorbell_dir{std::move(doorbell_dir)} {}
 
     [[nodiscard]] auto launch(const StorageVmRule& rule, std::span<const HelmFunction> functions)
         -> std::expected<std::unique_ptr<StorageVm>, LaunchFailure> override;
@@ -174,6 +206,7 @@ private:
     VmmLauncher* _vmm;
     std::map<std::uint8_t, BootPayload> _payloads;  // by storage VM number
     std::filesystem::path _run_dir;
+    std::filesystem::path _doorbell_dir;
 };
 
 // --- The supervisor ---------------------------------------------------------------

@@ -108,6 +108,13 @@ oar-blk's block layer.
     1 + (n-1)%31, the storage VM has 3 segments), all of a tenant's or
     none; the storage VM VMM's RLIMIT_MEMLOCK raised before windows are
     added and lowered after they go (`VmmHandle::set_memlock`).
+  - 5c-2 done: doorbell pages, one 16 KiB file per function in
+    `/run/hull/doorbell/sv-<n>/fn-<f>`, kept across storage VM restarts
+    and in its configuration from boot (ivshmem "ak-db-<f>" at segment
+    3 + f/31, device 1 + f%31; 6 PCI segments); controller vsock ports
+    4096 + function; `hull/storage_relay_host` (Cloud Hypervisor hybrid
+    vsock CONNECT and `<socket>_<port>` listeners, the window table from
+    zone files, and hull's end of the relay control channel).
   - left (5c): the relay process per storage VM and attach of
     `vfio-user storage-vm` functions through it, IOMMU group check of
     each drive at boot, storage role certificate, tenant pinned to its

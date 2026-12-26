@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #include "oar/blk/spdk/ak_bdev.hpp"
+#include "oar/blk/spdk/attach_keys.hpp"
 #include "oar/blk/spdk/storage_transport.hpp"
 #include "oar/blk/spdk/volume_controller.hpp"
 #include "oar/blk/volume_engine.hpp"
@@ -41,6 +42,7 @@
 
 extern "C" {
 #include <spdk/env.h>
+#include <spdk/keyring.h>
 #include <spdk/nvme.h>
 #include <spdk/nvme_spec.h>
 #include <spdk/nvmf.h>
@@ -72,6 +74,20 @@ auto free_port() -> int {
     ::close(fd);
     BOOST_REQUIRE(bound);
     return ntohs(a.sin_port);
+}
+
+// Per-attachment credentials as helm would draw them (DHHC-1, 32-byte
+// keys with their CRC-32).
+constexpr std::string_view guest_nqn =
+    "nqn.2014-08.org.nvmexpress:uuid:7d1c5a3e-0b6f-4c2e-9a51-3f0e8d2a6b11";
+constexpr std::string_view other_nqn =
+    "nqn.2014-08.org.nvmexpress:uuid:7d1c5a3e-0b6f-4c2e-9a51-3f0e8d2a6b22";
+constexpr std::string_view secret_a = "DHHC-1:00:BRAbJjE8R1JdaHN+iZSfqrXAy9bh7PcCDRgjLjlET1qdgx2T:";
+constexpr std::string_view secret_b = "DHHC-1:00:KjVAS1ZhbHeCjZijrrnEz9rl8PsGERwnMj1IU15pdH/AYcys:";
+constexpr std::string_view secret_c = "DHHC-1:00:T1plcHuGkZynsr3I097p9P8KFSArNkFMV2JteIOOmaRZEos7:";
+
+auto guest_access() -> sb::HostAccess {
+    return {.host_nqn = std::string{guest_nqn}, .secret = std::string{secret_a}};
 }
 
 auto listen_on(int port) -> std::string {
@@ -176,7 +192,8 @@ struct Volume {
     std::unique_ptr<sb::VolumeController> controller;
     int port{0};
 
-    Volume(char last, bool read_only) : id{volume_id(last)}, bdev{"ak-" + id}, port{free_port()} {
+    Volume(char last, bool read_only, std::optional<sb::HostAccess> host = guest_access())
+        : id{volume_id(last)}, bdev{"ak-" + id}, port{free_port()} {
         auto mem = std::make_unique<MemoryBackend>(blocks * bs);
         backend = mem.get();
         for (std::size_t i = 0; i < mem->data.size(); ++i) {
@@ -198,7 +215,10 @@ struct Volume {
             made = (*r)->engine().deliver_key(blk::XtsKey{key}).has_value();
         });
         BOOST_REQUIRE(made);
-        auto c = create({.volume_id = id, .bdev_name = bdev, .listen = listen_on(port)});
+        auto c = create({.volume_id = id,
+                         .bdev_name = bdev,
+                         .listen = listen_on(port),
+                         .host = std::move(host)});
         BOOST_REQUIRE_MESSAGE(c.has_value(),
                               "create: " << (c ? "" : sb::to_string(c.error().kind)));
         controller = std::move(*c);
@@ -239,8 +259,23 @@ struct Host {
 
     static inline spdk_nvme_ctrlr* attached = nullptr;
 
-    // Connects to `port`; false if it could not.
+    // What the guest's initiator presents: its NQN, the secret it proves
+    // and, for bidirectional authentication, the one it expects back.
+    struct Credentials {
+        std::string_view host_nqn{guest_nqn};
+        std::string_view secret{secret_a};
+        std::string_view ctrlr_secret{};
+    };
+    std::optional<sb::AttachKey> key;
+    std::optional<sb::AttachKey> ctrlr_key;
+
+    // Connects to `port` as the attachment's guest; false if it could not.
     auto connect(int port, std::string_view nqn) -> bool {
+        return connect(port, nqn, Credentials{});
+    }
+
+    // Connects to `port` with `creds`; false if it could not.
+    auto connect(int port, std::string_view nqn, const Credentials& creds) -> bool {
         spdk_nvme_transport_id trid{};
         const std::string s = listen_on(port) + " subnqn:" + std::string{nqn};
         if (spdk_nvme_transport_id_parse(&trid, s.c_str()) != 0) {
@@ -250,8 +285,25 @@ struct Host {
         bool failed = false;
         attached = nullptr;
         app().run([&] {
+            key.reset();
+            ctrlr_key.reset();
+            if (!creds.secret.empty()) {
+                if (auto k = sb::AttachKey::add("test-initiator", creds.secret)) {
+                    key = std::move(*k);
+                }
+            }
+            if (!creds.ctrlr_secret.empty()) {
+                if (auto k = sb::AttachKey::add("test-initiator-ctrlr", creds.ctrlr_secret)) {
+                    ctrlr_key = std::move(*k);
+                }
+            }
             spdk_nvme_ctrlr_opts opts{};
             spdk_nvme_ctrlr_get_default_ctrlr_opts(&opts, sizeof(opts));
+            const auto n = std::min(creds.host_nqn.size(), sizeof(opts.hostnqn) - 1);
+            std::memcpy(opts.hostnqn, creds.host_nqn.data(), n);
+            opts.hostnqn[n] = '\0';
+            opts.dhchap_key = key ? key->key() : nullptr;
+            opts.dhchap_ctrlr_key = ctrlr_key ? ctrlr_key->key() : nullptr;
             probe = spdk_nvme_connect_async(
                 &trid, &opts,
                 [](void* /*ctx*/, const spdk_nvme_transport_id* /*t*/, spdk_nvme_ctrlr* c,
@@ -303,6 +355,10 @@ struct Host {
         }
         ctrlr = nullptr;
         qpair = nullptr;
+        app().run([this] {
+            key.reset();
+            ctrlr_key.reset();
+        });
     }
 
     Host() = default;
@@ -444,12 +500,128 @@ BOOST_AUTO_TEST_CASE(refusals) {
                                     .listen = "no transport here"})) == "bad_listen");
     BOOST_TEST(kind(Volume::create({.volume_id = volume_id('3'),
                                     .bdev_name = "no-such-bdev",
-                                    .listen = listen_on(free_port())})) == "namespace_failed");
-    // The failed create left nothing behind: the same volume comes up.
+                                    .listen = listen_on(free_port()),
+                                    .host = guest_access()})) == "namespace_failed");
+    // The failed create left nothing behind, keys included: the same
+    // volume comes up.
     Volume v{'3', false};
-    BOOST_TEST(kind(Volume::create(
-                   {.volume_id = v.id, .bdev_name = v.bdev, .listen = listen_on(free_port())})) ==
-               "exists");
+    BOOST_TEST(kind(Volume::create({.volume_id = v.id,
+                                    .bdev_name = v.bdev,
+                                    .listen = listen_on(free_port()),
+                                    .host = guest_access()})) == "exists");
+}
+
+BOOST_AUTO_TEST_CASE(a_network_listener_needs_one_host_and_its_secret) {
+    BOOST_TEST_REQUIRE(app().ok());
+    const auto kind = [](const sb::ControllerParams& p) {
+        auto c = Volume::create(p);
+        return std::string{c ? "created" : sb::to_string(c.error().kind)};
+    };
+    const auto params = [](sb::HostAccess h) {
+        return sb::ControllerParams{.volume_id = volume_id('5'),
+                                    .bdev_name = "x",
+                                    .listen = listen_on(free_port()),
+                                    .host = std::move(h)};
+    };
+    // Anything on the network reaches a TCP listener, so it needs a host.
+    BOOST_TEST(kind({.volume_id = volume_id('5'), .bdev_name = "x", .listen = listen_on(1)}) ==
+               "bad_host");
+    BOOST_TEST(kind(params({.host_nqn = "", .secret = std::string{secret_a}})) == "bad_host");
+    BOOST_TEST(kind(params({.host_nqn = "host-a", .secret = std::string{secret_a}})) == "bad_host");
+    BOOST_TEST(kind(params({.host_nqn = std::string{guest_nqn}, .secret = "hunter2"})) ==
+               "bad_host");
+    BOOST_TEST(kind(params({.host_nqn = std::string{guest_nqn},
+                            .secret = std::string{secret_a},
+                            .ctrlr_secret = std::string{secret_a}})) == "bad_host");
+}
+
+BOOST_AUTO_TEST_CASE(only_the_attachments_host_with_its_secret_connects) {
+    BOOST_TEST_REQUIRE(app().ok());
+    Volume v{'6', false};
+    {
+        Host wrong_secret;
+        BOOST_TEST(!wrong_secret.connect(v.port, v.controller->nqn(), {.secret = secret_b}));
+    }
+    {
+        Host no_secret;
+        BOOST_TEST(!no_secret.connect(v.port, v.controller->nqn(), {.secret = ""}));
+    }
+    {
+        // Another guest that learned this attachment's secret still has
+        // the wrong NQN.
+        Host other;
+        BOOST_TEST(!other.connect(v.port, v.controller->nqn(), {.host_nqn = other_nqn}));
+    }
+    Host h;
+    BOOST_TEST_REQUIRE(h.connect(v.port, v.controller->nqn()));
+    DmaBuffer buf{bs};
+    BOOST_TEST(h.io(false, 0, 1, buf.p).ok());
+}
+
+BOOST_AUTO_TEST_CASE(bidirectional_authentication_checks_the_controller_too) {
+    BOOST_TEST_REQUIRE(app().ok());
+    auto access = guest_access();
+    access.ctrlr_secret = std::string{secret_c};
+    Volume v{'7', false, access};
+    {
+        // A target that cannot prove the controller secret is refused by
+        // the initiator.
+        Host h;
+        BOOST_TEST(!h.connect(v.port, v.controller->nqn(), {.ctrlr_secret = secret_b}));
+    }
+    Host h;
+    BOOST_TEST_REQUIRE(h.connect(v.port, v.controller->nqn(), {.ctrlr_secret = secret_c}));
+}
+
+BOOST_AUTO_TEST_CASE(attachment_keys_stay_in_memory_and_go_with_their_owner) {
+    BOOST_TEST_REQUIRE(app().ok());
+    BOOST_TEST(sb::is_dhchap_secret(secret_a));
+    BOOST_TEST(!sb::is_dhchap_secret("DHHC-1:00:"));
+    BOOST_TEST(!sb::is_dhchap_secret("DHHC-1:0g:BRAbJjE8R1JdaHN+:"));
+    BOOST_TEST(!sb::is_dhchap_secret("DHHC-1:00:BRAb JjE8:"));
+    BOOST_TEST(!sb::is_dhchap_secret("DHHC-1:00:BRAbJjE8"));  // no closing colon
+    BOOST_TEST(!sb::is_dhchap_secret(std::string(300, 'A')));
+    // No Boost checks on the app thread: results come back to check here.
+    struct Seen {
+        bool added{false};
+        std::string material;
+        int duplicate{0};
+        int colon{0};
+        int plain{0};
+        bool held_while_owned{false};
+        bool gone_after{false};
+        bool name_reusable{false};
+    } seen;
+    app().run([&seen] {
+        auto a = sb::AttachKey::add("k-one", secret_a);
+        seen.added = a.has_value();
+        if (!a) {
+            return;
+        }
+        std::array<char, 256> buf{};
+        const int n = spdk_key_get_key(a->key(), buf.data(), static_cast<int>(buf.size()));
+        seen.material.assign(buf.data(), n > 0 ? static_cast<std::size_t>(n) : 0);
+        seen.duplicate = sb::AttachKey::add("k-one", secret_b).error();
+        seen.colon = sb::AttachKey::add("ns:k-two", secret_b).error();
+        seen.plain = sb::AttachKey::add("k-two", "plain").error();
+        {
+            const sb::AttachKey moved = std::move(*a);
+            spdk_key* k = spdk_keyring_get_key("k-one");
+            seen.held_while_owned = k != nullptr;
+            spdk_keyring_put_key(k);
+        }
+        seen.gone_after = spdk_keyring_get_key("k-one") == nullptr;
+        seen.name_reusable = sb::AttachKey::add("k-one", secret_b).has_value();
+    });
+    BOOST_TEST_REQUIRE(seen.added);
+    BOOST_TEST(seen.material == secret_a);
+    BOOST_TEST(seen.duplicate == -EEXIST);
+    BOOST_TEST(seen.colon == -EINVAL);
+    BOOST_TEST(seen.plain == -EINVAL);
+    BOOST_TEST(seen.held_while_owned);
+    // Gone with its owner: the name is free again.
+    BOOST_TEST(seen.gone_after);
+    BOOST_TEST(seen.name_reusable);
 }
 
 BOOST_AUTO_TEST_CASE(destroy_takes_the_device_away) {
@@ -462,9 +634,11 @@ BOOST_AUTO_TEST_CASE(destroy_takes_the_device_away) {
     v.destroy();
     Host late;
     BOOST_TEST(!late.connect(v.port, sb::volume_nqn(v.id)));
-    // The NQN is free again.
-    auto again =
-        Volume::create({.volume_id = v.id, .bdev_name = v.bdev, .listen = listen_on(v.port)});
+    // The NQN and the volume's key names are free again.
+    auto again = Volume::create({.volume_id = v.id,
+                                 .bdev_name = v.bdev,
+                                 .listen = listen_on(v.port),
+                                 .host = guest_access()});
     BOOST_TEST_REQUIRE(again.has_value());
     v.controller = std::move(*again);
 }

@@ -30,6 +30,15 @@
 // from the vfio-user transport: its max_qpairs_per_ctrlr is the per-
 // controller queue cap (Requirement 2.4: the cap plus the admin queue).
 //
+// Access: a tenant controller's listener is a socket only that tenant's
+// VMM holds, so any host may connect. A controller on a network transport
+// (NVMe/TCP to a guest's own initiator, dpu-profiles task 8 and
+// storage-vm-nvme task 17) names the one host NQN that may connect and
+// the DH-HMAC-CHAP secret that host must prove, both per attachment from
+// helm; a controller secret as well makes authentication bidirectional.
+// The secrets go to SPDK's keyring through attach_keys.hpp (memory only)
+// and leave it when the controller is destroyed.
+//
 // Threads: create() and destroy() run on the SPDK app thread, which owns
 // the target, and their callbacks run there.
 
@@ -37,6 +46,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -55,10 +65,20 @@ inline constexpr std::string_view volume_nqn_prefix = "nqn.2026-12.org.bit63.kyt
 // Identify Controller FR: this build's release, at most 8 characters.
 [[nodiscard]] auto firmware_revision() noexcept -> std::string_view;
 
+// The one host allowed on a network listener.
+struct HostAccess {
+    std::string host_nqn;        // the guest initiator's NQN
+    std::string secret;          // is_dhchap_secret(): the host proves it
+    std::string ctrlr_secret{};  // empty, or the controller proves this one
+};
+
 struct ControllerParams {
     std::string volume_id;  // is_volume_id()
     std::string bdev_name;  // the volume's AK bdev
     std::string listen;     // an SPDK transport ID string
+    // None: any host (the listener is a private socket). Required on a
+    // TCP listener, which anything on the network can reach.
+    std::optional<HostAccess> host{};
 };
 
 struct ControllerFailure {
@@ -71,6 +91,8 @@ struct ControllerFailure {
         namespace_failed,  // no such bdev, or the target refused it
         listen_failed,     // see `rc`
         start_failed,      // see `rc`
+        bad_host,          // a TCP listener without a host, or a bad NQN or secret
+        host_failed,       // the target refused the host or its keys; see `rc`
     };
     Kind kind{Kind::bad_volume_id};
     int rc{0};

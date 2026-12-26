@@ -3,8 +3,12 @@
 
 #include "oar/blk/spdk/volume_controller.hpp"
 
+#include "oar/blk/spdk/attach_keys.hpp"
+
 #include <cerrno>
 #include <cstring>
+#include <format>
+#include <optional>
 #include <utility>
 
 extern "C" {
@@ -75,6 +79,10 @@ auto to_string(ControllerFailure::Kind k) noexcept -> const char* {
             return "listen_failed";
         case Kind::start_failed:
             return "start_failed";
+        case Kind::bad_host:
+            return "bad_host";
+        case Kind::host_failed:
+            return "host_failed";
     }
     return "unknown";
 }
@@ -84,9 +92,13 @@ struct VolumeController::Impl {
     spdk_nvmf_subsystem* subsystem{nullptr};
     spdk_nvme_transport_id trid{};
     bool listening{false};  // the target listens on trid for this controller
+    std::optional<AttachKey> host_key;
+    std::optional<AttachKey> ctrlr_key;
     std::move_only_function<void(Created)> created;
     std::move_only_function<void()> destroyed;
     std::unique_ptr<VolumeController> self;  // held while create/destroy runs
+
+    static auto add_host(Impl& impl, std::string_view volume_id, const HostAccess& host) -> int;
 
     // Undoes what create() got to, then reports `why`.
     static auto fail(std::unique_ptr<VolumeController> c, ControllerFailure why) -> void {
@@ -99,6 +111,14 @@ struct VolumeController::Impl {
     static auto teardown(std::unique_ptr<VolumeController> c, std::move_only_function<void()> then)
         -> void {
         Impl& impl = *c->_impl;
+        if (impl.subsystem != nullptr && c->_params.host) {
+            static_cast<void>(
+                spdk_nvmf_subsystem_remove_host(impl.subsystem, c->_params.host->host_nqn.c_str()));
+        }
+        // The host entry dropped its references; this drops the keyring's
+        // and wipes the material.
+        impl.host_key.reset();
+        impl.ctrlr_key.reset();
         if (impl.listening) {
             static_cast<void>(spdk_nvmf_subsystem_remove_listener(impl.subsystem, &impl.trid));
             static_cast<void>(spdk_nvmf_tgt_stop_listen(impl.target, &impl.trid));
@@ -135,6 +155,53 @@ VolumeController::VolumeController(ControllerParams params)
 
 VolumeController::~VolumeController() = default;
 
+namespace {
+
+// A network listener needs a host to allow; the host needs a valid NQN
+// and secrets.
+auto check_host(const ControllerParams& p, const spdk_nvme_transport_id& trid)
+    -> std::expected<void, ControllerFailure> {
+    if (!p.host) {
+        if (trid.trtype == SPDK_NVME_TRANSPORT_TCP || trid.trtype == SPDK_NVME_TRANSPORT_RDMA) {
+            return failure(Kind::bad_host);
+        }
+        return {};
+    }
+    const HostAccess& h = *p.host;
+    if (h.host_nqn.empty() || h.host_nqn.size() > SPDK_NVMF_NQN_MAX_LEN ||
+        !h.host_nqn.starts_with("nqn.") || !is_dhchap_secret(h.secret) ||
+        (!h.ctrlr_secret.empty() && !is_dhchap_secret(h.ctrlr_secret)) ||
+        (!h.ctrlr_secret.empty() && h.ctrlr_secret == h.secret)) {
+        return failure(Kind::bad_host);
+    }
+    return {};
+}
+
+}  // namespace
+
+// Keys first (named by volume, so one controller per volume means one
+// name per key), then the host entry, which takes its own references.
+auto VolumeController::Impl::add_host(Impl& impl, std::string_view volume_id,
+                                      const HostAccess& host) -> int {
+    auto hk = AttachKey::add(std::format("ak-dhchap-{}-host", volume_id), host.secret);
+    if (!hk) {
+        return hk.error();
+    }
+    impl.host_key = std::move(*hk);
+    if (!host.ctrlr_secret.empty()) {
+        auto ck = AttachKey::add(std::format("ak-dhchap-{}-ctrlr", volume_id), host.ctrlr_secret);
+        if (!ck) {
+            return ck.error();
+        }
+        impl.ctrlr_key = std::move(*ck);
+    }
+    spdk_nvmf_host_opts opts{};
+    opts.size = sizeof(opts);
+    opts.dhchap_key = impl.host_key->key();
+    opts.dhchap_ctrlr_key = impl.ctrlr_key ? impl.ctrlr_key->key() : nullptr;
+    return spdk_nvmf_subsystem_add_host_ext(impl.subsystem, host.host_nqn.c_str(), &opts);
+}
+
 auto VolumeController::create(const ControllerParams& params,
                               std::move_only_function<void(Created)> done) -> void {
     if (!is_volume_id(params.volume_id)) {
@@ -145,6 +212,10 @@ auto VolumeController::create(const ControllerParams& params,
     Impl& impl = *c->_impl;
     if (spdk_nvme_transport_id_parse(&impl.trid, params.listen.c_str()) != 0) {
         done(failure(Kind::bad_listen));
+        return;
+    }
+    if (auto ok = check_host(params, impl.trid); !ok) {
+        done(std::unexpected(ok.error()));
         return;
     }
     impl.target = spdk_nvmf_get_tgt(nullptr);
@@ -175,9 +246,16 @@ auto VolumeController::create(const ControllerParams& params,
         Impl::fail(std::move(c), {.kind = Kind::create_failed});
         return;
     }
-    // The listener is the only way in: hull gives the vfio-user socket to
-    // one tenant's VMM, through the relay.
-    static_cast<void>(spdk_nvmf_subsystem_set_allow_any_host(impl.subsystem, true));
+    if (params.host) {
+        if (const int rc = Impl::add_host(impl, params.volume_id, *params.host); rc != 0) {
+            Impl::fail(std::move(c), {.kind = Kind::host_failed, .rc = rc});
+            return;
+        }
+    } else {
+        // The listener is the only way in: hull gives the vfio-user socket
+        // to one tenant's VMM, through the relay.
+        static_cast<void>(spdk_nvmf_subsystem_set_allow_any_host(impl.subsystem, true));
+    }
 
     spdk_nvmf_ns_opts ns{};
     spdk_nvmf_ns_opts_get_defaults(&ns, sizeof(ns));

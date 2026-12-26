@@ -134,6 +134,11 @@ auto StorageVmHost::fds() const -> std::vector<int> {
 }
 
 auto StorageVmHost::timeout(std::chrono::milliseconds idle) const -> std::chrono::milliseconds {
+    // A storage VM clears a function's held word in shared memory, which
+    // wakes no fd: while any function is releasing, check it often.
+    if (_attach->releasing() > 0) {
+        idle = std::min(idle, release_poll_interval);
+    }
     const auto at = _vms->retry_deadline();
     if (!at) {
         return idle;

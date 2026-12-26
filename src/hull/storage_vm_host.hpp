@@ -46,6 +46,10 @@ inline constexpr std::uint32_t storage_vm_sideband_vsock_base = 1040;
     return storage_vm_sideband_vsock_base + number;
 }
 
+// How often step() runs while a detached function waits for its storage
+// VM to let go of the tenant's windows (StorageAttach::releasing).
+inline constexpr std::chrono::milliseconds release_poll_interval{100};
+
 struct StorageVmHostConfig {
     std::vector<std::uint8_t> numbers;  // the storage VMs in hull.conf
     // Bound on the CONNECT to a storage VM's sideband port.
@@ -81,7 +85,8 @@ public:
     auto step() -> void;
 
     [[nodiscard]] auto fds() const -> std::vector<int>;
-    // How long the loop may sleep before step() is due.
+    // How long the loop may sleep before step() is due: at most
+    // release_poll_interval while StorageAttach has functions releasing.
     [[nodiscard]] auto timeout(std::chrono::milliseconds idle) const -> std::chrono::milliseconds;
 
     // Storage VM `number`'s vsock socket while it is up.

@@ -27,7 +27,8 @@
 #   build (gcc-14)     GCC 14 Debug build + ctest
 #   build (clang-19)   Clang 19 Debug + ASan/UBSan + libFuzzer build, ctest,
 #                      and a short smoke run of every fuzz target
-#   lint               clang-format, clang-tidy, shellcheck
+#   lint               clang-format, shellcheck, and the result of the four
+#                      clang-tidy (N) shards it waits for
 #   kernel-interop     in kernel-interop.yml: it needs a GitHub-hosted VM, and
 #                      a separate workflow keeps its queue wait out of this
 #                      workflow's concurrency group
@@ -216,13 +217,58 @@ jobs:
         if: always() && (steps.sccache.outputs.launcher == 'sccache' || steps.oci.outputs.launcher == 'sccache')
         run: sccache --show-stats
 
+  # clang-tidy over the whole tree took 18.6 min on main at 5b76a07, ran
+  # past 40 on a 4-CPU GitHub-hosted runner (PR #192, 2026-12-01) and hit
+  # the old single job's 90-minute limit on PRs #264 and #279
+  # (2026-12-26). Four shards run side by side; lint, the required check,
+  # waits for them and fails if any did.
+  clang-tidy:
+    name: clang-tidy (${{ matrix.shard }})
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AK_SELF_HOSTED_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+
+      # nproc sees all 48 host CPUs inside a 4-CPU ARC runner pod; size
+      # every parallel step from the cgroup quota instead.
+      - name: CPU budget
+        run: |
+          jobs="$(.github/scripts/cpu-jobs.sh)"
+          echo "AK_JOBS=${jobs}" >> "$GITHUB_ENV"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=${jobs}" >> "$GITHUB_ENV"
+          echo "nproc=$(nproc), using ${jobs} jobs"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            clang-19 clang-tidy-19 libstdc++-14-dev cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config
+
+      - name: clang-tidy (shard ${{ matrix.shard }} of 4)
+        run: |
+          cmake -S . -B build-tidy \
+            -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DAK_COMPILER_LAUNCHER=none \
+            -DAK_VFIO_USER=OFF
+          # Only translation units in compile_commands.json: files behind a
+          # disabled option (the vfio-user servers) have no compile command.
+          mapfile -t units < <(.github/scripts/tidy-shard.py build-tidy . "${{ matrix.shard }}" 4)
+          echo "${#units[@]} translation units"
+          run-clang-tidy-19 -p build-tidy -clang-tidy-binary clang-tidy-19 -j "$AK_JOBS" \
+            -quiet "${units[@]}"
+
   lint:
     name: lint
+    needs: clang-tidy
+    # Runs whatever the shards did, so a failed or cancelled shard fails
+    # the required check instead of skipping it.
+    if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AK_SELF_HOSTED_RUNNER || 'ubuntu-24.04' }}
-    # clang-tidy over the whole tree took 18.6 min on main at 5b76a07 and
-    # timed out at 20 on PR #33. On a 4-CPU GitHub-hosted runner it ran
-    # past 40 (PR #192, 2026-12-01), so leave room for that runner too.
-    timeout-minutes: 90
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -257,16 +303,10 @@ jobs:
         # guest/ak-guest-eject is installed without an extension.
         run: git ls-files -z '*.sh' guest/ak-guest-eject | xargs -0 shellcheck
 
-      - name: clang-tidy
+      - name: clang-tidy shards
         run: |
-          cmake -S . -B build-tidy \
-            -DCMAKE_CXX_COMPILER=clang++-19 \
-            -DAK_COMPILER_LAUNCHER=none \
-            -DAK_VFIO_USER=OFF
-          # Only translation units in compile_commands.json: files behind a
-          # disabled option (the vfio-user servers) have no compile command.
-          run-clang-tidy-19 -p build-tidy -clang-tidy-binary clang-tidy-19 -j "$AK_JOBS" \
-            -quiet "$PWD/(src|tests|fuzz)/"
+          echo "clang-tidy shards: ${{ needs.clang-tidy.result }}"
+          test "${{ needs.clang-tidy.result }}" = success
 
   kernel-config:
     name: kernel-config

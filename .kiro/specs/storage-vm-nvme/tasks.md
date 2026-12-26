@@ -220,10 +220,9 @@ oar-blk's block layer.
     Requirement 2.4 now asks for exit-free doorbells (design
     "Doorbells").
   - left: virtio-blk option; the storage VM's oar-blk program (the role
-    on SocketBinding over vsock, the SPDK app, stores loaded per drive);
-    controllers on the relay's vsock ports instead of directories (SPDK
-    choosing libvfio-user's vsock transport, and vfu_setup_irq_notify);
-    attach and detach order with windows (with task 5)
+    on SocketBinding over vsock, the SPDK app, stores loaded per drive,
+    the notify connection); attach and detach order with windows (with
+    task 5)
   - 9d done: `ATTACH_VOLUME` names the guest interface (optional
     `interface u8 | rsvd [3]`, 24 bytes; 1 virtio_blk or 2 nvme), and
     helm passes it to `prepare_function` for local and network volumes.
@@ -234,6 +233,16 @@ oar-blk's block layer.
     `nvme` function for the volume's owner (AK bdev + VolumeController
     on the function's vfio-user directory), deliver and drop keys, clean.
     virtio-blk, image and network volumes answer unsupported for now.
+  - 9f done: controllers on the relay's vsock ports. SPDK patch 0007
+    gives the vfio-user listener `vsock_port`, `doorbells` (BAR0's
+    memory is the function's doorbell page, not a file of SPDK's),
+    `dma_windows`, `irq_notify_fd` and `irq_notify_controller`, and a
+    callback when a client attaches. `oar/blk/spdk/storage_vm_endpoints`
+    listens each function there and, at each attach, adds exactly the
+    windows named by the window record (`proto/storage_vm_layout.hpp`)
+    hull now writes into page 0 of the function's doorbell file, mapped
+    at 2 MiB boundaries through sysfs `resource2`. StorageRole uses it
+    in the storage VM.
 
 - [ ] 10. Network and image back ends in the storage VM
   - storage network function (oar-net infrastructure NIC by default,

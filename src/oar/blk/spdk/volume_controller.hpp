@@ -79,12 +79,18 @@ struct ControllerParams {
     // None: any host (the listener is a private socket). Required on a
     // TCP listener, which anything on the network can reach.
     std::optional<HostAccess> host{};
+    // The listener's transport-specific options, a JSON object (for the
+    // vfio-user transport in the storage VM: SPDK patch 0007's vsock_port,
+    // doorbells, dma_windows, irq_notify_fd and irq_notify_controller), or
+    // empty for none.
+    std::string listen_options{};
 };
 
 struct ControllerFailure {
     enum class Kind : std::uint8_t {
         bad_volume_id,
-        bad_listen,        // `listen` does not parse as a transport ID
+        bad_listen,        // `listen` does not parse as a transport ID, or
+                           // `listen_options` as a JSON object
         no_target,         // the app has no NVMe-oF target (nvmf subsystem not started)
         exists,            // a controller for this volume is already up
         create_failed,     // the target refused the subsystem

@@ -99,10 +99,10 @@ auto function_listener(const StorageRoleConfig& config, std::uint16_t fn) -> std
 auto StorageRole::create(StorageRoleConfig config, std::vector<std::unique_ptr<VolumeStore>> stores,
                          BackendWorker& worker, SpdkRun run) -> std::unique_ptr<StorageRole> {
     if (config.functions == 0 || config.functions > max_storage_functions ||
-        config.function_dir.empty() || !run) {
+        (config.endpoints == nullptr && config.function_dir.empty()) || !run) {
         return nullptr;
     }
-    for (std::uint16_t f = 0; f < config.functions; ++f) {
+    for (std::uint16_t f = 0; config.endpoints == nullptr && f < config.functions; ++f) {
         std::error_code ec;
         std::filesystem::create_directories(function_listener(config, f), ec);
         if (ec) {
@@ -173,7 +173,10 @@ auto StorageRole::close(std::uint16_t fn, std::move_only_function<void()> done) 
     // or erased at once.
     VolumeController::destroy(
         std::move(f.controller),
-        [this, name = std::move(f.bdev), volume = f.volume, d = std::move(done)]() mutable {
+        [this, fn, name = std::move(f.bdev), volume = f.volume, d = std::move(done)]() mutable {
+            if (_config.endpoints != nullptr) {
+                _config.endpoints->release(fn);
+            }
             AkBdev::destroy(name, [this, volume, d2 = std::move(d)](int) mutable {
                 when(
                     [this, volume] {
@@ -208,7 +211,12 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
     const auto fn = request.fn;
     const auto vm = request.vm_id;
     const auto volume = cfg->volume_id;
-    const auto listen = "trtype:VFIOUSER traddr:" + function_listener(_config, fn).native();
+    StorageVmEndpoints::Listen listen;
+    if (_config.endpoints != nullptr) {
+        listen = _config.endpoints->listen(fn);
+    } else {
+        listen.trid = "trtype:VFIOUSER traddr:" + function_listener(_config, fn).native();
+    }
     return call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
         if (_functions.contains(fn) || attached(volume)) {
             finish(Status::busy);
@@ -219,7 +227,7 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
             finish(Status::failed);
             return;
         }
-        store->open(volume, [this, fn, vm, volume, listen,
+        store->open(volume, [this, fn, vm, volume, listen = std::move(listen),
                              finish = std::move(finish)](auto opened) mutable {
             if (!opened) {
                 finish(opened.error().kind == LvolFailure::Kind::busy ? Status::busy
@@ -243,7 +251,10 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
                 return;
             }
             VolumeController::create(
-                {.volume_id = volume_id_text(volume), .bdev_name = name, .listen = listen},
+                {.volume_id = volume_id_text(volume),
+                 .bdev_name = name,
+                 .listen = std::move(listen.trid),
+                 .listen_options = std::move(listen.options)},
                 [this, fn, vm, volume, name, ak = *ak,
                  finish = std::move(finish)](VolumeController::Created c) mutable {
                     if (!c) {

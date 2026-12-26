@@ -124,6 +124,11 @@ public:
     auto erase(std::uint64_t volume_id, EraseDone done) -> void;
 
     [[nodiscard]] auto volumes() const -> std::vector<std::uint64_t>;
+    // An LvolBackend for `volume_id` exists, or its close has not reached
+    // the store's thread yet (a backend is destroyed on its engine's worker).
+    [[nodiscard]] auto is_open(std::uint64_t volume_id) const -> bool {
+        return _open.contains(volume_id);
+    }
     [[nodiscard]] auto cluster_bytes() const noexcept -> std::uint64_t;
     // Capacity for the capacity report: data clusters, and those free.
     [[nodiscard]] auto total_bytes() const noexcept -> std::uint64_t;

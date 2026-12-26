@@ -31,6 +31,7 @@
 
 #include <sys/types.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -93,6 +94,8 @@ struct PathRule {
 
 // --- The jail ---------------------------------------------------------------
 
+inline constexpr std::size_t max_inherited_fds = 8;
+
 struct JailSpec {
     JailIds ids;
     std::filesystem::path executable;  // absolute; must be covered by a read_exec rule
@@ -100,6 +103,10 @@ struct JailSpec {
     std::vector<std::string> env;      // NAME=value; nothing else is inherited
     std::filesystem::path working_dir{"/"};
     std::vector<PathRule> paths;  // the only paths the VMM may touch
+
+    // Descriptors the child keeps, as 3, 4, ... in this order (a VMM's
+    // listening API socket); everything else above 2 is closed at exec.
+    std::vector<int> inherit_fds;  // at most max_inherited_fds
 
     int cgroup_fd{-1};  // VmCgroup::fd(), or -1 to stay in the agent's cgroup
     int stdout_fd{-1};  // -1: /dev/null

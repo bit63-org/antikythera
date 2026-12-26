@@ -106,9 +106,11 @@ struct VmExtras {
                                   const VmExtras& extras) -> std::string;
 
 // The VMM's command line: the API socket, Cloud Hypervisor's own seccomp
-// filter, and nothing else (the VM itself comes over the socket).
-[[nodiscard]] auto ch_argv(const std::filesystem::path& binary,
-                           const std::filesystem::path& api_socket) -> std::vector<std::string>;
+// filter, and nothing else (the VM itself comes over the socket). The
+// socket is the agent's, already listening, as descriptor
+// ch_api_socket_fd (JailSpec::inherit_fds).
+inline constexpr int ch_api_socket_fd = 3;
+[[nodiscard]] auto ch_argv(const std::filesystem::path& binary) -> std::vector<std::string>;
 
 // The VMM device ID for a function: "ak-s<slot>-<type>-f<function>" with
 // type nic, blk, gpu or gpuvf. Unique per function on a server, so the

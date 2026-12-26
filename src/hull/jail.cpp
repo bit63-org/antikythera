@@ -170,10 +170,11 @@ private:
     int _fd{-1};
 };
 
-// A close-on-exec duplicate of `fd` numbered 3 or above, so the child's
-// dup2 onto 0-2 never collides with a descriptor it still needs.
-auto high_dup(int fd) -> Fd {
-    return Fd{::fcntl(fd, F_DUPFD_CLOEXEC, 3)};
+// A close-on-exec duplicate of `fd` numbered `low` or above, so the
+// child's dup2 onto 0-2 and onto the inherited descriptors' numbers (3
+// up) never collides with a descriptor it still needs.
+auto high_dup(int fd, int low) -> Fd {
+    return Fd{::fcntl(fd, F_DUPFD_CLOEXEC, low)};
 }
 
 auto failure(JailError e, int err = 0, std::string detail = {}) -> std::unexpected<JailFailure> {
@@ -291,6 +292,8 @@ struct ChildPlan {
     int stdout_fd;
     int stderr_fd;
     int ruleset_fd;
+    const int* inherit_fds;  // become 3, 4, ... at exec
+    int inherit_count;
     uid_t uid;
     gid_t gid;
     bool clear_groups;
@@ -387,6 +390,15 @@ struct ChildPlan {
     std::array<__user_cap_data_struct, 2> data{};
     if (::syscall(SYS_capset, &header, data.data()) != 0) {
         child_fail(plan, JailStep::capabilities, errno);
+    }
+
+    // Last, so nothing above can be handed a descriptor meant for the
+    // VMM: every source and every descriptor the child still holds is
+    // numbered above the targets, and the copies are not close-on-exec.
+    for (int i = 0; i < plan.inherit_count; ++i) {
+        if (::dup2(plan.inherit_fds[i], 3 + i) < 0) {
+            child_fail(plan, JailStep::fds, errno);
+        }
     }
 
     ::execve(plan.executable, plan.argv, plan.envp);
@@ -529,6 +541,10 @@ auto validate(const JailSpec& spec) -> std::expected<void, JailFailure> {
     if (!cwd_covered) {
         return failure(JailError::invalid_spec, 0, spec.working_dir.string());
     }
+    if (spec.inherit_fds.size() > max_inherited_fds ||
+        std::ranges::any_of(spec.inherit_fds, [](int fd) { return fd < 0; })) {
+        return failure(JailError::invalid_spec, 0, "inherit_fds");
+    }
     return {};
 }
 
@@ -604,7 +620,9 @@ auto spawn_jailed(const JailSpec& spec) -> std::expected<JailedProcess, JailFail
     if (!ruleset) {
         return std::unexpected(ruleset.error());
     }
-    Fd ruleset_fd = high_dup(ruleset->get());
+    // Every descriptor the child gets is numbered above the ones it passes on.
+    const int low = 3 + static_cast<int>(spec.inherit_fds.size());
+    Fd ruleset_fd = high_dup(ruleset->get(), low);
 
     // argv and envp as the char* arrays execve wants, owned here.
     std::vector<std::string> strings;
@@ -625,9 +643,9 @@ auto spawn_jailed(const JailSpec& spec) -> std::expected<JailedProcess, JailFail
     if (!devnull_raw.valid()) {
         return failure(JailError::io_failed, errno, "/dev/null");
     }
-    const Fd devnull = high_dup(devnull_raw.get());
-    const Fd out = high_dup(spec.stdout_fd >= 0 ? spec.stdout_fd : devnull.get());
-    const Fd err = high_dup(spec.stderr_fd >= 0 ? spec.stderr_fd : devnull.get());
+    const Fd devnull = high_dup(devnull_raw.get(), low);
+    const Fd out = high_dup(spec.stdout_fd >= 0 ? spec.stdout_fd : devnull.get(), low);
+    const Fd err = high_dup(spec.stderr_fd >= 0 ? spec.stderr_fd : devnull.get(), low);
 
     std::array<int, 2> sync_raw{-1, -1};
     std::array<int, 2> report_raw{-1, -1};
@@ -641,10 +659,10 @@ auto spawn_jailed(const JailSpec& spec) -> std::expected<JailedProcess, JailFail
     }
     Fd report_read_raw{report_raw[0]};
     Fd report_write_raw{report_raw[1]};
-    Fd sync_read = high_dup(sync_read_raw.get());
-    Fd sync_write = high_dup(sync_write_raw.get());
-    Fd report_read = high_dup(report_read_raw.get());
-    Fd report_write = high_dup(report_write_raw.get());
+    Fd sync_read = high_dup(sync_read_raw.get(), low);
+    Fd sync_write = high_dup(sync_write_raw.get(), low);
+    Fd report_read = high_dup(report_read_raw.get(), low);
+    Fd report_write = high_dup(report_write_raw.get(), low);
     sync_read_raw.close();
     sync_write_raw.close();
     report_read_raw.close();
@@ -653,6 +671,16 @@ auto spawn_jailed(const JailSpec& spec) -> std::expected<JailedProcess, JailFail
         !sync_read.valid() || !sync_write.valid() || !report_read.valid() ||
         !report_write.valid()) {
         return failure(JailError::io_failed, EBADF, "fd");
+    }
+
+    std::vector<Fd> inherited;
+    std::vector<int> inherited_fds;
+    for (const int fd : spec.inherit_fds) {
+        inherited.push_back(high_dup(fd, low));
+        if (!inherited.back().valid()) {
+            return failure(JailError::io_failed, errno, "inherited fd");
+        }
+        inherited_fds.push_back(inherited.back().get());
     }
 
     const bool privileged = ::geteuid() == 0;
@@ -665,6 +693,8 @@ auto spawn_jailed(const JailSpec& spec) -> std::expected<JailedProcess, JailFail
         .stdout_fd = out.get(),
         .stderr_fd = err.get(),
         .ruleset_fd = ruleset_fd.get(),
+        .inherit_fds = inherited_fds.data(),
+        .inherit_count = static_cast<int>(inherited_fds.size()),
         .uid = spec.ids.uid,
         .gid = spec.ids.gid,
         .clear_groups = privileged,

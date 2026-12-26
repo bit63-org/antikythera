@@ -455,6 +455,7 @@ auto HelmSupervisor::fill() -> bool {
         auto vm = _launcher->launch(id, _config.seats[i]);
         if (!vm) {
             ++_stats.launch_failures;
+            _last_failure = vm.error();
             _retry_at = now + _config.retry;
             return false;
         }

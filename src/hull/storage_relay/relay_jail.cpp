@@ -14,6 +14,7 @@ auto relay_jail_spec(const RelayJail& jail) -> JailSpec {
         .working_dir = jail.control_socket.parent_path(),
         .paths = {{.path = jail.executable, .access = PathAccess::read_exec},
                   {.path = jail.control_socket.parent_path(), .access = PathAccess::read_only}},
+        .inherit_fds = {},
         .cgroup_fd = jail.cgroup_fd,
         .stderr_fd = jail.stderr_fd,
         // No guest memory: the relay maps nothing of the tenant's.

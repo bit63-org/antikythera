@@ -328,6 +328,9 @@ BOOST_AUTO_TEST_CASE(validate_rejects_unsafe_specs,
          [](JailSpec& s) { s.paths.push_back({"/dev/./kvm", PathAccess::device_rw}); }},
         {"working dir uncovered", [](JailSpec& s) { s.working_dir = "/tmp"; }},
         {"working dir relative", [](JailSpec& s) { s.working_dir = "run"; }},
+        {"negative inherited fd", [](JailSpec& s) { s.inherit_fds = {-1}; }},
+        {"too many inherited fds",
+         [](JailSpec& s) { s.inherit_fds.assign(ak::hull::max_inherited_fds + 1, 0); }},
     };
     for (const auto& [name, mutate] : cases) {
         BOOST_TEST_CONTEXT(name) {
@@ -497,6 +500,28 @@ BOOST_AUTO_TEST_CASE(jail_drops_identity_capabilities_and_environment,
     BOOST_TEST(f["core"] == "0");
     BOOST_TEST(f["cwd"] == dir.path().string());
     BOOST_TEST(f["env"] == "2");
+}
+
+// A VMM's listening API socket is made by the agent and handed down as
+// fd 3 (Cloud Hypervisor's --api-socket fd=3); nothing else gets through.
+BOOST_AUTO_TEST_CASE(jail_passes_on_only_the_inherited_fds,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    AK_REQUIRE_JAIL();
+    const TempDir dir;
+    std::array<int, 2> p{-1, -1};
+    BOOST_TEST_REQUIRE(::pipe2(p.data(), O_CLOEXEC) == 0);
+    BOOST_TEST_REQUIRE(::write(p[1], "api", 3) == 3);
+    ::close(p[1]);
+    // A low descriptor of the parent's own stays out.
+    const int stray = ::open("/dev/null", O_RDONLY);
+    auto spec = base_spec(dir.path());
+    spec.argv = {"jail_probe", "inherited"};
+    spec.inherit_fds = {p[0]};
+    const auto r = run(spec);
+    ::close(p[0]);
+    ::close(stray);
+    BOOST_TEST_REQUIRE(r.status.has_value(), (r.status ? "" : describe(r.status.error())));
+    BOOST_TEST(r.output == "fd3=api above=0\n");
 }
 
 BOOST_AUTO_TEST_CASE(jail_enforces_landlock_rules,

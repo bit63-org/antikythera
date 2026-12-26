@@ -28,9 +28,11 @@
 #include <utility>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 
 #include "helm/mailbox.hpp"
+#include "hull/capabilities.hpp"
 #include "hull/jail.hpp"
 #include "hull/resource_allocator.hpp"
 #include "hull/vm_supervisor.hpp"
@@ -148,8 +150,14 @@ BOOST_AUTO_TEST_CASE(launch_talk_and_shut_down, *boost::unit_test::timeout(unit_
     BOOST_TEST(fs::exists(dir / "api.sock"));
     struct stat st{};
     BOOST_TEST_REQUIRE(::stat(dir.c_str(), &st) == 0);
-    BOOST_TEST((st.st_mode & 07777) == 0700U);
-    BOOST_TEST(st.st_uid == pool.find(1)->uid);
+    // The agent's, shared with the VM's group only.
+    BOOST_TEST((st.st_mode & 07777) == 0770U);
+    BOOST_TEST(st.st_uid == ::geteuid());
+    BOOST_TEST(st.st_gid == pool.find(1)->gid);
+    // The API socket is the agent's: it made it and handed it down.
+    struct stat sock{};
+    BOOST_TEST_REQUIRE(::stat((dir / "api.sock").c_str(), &sock) == 0);
+    BOOST_TEST(sock.st_uid == ::geteuid());
 
     auto& api = (*vmm)->api();
     BOOST_TEST(api.create(R"({"payload":{"firmware":"/fw"}})").has_value());
@@ -357,4 +365,52 @@ BOOST_AUTO_TEST_CASE(group_nodes_follow_the_assignment,
     BOOST_TEST(owner("13").first == uid);
     vmm->reset();
     BOOST_TEST(owner("13").first == 0U);
+}
+
+// The agent runs without CAP_DAC_OVERRIDE (hull/capabilities.cpp): a
+// VMM's 0700 run directory, with a 0700 directory of its own inside, has
+// to be taken back before it can be emptied. Before remove_jailed_dir a
+// failed helm guest launch left /run/hull/vm-N behind and every retry
+// failed on it with EEXIST.
+BOOST_AUTO_TEST_CASE(a_jailed_run_dir_is_removed_without_dac_override,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    if (::geteuid() != 0) {
+        BOOST_TEST_MESSAGE("skipped: needs root to make another UID's directory");
+        return;
+    }
+    const RunDir tmp;
+    const auto dir = tmp.path() / "vm-7";
+    const auto inner = dir / "inner";
+    std::filesystem::create_directories(inner);
+    std::ofstream{inner / "file"} << "x";
+    std::ofstream{dir / "api.sock"} << "";
+    for (const auto& p : {inner / "file", inner, dir / "api.sock", dir}) {
+        BOOST_REQUIRE(::lchown(p.c_str(), test_uid_base, test_uid_base) == 0);
+    }
+    BOOST_REQUIRE(::chmod(inner.c_str(), 0700) == 0);
+    BOOST_REQUIRE(::chmod(dir.c_str(), 0700) == 0);
+
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        if (!ak::hull::drop_capabilities_except(ak::hull::agent_capabilities())) {
+            ::_exit(10);
+        }
+        // What the launcher did before: it cannot list the directory.
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        if (!ec) {
+            ::_exit(11);
+        }
+        if (ak::hull::remove_jailed_dir(dir)) {
+            ::_exit(12);
+        }
+        ::_exit(std::filesystem::exists(dir) ? 13 : 0);
+    }
+    int status = 0;
+    BOOST_REQUIRE(::waitpid(pid, &status, 0) == pid);
+    BOOST_TEST(WIFEXITED(status));
+    BOOST_TEST(WEXITSTATUS(status) == 0);
+    // Gone, and a missing directory is not an error.
+    BOOST_TEST(!std::filesystem::exists(dir));
+    BOOST_TEST(!ak::hull::remove_jailed_dir(dir));
 }

@@ -17,7 +17,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -102,8 +104,12 @@ class FakeGuests final : public ak::hull::HelmGuestLauncher {
 public:
     explicit FakeGuests(fs::path dir) : _dir{std::move(dir)} {}
     std::map<std::uint8_t, FakeGuest*> live;
+    std::optional<LaunchFailure> fail;  // every launch fails so while set
     auto launch(std::uint8_t guest, const HelmSeat& /*seat*/)
         -> std::expected<std::unique_ptr<HelmGuestVm>, LaunchFailure> override {
+        if (fail) {
+            return std::unexpected(*fail);
+        }
         auto g = std::make_unique<FakeGuest>(_dir / ("vm-" + std::to_string(guest) + ".vsock"));
         live[guest] = g.get();
         return g;
@@ -165,7 +171,9 @@ struct Harness {
           handler{tenants},
           board_socket{dir.path / "oar-net.sock"},
           board_listener{listen_seqpacket(board_socket)},
-          host{{.server_id = this_server, .board_sidebands = {board_socket}},
+          host{{.server_id = this_server,
+                .board_sidebands = {board_socket},
+                .log = [this](const std::string& line) { log.push_back(line); }},
                helm,
                tenants,
                handler,
@@ -217,6 +225,7 @@ struct Harness {
     ak::hull::SequenceTracker sequence;
     fs::path board_socket;
     int board_listener;
+    std::vector<std::string> log;
     KvmHost host;
 };
 
@@ -239,6 +248,12 @@ BOOST_AUTO_TEST_CASE(the_active_guest_gets_the_mailbox_and_hello,
     h.host.step();
     BOOST_TEST(h.host.stats().mailbox_connections == 1U);
     BOOST_REQUIRE(h.host.client() != nullptr);
+    // hull-agent's console shows both, in order (harbor's kvm mode waits
+    // for them).
+    BOOST_TEST(h.log == (std::vector<std::string>{"helm guest VMM started (launch 1)",
+                                                  "helm guest 1 active, mailbox epoch 1",
+                                                  "helm mailbox: connected (connection 1)"}),
+               boost::test_tools::per_element());
     auto got = Harness::frames(**guest);
     BOOST_REQUIRE(!got.empty());
     BOOST_TEST((got[0].kind == frame::FrameKind::hello));
@@ -304,6 +319,7 @@ BOOST_AUTO_TEST_CASE(fencing_the_active_drops_everything,
     BOOST_REQUIRE(h.helm.fence(1));
     h.host.step();
     BOOST_TEST(h.host.client() == nullptr);
+    BOOST_TEST(h.log.back() == "helm guest 1 fenced (was active)");
     BOOST_TEST(!VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port)));
     // The seat restarts in place; once it boots it is the next active,
     // with the next epoch and its own sockets.
@@ -338,4 +354,28 @@ BOOST_AUTO_TEST_CASE(a_closed_mailbox_waits_for_a_reconnect,
     h.host.step();
     BOOST_TEST(h.host.client() != nullptr);
     BOOST_TEST(h.host.stats().mailbox_connections == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(launch_failures_are_logged_once_per_reason,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    auto now = HelmSupervisor::Clock::now();
+    h.helm.set_clock([&now] { return now; });
+    h.guests.fail = LaunchFailure{.error = LaunchError::exited, .detail = "vm.create"};
+    h.host.step();
+    now += std::chrono::seconds{2};
+    h.host.step();  // the same failure again: not logged again
+    BOOST_TEST(h.helm.stats().launch_failures == 2U);
+    BOOST_TEST(
+        std::ranges::count(h.log, "helm guest launch failed: exited (vm.create), retrying") == 1);
+    h.guests.fail = LaunchFailure{.error = LaunchError::jail, .detail = {}, .sys_errno = EPERM};
+    now += std::chrono::seconds{2};
+    h.host.step();
+    BOOST_TEST(std::ranges::count(
+                   h.log, "helm guest launch failed: jail: " + std::string{std::strerror(EPERM)} +
+                              ", retrying") == 1);
+    h.guests.fail.reset();
+    now += std::chrono::seconds{2};
+    h.host.step();
+    BOOST_TEST(std::ranges::count(h.log, "helm guest VMM started (launch 1)") == 1);
 }

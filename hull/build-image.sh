@@ -22,14 +22,14 @@
 # machine (hugepages=N, isolated guest cores, hull.server_id=). Under Secure Boot
 # the stub ignores any command line the boot loader passes, so this is
 # the whole of it. Arguments after the kernel's `--` reach hull-init,
-# which hands its own after `--` to the agent: that is how the agent
-# learns where the guest firmware is.
+# which passes `--firmware` on to the agent: that is how the agent learns
+# where the guest firmware is.
 #
 # Usage: hull/build-image.sh --bin-dir DIR --kernel BZIMAGE --hull-conf FILE
 #            --guest-firmware FILE --out DIR
 #            (--key KEY --cert CERT | --unsigned)
 #            [--cloud-hypervisor FILE] [--cmdline-extra TEXT]
-#            [--console DEV] [--stub EFI_STUB] [--sysroot DIR]
+#            [--console DEV] [--stub EFI_STUB] [--sysroot DIR] [--vmm-stderr]
 #   --bin-dir          the build tree's src/ (hull-init, hull-agent)
 #   --kernel           harbor/kernel/build.sh --variant hull --build's
 #                      arch/x86/boot/bzImage (or hull-packet's)
@@ -38,6 +38,7 @@
 #                      passed to the agent as --firmware
 #   --cloud-hypervisor default harbor/.prefix's (harbor/deps.sh ch)
 #   --unsigned         for tests only: Secure Boot refuses the image
+#   --vmm-stderr       the VMMs' errors on the console (harbor's kvm mode)
 #
 # Output in --out: hull.efi (the image), initramfs.cpio.zst, cmdline,
 # pcr11 and SHA256SUMS. Same inputs and SOURCE_DATE_EPOCH give the same
@@ -71,6 +72,7 @@ cert=""
 unsigned=0
 cloud_hypervisor="${CH_DIR}/cloud-hypervisor"
 cmdline_extra=""
+vmm_stderr=0
 console="ttyS0,115200"
 stub="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
 # Read by card/lib.sh's install_bin and copy_libs.
@@ -89,6 +91,7 @@ while [[ $# -gt 0 ]]; do
         --unsigned) unsigned=1; shift ;;
         --cloud-hypervisor) cloud_hypervisor="$2"; shift 2 ;;
         --cmdline-extra) cmdline_extra="$2"; shift 2 ;;
+        --vmm-stderr) vmm_stderr=1; shift ;;
         --console) console="$2"; shift 2 ;;
         --stub) stub="$2"; shift 2 ;;
         --sysroot) sysroot="$2"; shift 2 ;;
@@ -164,7 +167,8 @@ log "initramfs ${cpio}.zst: $(stat -c %s "${cpio}.zst") bytes"
 # mount /dev/hugepages; the page count (hugepages=N) is per machine.
 cmdline="console=${console} panic=10 intel_iommu=on iommu.strict=1 pci=noats hugepagesz=1G"
 [[ -n "${cmdline_extra}" ]] && cmdline+=" ${cmdline_extra}"
-cmdline+=" -- -- --firmware /usr/lib/hull/guest-firmware"
+cmdline+=" -- --firmware /usr/lib/hull/guest-firmware"
+((vmm_stderr)) && cmdline+=" --vmm-stderr"
 printf '%s' "${cmdline}" >"${out}/cmdline"
 os_release="${out}/os-release"
 printf 'ID=antikythera-hull\nNAME="Antikythera hull"\nVERSION_ID=%s\n' \

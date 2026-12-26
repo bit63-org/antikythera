@@ -366,6 +366,10 @@ public:
     }
 
     [[nodiscard]] auto stats() const noexcept -> const HelmSupervisorStats& { return _stats; }
+    // Why the latest launch failed, for the host's log; none before one has.
+    [[nodiscard]] auto last_launch_failure() const noexcept -> const std::optional<LaunchFailure>& {
+        return _last_failure;
+    }
 
     // For tests: the clock launch retries are timed on.
     auto set_clock(std::function<Clock::time_point()> now) -> void { _now = std::move(now); }
@@ -397,6 +401,7 @@ private:
     std::uint64_t _group_version{0};
     Clock::time_point _heard{};  // the last heartbeat, or the promotion plus grace
     std::optional<Clock::time_point> _retry_at;
+    std::optional<LaunchFailure> _last_failure;
     std::deque<HelmEvent> _events;
     HelmSupervisorStats _stats;
     std::function<Clock::time_point()> _now{[] { return Clock::now(); }};

@@ -89,9 +89,9 @@ auto vm_config_json(const Allocation& allocation, const BootPayload& payload,
     return j;
 }
 
-auto ch_argv(const std::filesystem::path& binary, const std::filesystem::path& api_socket)
-    -> std::vector<std::string> {
-    return {binary.native(), "--api-socket", "path=" + api_socket.native(), "--seccomp", "true"};
+auto ch_argv(const std::filesystem::path& binary) -> std::vector<std::string> {
+    return {binary.native(), "--api-socket", "fd=" + std::to_string(ch_api_socket_fd), "--seccomp",
+            "true"};
 }
 
 auto device_id(const helm::mailbox::DeviceRef& ref) -> std::string {

@@ -456,8 +456,13 @@ if(AK_HAS_LIBVFIO_USER)
 
   # storage-vm-nvme task 3: the vsock transport and memory window patches.
   if(AK_HAS_VFU_WINDOWS)
-    ak_add_test(vfu_storage_test SOURCES vfu_storage_test.cpp LIBS ak_libvfio_user ak::common)
+    ak_add_test(vfu_storage_test SOURCES vfu_storage_test.cpp
+                LIBS ak_libvfio_user ak::common ak::hull)
     target_compile_options(vfu_storage_test PRIVATE -Wno-pedantic)
+    # Patch 0005: interrupts as notify records, tested against the relay.
+    if(AK_HAS_VFU_NOTIFY)
+      target_compile_definitions(vfu_storage_test PRIVATE AK_HAS_VFU_NOTIFY=1)
+    endif()
   endif()
 endif()
 

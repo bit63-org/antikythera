@@ -588,6 +588,8 @@ if(LIBVFIO_USER_FOUND)
   set(CMAKE_REQUIRED_DEFINITIONS -D_Static_assert=static_assert)
   check_symbol_exists(vfu_add_dma_window "stddef.h;linux/pci_regs.h;libvfio-user.h"
                       AK_HAS_VFU_WINDOWS)
+  check_symbol_exists(vfu_setup_irq_notify "stddef.h;linux/pci_regs.h;libvfio-user.h"
+                      AK_HAS_VFU_NOTIFY)
   unset(CMAKE_REQUIRED_DEFINITIONS)
   unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
   unset(CMAKE_REQUIRED_INCLUDES)

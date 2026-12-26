@@ -1,0 +1,345 @@
+irq: notify records in place of eventfds
+
+In the storage VM, the tenant's irqfds stay with the host relay: vsock
+carries no fds. The relay forwards DEVICE_SET_IRQS with DATA_EVENTFD
+and no fds, and puts one u32 notify slot per vector where kernel VFIO
+puts the eventfds; the storage VM signals a vector by writing the slot
+to a notify stream, and the relay writes the tenant's irqfd. This adds
+that mode:
+
+- vfu_setup_irq_notify(ctx, fd, controller) turns it on for a context.
+  Without it nothing changes: DATA_EVENTFD with no fds still disables
+  the vectors, as upstream.
+- With it on, such a SET_IRQS must carry exactly count u32 slots
+  (argsz = struct + 4 * count), INTx, MSI or MSI-X only. Each vector's
+  eventfd, if any, is closed and its slot kept; an eventfd later set
+  for the vector, a disable or a reset clears the slot.
+- vfu_irq_trigger() and the client's DATA_NONE and DATA_BOOL triggers
+  write a frame {u16 1, u16 0, u32 controller, u32 slot} to the fd for
+  a vector with a slot and no eventfd. A process-wide mutex keeps
+  frames whole when contexts (or SPDK's poll group threads) share the
+  fd; partial writes and EINTR are retried.
+
+One frame per interrupt; batching per reactor poll is left to a later
+change. Not upstream.
+
+diff --git a/include/libvfio-user.h b/include/libvfio-user.h
+index dcaf6e3..c5085af 100644
+--- a/include/libvfio-user.h
++++ b/include/libvfio-user.h
+@@ -642,6 +642,32 @@ int
+ vfu_setup_irq_state_callback(vfu_ctx_t *vfu_ctx, enum vfu_dev_irq_type type,
+                              vfu_dev_irq_state_cb_t *cb);
+ 
++/**
++ * Delivers interrupts as notify records written to @fd instead of eventfd
++ * writes, for a transport that carries no file descriptors (vsock, behind
++ * a relay that keeps the client's eventfds).
++ *
++ * With notify on, a DEVICE_SET_IRQS with DATA_EVENTFD and ACTION_TRIGGER
++ * that comes with no fds carries one u32 slot per vector as its data,
++ * where kernel VFIO puts the s32 eventfds (argsz = struct + 4 * count).
++ * Triggering such a vector (vfu_irq_trigger(), or DATA_NONE / DATA_BOOL
++ * triggers from the client) writes one frame to @fd:
++ *
++ *   u16 count (1), u16 0, then {u32 @controller, u32 slot}
++ *
++ * in host byte order, which the relay reads as little-endian. Writes to
++ * @fd are serialized across contexts, so several contexts may share one
++ * fd. INTx, MSI and MSI-X vectors only.
++ *
++ * @vfu_ctx: the libvfio-user context
++ * @fd: a connected stream, owned by the caller; -1 turns notify off
++ * @controller: this context's controller number in the records
++ *
++ * @returns 0 on success, -1 on error, sets errno.
++ */
++int
++vfu_setup_irq_notify(vfu_ctx_t *vfu_ctx, int fd, uint32_t controller);
++
+ typedef enum {
+     VFU_MIGR_STATE_STOP,
+     VFU_MIGR_STATE_RUNNING,
+diff --git a/lib/irq.c b/lib/irq.c
+index a6fd575..3b7ea1a 100644
+--- a/lib/irq.c
++++ b/lib/irq.c
+@@ -33,8 +33,11 @@
+ #include <assert.h>
+ #include <errno.h>
+ #include <limits.h>
++#include <pthread.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <sys/eventfd.h>
++#include <unistd.h>
+ 
+ #include "irq.h"
+ 
+@@ -90,6 +93,78 @@ handle_device_get_irq_info(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
+     return 0;
+ }
+ 
++#define IRQ_SLOT_NONE UINT32_MAX
++
++/* Several contexts may share one notify fd: one frame at a time. */
++static pthread_mutex_t irq_notify_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static bool
++irq_index_has_slots(uint32_t index)
++{
++    return index == VFIO_PCI_INTX_IRQ_INDEX || index == VFIO_PCI_MSI_IRQ_INDEX ||
++           index == VFIO_PCI_MSIX_IRQ_INDEX;
++}
++
++static void
++irq_clear_slots(vfu_ctx_t *vfu_ctx, uint32_t start, uint32_t end)
++{
++    uint32_t i;
++
++    if (vfu_ctx->irq_slots == NULL) {
++        return;
++    }
++    for (i = start; i < end && i < vfu_ctx->irqs->max_ivs; i++) {
++        vfu_ctx->irq_slots[i] = IRQ_SLOT_NONE;
++    }
++}
++
++/* Writes one notify frame for @slot; 0, or -1 with errno. */
++static int
++irq_notify(vfu_ctx_t *vfu_ctx, uint32_t slot)
++{
++    uint8_t frame[12];
++    uint16_t count = 1;
++    uint16_t reserved = 0;
++    size_t done = 0;
++    int ret = 0;
++
++    memcpy(frame, &count, sizeof(count));
++    memcpy(frame + 2, &reserved, sizeof(reserved));
++    memcpy(frame + 4, &vfu_ctx->irq_notify_controller, sizeof(uint32_t));
++    memcpy(frame + 8, &slot, sizeof(slot));
++
++    pthread_mutex_lock(&irq_notify_lock);
++    while (done < sizeof(frame)) {
++        ssize_t n = write(vfu_ctx->irq_notify_fd, frame + done, sizeof(frame) - done);
++        if (n < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            ret = -1;
++            break;
++        }
++        done += (size_t)n;
++    }
++    pthread_mutex_unlock(&irq_notify_lock);
++    return ret;
++}
++
++/* Signals vector @i of the efds array: its eventfd, else its slot. */
++static int
++irq_signal(vfu_ctx_t *vfu_ctx, uint32_t i)
++{
++    eventfd_t val = 1;
++
++    if (vfu_ctx->irqs->efds[i] >= 0) {
++        return eventfd_write(vfu_ctx->irqs->efds[i], val);
++    }
++    if (vfu_ctx->irq_slots != NULL && vfu_ctx->irq_slots[i] != IRQ_SLOT_NONE &&
++        vfu_ctx->irq_notify_fd != -1) {
++        return irq_notify(vfu_ctx, vfu_ctx->irq_slots[i]);
++    }
++    return 0;
++}
++
+ static void
+ irqs_disable(vfu_ctx_t *vfu_ctx, uint32_t index, uint32_t start, uint32_t count)
+ {
+@@ -124,6 +199,9 @@ irqs_disable(vfu_ctx_t *vfu_ctx, uint32_t index, uint32_t start, uint32_t count)
+     for (i = start; i < count; i++) {
+         close_safely(&efds[i]);
+     }
++    if (irq_index_has_slots(index)) {
++        irq_clear_slots(vfu_ctx, start, start + count);
++    }
+ }
+ 
+ void
+@@ -138,6 +216,7 @@ irqs_reset(vfu_ctx_t *vfu_ctx)
+     for (i = 0; i < vfu_ctx->irqs->max_ivs; i++) {
+         close_safely(&efds[i]);
+     }
++    irq_clear_slots(vfu_ctx, 0, vfu_ctx->irqs->max_ivs);
+ }
+ 
+ static void
+@@ -188,6 +267,14 @@ irqs_set_data_none(vfu_ctx_t *vfu_ctx, struct vfio_irq_set *irq_set)
+     eventfd_t val;
+ 
+     for (i = irq_set->start; i < (irq_set->start + irq_set->count); i++) {
++        if (irq_index_has_slots(irq_set->index)) {
++            if (irq_signal(vfu_ctx, i) == -1) {
++                vfu_log(vfu_ctx, LOG_DEBUG,
++                        "IRQ: failed to set data to none: %m");
++                return -1;
++            }
++            continue;
++        }
+         efd = irqs_get_efd(vfu_ctx, irq_set->index, i);
+         if (*efd >= 0) {
+             val = 1;
+@@ -216,6 +303,14 @@ irqs_set_data_bool(vfu_ctx_t *vfu_ctx, struct vfio_irq_set *irq_set, void *data)
+ 
+     for (i = irq_set->start, d8 = data; i < (irq_set->start + irq_set->count);
+          i++, d8++) {
++        if (irq_index_has_slots(irq_set->index)) {
++            if (*d8 == 1 && irq_signal(vfu_ctx, i) == -1) {
++                vfu_log(vfu_ctx, LOG_DEBUG,
++                        "IRQ: failed to set data to bool: %m");
++                return -1;
++            }
++            continue;
++        }
+         efd = irqs_get_efd(vfu_ctx, irq_set->index, i);
+         if (*efd >= 0 && *d8 == 1) {
+             val = 1;
+@@ -250,6 +345,9 @@ irqs_set_data_eventfd(vfu_ctx_t *vfu_ctx, struct vfio_irq_set *irq_set,
+          * nr_fds == irq_set->count.
+          */
+         *efd = consume_fd(data, irq_set->count, j);
++        if (irq_index_has_slots(irq_set->index)) {
++            irq_clear_slots(vfu_ctx, i, i + 1);
++        }
+         switch (irq_set->index) {
+         case VFIO_PCI_ERR_IRQ_INDEX:
+             vfu_log(vfu_ctx, LOG_DEBUG, "err fd=%d", *efd);
+@@ -266,6 +364,51 @@ irqs_set_data_eventfd(vfu_ctx_t *vfu_ctx, struct vfio_irq_set *irq_set,
+     return 0;
+ }
+ 
++/*
++ * DATA_EVENTFD with no fds and one u32 slot per vector as data: the
++ * client's eventfds stay with a relay, which signals them when this
++ * context writes the slot to its notify fd.
++ */
++static int
++irqs_set_data_slots(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
++{
++    struct vfio_irq_set *irq_set = msg->in.iov.iov_base;
++    const uint8_t *data = (const uint8_t *)(irq_set + 1);
++    uint32_t i;
++    uint32_t j;
++
++    if (!irq_index_has_slots(irq_set->index) ||
++        msg->in.iov.iov_len != sizeof(*irq_set) + (sizeof(uint32_t) * irq_set->count) ||
++        irq_set->argsz != msg->in.iov.iov_len) {
++        return ERROR_INT(EINVAL);
++    }
++    if (vfu_ctx->irq_slots == NULL) {
++        vfu_ctx->irq_slots = malloc(sizeof(uint32_t) * vfu_ctx->irqs->max_ivs);
++        if (vfu_ctx->irq_slots == NULL) {
++            return ERROR_INT(ENOMEM);
++        }
++        irq_clear_slots(vfu_ctx, 0, vfu_ctx->irqs->max_ivs);
++    }
++    /* All or nothing: check every slot before changing any vector. */
++    for (j = 0; j < irq_set->count; j++) {
++        uint32_t slot;
++
++        memcpy(&slot, data + (sizeof(slot) * j), sizeof(slot));
++        if (slot == IRQ_SLOT_NONE) {
++            return ERROR_INT(EINVAL);
++        }
++    }
++    for (i = irq_set->start, j = 0; j < irq_set->count; i++, j++) {
++        uint32_t slot;
++
++        memcpy(&slot, data + (sizeof(slot) * j), sizeof(slot));
++        close_safely(&vfu_ctx->irqs->efds[i]);
++        vfu_ctx->irq_slots[i] = slot;
++        vfu_log(vfu_ctx, LOG_DEBUG, "notify slot[%u]=%#x", i, slot);
++    }
++    return 0;
++}
++
+ static int
+ device_set_irqs_validate(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
+ {
+@@ -397,6 +540,11 @@ handle_device_set_irqs(vfu_ctx_t *vfu_ctx, vfu_msg_t *msg)
+ 
+     data_type = irq_set->flags & VFIO_IRQ_SET_DATA_TYPE_MASK;
+ 
++    if (data_type == VFIO_IRQ_SET_DATA_EVENTFD && msg->in.nr_fds == 0 &&
++        irq_set->count != 0 && vfu_ctx->irq_notify_fd != -1) {
++        return irqs_set_data_slots(vfu_ctx, msg);
++    }
++
+     if ((data_type == VFIO_IRQ_SET_DATA_NONE && irq_set->count == 0) ||
+         (data_type == VFIO_IRQ_SET_DATA_EVENTFD && msg->in.nr_fds == 0)) {
+         irqs_disable(vfu_ctx, irq_set->index, irq_set->start, irq_set->count);
+@@ -445,6 +593,11 @@ vfu_irq_trigger(vfu_ctx_t *vfu_ctx, uint32_t subindex)
+     }
+ 
+     if (vfu_ctx->irqs->efds[subindex] == -1) {
++        if (vfu_ctx->irq_slots != NULL &&
++            vfu_ctx->irq_slots[subindex] != IRQ_SLOT_NONE &&
++            vfu_ctx->irq_notify_fd != -1) {
++            return irq_notify(vfu_ctx, vfu_ctx->irq_slots[subindex]);
++        }
+         vfu_log(vfu_ctx, LOG_ERR, "no fd for interrupt %d", subindex);
+         return ERROR_INT(ENOENT);
+     }
+diff --git a/lib/libvfio-user.c b/lib/libvfio-user.c
+index 3d11cba..4946200 100644
+--- a/lib/libvfio-user.c
++++ b/lib/libvfio-user.c
+@@ -2011,6 +2011,7 @@ vfu_destroy_ctx(vfu_ctx_t *vfu_ctx)
+     free_regions(vfu_ctx);
+     free(vfu_ctx->migration);
+     free(vfu_ctx->irqs);
++    free(vfu_ctx->irq_slots);
+     free(vfu_ctx->windows);
+     free(vfu_ctx->uuid);
+     free(vfu_ctx);
+@@ -2068,6 +2069,7 @@ vfu_create_ctx(vfu_trans_t trans, const char *path, int flags, void *pvt,
+     }
+     vfu_ctx->tran_data = NULL;
+     vfu_ctx->pvt = pvt;
++    vfu_ctx->irq_notify_fd = -1;
+     vfu_ctx->flags = flags;
+     vfu_ctx->log_level = LOG_ERR;
+     vfu_ctx->pci_cap_exp_off = -1;
+@@ -2450,6 +2452,19 @@ vfu_remove_dma_window(vfu_ctx_t *vfu_ctx, uint32_t id)
+     return 0;
+ }
+ 
++EXPORT int
++vfu_setup_irq_notify(vfu_ctx_t *vfu_ctx, int fd, uint32_t controller)
++{
++    assert(vfu_ctx != NULL);
++
++    if (fd < -1) {
++        return ERROR_INT(EINVAL);
++    }
++    vfu_ctx->irq_notify_fd = fd;
++    vfu_ctx->irq_notify_controller = controller;
++    return 0;
++}
++
+ EXPORT int
+ vfu_setup_device_nr_irqs(vfu_ctx_t *vfu_ctx, enum vfu_dev_irq_type type,
+                          uint32_t count)
+diff --git a/lib/private.h b/lib/private.h
+index 3d9e2ed..1f715a5 100644
+--- a/lib/private.h
++++ b/lib/private.h
+@@ -179,6 +179,9 @@ struct vfu_ctx {
+         size_t              len;
+     }                       *windows;
+     size_t                  nr_windows;
++    int                     irq_notify_fd;  /* -1: eventfds only */
++    uint32_t                irq_notify_controller;
++    uint32_t                *irq_slots;     /* max_ivs entries, or NULL */
+ 
+     int                     client_max_fds;
+     size_t                  client_max_data_xfer_size;

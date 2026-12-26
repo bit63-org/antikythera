@@ -99,6 +99,7 @@
 #include "helm/sealed_store.hpp"
 #include "helm/secure_element.hpp"
 #include "helm/sideband_binding.hpp"
+#include "helm/vsock_binding.hpp"
 #include "helm/store_anchor.hpp"
 #include "helm/time_floor.hpp"
 #include "hull/host_setup.hpp"
@@ -197,6 +198,19 @@ public:
 
 private:
     ak::hull::SignatureVerifier _verifier;
+};
+
+// The kvm profile's boards and host (helm-kvm-guests Requirement 4): hull
+// runs both. A board is up when its sideband answers, which the daemon
+// finds by connecting to it and retries on every check, so slot power is
+// hull's and link-ready is always true here. The host is the one this
+// guest runs on: it is released already, and powering it off goes to hull
+// as a relayed host_power command, not through the backplane.
+class HullBackplane final : public helm::Backplane {
+public:
+    auto set_slot_power(helm::SlotNumber /*slot*/, bool /*on*/) -> bool override { return true; }
+    auto link_ready(helm::SlotNumber /*slot*/) -> bool override { return true; }
+    auto set_host_power(bool /*on*/) -> bool override { return true; }
 };
 
 // Stands in for the MailboxDevice (helm task 8) when there is no mailbox.
@@ -333,7 +347,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
     }
     helm::ProcessBackplane backplane{std::move(boards),
                                      helm::ProcessSpec{.argv = cfg.host_argv, .ready_path = {}}};
-    if (cfg.host_argv.empty() && !cfg.bmc_protocol) {
+    if (cfg.host_argv.empty() && !cfg.bmc_protocol && cfg.profile != ak::proto::Profile::kvm) {
         std::println(stderr, "{}: no host process configured; the host stays in reset", log_name);
     }
 
@@ -481,7 +495,13 @@ auto run(const helm::HelmConfig& cfg) -> int {
     helm::HostBios* host_bios = nullptr;
     std::optional<helm::BmcBackplane> bmc_backplane;
     std::optional<helm::CardBackplane> card_backplane;
-    helm::Backplane* active_backplane = &backplane;
+    HullBackplane hull_backplane;
+    helm::Backplane* active_backplane = cfg.profile == ak::proto::Profile::kvm
+                                            ? static_cast<helm::Backplane*>(&hull_backplane)
+                                            : &backplane;
+    // On kvm cycle and off go to hull (task 11). There is no BMC fallback
+    // yet: a BMC is a BlueField-2's in helm.conf.
+    daemon_config.relay_host_power = cfg.profile == ak::proto::Profile::kvm;
     if (cfg.bmc_protocol) {
         auto opened = open_bmc(cfg, *store);
         if (!opened) {
@@ -712,7 +732,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
     const std::vector<helm::BootStore> card_stores = boot_stores;
     // The Ethernet mailbox (mailbox-link), created with the other mailbox
     // below; the boot callback renumbers its frames for each host boot.
-    std::unique_ptr<helm::PacketLink> mailbox_link;
+    std::unique_ptr<helm::FrameLink> mailbox_link;  // PacketLink, or RedialLink on kvm
     std::unique_ptr<helm::Mailbox> link_mailbox;
     std::unique_ptr<helm::EthernetMailbox> ethernet_mailbox;
     std::optional<helm::HostBooter> host_booter;
@@ -1148,6 +1168,33 @@ auto run(const helm::HelmConfig& cfg) -> int {
         link_mailbox->set_transport(*ethernet_mailbox);
         host = link_mailbox.get();
     }
+    // kvm (helm-kvm-guests task 5b): the same frames over a vsock stream
+    // to hull, redialled whenever hull hangs up. hull's hello names the
+    // epoch, and helm's loop sends the heartbeat hull fences on.
+    if (cfg.mailbox_vsock) {
+        const auto port = *cfg.mailbox_vsock;
+        auto redial = std::make_unique<helm::RedialLink>(
+            [port] { return helm::VsockLink::connect_vsock(helm::vsock_host_cid, port); });
+        if (const auto& e = redial->last_error()) {
+            // Not fatal: hull listens once it has promoted this guest.
+            std::println(stderr, "{}: mailbox-vsock {}: {}; dialling again", log_name, port,
+                         helm::to_string(*e));
+        }
+        mailbox_link = std::move(redial);
+        link_mailbox = std::make_unique<helm::Mailbox>(
+            [&daemon_ptr](helm::HostSlotKind /*kind*/, const helm::mailbox::Slot& slot) {
+                daemon_ptr->post_host_slot(slot);
+            });
+        ethernet_mailbox = std::make_unique<helm::EthernetMailbox>(
+            *mailbox_link, 0,
+            [mb = link_mailbox.get()](helm::HostSlotKind kind, const helm::mailbox::Slot& slot) {
+                mb->host_slot(kind, slot);
+            });
+        ethernet_mailbox->follow_hello_epoch();
+        ethernet_mailbox->enable_heartbeat();
+        link_mailbox->set_transport(*ethernet_mailbox);
+        host = link_mailbox.get();
+    }
     if (host == &detached) {
         std::println(stderr, "{}: no mailbox: commands are refused", log_name);
     }
@@ -1160,7 +1207,15 @@ auto run(const helm::HelmConfig& cfg) -> int {
         *active_backplane,
         [&cfg](helm::SlotNumber slot)
             -> std::expected<std::unique_ptr<helm::Binding>, helm::BindingError> {
-            auto b = helm::SocketBinding::connect(cfg.slots.at(slot).process.ready_path);
+            const auto& entry = cfg.slots.at(slot);
+            if (entry.vsock_port) {
+                auto v = helm::VsockBinding::connect(*entry.vsock_port);
+                if (!v) {
+                    return std::unexpected(v.error());
+                }
+                return std::unique_ptr<helm::Binding>{std::move(*v)};
+            }
+            auto b = helm::SocketBinding::connect(entry.process.ready_path);
             if (!b) {
                 return std::unexpected(b.error());
             }
@@ -1310,7 +1365,11 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // thread of their own; slots go to the daemon as from the vfu server.
     std::jthread link_mailbox_runner;
     if (ethernet_mailbox) {
-        std::println(stderr, "{}: mailbox: Ethernet on {}", log_name, *cfg.mailbox_link);
+        if (cfg.mailbox_vsock) {
+            std::println(stderr, "{}: mailbox: vsock port {}", log_name, *cfg.mailbox_vsock);
+        } else {
+            std::println(stderr, "{}: mailbox: Ethernet on {}", log_name, *cfg.mailbox_link);
+        }
         link_mailbox_runner = std::jthread{[&ethernet_mailbox](const std::stop_token& st) {
             constexpr int tick_ms = 20;
             while (!st.stop_requested()) {

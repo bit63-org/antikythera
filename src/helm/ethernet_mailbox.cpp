@@ -80,6 +80,9 @@ auto EthernetMailbox::handle_locked(const mf::Frame& f) -> std::optional<Deliver
                            .provisioning = _provisioning});
         return std::nullopt;
     }
+    if (_follow_hello && f.kind == mf::FrameKind::hello && f.epoch != _epoch) {
+        _epoch = f.epoch;  // restarted below, as any hello does
+    }
     if (f.epoch != _epoch) {
         ++_stats.wrong_epoch;
         return std::nullopt;
@@ -151,6 +154,11 @@ auto EthernetMailbox::pump() -> void {
             _on_host_slot(delivery->kind, delivery->slot);
         }
     }
+}
+
+auto EthernetMailbox::follow_hello_epoch() -> void {
+    const std::scoped_lock lock{_mutex};
+    _follow_hello = true;
 }
 
 auto EthernetMailbox::enable_heartbeat(std::chrono::milliseconds interval) -> void {

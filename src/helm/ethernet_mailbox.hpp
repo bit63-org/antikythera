@@ -100,6 +100,11 @@ public:
 
     // Sends a heartbeat at every `interval` from the next tick() on.
     auto enable_heartbeat(std::chrono::milliseconds interval = default_heartbeat) -> void;
+    // kvm: hull picks the epoch, one per promotion of this guest, and
+    // says it in the hello on each new connection; helm takes it from
+    // there instead of from a provisioning frame it wrote itself. The
+    // link is a vsock stream only hull's end can reach.
+    auto follow_hello_epoch() -> void;
 
     [[nodiscard]] auto fd() const noexcept -> int { return _link->fd(); }
     [[nodiscard]] auto stats() const -> EthernetMailboxStats;
@@ -136,6 +141,7 @@ private:
     std::optional<std::chrono::milliseconds> _heartbeat;
     std::optional<Clock::time_point> _last_heartbeat;
     std::uint32_t _heartbeat_count{0};
+    bool _follow_hello{false};
     EthernetMailboxStats _stats;
 };
 

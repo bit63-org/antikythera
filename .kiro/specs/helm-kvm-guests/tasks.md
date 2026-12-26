@@ -86,6 +86,20 @@ processes.
     ak-helm on `kvm` (5b-2), `server-id mailbox` on kvm (the frame over
     the vsock), standby images and the planned handover, and
     `helm_group_status` to helm.
+  - Built (5b-2, ak-helm on `kvm`): `profile kvm` is accepted;
+    `mailbox-vsock PORT` carries the Ethernet mailbox's frames to hull
+    over a `RedialLink` (dials CID 2 again, once a second at most,
+    whenever hull hangs up), takes the epoch from hull's hello
+    (`EthernetMailbox::follow_hello_epoch`) and sends the heartbeat;
+    `slot N vsock:PORT ...` with no ARGV is a board hull runs, reached
+    through `VsockBinding`; helm's backplane on kvm powers nothing
+    (`HullBackplane`) and `relay_host_power` is on. kvm refuses a host
+    process, a boot function, HTTP Boot, the vfio-user and Ethernet
+    mailboxes and a BMC. Left: the helm disk in helm's daemon (both
+    keepers to `HelmDiskUpdater`; helm in a guest cannot reach the
+    host's UEFI variables, so `BootNext`/`BootOrder` need a carrier),
+    a BMC fallback for the power relay, `server-id mailbox` on kvm,
+    standby images and the handover, `helm_group_status`.
 
 - [ ] 6. Host TPM proxy
   - TPM 2.0 command filter (allow-list from the design; NV index range;

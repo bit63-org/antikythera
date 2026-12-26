@@ -37,6 +37,8 @@ on:
       - "src/oar/blk/volume_engine*"
       - "tests/ak_bdev_test.cpp"
       - "tests/lvol_backend_test.cpp"
+      - "tests/drive_admin_test.cpp"
+      - "src/oar/blk/drive_health*"
       - "tests/spdk_test_app.hpp"
       - ".github/workflows/vfio-user.yml"
   push:
@@ -57,6 +59,8 @@ on:
       - "src/oar/blk/volume_engine*"
       - "tests/ak_bdev_test.cpp"
       - "tests/lvol_backend_test.cpp"
+      - "tests/drive_admin_test.cpp"
+      - "src/oar/blk/drive_health*"
       - "tests/spdk_test_app.hpp"
       - ".github/workflows/vfio-user.yml"
   workflow_dispatch:
@@ -112,9 +116,9 @@ jobs:
           grep -q '^AK_HAS_VFU_NOTIFY:INTERNAL=1' build/CMakeCache.txt
           cmake --build build --parallel "$(nproc)" --target \
             ak-testdev ak-helm ak-oar-net ak-oar-blk mailbox_vfu_probe vfu_storage_test \
-            spdk_link_test ak_bdev_test lvol_backend_test
+            spdk_link_test ak_bdev_test lvol_backend_test drive_admin_test
 
       - name: Test
         env:
           AK_REQUIRE_VSOCK_LOOPBACK: "1"
-        run: ctest --test-dir build --output-on-failure -R '^(mailbox_vfu_smoke|vfu_storage_test|spdk_link_test|ak_bdev_test|lvol_backend_test)$'
+        run: ctest --test-dir build --output-on-failure -R '^(mailbox_vfu_smoke|vfu_storage_test|spdk_link_test|ak_bdev_test|lvol_backend_test|drive_admin_test)$'

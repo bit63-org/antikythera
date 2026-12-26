@@ -35,7 +35,7 @@ oar-blk's block layer.
     VM's drives before any window.
   - _Requirements: 4.2, 4.5_
 
-- [ ] 3. SPDK and libvfio-user overlay ports
+- [x] 3. SPDK and libvfio-user overlay ports
   - SPDK as a QUIET optional dependency (`AK_HAS_SPDK`), pinned release,
     vcpkg overlay, `DEPENDENCIES.md`; libvfio-user overlay patches: vsock
     transport and window DMA controller; unit tests of both against a
@@ -110,7 +110,7 @@ oar-blk's block layer.
     volume's backend on one worker; a native lvol path is the design's
     later option.
 
-- [ ] 8. Local volumes on drives
+- [x] 8. Local volumes on drives
   - `LvolBackend` (thin lvol per volume, oar-blk volume header in block
     0); create, open, delete with crypto-erase and unmap; SMART for the
     capacity report; Sanitize for decommission; tests against SPDK's
@@ -126,6 +126,19 @@ oar-blk's block layer.
     blobstore and lvols never flush), so the store takes no bdev claim.
     Discard is write zeroes, so trimmed ranges read back as zeros.
     Payloads are staged through SPDK DMA memory (one copy each way).
+  - 8b done: `oar/blk/drive_health` decodes Identify Controller (serial,
+    model, firmware, SANICAP), the SMART page and the Sanitize Status
+    page with `ak::wire` (`drive_health_test`, `fuzz_drive_logs`);
+    `oar/blk/spdk/drive_admin` sends them through the NVMe bdev's admin
+    passthrough and runs a decommission sanitize: crypto erase, then
+    block erase, overwrite only on a drive with neither, polling the
+    status page for progress (helm's `decommission_progress` step
+    `media`, wired in task 9). `drive_admin_test` runs against SPDK's
+    NVMe emulation: an NVMe/TCP loopback drive (the test's own NVMe-oF
+    target over a malloc bdev), which takes Identify and SMART and
+    supports no Sanitize. The QEMU NVMe drive case needs SPDK inside a
+    VM, so it moves to harbor's `storage-vm` mode (task 13), where a real
+    sanitize also runs. `ak::spdk` now links the nvmf app subsystem.
   - 8b left: SMART (critical warning, wear, spare) for the capacity
     report, Sanitize for decommission, and the QEMU NVMe drive test
     (needs a VM: with task 13's harbor mode)
@@ -159,7 +172,8 @@ oar-blk's block layer.
   - _Requirements: 4.5, 3.6_
 
 - [ ] 13. harbor `storage-vm` mode
-  - topology flag; QEMU NVMe drives in L1 with their own IOMMU groups;
+  - topology flag; QEMU NVMe drives in L1 with their own IOMMU groups
+    (and `DriveAdmin`'s SMART and sanitize against one, from task 8);
     khold cluster in containers (Docker and rootless Podman); lifecycle
     and fault scenarios of Requirement 13.2-13.3, including hostile PRPs
     and controller reset loops; guest moves to and from a software-board

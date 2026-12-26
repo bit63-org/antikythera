@@ -110,14 +110,18 @@ build also works against system packages. See
 - **Notes**: `ak::spdk` links SPDK's and DPDK's archives whole, because
   their transports, bdev modules and drivers register from constructors,
   then libvfio-user (from `ak_libvfio_user`, since SPDK installs no copy)
-  and the system libraries. The event framework and its bdev subsystem
-  are in it too (the storage VM's agent runs as an SPDK app).
+  and the system libraries. The event framework and its bdev and nvmf
+  subsystems are in it too (the storage VM's agent runs as an SPDK app,
+  and its controllers are NVMe-oF target subsystems).
   `spdk_bdev` brings every bdev module the port builds and the
   blobstore. `tests/spdk_link_test.cpp` checks that the vfio-user and
   TCP transports are registered; `tests/ak_bdev_test.cpp` and
   `tests/lvol_backend_test.cpp` run the AK bdev and the local volume
   store in an SPDK app with no hugepages or PCI (1 GiB of anonymous
-  memory, no root; malloc bdevs stand in for drives). CI runs them in
+  memory, no root; malloc bdevs stand in for drives), and
+  `tests/drive_admin_test.cpp` sends drive admin commands (Identify,
+  SMART, Sanitize) to an NVMe/TCP loopback drive: the test's own NVMe-oF
+  target over a malloc bdev, with SPDK's NVMe driver attached to it. CI runs them in
   `.github/workflows/vfio-user.yml`.
 
 ### libbpf — AF_XDP ports

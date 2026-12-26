@@ -276,7 +276,10 @@ The storage VM's TCP stack is its own kernel's; hull still has none.
 
 - The storage VM's oar-blk speaks helm's oar-blk sideband (`SocketBinding`)
   over a vsock port hull wires to the active helm guest, like a software
-  board.
+  board. As built: helm's guest dials host vsock port 1040 + n for
+  storage VM n (`slot <n> vsock:<port>` in helm.conf), and hull connects
+  each such stream to the storage VM's port 2050 (`hull/storage_vm_host`);
+  both carry VsockLink frames, one packet each.
 - `prepare_function` gains an interface field (`nvme`, `virtio_blk`).
   For `nvme` the storage VM creates an NVMe-oF subsystem with one
   namespace on the volume's AK bdev and a vfio-user listener on the

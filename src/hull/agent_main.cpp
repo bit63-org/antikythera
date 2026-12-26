@@ -44,6 +44,10 @@
 // keys (AK_HELM_IMAGE_KEYS), the software boards beside it, and runs
 // KvmHost, whose mailbox is the active guest's vsock. --board-dir,
 // --oar-net and --oar-blk say where the boards' sockets and programs are.
+// hull.conf's storage VMs (storage-vm-nvme task 5) start from their images,
+// verified against the same keys, each with an ak-storage-relay
+// (--storage-relay names it); tenants' `vfio-user storage-vm` functions
+// attach through them.
 //
 // --cell-id (kythira fleet-cells Requirement 5; hull-init passes the one in
 // helm's provisioning file) also trusts the keys the compiled-in root keys
@@ -62,6 +66,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -91,6 +96,9 @@
 #include "hull/resource_allocator.hpp"
 #include "hull/sequence_tracker.hpp"
 #include "hull/standing_starts.hpp"
+#include "hull/storage_attach.hpp"
+#include "hull/storage_vm_host.hpp"
+#include "hull/storage_vm_supervisor.hpp"
 #include "hull/signature_verifier.hpp"
 #include "hull/vfio_mailbox.hpp"
 #include "hull/vfio_pci_function.hpp"
@@ -132,6 +140,7 @@ struct Options {
     std::optional<std::uint32_t> cell_id;
     fs::path hull_conf;  // kvm
     BoardLaunchConfig boards;
+    fs::path storage_relay{"/usr/sbin/ak-storage-relay"};  // kvm with storage VMs
 };
 
 [[noreturn]] auto die(const std::string& what) -> void {
@@ -211,6 +220,8 @@ auto parse_args(int argc, char** argv) -> Options {
             o.boards.oar_net = value();
         } else if (a == "--oar-blk") {
             o.boards.oar_blk = value();
+        } else if (a == "--storage-relay") {
+            o.storage_relay = value();
         } else if (a == "--vmm-stderr") {
             o.vmm_stderr = true;
         } else if (a == cell_id_option) {
@@ -312,11 +323,12 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     if (!topology || !isolated || !pages) {
         die("cannot read the CPU topology, isolated CPUs or 1 GiB pages from sysfs");
     }
-    const auto helm_pages = kvm_helm_hugepages(kvm);
-    if (*pages < helm_pages) {
-        die("fewer free 1 GiB pages than the helm seats need");
+    const auto reserved_pages = kvm_helm_hugepages(kvm) + kvm_storage_vm_hugepages(kvm);
+    if (*pages < reserved_pages) {
+        die("fewer free 1 GiB pages than the helm seats and storage VMs need");
     }
-    ResourceAllocator allocator{*topology, kvm_tenant_cpus(*isolated, kvm), *pages - helm_pages};
+    ResourceAllocator allocator{*topology, kvm_tenant_cpus(*isolated, kvm),
+                                *pages - reserved_pages};
 
     const int cgroup_parent = vm_cgroup_parent(opt.cgroup);
     std::error_code ec;
@@ -367,6 +379,41 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     JailedBoardLauncher board_launcher{board_launch, uids};
     BoardSupervisor boards{std::move(rules), board_launcher};
 
+    // The storage VMs, each from its image as a kernel; their VMMs may read
+    // every one. None configured: nothing is made and tenants' memory
+    // stays as it is.
+    auto storage_plans = storage_vm_plans(kvm, opt.sysfs, opt.boards.dir);
+    if (!storage_plans) {
+        die(storage_plans.error());
+    }
+    std::map<std::uint8_t, BootPayload> storage_payloads;
+    VmmLaunchConfig storage_launch = tenant_launch;
+    storage_launch.payload = {};
+    for (const auto& rule : kvm.storage_vms) {
+        if (const auto img = load_storage_vm_image(rule.image, *image_verifier); !img) {
+            die(rule.image.string() + ": " + to_string(img.error()));
+        }
+        storage_payloads[rule.number] = {
+            .firmware = {}, .kernel = rule.image, .cmdline = {}, .initramfs = {}};
+        storage_launch.extra_paths.push_back({.path = rule.image, .access = PathAccess::read_only});
+    }
+    JailedVmmLauncher storage_vmms{storage_launch, uids};
+    JailedStorageVmLauncher storage_launcher{storage_vmms, std::move(storage_payloads),
+                                             opt.run_dir};
+    std::vector<std::uint8_t> storage_numbers;
+    for (const auto& rule : kvm.storage_vms) {
+        storage_numbers.push_back(rule.number);
+    }
+    StorageVmSupervisor storage_vms{{.vms = std::move(*storage_plans)}, storage_launcher};
+    JailedRelayLauncher relay_launcher{uids, opt.storage_relay,
+                                       opt.vmm_stderr ? STDERR_FILENO : -1};
+    StorageAttach storage_attach{
+        {.run_dir = opt.run_dir / "storage"}, storage_vms, relay_launcher, storage_numbers};
+    StorageVmHost storage_host{{.numbers = storage_numbers}, storage_vms, storage_attach};
+    if (!storage_numbers.empty()) {
+        tenants.set_storage_functions(&storage_attach);
+    }
+
     SequenceTracker sequence{opt.sequence_floor};
     SupervisorPowerTargets targets{&tenants, &boards, &helm};
     SystemPowerSwitch power_switch;
@@ -395,16 +442,20 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
         disk_boot.emplace(*vars);
         host.set_helm_disk_boot(&*disk_boot);
     }
+    if (!storage_numbers.empty()) {
+        host.set_storage_vms(&storage_host);
+    }
 
     if (auto d = drop_capabilities_except(kvm_agent_capabilities()); !d) {
         die(std::string{"dropping capabilities: "} + std::strerror(d.error()));
     }
     std::printf(
         "hull-agent: kvm, server %llu, helm guest image version %llu, %u seat(s), %zu board(s), "
-        "%zu guest core(s), %u page(s)\n",
+        "%zu storage VM(s), %zu guest core(s), %u page(s)\n",
         static_cast<unsigned long long>(opt.server_id),
         static_cast<unsigned long long>(image->image_version), unsigned{kvm.helm.max()},
-        kvm.boards.size(), allocator.guest_cores(), allocator.total_hugepages());
+        kvm.boards.size(), kvm.storage_vms.size(), allocator.guest_cores(),
+        allocator.total_hugepages());
     std::fflush(stdout);
 
     for (;;) {

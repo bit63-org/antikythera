@@ -45,10 +45,61 @@ SidebandRelay::SidebandRelay(std::unique_ptr<helm::VsockLink> guest, int board_f
     }
 }
 
+SidebandRelay::SidebandRelay(std::unique_ptr<helm::VsockLink> guest,
+                             std::unique_ptr<helm::VsockLink> peer, std::size_t max_packet)
+    : _guest{std::move(guest)}, _peer{std::move(peer)}, _max{max_packet} {}
+
 SidebandRelay::~SidebandRelay() {
     if (_board >= 0) {
         ::close(_board);
     }
+}
+
+// One packet to the board side. False once that side is gone; a full
+// queue drops the packet (MCTP retries) and is not an end.
+auto SidebandRelay::to_board(std::span<const std::byte> packet) -> bool {
+    if (_peer) {
+        if (!_peer->send(packet)) {
+            if (_peer->closed()) {
+                return false;
+            }
+            ++_stats.dropped;
+            return true;
+        }
+        ++_stats.to_board;
+        return true;
+    }
+    const auto sent = ::send(_board, packet.data(), packet.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (sent != static_cast<ssize_t>(packet.size())) {
+        // A seqpacket send is all or nothing: short means it failed.
+        if (sent >= 0 || errno != EAGAIN) {
+            return false;
+        }
+        ++_stats.dropped;  // the board's queue is full; MCTP retries
+        return true;
+    }
+    ++_stats.to_board;
+    return true;
+}
+
+// Every packet the peer link has, to the guest. False once the peer
+// closed or sent one past the bound.
+auto SidebandRelay::from_peer(std::span<std::byte> buf) -> bool {
+    for (;;) {
+        const auto n = _peer->receive(buf);
+        if (!n) {
+            break;
+        }
+        if (*n > _max) {
+            return false;
+        }
+        if (!_guest->send(buf.first(*n))) {
+            ++_stats.dropped;
+            continue;
+        }
+        ++_stats.to_guest;
+    }
+    return !_peer->closed() && !_peer->bad_length();
 }
 
 auto SidebandRelay::pump() -> bool {
@@ -62,25 +113,21 @@ auto SidebandRelay::pump() -> bool {
         if (!n) {
             break;
         }
-        if (*n > _max) {
+        if (*n > _max || !to_board(std::span{buf}.first(*n))) {
             _done = true;
             return false;
         }
-        const auto sent = ::send(_board, buf.data(), *n, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (sent != static_cast<ssize_t>(*n)) {
-            // A seqpacket send is all or nothing: short means it failed.
-            if (sent >= 0 || errno != EAGAIN) {
-                _done = true;
-                return false;
-            }
-            ++_stats.dropped;  // the board's queue is full; MCTP retries
-            continue;
-        }
-        ++_stats.to_board;
     }
     if (_guest->closed() || _guest->bad_length()) {
         _done = true;
         return false;
+    }
+    if (_peer) {
+        if (!from_peer(buf)) {
+            _done = true;
+            return false;
+        }
+        return true;
     }
     // Board to guest. MSG_TRUNC reports a packet's full length, so one
     // larger than the bound is seen as such rather than cut.

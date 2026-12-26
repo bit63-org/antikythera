@@ -57,6 +57,8 @@ public:
     auto operator=(Fd&& other) noexcept -> Fd&;
     ~Fd();
     [[nodiscard]] auto get() const noexcept -> int { return _fd; }
+    // Gives the descriptor up to the caller, who closes it.
+    [[nodiscard]] auto release() noexcept -> int { return std::exchange(_fd, -1); }
 
 private:
     int _fd{-1};

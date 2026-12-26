@@ -37,6 +37,10 @@
 //     and asks hull for its VMs, as after any agent restart.
 //   - A relayed host_power order (HullPower) is stepped after the mailbox
 //     answered it.
+//   - With storage VMs (set_storage_vms), they are stepped before the
+//     tenants, so a tenant's storage function finds its storage VM's
+//     latest state, and their sidebands follow promotion like the boards'
+//     (hull/storage_vm_host.hpp).
 //
 // Not thread-safe: the agent's loop owns it.
 
@@ -63,6 +67,7 @@ class BoardSupervisor;
 class CellKeyReceiver;
 class HelmSupervisor;
 class HullPower;
+class StorageVmHost;
 class VmSupervisor;
 
 struct KvmHostConfig {
@@ -112,6 +117,9 @@ public:
     // The active guest's mailbox, once it has connected (tests, the
     // agent's log).
     [[nodiscard]] auto client() const noexcept -> const MailboxClient* { return _client.get(); }
+    // The storage VMs to step and to join to the active guest; null (the
+    // default) on a host without them. Outlives the host.
+    auto set_storage_vms(StorageVmHost* storage) -> void { _storage = storage; }
     [[nodiscard]] auto relays() const noexcept -> std::size_t { return _relays.size(); }
     [[nodiscard]] auto epoch() const noexcept -> std::uint32_t { return _epoch; }
     // HELM_DISK_BOOT goes here (not owned; null: answered unsupported).
@@ -137,6 +145,7 @@ private:
     HullPower* _power;
     CellKeyReceiver* _cell_keys;
     HelmDiskBootHandler* _disk_boot{nullptr};
+    StorageVmHost* _storage{nullptr};
 
     std::uint32_t _epoch{0};
     std::unique_ptr<helm::VsockListener> _mailbox_listener;

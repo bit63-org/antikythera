@@ -309,6 +309,7 @@ add_library(ak_hull
   hull/helm_disk_boot.cpp
   hull/storage_vm_supervisor.cpp
   hull/storage_attach.cpp
+  hull/storage_vm_host.cpp
   hull/storage_relay_host.cpp
   hull/tenant_memory.cpp
   hull/hull_power.cpp

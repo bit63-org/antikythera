@@ -11,6 +11,7 @@
 #include "hull/helm_supervisor.hpp"
 #include "hull/hull_power.hpp"
 #include "hull/software_board.hpp"
+#include "hull/storage_vm_host.hpp"
 #include "hull/vm_supervisor.hpp"
 
 namespace ak::hull {
@@ -56,6 +57,9 @@ auto KvmHost::drop_guest() -> void {
     _heard.reset();
     _mailbox_listener.reset();
     _sideband_listeners.clear();
+    if (_storage != nullptr) {
+        _storage->drop_guest();
+    }
 }
 
 auto KvmHost::on_promoted(std::uint32_t epoch, const fs::path& vsock) -> void {
@@ -79,6 +83,9 @@ auto KvmHost::on_promoted(std::uint32_t epoch, const fs::path& vsock) -> void {
             continue;
         }
         _sideband_listeners.push_back(std::move(*listener));
+    }
+    if (_storage != nullptr) {
+        _storage->on_promoted(vsock);
     }
 }
 
@@ -188,7 +195,11 @@ auto KvmHost::step() -> void {
     accept_mailbox();
     accept_sidebands();
     service_mailbox();
-    // 4. The tenants, and a power order once its answer is out.
+    // 4. The storage VMs, then the tenants, and a power order once its
+    // answer is out.
+    if (_storage != nullptr) {
+        _storage->step();
+    }
     _tenants->poll_exits();
     _tenants->poll_detaches();
     _tenants->poll_replugs();
@@ -223,6 +234,9 @@ auto KvmHost::fds() const -> std::vector<int> {
         fds.push_back(r->guest_fd());
         fds.push_back(r->board_fd());
     }
+    if (_storage != nullptr) {
+        add(_storage->fds());
+    }
     std::erase(fds, -1);
     return fds;
 }
@@ -230,10 +244,8 @@ auto KvmHost::fds() const -> std::vector<int> {
 auto KvmHost::timeout() const -> std::chrono::milliseconds {
     // The mailbox resends on a short timer; the rest (launch retries,
     // heartbeats, a power order's grace, pending detaches) is coarser.
-    if (_client) {
-        return _config.resend;
-    }
-    return std::chrono::milliseconds{250};
+    const auto idle = _client ? _config.resend : std::chrono::milliseconds{250};
+    return _storage != nullptr ? _storage->timeout(idle) : idle;
 }
 
 }  // namespace ak::hull

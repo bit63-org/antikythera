@@ -448,6 +448,65 @@ BOOST_AUTO_TEST_CASE(helm_group_relays_are_verified,
     BOOST_TEST(client.stats().signed_accepted == 0U);
 }
 
+// helm-kvm-guests task 11: a HOST_POWER relay reaches the handler only
+// once the record names this server, verifies under a controller key and
+// clears the sequence floor it shares with signed commands.
+BOOST_AUTO_TEST_CASE(host_power_relays_are_verified_and_sequenced,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    struct Power final : ak::hull::HostPowerHandler {
+        std::vector<proto::HostPower> seen;
+        auto apply_power(const proto::HostPower& p) -> mb::Status override {
+            seen.push_back(p);
+            return mb::Status::ok;
+        }
+    } power;
+    client.set_host_power(&power);
+    std::uint64_t header_seq = 100;
+    auto relay = [&](std::uint64_t seq, std::uint64_t server, bool sign, bool flip) {
+        auto frame = proto::encode_host_power({.key_id = controller,
+                                               .server_id = server,
+                                               .seq = seq,
+                                               .action = proto::HostPowerAction::cycle,
+                                               .force = false,
+                                               .signature = {}})
+                         .value();
+        if (sign) {
+            const auto sig = signer.sign(proto::host_lifecycle_signed_bytes(frame));
+            proto::set_host_lifecycle_signature(frame, sig);
+        }
+        if (flip) {
+            frame[0x19] = std::byte{1};  // force, after signing
+        }
+        const std::array<std::byte, mb::signature_size> unsigned_sig{};
+        const auto slot = mb::encode({.type = mb::Type::host_power,
+                                      .seq = header_seq++,
+                                      .body_len = static_cast<std::uint16_t>(frame.size()),
+                                      .key_id = mb::no_key_id,
+                                      .server_id = this_server},
+                                     frame, unsigned_sig);
+        BOOST_REQUIRE(slot.has_value());
+        BOOST_TEST(exchange(*slot));
+        return take_response().second.status;
+    };
+    BOOST_TEST((relay(5, this_server, false, false) == mb::Status::bad_signature));
+    BOOST_TEST((relay(5, this_server, true, true) == mb::Status::bad_signature));
+    BOOST_TEST((relay(5, other_server, true, false) == mb::Status::wrong_server));
+    // A refused relay leaves the floor where it was.
+    BOOST_TEST(sequence.last_accepted() == 0U);
+    BOOST_TEST((relay(5, this_server, true, false) == mb::Status::ok));
+    BOOST_TEST_REQUIRE(power.seen.size() == 1U);
+    BOOST_TEST((power.seen[0].action == proto::HostPowerAction::cycle));
+    BOOST_TEST(sequence.last_accepted() == 5U);
+    // The same order again, or an older one, is a replay.
+    BOOST_TEST((relay(5, this_server, true, false) == mb::Status::stale_sequence));
+    BOOST_TEST((relay(4, this_server, true, false) == mb::Status::stale_sequence));
+    BOOST_TEST(power.seen.size() == 1U);
+    BOOST_TEST(client.stats().replayed == 2U);
+    // And a signed command must now be above it too.
+    BOOST_TEST(exchange(command(signer, 5, mb::ListVms{})));
+    BOOST_TEST((take_response().second.status == mb::Status::stale_sequence));
+}
+
 BOOST_AUTO_TEST_CASE(payload_rules, *boost::unit_test::timeout(unit_timeout_seconds)) {
     const std::vector<std::byte> payload{std::byte{1}, std::byte{2}, std::byte{3}};
     handler.next = {.status = mb::Status::ok, .payload = payload};

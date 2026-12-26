@@ -306,6 +306,12 @@ public:
     // guests that are not active; growing starts guests at the next poll.
     auto resize(std::uint8_t size) -> bool;
 
+    // Fences every guest and starts or promotes none again: the host is
+    // about to power off or reboot (helm-kvm-guests Requirement 9.2, task
+    // 11). Returns how many guests it stopped.
+    auto stop() -> std::size_t;
+    [[nodiscard]] auto stopped() const noexcept -> bool { return _stopped; }
+
     // The running guests' pidfds, for the agent's poll set.
     [[nodiscard]] auto exit_fds() const -> std::vector<int>;
     // Their TPM proxies' descriptors, and serving what is waiting on them.
@@ -370,6 +376,7 @@ private:
     proto::HelmGroupChange _change{proto::HelmGroupChange::boot};
     proto::HelmGroupChange _next_change{proto::HelmGroupChange::failover};
     bool _signed{false};
+    bool _stopped{false};
     std::uint64_t _group_version{0};
     Clock::time_point _heard{};  // the last heartbeat, or the promotion plus grace
     std::optional<Clock::time_point> _retry_at;

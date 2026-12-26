@@ -177,6 +177,11 @@ public:
     [[nodiscard]] auto take_events() -> std::vector<helm::mailbox::Body>;
 
     [[nodiscard]] auto vm_count() const noexcept -> std::size_t { return _vms.size(); }
+    // Kills every tenant VMM and releases what it held, as DESTROY_VM
+    // would, before the host powers off or reboots (helm-kvm-guests
+    // Requirement 9.2, task 11). Sends nothing: helm is going too.
+    // Returns how many it stopped.
+    auto stop_all() -> std::size_t;
     [[nodiscard]] auto contains(std::uint64_t vm_id) const noexcept -> bool {
         return _vms.contains(vm_id);
     }

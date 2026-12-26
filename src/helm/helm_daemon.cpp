@@ -575,6 +575,9 @@ auto HelmDaemon::apply_host_power(const proto::HostPower& order, std::span<const
     if (order.action != proto::HostPowerAction::on && _router.vm_count() > 0 && !order.force) {
         return answer(proto::CommandStatus::conflict);
     }
+    if (_config.relay_host_power) {
+        return relay_host_power(order, frame);
+    }
     if (_config.card_gate != nullptr) {
         if (order.action == proto::HostPowerAction::off && _config.card_power != nullptr) {
             // Requirement 3.4: the outcome and the store go before the
@@ -671,6 +674,70 @@ auto HelmDaemon::card_host_power(const proto::HostPower& order) -> proto::Comman
             return proto::CommandStatus::unsupported;  // no BMC (with one, card_power_off)
     }
     return proto::CommandStatus::malformed;
+}
+
+auto HelmDaemon::relay_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
+    -> proto::CommandStatus {
+    constexpr auto command = proto::link_record_command(proto::RecordType::host_power);
+    const auto answer = [&](proto::CommandStatus status) {
+        _router.record_outcome(order.seq, command, status);
+        return status;
+    };
+    switch (order.action) {
+        case proto::HostPowerAction::on:
+            // helm runs only while the host does (Requirement 9.1).
+            return answer(proto::CommandStatus::use_redfish_driver);
+        case proto::HostPowerAction::hold:
+            // Hull and the helm group keep running with no tenant
+            // (Requirement 9.4): the controller stops its guests first,
+            // force or not, because helm cannot stop one without hull.
+            if (_router.vm_count() > 0) {
+                return answer(proto::CommandStatus::conflict);
+            }
+            _host_override = HostPowerOverride::hold;
+            return answer(proto::CommandStatus::ok);
+        case proto::HostPowerAction::cycle:
+        case proto::HostPowerAction::off:
+            break;
+    }
+    if (!_router.relay_host_power(frame, [this, order](helm::mailbox::Status status) {
+            on_power_relayed(order, status);
+        })) {
+        return answer(proto::CommandStatus::conflict);  // another order is on its way
+    }
+    return proto::CommandStatus::ok;
+}
+
+auto HelmDaemon::on_power_relayed(const proto::HostPower& order, helm::mailbox::Status status)
+    -> void {
+    constexpr auto command = proto::link_record_command(proto::RecordType::host_power);
+    const bool fallback =
+        status == helm::mailbox::Status::timed_out && _config.relay_fallback != nullptr;
+    if (status != helm::mailbox::Status::ok && !fallback) {
+        _router.record_outcome(order.seq, command, static_cast<proto::CommandStatus>(status));
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.power_relay_refused;
+        return;
+    }
+    // Either way the host goes and helm with it: report, then flush.
+    _router.record_outcome(order.seq, command, proto::CommandStatus::ok);
+    _start_deadline.reset();
+    _router.host_reset();
+    if (_config.before_host_off) {
+        _config.before_host_off();
+    }
+    if (!fallback) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.power_relayed;
+        return;
+    }
+    // Requirement 9.3: hull did not answer, so the BMC does it.
+    auto* bmc = _config.relay_fallback;
+    const auto done = order.action == proto::HostPowerAction::cycle ? bmc->restart()
+                      : order.force                                 ? bmc->power_off()
+                                                                    : bmc->shutdown();
+    const std::scoped_lock lock{_inbox_mutex};
+    ++(done ? _stats.power_fallbacks : _stats.power_fallback_failed);
 }
 
 auto HelmDaemon::card_power_off(bool force) -> void {

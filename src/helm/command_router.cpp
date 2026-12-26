@@ -304,8 +304,55 @@ auto CommandRouter::on_envelope(const proto::Envelope& envelope) -> void {
     pump();
 }
 
+auto CommandRouter::relay_host_power(std::span<const std::byte> frame, PowerRelayDone done)
+    -> bool {
+    if (_power_relay || frame.size() != mailbox::host_power_body_len) {
+        return false;
+    }
+    PowerRelay r{.body = {}, .done = std::move(done), .posted = false};
+    std::ranges::copy(frame, r.body.frame.begin());
+    _power_relay = std::move(r);
+    pump();
+    return true;
+}
+
+auto CommandRouter::power_relay_step() -> bool {
+    if (!_power_relay || _power_relay->posted) {
+        return false;
+    }
+    const auto seq = post_helm_command(_power_relay->body);
+    if (!seq) {
+        on_power_response(mailbox::Status::internal_error);
+        return true;
+    }
+    _power_relay->posted = true;
+    _in_flight = InFlight{.seq = *seq,
+                          .body = _power_relay->body,
+                          .undo = {},
+                          .deadline = now() + _config.command_timeout,
+                          .standing_entry = std::nullopt,
+                          .steps = {}};
+    return true;
+}
+
+auto CommandRouter::on_power_response(mailbox::Status status) -> void {
+    if (!_power_relay) {
+        return;
+    }
+    auto done = std::move(_power_relay->done);
+    _power_relay.reset();
+    if (done) {
+        done(status);
+    }
+}
+
 auto CommandRouter::pump() -> void {
     while (!_in_flight && !_waiting) {
+        // A power order goes first: nothing queued behind it would
+        // outlive it.
+        if (power_relay_step()) {
+            continue;
+        }
         if (cell_key_step()) {
             continue;
         }
@@ -1789,6 +1836,11 @@ auto CommandRouter::on_response(const mailbox::Message& msg) -> void {
             pump();
             return;
         }
+        if (rsp.command == mailbox::Type::host_power) {
+            on_power_response(rsp.status);
+            pump();
+            return;
+        }
         if (mailbox::is_helm_command(rsp.command)) {
             on_standing_response(std::move(done), rsp.status);
             pump();
@@ -1941,6 +1993,9 @@ auto CommandRouter::poll() -> void {
         ++_stats.timed_out;
         if (std::holds_alternative<mailbox::CellKeyChunk>(done.body)) {
             on_cell_key_response(done, mailbox::Status::timed_out);
+            pump();
+        } else if (std::holds_alternative<mailbox::HostPowerRelay>(done.body)) {
+            on_power_response(mailbox::Status::timed_out);
             pump();
         } else {
             on_standing_response(std::move(done), mailbox::Status::timed_out);

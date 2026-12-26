@@ -476,6 +476,16 @@ hull verifies the relayed `host_power` command against the controller's
 key exactly as any command, so a compromised helm guest cannot power the
 host off by itself.
 
+As built (task 11): helm reports the outcome when hull answers rather
+than before relaying, so a refusal (`conflict` for tenants without
+`force`, `stale_sequence` for a replay) reaches the controller as itself.
+hull answers before anything stops and keeps the helm group running for
+a 5 s grace after its `ok`, which is when helm reports and flushes its
+store; tenants and the software boards stop at once. On `kvm`, `hold`
+needs no tenant VM even with `force` (helm cannot stop a tenant without
+hull) and only marks the host held. The BMC fallback reports and
+flushes first, because a reset or ForceOff ends helm with the host.
+
 Cold start: the stagger is the BMC's AC recovery delay, written by helm
 from each `power_policy` record (as `bluefield2-control-card` design
 "Cold start"), or the host firmware's own AC recovery delay. LKG boot

@@ -4713,4 +4713,154 @@ BOOST_AUTO_TEST_CASE(host_power_on_a_card_goes_through_the_bmc) {
     BOOST_TEST(log.back() == "force-off");
 }
 
+// helm-kvm-guests task 11 (Requirement 9.1-9.4): on kvm helm cannot power
+// its own host. `on` names the redfish driver, `hold` only marks the host,
+// and `cycle` and `off` go to hull as HOST_POWER carrying the controller's
+// frame: hull's answer is the outcome, helm flushes after an `ok`, and a
+// hull that stays silent past the command timeout leaves it to the BMC.
+BOOST_AUTO_TEST_CASE(host_power_on_kvm_is_relayed_to_hull) {
+    struct AcceptOnes final : helm::RecordVerifier {
+        [[nodiscard]] auto verify(std::span<const std::byte> /*message*/,
+                                  std::span<const std::byte, proto::ed25519_signature_size> sig,
+                                  std::uint16_t /*key_id*/) const -> bool override {
+            return sig[0] == std::byte{1};
+        }
+    } verifier;
+    std::vector<std::string> log;
+    struct Bmc final : helm::HostPower {
+        std::vector<std::string>* log;
+        explicit Bmc(std::vector<std::string>& l) : log{&l} {}
+        auto state() -> std::expected<helm::HostPowerState, helm::PowerError> override {
+            return helm::HostPowerState::on;
+        }
+        auto power_on() -> std::expected<void, helm::PowerError> override {
+            log->emplace_back("on");
+            return {};
+        }
+        auto power_off() -> std::expected<void, helm::PowerError> override {
+            log->emplace_back("force-off");
+            return {};
+        }
+        auto restart() -> std::expected<void, helm::PowerError> override {
+            log->emplace_back("restart");
+            return {};
+        }
+        auto shutdown() -> std::expected<void, helm::PowerError> override {
+            log->emplace_back("shutdown");
+            return {};
+        }
+    } bmc{log};
+    constexpr auto timeout = 50ms;
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [&](helm::DaemonConfig& c) {
+              c.controller_keys = &verifier;
+              c.relay_host_power = true;
+              c.relay_fallback = &bmc;
+              c.router.command_timeout = timeout;
+              c.before_host_off = [&] { log.emplace_back("flush"); };
+          }};
+    std::vector<std::byte> last_frame;
+    const auto send = [&](std::uint64_t seq, proto::HostPowerAction action, bool force = false) {
+        proto::HostPower p{.key_id = 1,
+                           .server_id = server,
+                           .seq = seq,
+                           .action = action,
+                           .force = force,
+                           .signature = {}};
+        p.signature.fill(std::byte{1});
+        auto f = proto::encode_host_power(p);
+        BOOST_REQUIRE(f.has_value());
+        last_frame = *f;
+        r.daemon.on_host_power(p, *f);
+        r.daemon.run_once(0ms);
+    };
+    const auto outcome = [&](std::uint64_t seq) -> std::optional<proto::CommandStatus> {
+        for (const auto& report : std::views::reverse(r.reports)) {
+            if (const auto* o = std::get_if<proto::CommandOutcome>(&report);
+                o != nullptr && o->in_reply_to == seq && o->command == 0x8015U) {
+                return o->status;
+            }
+        }
+        return std::nullopt;
+    };
+    // The relay hull got: a helm command whose body is the frame itself.
+    const auto relayed = [&]() -> std::uint64_t {
+        BOOST_REQUIRE(!r.host.posted.empty());
+        const auto msg = mb::decode(r.host.posted.back());
+        BOOST_REQUIRE(msg.has_value());
+        BOOST_TEST((msg->header.type == mb::Type::host_power));
+        BOOST_TEST(msg->header.key_id == mb::no_key_id);
+        const auto body = mb::decode_body(*msg);
+        BOOST_REQUIRE(body.has_value());
+        const auto& frame = std::get<mb::HostPowerRelay>(*body).frame;
+        BOOST_TEST(std::ranges::equal(frame, last_frame));
+        return msg->header.seq;
+    };
+    const auto answer = [&](std::uint64_t seq, mb::Status status) {
+        const mb::Body body =
+            mb::Response{.in_reply_to = seq, .command = mb::Type::host_power, .status = status};
+        const auto bytes = mb::encode_body(body);
+        const auto slot = mb::encode({.type = mb::Type::response,
+                                      .seq = 0,
+                                      .body_len = static_cast<std::uint16_t>(bytes.size()),
+                                      .key_id = mb::no_key_id},
+                                     bytes, std::array<std::byte, mb::signature_size>{});
+        BOOST_REQUIRE(slot.has_value());
+        r.daemon.post_host_slot(*slot);
+        r.daemon.run_once(0ms);
+    };
+    using enum proto::HostPowerAction;
+    using proto::CommandStatus;
+    const auto posted = r.host.posted.size();
+
+    send(1, on);
+    BOOST_TEST((outcome(1) == CommandStatus::use_redfish_driver));
+    send(2, hold);
+    BOOST_TEST((outcome(2) == CommandStatus::ok));
+    BOOST_TEST(r.host.posted.size() == posted);  // neither goes to hull
+
+    // hull refuses: its answer is the outcome, and nothing is flushed.
+    send(3, cycle);
+    BOOST_TEST(!outcome(3).has_value());  // not until hull answers
+    answer(relayed(), mb::Status::conflict);
+    BOOST_TEST((outcome(3) == CommandStatus::conflict));
+    BOOST_TEST(log.empty());
+
+    // hull accepts: reported, then flushed; no BMC.
+    send(4, off);
+    answer(relayed(), mb::Status::ok);
+    BOOST_TEST((outcome(4) == CommandStatus::ok));
+    BOOST_TEST(log == (std::vector<std::string>{"flush"}), boost::test_tools::per_element());
+    BOOST_TEST(r.daemon.stats().power_relayed == 1U);
+
+    // hull is silent: the BMC resets the host after the report and flush.
+    send(5, cycle);
+    (void)relayed();
+    std::this_thread::sleep_for(timeout + 20ms);
+    r.daemon.run_once(0ms);
+    BOOST_TEST((outcome(5) == CommandStatus::ok));
+    BOOST_TEST(log == (std::vector<std::string>{"flush", "flush", "restart"}),
+               boost::test_tools::per_element());
+    send(6, off, true);
+    (void)relayed();
+    std::this_thread::sleep_for(timeout + 20ms);
+    r.daemon.run_once(0ms);
+    BOOST_TEST(log.back() == "force-off");
+    BOOST_TEST(r.daemon.stats().power_fallbacks == 2U);
+    // A replayed order never reaches hull.
+    const auto before = r.host.posted.size();
+    send(6, off, true);
+    BOOST_TEST((outcome(6) == CommandStatus::stale_sequence));
+    BOOST_TEST(r.host.posted.size() == before);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

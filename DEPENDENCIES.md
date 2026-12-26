@@ -112,10 +112,13 @@ build also works against system packages. See
   then libvfio-user (from `ak_libvfio_user`, since SPDK installs no copy)
   and the system libraries. The event framework and its bdev subsystem
   are in it too (the storage VM's agent runs as an SPDK app).
-  `tests/spdk_link_test.cpp` checks that the vfio-user and TCP
-  transports are registered, and `tests/ak_bdev_test.cpp` runs the AK
-  bdev in an SPDK app with no hugepages or PCI (1 GiB of anonymous
-  memory, no root). CI runs both in `.github/workflows/vfio-user.yml`.
+  `spdk_bdev` brings every bdev module the port builds and the
+  blobstore. `tests/spdk_link_test.cpp` checks that the vfio-user and
+  TCP transports are registered; `tests/ak_bdev_test.cpp` and
+  `tests/lvol_backend_test.cpp` run the AK bdev and the local volume
+  store in an SPDK app with no hugepages or PCI (1 GiB of anonymous
+  memory, no root; malloc bdevs stand in for drives). CI runs them in
+  `.github/workflows/vfio-user.yml`.
 
 ### libbpf — AF_XDP ports
 - **Status**: Optional, QUIET, from the system for now (Ubuntu's

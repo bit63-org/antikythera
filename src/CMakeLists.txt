@@ -657,6 +657,8 @@ set(AK_HAS_SPDK OFF CACHE INTERNAL "SPDK found")
 if(AK_HAS_VFU_WINDOWS)
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
+    # spdk_bdev brings every bdev module the port builds (malloc, the
+    # tests' stand-in drive, among them) and the blobstore.
     pkg_check_modules(SPDK_WHOLE QUIET spdk_nvmf spdk_env_dpdk spdk_event spdk_event_bdev)
     pkg_check_modules(SPDK_SYS QUIET spdk_syslibs)
   endif()
@@ -679,9 +681,9 @@ if(AK_HAS_VFU_WINDOWS)
   endif()
 endif()
 # The AK bdev (storage-vm-nvme task 7): oar-blk volumes as SPDK bdevs, over
-# the volume engine in ak_oar_blk.
+# the volume engine in ak_oar_blk; and local volumes on drives (task 8).
 if(AK_HAS_SPDK)
-  add_library(ak_oar_blk_spdk oar/blk/spdk/ak_bdev.cpp)
+  add_library(ak_oar_blk_spdk oar/blk/spdk/ak_bdev.cpp oar/blk/spdk/lvol_backend.cpp)
   add_library(ak::oar_blk_spdk ALIAS ak_oar_blk_spdk)
   target_link_libraries(ak_oar_blk_spdk
     PUBLIC ak::oar_blk ak::spdk

@@ -266,6 +266,23 @@ processes.
     mailbox). The installer smoke now installs this image instead of
     random bytes. Left: the harbor `kvm` mode itself (L1 on nested KVM,
     hull starting the guests under Cloud Hypervisor) and its scenarios
+  - 12b built: `harbor/kvm.sh` (keys, build, install, up, smoke, down)
+    and the `harbor kvm` workflow, gated on a harbor runner. One
+    cardless server L1 installs its helm disk with the host installer,
+    boots slot A's hull image under Secure Boot with swtpm, and hull
+    starts helm guest 1 under Cloud Hypervisor with the helm disk passed
+    through. hull-agent logs the group's launches, failures, promotions
+    and fences and the mailbox connecting. Running it here found and
+    fixed six hull bugs no test reached: the agent never got
+    `--firmware` (the kernel stops passing init arguments at a second
+    `--`); a failed launch left its run directory, so every retry
+    failed; `/dev/kvm` was root's only; the agent, without
+    CAP_DAC_OVERRIDE, could not reach a VMM's API socket (now the
+    agent's, passed as fd 3) or its run directory (now root's with the
+    VM's group); and L1's emulated IOMMU needs `aw-bits=48`. Under TCG
+    the guest is promoted but too slow to dial the mailbox before the
+    fence, so `smoke` needs nested KVM: task 14. Left: two servers, the
+    lifecycle, faults, resize and migration scenarios.
 
 - [ ] 13. Confidential helm guest check (paper)
   - whether Cloud Hypervisor's KVM backend runs SEV-SNP (EPYC 7003, as

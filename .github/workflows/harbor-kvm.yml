@@ -1,0 +1,91 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# harbor's kvm mode (helm-kvm-guests task 12, Requirement 12): harbor/kvm.sh
+# smoke on a harbor host. A cardless server L1 installs its helm disk,
+# boots slot A's hull image under UEFI Secure Boot with a software TPM,
+# and hull starts helm guest 1 under Cloud Hypervisor from the slot's
+# signed helm guest image; the guest's helm dials hull's vsock mailbox.
+#
+# Needs nested KVM, so a harbor host as a self-hosted runner labelled
+# `harbor` (harbor-virt-on-virt task 9); skipped until the repository
+# variable AK_HARBOR_RUNNER is `true`. Not a required check.
+
+name: harbor kvm
+
+on:
+  pull_request:
+    paths:
+      - "harbor/kvm.sh"
+      - "harbor/kernel/**"
+      - "hull/**"
+      - "src/hull/**"
+      - "src/helm/**"
+      - "src/card/**"
+      - ".github/workflows/harbor-kvm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harbor-kvm-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  smoke:
+    name: kvm smoke
+    if: vars.AK_HARBOR_RUNNER == 'true'
+    runs-on: [self-hosted, harbor]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CPU budget
+        run: echo "AK_JOBS=$(.github/scripts/cpu-jobs.sh)" >> "$GITHUB_ENV"
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            linux-source-6.8.0 flex bison bc libelf-dev libssl-dev bzip2 build-essential \
+            g++-14 cmake ninja-build libboost-test-dev pkg-config \
+            systemd-ukify systemd-boot-efi sbsigntool zstd openssl \
+            dosfstools e2fsprogs mtools cpio gdisk ovmf python3-virt-firmware \
+            qemu-system-x86 swtpm swtpm-tools
+          mkdir -p "$RUNNER_TEMP/linux"
+          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+            -C "$RUNNER_TEMP/linux" --strip-components=1
+          harbor/deps.sh ch
+
+      # hull-agent and hull-init verify with keys compiled in: this run's
+      # throwaway ones.
+      - name: Keys and build
+        run: |
+          read -ra keys < <(harbor/kvm.sh --run "$RUNNER_TEMP/kvm" keys)
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=Release \
+            -DAK_COMPILER_LAUNCHER=none -DAK_VFIO_USER=OFF -DAK_TESTS=OFF "${keys[@]}"
+          cmake --build build --parallel "$AK_JOBS" --target hull-init hull-agent \
+            ak-host-install ak-card-init ak-helm ak-image-pack
+
+      - name: Images
+        run: |
+          harbor/kvm.sh --run "$RUNNER_TEMP/kvm" build --bin-dir build/src \
+            --linux "$RUNNER_TEMP/linux" -j "$AK_JOBS"
+
+      - name: Smoke
+        run: harbor/kvm.sh --run "$RUNNER_TEMP/kvm" smoke
+
+      - name: Stop
+        if: always()
+        run: harbor/kvm.sh --run "$RUNNER_TEMP/kvm" down || true
+
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harbor-kvm-logs
+          path: |
+            ${{ runner.temp }}/kvm/*.log
+            ${{ runner.temp }}/kvm/kvm.env
+            ${{ runner.temp }}/kvm/hull.conf

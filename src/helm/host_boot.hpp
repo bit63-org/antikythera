@@ -75,6 +75,9 @@ inline constexpr std::string_view boot_image_object = "helm.boot-image";
 // The card image assignment (bluefield2-control-card task 6), kept apart:
 // the host's image and the card's change independently.
 inline constexpr std::string_view card_image_object = "helm.card-image";
+// The helm guest image assignment on a kvm host (helm-kvm-guests task
+// 10), written with the hull image to the helm disk's inactive slot.
+inline constexpr std::string_view helm_guest_image_object = "helm.helm-guest-image";
 inline constexpr std::chrono::milliseconds default_image_fetch_limit{std::chrono::seconds{30}};
 
 class BootImageKeeper {

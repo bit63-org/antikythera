@@ -21,8 +21,9 @@
 //       keeps its seat (CPUs and memory) for its life: a promoted standby
 //       stays on its own CPUs, and its replacement takes the freed seat.
 //       `image` is the helm guest image the boot loader delivered
-//       (default /.extra/helm-guest.img); its signed descriptor is beside
-//       it with ".akhi" appended;
+//       (default /.extra/sysext/helm-guest.raw, where systemd-stub puts
+//       the boot slot's extra file); its signed descriptor is beside it
+//       with ".akhi.raw" appended (the stub passes only *.raw files);
 //   helm-control-port pci <bdf> | helm-control-port oar-net vlan <1-4094>
 //       how the active helm guest reaches the controller: a NIC function
 //       passed through whole, or a VLAN on oar-net's uplink;
@@ -95,8 +96,8 @@ struct HelmSeat {
 };
 
 inline constexpr unsigned max_board_functions = 64;
-inline constexpr std::string_view default_helm_guest_image = "/.extra/helm-guest.img";
-inline constexpr std::string_view helm_guest_descriptor_suffix = ".akhi";
+inline constexpr std::string_view default_helm_guest_image = "/.extra/sysext/helm-guest.raw";
+inline constexpr std::string_view helm_guest_descriptor_suffix = ".akhi.raw";
 // The largest memory a helm guest or board may be given, in MiB (1 TiB):
 // bounds the arithmetic, far above any real budget.
 inline constexpr std::uint32_t max_kvm_memory_mib = 1U << 20U;

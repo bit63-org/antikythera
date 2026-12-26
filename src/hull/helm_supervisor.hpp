@@ -118,14 +118,29 @@ inline constexpr std::uint32_t helm_sideband_vsock_port = 1025;
 // Every helm guest has the same CID: each VMM's vsock is its own.
 inline constexpr std::uint32_t helm_guest_cid = 3;
 
-// A PCI function the active guest is given: the control port or the helm
-// disk.
+// A function the active guest is given: the control port or the helm
+// disk. A PCI function (bdf, iommu_group), or, when `socket` is set,
+// oar-net's vfio-user control function (task 9).
 struct HelmFunction {
     std::string device_id;  // the VMM's name for it, e.g. "ak-helm-disk"
     std::string bdf;
     std::uint32_t iommu_group{0};
+    std::filesystem::path socket{};
     friend auto operator==(const HelmFunction&, const HelmFunction&) -> bool = default;
 };
+
+inline constexpr std::string_view helm_disk_device = "ak-helm-disk";
+inline constexpr std::string_view helm_control_device = "ak-helm-control";
+
+// What the active guest is given on a kvm host (Requirement 6.4-6.5,
+// task 9): the helm disk, and the control port, either a PCI function or
+// oar-net's control function (its socket under `board_dir`). A PCI one
+// must be alone in its IOMMU group, so the guest reaches nothing else.
+// They move with promotion: the supervisor attaches them to each new
+// active guest only once the last one is reaped.
+[[nodiscard]] auto helm_functions(const KvmConfig& config, const std::filesystem::path& sysfs,
+                                  const std::filesystem::path& board_dir)
+    -> std::expected<std::vector<HelmFunction>, std::string>;
 
 // One running helm guest. Destroying it kills and reaps its VMM and
 // releases what its launch took.

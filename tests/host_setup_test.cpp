@@ -21,9 +21,12 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
+#include "hull/helm_supervisor.hpp"
 #include "hull/host_setup.hpp"
+#include "hull/software_board.hpp"
 #include "test_support.hpp"
 
 namespace fs = std::filesystem;
@@ -840,6 +843,89 @@ BOOST_AUTO_TEST_CASE(fails_closed) {
                      "hull.server_id=1\n") == 1);
         BOOST_TEST(!fs::exists(sys.root() / "init/args"));
     }
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// helm-kvm-guests tasks 8-9: what oar-net's uplink and the active helm
+// guest are given, from sysfs.
+BOOST_AUTO_TEST_SUITE(kvm_functions)
+
+BOOST_AUTO_TEST_CASE(resolves_each_kind_of_uplink,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    FakeSysfs sys;
+    sys.device("0000:19:00.0", {}, "1af4:1041", 21);  // virtio-net
+    sys.device("0000:1a:00.0", {}, "8086:1592", 22);  // E810
+    sys.device("0000:1b:00.0", {}, "15b3:101d", 23);  // ConnectX, kernel driver
+    sys.touch("devices/pci0000:00/0000:1b:00.0/net/enp27s0np0/ifindex");
+    sys.device("0000:1c:00.0", {}, "8086:1592", 24);
+    sys.device("0000:1c:00.1", {}, "8086:1592", 24);  // shares the group
+
+    const auto net = [](std::string bdf, UplinkDriver driver) {
+        BoardRule r;
+        r.board = ak::proto::SoftwareBoard::oar_net;
+        r.uplink_bdf = std::move(bdf);
+        r.driver = driver;
+        return r;
+    };
+    BoardRule blk;
+    blk.board = ak::proto::SoftwareBoard::oar_blk;
+    for (const auto& [bdf, driver, uplink, group] :
+         {std::tuple{"0000:19:00.0", UplinkDriver::vfio, "vfio:0000:19:00.0",
+                     std::optional<std::uint32_t>{21}},
+          std::tuple{"0000:1a:00.0", UplinkDriver::vfio, "dpdk:0000:1a:00.0",
+                     std::optional<std::uint32_t>{22}},
+          std::tuple{"0000:1b:00.0", UplinkDriver::xdp, "enp27s0np0",
+                     std::optional<std::uint32_t>{}}}) {
+        std::vector<BoardRule> boards{net(bdf, driver), blk};
+        BOOST_TEST_REQUIRE(resolve_board_uplinks(boards, sys.root()).has_value());
+        BOOST_TEST(boards[0].uplink == uplink);
+        BOOST_TEST((boards[0].uplink_group == group));
+        BOOST_TEST(boards[1].uplink.empty());
+    }
+    std::vector<BoardRule> shared{net("0000:1c:00.0", UplinkDriver::vfio)};
+    const auto refused = resolve_board_uplinks(shared, sys.root());
+    BOOST_TEST_REQUIRE(!refused.has_value());
+    BOOST_TEST(refused.error().find("shared") != std::string::npos);
+    std::vector<BoardRule> no_netdev{net("0000:1a:00.0", UplinkDriver::xdp)};
+    BOOST_TEST(!resolve_board_uplinks(no_netdev, sys.root()).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(gives_the_active_guest_its_disk_and_control_port,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    FakeSysfs sys;
+    sys.device("0000:3b:00.0", {}, "144d:a80a", 31);  // the helm disk
+    sys.device("0000:19:00.1", {}, "8086:1592", 32);  // a spare port
+    sys.device("0000:19:00.2", {}, "8086:1592", 33);
+    sys.device("0000:19:00.3", {}, "8086:1592", 33);  // shares the group
+
+    KvmConfig cfg;
+    cfg.helm_disk = "0000:3b:00.0";
+    cfg.control_port = {.kind = ControlPortKind::pci, .bdf = "0000:19:00.1", .vlan = 0};
+    const auto pci = helm_functions(cfg, sys.root(), "/run/hull/boards");
+    BOOST_TEST_REQUIRE(pci.has_value());
+    BOOST_TEST_REQUIRE(pci->size() == 2U);
+    BOOST_TEST(pci->at(0).device_id == "ak-helm-disk");
+    BOOST_TEST(pci->at(0).iommu_group == 31U);
+    BOOST_TEST(pci->at(1).device_id == "ak-helm-control");
+    BOOST_TEST(pci->at(1).bdf == "0000:19:00.1");
+    BOOST_TEST(pci->at(1).iommu_group == 32U);
+    BOOST_TEST(pci->at(1).socket.empty());
+
+    // On a single-port host it is oar-net's control function.
+    cfg.control_port = {.kind = ControlPortKind::oar_net_vlan, .bdf = {}, .vlan = 10};
+    const auto vlan = helm_functions(cfg, sys.root(), "/run/hull/boards");
+    BOOST_TEST_REQUIRE(vlan.has_value());
+    BOOST_TEST_REQUIRE(vlan->size() == 2U);
+    BOOST_TEST(vlan->at(1).socket == fs::path{"/run/hull/boards/oar-net/control.sock"});
+
+    // A control port that shares its group would hand the guest more.
+    cfg.control_port = {.kind = ControlPortKind::pci, .bdf = "0000:19:00.2", .vlan = 0};
+    const auto shared = helm_functions(cfg, sys.root(), "/run/hull/boards");
+    BOOST_TEST_REQUIRE(!shared.has_value());
+    BOOST_TEST(shared.error().find("ak-helm-control") != std::string::npos);
+    cfg.helm_disk = "0000:99:00.0";
+    BOOST_TEST(!helm_functions(cfg, sys.root(), "/run/hull/boards").has_value());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -12,7 +12,9 @@
 #include <utility>
 
 #include "hull/device_inventory.hpp"
+#include "hull/host_setup.hpp"
 #include "hull/measured_boot.hpp"
+#include "hull/software_board.hpp"
 
 namespace ak::hull {
 
@@ -56,6 +58,16 @@ public:
     }
 
     [[nodiscard]] auto attach(const HelmFunction& f) -> bool override {
+        if (!f.socket.empty()) {
+            if (!_vmm->grant_socket(f.socket)) {
+                return false;
+            }
+            if (!_vmm->api().add_user_device(f.device_id, f.socket)) {
+                (void)_vmm->revoke_socket(f.socket);
+                return false;
+            }
+            return true;
+        }
         if (!_vmm->grant_group(f.iommu_group)) {
             return false;
         }
@@ -66,7 +78,13 @@ public:
         return true;
     }
 
-    auto revoke(const HelmFunction& f) -> void override { (void)_vmm->revoke_group(f.iommu_group); }
+    auto revoke(const HelmFunction& f) -> void override {
+        if (!f.socket.empty()) {
+            (void)_vmm->revoke_socket(f.socket);
+        } else {
+            (void)_vmm->revoke_group(f.iommu_group);
+        }
+    }
 
     [[nodiscard]] auto vsock_socket() const -> fs::path override { return _socket; }
 
@@ -142,6 +160,37 @@ auto load_helm_guest_image(const fs::path& image, const SignatureVerifier& image
         return std::unexpected(HelmImageError::unreadable);
     }
     return verify_helm_guest_image(*descriptor, *bytes, image_keys);
+}
+
+auto helm_functions(const KvmConfig& config, const fs::path& sysfs, const fs::path& board_dir)
+    -> std::expected<std::vector<HelmFunction>, std::string> {
+    const auto pci = [&sysfs](std::string_view id,
+                              const std::string& bdf) -> std::expected<HelmFunction, std::string> {
+        const auto group = isolated_group(bdf, sysfs);
+        if (!group) {
+            return std::unexpected(std::string{id} + " " + bdf + ": " + group.error().detail);
+        }
+        return HelmFunction{.device_id = std::string{id}, .bdf = bdf, .iommu_group = *group};
+    };
+    std::vector<HelmFunction> out;
+    auto disk = pci(helm_disk_device, config.helm_disk);
+    if (!disk) {
+        return std::unexpected(disk.error());
+    }
+    out.push_back(std::move(*disk));
+    if (config.control_port.kind == ControlPortKind::pci) {
+        auto control = pci(helm_control_device, config.control_port.bdf);
+        if (!control) {
+            return std::unexpected(control.error());
+        }
+        out.push_back(std::move(*control));
+    } else {
+        out.push_back(HelmFunction{.device_id = std::string{helm_control_device},
+                                   .bdf = {},
+                                   .iommu_group = 0,
+                                   .socket = board_control_socket(board_dir)});
+    }
+    return out;
 }
 
 auto helm_seat_allocation(std::uint8_t guest, const HelmSeat& seat) -> Allocation {

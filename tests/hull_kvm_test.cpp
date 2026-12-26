@@ -160,6 +160,8 @@ board oar-net cpus 2-5 memory 4096 uplink pci 0000:19:00.0 driver xdp slot 8 fun
     BOOST_TEST((v.control_port.kind == ak::hull::ControlPortKind::oar_net_vlan));
     BOOST_TEST(v.control_port.vlan == 10U);
     BOOST_TEST((v.boards.at(0).driver == ak::hull::UplinkDriver::xdp));
+    // oar-net serves that control port (task 9).
+    BOOST_TEST((v.boards.at(0).control_vlan == std::optional<std::uint16_t>{10}));
     // Boards come out in board order whatever the file's.
     const auto o =
         kvm_of(with("board oar-blk cpus 6 memory 64 slot 9 functions 1\n"

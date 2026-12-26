@@ -177,6 +177,7 @@ add_library(ak_helm
   helm/card_checks.cpp
   helm/card_placement.cpp
   helm/card_slots.cpp
+  helm/helm_disk.cpp
   helm/card_status.cpp
   helm/efi_vars.cpp
   helm/host_firmware_policy.cpp

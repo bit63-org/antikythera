@@ -487,11 +487,11 @@ BOOST_AUTO_TEST_CASE(load_reads_the_image_and_its_descriptor,
         std::ofstream out{p, std::ios::binary};
         out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
     };
-    const auto img = dir / "helm-guest.img";
+    const auto img = dir / "helm-guest.raw";
     write(img, s.image);
     auto r = ak::hull::load_helm_guest_image(img, keys());
     BOOST_TEST((!r && r.error() == HelmImageError::unreadable));  // no descriptor yet
-    write(dir / "helm-guest.img.akhi", s.descriptor);
+    write(dir / "helm-guest.raw.akhi.raw", s.descriptor);
     r = ak::hull::load_helm_guest_image(img, keys());
     BOOST_TEST(r.has_value());
     fs::remove_all(dir);

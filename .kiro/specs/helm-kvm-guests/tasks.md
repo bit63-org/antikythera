@@ -168,6 +168,14 @@ processes.
     partition fallback through virtio-blk; installer image served by the
     metal boot layer to marked hosts only, setting boot order by Redfish
     `Bios` or `efivars`
+  - 10a built: `HelmDiskUpdater` (helm disk layout by partition name,
+    the hull UKI and helm guest image written as a pair to the inactive
+    slot's ESP files, UEFI `BootNext` one-shot with fallback, promotion
+    once keep_image named both digests within 300 s), `boot_image`
+    accepts kind `helm_guest`, hull's default image path is the stub's
+    `/.extra/sysext/helm-guest.raw`. Left: the installer (10b), helm
+    daemon wiring with the `kvm` profile (7b), hull-init end to end on
+    the hull UKI (#265)
   - _Requirements: 8.1-8.7_
 
 - [ ] 11. `HullPower`

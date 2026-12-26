@@ -249,7 +249,10 @@ add_library(ak_hull
   hull/cell_keys.cpp
   hull/signature_verifier.cpp
   hull/standing_starts.cpp
+  hull/storage_relay/control.cpp
   hull/storage_relay/notify.cpp
+  hull/storage_relay/relay.cpp
+  hull/storage_relay/relay_jail.cpp
   hull/storage_relay/relay_session.cpp
   hull/storage_relay/vfio_user_wire.cpp
   hull/storage_relay/window_table.cpp
@@ -282,7 +285,10 @@ target_link_libraries(hull-init PRIVATE ak::hull ak::warnings ak::hardening)
 add_executable(hull-agent hull/agent_main.cpp)
 target_include_directories(hull-agent PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(hull-agent PRIVATE ak::hull ak::warnings ak::hardening)
-install(TARGETS hull-init hull-agent RUNTIME DESTINATION sbin)
+# The storage VM relay (storage-vm-nvme task 4): hull starts it jailed.
+add_executable(ak-storage-relay hull/storage_relay/relay_main.cpp)
+target_link_libraries(ak-storage-relay PRIVATE ak::hull ak::warnings ak::hardening)
+install(TARGETS hull-init hull-agent ak-storage-relay RUNTIME DESTINATION sbin)
 
 # The controller's volume state machine (.kiro/specs/block-volume-service/
 # task 4): placement, epochs, leases, failover, rebuild, moves, snapshots

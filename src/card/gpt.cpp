@@ -4,10 +4,13 @@
 #include "card/gpt.hpp"
 
 #include <algorithm>
+#include <array>
+#include <span>
 #include <cstdio>
 
 #include "common/wire.hpp"
 #include "helm/card_slots.hpp"
+#include "helm/helm_disk.hpp"
 
 namespace ak::card {
 
@@ -184,8 +187,14 @@ auto GptLayout::find(std::string_view name) const -> const GptPartition* {
     return it == partitions.end() ? nullptr : &*it;
 }
 
-auto plan_card_layout(std::uint64_t disk_bytes, const CardLayoutSizes& sizes,
-                      const std::function<Guid()>& guids) -> std::expected<GptLayout, GptError> {
+namespace {
+
+// Fixed partitions in order from the first aligned sector (the first one
+// the ESP), then `cache` taking the rest, at least `min_cache` bytes.
+auto plan_layout(std::uint64_t disk_bytes,
+                 std::span<const std::pair<std::string_view, std::uint64_t>> fixed,
+                 std::string_view cache, std::uint64_t min_cache,
+                 const std::function<Guid()>& guids) -> std::expected<GptLayout, GptError> {
     GptLayout l;
     l.disk_sectors = disk_bytes / sector_size;
     if (l.disk_sectors < 2 * gpt_primary_sectors + gpt_alignment) {
@@ -194,18 +203,13 @@ auto plan_card_layout(std::uint64_t disk_bytes, const CardLayoutSizes& sizes,
     l.disk = guids();
     const std::uint64_t last_usable = l.disk_sectors - gpt_primary_sectors;
     std::uint64_t next = gpt_alignment;
-    const std::pair<std::string_view, std::uint64_t> fixed[] = {
-        {helm::card_esp_label, sizes.esp},     {helm::card_root_label_a, sizes.root},
-        {helm::card_root_label_b, sizes.root}, {helm::card_store_label, sizes.store},
-        {helm::card_state_label, sizes.state},
-    };
     for (const auto& [name, bytes] : fixed) {
         const auto sectors = align_up(bytes / sector_size);
         if (sectors == 0 || next + sectors - 1 > last_usable) {
             return std::unexpected(GptError::disk_too_small);
         }
         l.partitions.push_back({.name = std::string{name},
-                                .type = name == helm::card_esp_label ? esp_type : linux_data_type,
+                                .type = name == fixed.front().first ? esp_type : linux_data_type,
                                 .unique = guids(),
                                 .first_lba = next,
                                 .last_lba = next + sectors - 1});
@@ -213,15 +217,40 @@ auto plan_card_layout(std::uint64_t disk_bytes, const CardLayoutSizes& sizes,
     }
     // The cache: the rest, ending on an alignment boundary.
     const auto end = (last_usable + 1) / gpt_alignment * gpt_alignment;
-    if (end <= next || (end - next) * sector_size < sizes.min_cache) {
+    if (end <= next || (end - next) * sector_size < min_cache) {
         return std::unexpected(GptError::disk_too_small);
     }
-    l.partitions.push_back({.name = std::string{helm::card_cache_label},
+    l.partitions.push_back({.name = std::string{cache},
                             .type = linux_data_type,
                             .unique = guids(),
                             .first_lba = next,
                             .last_lba = end - 1});
     return l;
+}
+
+}  // namespace
+
+auto plan_card_layout(std::uint64_t disk_bytes, const CardLayoutSizes& sizes,
+                      const std::function<Guid()>& guids) -> std::expected<GptLayout, GptError> {
+    const std::array<std::pair<std::string_view, std::uint64_t>, 5> fixed{{
+        {helm::card_esp_label, sizes.esp},
+        {helm::card_root_label_a, sizes.root},
+        {helm::card_root_label_b, sizes.root},
+        {helm::card_store_label, sizes.store},
+        {helm::card_state_label, sizes.state},
+    }};
+    return plan_layout(disk_bytes, fixed, helm::card_cache_label, sizes.min_cache, guids);
+}
+
+auto plan_helm_disk_layout(std::uint64_t disk_bytes, const HelmDiskLayoutSizes& sizes,
+                           const std::function<Guid()>& guids)
+    -> std::expected<GptLayout, GptError> {
+    const std::array<std::pair<std::string_view, std::uint64_t>, 3> fixed{{
+        {helm::helm_esp_label, sizes.esp},
+        {helm::helm_store_label, sizes.store},
+        {helm::helm_state_label, sizes.state},
+    }};
+    return plan_layout(disk_bytes, fixed, helm::helm_cache_label, sizes.min_cache, guids);
 }
 
 auto encode_gpt(const GptLayout& layout) -> std::expected<GptImage, GptError> {

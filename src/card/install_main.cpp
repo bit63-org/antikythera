@@ -58,6 +58,7 @@
 #include <vector>
 
 #include "card/gpt.hpp"
+#include "card/install_support.hpp"
 #include "card/installer.hpp"
 #include "helm/card_checks.hpp"
 #include "helm/card_slots.hpp"
@@ -78,28 +79,6 @@ struct Options {
     bool mount{true};
     bool poweroff{true};
 };
-
-bool g_poweroff = true;
-
-[[noreturn]] auto finish(int status) -> void {
-    ::sync();
-    std::fflush(stdout);
-    std::fflush(stderr);
-    if (g_poweroff) {
-        ::reboot(RB_POWER_OFF);
-    }
-    std::_Exit(status);
-}
-
-[[noreturn]] auto die(const std::string& what) -> void {
-    std::fprintf(stderr, "ak-card-install: FAILED: %s\n", what.c_str());
-    finish(1);
-}
-
-auto log(const std::string& what) -> void {
-    std::printf("ak-card-install: %s\n", what.c_str());
-    std::fflush(stdout);
-}
 
 auto parse_args(int argc, char** argv) -> Options {
     Options o;
@@ -130,89 +109,12 @@ auto parse_args(int argc, char** argv) -> Options {
     return o;
 }
 
-auto mount_all() -> void {
-    const auto m = [](const char* src, const char* dst, const char* type) {
-        ::mkdir(dst, 0755);
-        if (::mount(src, dst, type, MS_NOSUID | MS_NOEXEC, nullptr) != 0 && errno != EBUSY) {
-            die(std::string{"mount "} + dst + ": " + std::strerror(errno));
-        }
-    };
-    m("proc", "/proc", "proc");
-    m("sysfs", "/sys", "sysfs");
-    m("devtmpfs", "/dev", "devtmpfs");
-    m("tmpfs", "/run", "tmpfs");
-    if (::access("/sys/firmware/efi", F_OK) == 0) {
-        m("efivarfs", "/sys/firmware/efi/efivars", "efivarfs");
-    }
-}
-
-auto read_all(const fs::path& p) -> std::vector<std::byte> {
-    std::ifstream in{p, std::ios::binary};
-    if (!in) {
-        die("cannot read " + p.string());
-    }
-    std::vector<char> raw{std::istreambuf_iterator<char>{in}, {}};
-    std::vector<std::byte> out(raw.size());
-    std::ranges::transform(raw, out.begin(), [](char c) { return static_cast<std::byte>(c); });
-    return out;
-}
-
-auto pwrite_all(int fd, std::span<const std::byte> data, std::uint64_t offset) -> bool {
-    while (!data.empty()) {
-        const auto n = ::pwrite(fd, data.data(), data.size(), static_cast<off_t>(offset));
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            return false;
-        }
-        data = data.subspan(static_cast<std::size_t>(n));
-        offset += static_cast<std::uint64_t>(n);
-    }
-    return true;
-}
-
-auto random_guid() -> Guid {
-    std::random_device rd;
-    Guid g{};
-    for (auto& b : g) {
-        b = static_cast<std::byte>(rd() & 0xFF);
-    }
-    // RFC 4122 version 4, variant 1, in on-disk order.
-    g[7] = static_cast<std::byte>((static_cast<unsigned>(g[7]) & 0x0FU) | 0x40U);
-    g[8] = static_cast<std::byte>((static_cast<unsigned>(g[8]) & 0x3FU) | 0x80U);
-    return g;
-}
-
-// Runs a tool with the console as its stdout and stderr, so whatever it
-// says about a failure reaches the operator.
-auto run(const std::vector<std::string>& argv) -> bool {
-    std::vector<char*> args;
-    for (const auto& a : argv) {
-        args.push_back(const_cast<char*>(a.c_str()));
-    }
-    args.push_back(nullptr);
-    char* const envp[] = {const_cast<char*>("PATH=/usr/sbin:/usr/bin:/sbin:/bin"), nullptr};
-    const pid_t pid = ::fork();
-    if (pid == 0) {
-        ::execve(args[0], args.data(), envp);
-        std::fprintf(stderr, "ak-card-install: cannot run %s: %s\n", args[0], std::strerror(errno));
-        ::_exit(127);
-    }
-    int status = 0;
-    if (pid < 0 || ::waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
-        WEXITSTATUS(status) != 0) {
-        log(argv.front() + " failed");
-        return false;
-    }
-    return true;
-}
-
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
+    set_installer("ak-card-install", true);
     const auto o = parse_args(argc, argv);
-    g_poweroff = o.poweroff;
+    set_installer("ak-card-install", o.poweroff);
     if (o.mount) {
         mount_all();
     }
@@ -223,14 +125,7 @@ auto main(int argc, char** argv) -> int {
     if (disk < 0) {
         die("cannot open " + o.disk.string() + ": " + std::strerror(errno));
     }
-    std::uint64_t bytes = 0;
-    if (::ioctl(disk, BLKGETSIZE64, &bytes) != 0) {
-        struct stat st{};
-        if (::fstat(disk, &st) != 0) {
-            die("cannot size " + o.disk.string());
-        }
-        bytes = static_cast<std::uint64_t>(st.st_size);
-    }
+    const auto bytes = disk_bytes(disk, o.disk);
     auto plan = plan_card_layout(bytes, {}, random_guid);
     if (!plan) {
         die(std::string{"layout: "} + to_string(plan.error()));

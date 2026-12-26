@@ -148,6 +148,27 @@ build also works against system packages. See
   CAP_SYS_ADMIN) and CAP_NET_RAW, and a kernel with
   `CONFIG_XDP_SOCKETS`.
 
+### DPDK — poll-mode uplink
+- **Status**: Optional, QUIET. Linux only. Found through `libdpdk.pc`
+  (pkg-config): Ubuntu's `libdpdk-dev` (which the main CI build
+  installs) or the vcpkg `dpdk` feature (the registry's `dpdk` port).
+  `AK_DPDK=OFF` skips the search.
+- **Purpose**: `VfioPmdUplink` (`src/oar/net/vfio_pmd_uplink.*`,
+  helm-kvm-guests task 8c), oar-net's uplink on a kvm host whose NIC has
+  a DPDK poll-mode driver that runs on vfio-pci alone (Intel X710/E810,
+  ixgbe): `ak-oar-net --uplink dpdk:BDF`.
+- **Version**: 22.11 or later (LTS); CI and the tests use Ubuntu 24.04's
+  23.11.
+- **Notes**: DPDK's flags (`-march=corei7`, a forced `rte_config.h`
+  include) apply only to the one source that includes it, built as an
+  object library of its own, so the rest of oar-net keeps the default
+  target. Without DPDK, `AK_HAS_DPDK` is 0 and every call refuses. The
+  test runs on the `net_ring` virtual device with `--no-huge`, so it
+  needs no NIC, hugepages or root. In production the EAL runs with
+  `--in-memory` and needs hugepages and the NIC bound to vfio-pci. The
+  storage VM's SPDK carries its own DPDK; the two are not linked
+  together.
+
 ### ipmitool — BMC power fallback
 - **Status**: Optional, runtime only, on the DPU card that runs helm.
   `IpmiPower` (`src/helm/host_power.hpp`, dpu-profiles task 4) runs it

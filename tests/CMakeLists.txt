@@ -118,6 +118,7 @@ ak_add_test(vsock_link_test SOURCES vsock_link_test.cpp LIBS ak::hull ak::helm)
 ak_add_test(virtio_net_driver_test SOURCES virtio_net_driver_test.cpp
             LIBS ak::hull ak::helm ak::oar_net)
 ak_add_test(vfio_virtio_uplink_test SOURCES vfio_virtio_uplink_test.cpp LIBS ak::oar_net)
+ak_add_test(vfio_pmd_uplink_test    SOURCES vfio_pmd_uplink_test.cpp    LIBS ak::oar_net)
 ak_add_test(standing_starts_test    SOURCES standing_starts_test.cpp    LIBS ak::hull)
 ak_add_test(vfio_mailbox_test       SOURCES vfio_mailbox_test.cpp       LIBS ak::hull)
 ak_add_test(cpu_topology_test       SOURCES cpu_topology_test.cpp       LIBS ak::hull)

@@ -326,10 +326,17 @@ which implementation is built first (open question 1).
   both link; in raw mode it takes whole frames of every ethertype, rings
   of up to 256 entries, and batches sends until `flush()`. The DMA
   window grows to fit the rings (about 1 MiB) and is still the only
-  memory the NIC can reach. Left: the
+  memory the NIC can reach.
+- As built (task 8c, `oar/net/vfio_pmd_uplink.hpp`): `--uplink
+  dpdk:BDF` starts DPDK's EAL for that device alone (`--in-memory`) and
+  drives it through its poll-mode driver: one receive and one transmit
+  queue, frames copied to and from mbufs, all-multicast on for neighbor
+  discovery. A poll-mode port has no fd, so the role's loop polls the
+  underlay every pass instead of sleeping (the role has its own CPUs on
+  a kvm host). DPDK's compile flags stay on that one source. Left: the
   hull kernel fragment for `XdpUplink` NIC drivers waits for the
-  BlueField-2 kernel changes to land; `VfioPmdUplink` and
-  `AK_HAS_DPDK` (8c) follow open question 1.
+  BlueField-2 kernel changes to land, and the first real NIC follows
+  open question 1.
 
 ### Control port
 

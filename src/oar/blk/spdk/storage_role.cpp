@@ -248,7 +248,15 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
             }
             const VolumeMetadata m = (*opened)->metadata();
             if (m.owner_vm != vm || m.logical_block_size == 0) {
-                finish(Status::failed);  // another VM's volume
+                // Another VM's volume. Answer once the store has closed
+                // it, so the owner's prepare that may follow finds it free.
+                opened->reset();
+                when(
+                    [this, volume] {
+                        auto* s = store_of(volume);
+                        return s == nullptr || !s->is_open(volume);
+                    },
+                    [f = std::move(finish)]() mutable { f(Status::failed); });
                 return;
             }
             const std::string name = "ak-" + volume_id_text(volume);

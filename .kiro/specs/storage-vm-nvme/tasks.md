@@ -102,6 +102,19 @@ oar-blk's block layer.
     capacity report; Sanitize for decommission; tests against SPDK's
     NVMe emulation and a QEMU NVMe drive
   - _Requirements: 5.2, 5.5, 5.7, 6.4_
+  - 8a done: `oar/blk/spdk/lvol_backend` (`VolumeStore` per drive,
+    `LvolBackend` per volume) and `lvol_backend_test` on malloc drives.
+    Blobstore blobs, typed `ak-volumes` and named by an `ak.volume_id`
+    xattr, rather than lvol's API: SPDK installs no public way to an
+    lvol's blob or its bdev, and the AK bdev should be a volume's only
+    way in. Same machinery (an lvol is a blob), thin, deleted with unmap.
+    Flushes go to the drive through the store's own descriptor (SPDK's
+    blobstore and lvols never flush), so the store takes no bdev claim.
+    Discard is write zeroes, so trimmed ranges read back as zeros.
+    Payloads are staged through SPDK DMA memory (one copy each way).
+  - 8b left: SMART (critical warning, wear, spare) for the capacity
+    report, Sanitize for decommission, and the QEMU NVMe drive test
+    (needs a VM: with task 13's harbor mode)
 
 - [ ] 9. NVMe controller per volume and helm wiring
   - one NVMe-oF subsystem and namespace per volume with the identify data

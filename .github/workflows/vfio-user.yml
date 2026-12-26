@@ -9,7 +9,8 @@
 # storage VM's vsock transport and memory windows (storage-vm-nvme task 3).
 # Then builds SPDK as its overlay port does, against that libvfio-user,
 # and checks it links with its vfio-user and TCP transports, and runs the
-# AK bdev (storage-vm-nvme task 7) in an SPDK app without hugepages.
+# AK bdev and local volumes (storage-vm-nvme tasks 7 and 8) in an SPDK
+# app without hugepages.
 #
 # On a GitHub-hosted VM so it can load vsock_loopback (an ARC runner pod
 # cannot), and only when vfio-user code changes. A workflow of its own so
@@ -35,6 +36,8 @@ on:
       - "src/oar/blk/spdk/**"
       - "src/oar/blk/volume_engine*"
       - "tests/ak_bdev_test.cpp"
+      - "tests/lvol_backend_test.cpp"
+      - "tests/spdk_test_app.hpp"
       - ".github/workflows/vfio-user.yml"
   push:
     branches: [main]
@@ -53,6 +56,8 @@ on:
       - "src/oar/blk/spdk/**"
       - "src/oar/blk/volume_engine*"
       - "tests/ak_bdev_test.cpp"
+      - "tests/lvol_backend_test.cpp"
+      - "tests/spdk_test_app.hpp"
       - ".github/workflows/vfio-user.yml"
   workflow_dispatch:
 
@@ -106,9 +111,9 @@ jobs:
           grep -q '^AK_HAS_SPDK:INTERNAL=ON' build/CMakeCache.txt
           cmake --build build --parallel "$(nproc)" --target \
             ak-testdev ak-helm ak-oar-net ak-oar-blk mailbox_vfu_probe vfu_storage_test \
-            spdk_link_test ak_bdev_test
+            spdk_link_test ak_bdev_test lvol_backend_test
 
       - name: Test
         env:
           AK_REQUIRE_VSOCK_LOOPBACK: "1"
-        run: ctest --test-dir build --output-on-failure -R '^(mailbox_vfu_smoke|vfu_storage_test|spdk_link_test|ak_bdev_test)$'
+        run: ctest --test-dir build --output-on-failure -R '^(mailbox_vfu_smoke|vfu_storage_test|spdk_link_test|ak_bdev_test|lvol_backend_test)$'

@@ -466,6 +466,10 @@ if(AK_HAS_SPDK)
   # Task 7: the AK bdev in a running SPDK app (no hugepages, no PCI).
   ak_add_test(ak_bdev_test SOURCES ak_bdev_test.cpp LIBS ak::oar_blk_spdk)
   target_compile_options(ak_bdev_test PRIVATE -Wno-pedantic)
+  # Task 8: local volumes on drives (malloc bdevs stand in for the drives).
+  ak_add_test(lvol_backend_test SOURCES lvol_backend_test.cpp
+              LIBS ak::oar_blk_spdk)
+  target_compile_options(lvol_backend_test PRIVATE -Wno-pedantic)
 endif()
 
 # vpc-security-groups task 10: the SecurityEngine's cost in one VSwitch.

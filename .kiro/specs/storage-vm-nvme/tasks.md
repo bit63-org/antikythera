@@ -219,9 +219,7 @@ oar-blk's block layer.
     and the doorbell file already spares the guest's exit, so
     Requirement 2.4 now asks for exit-free doorbells (design
     "Doorbells").
-  - left: virtio-blk option; the storage VM's oar-blk program (the role
-    on SocketBinding over vsock, the SPDK app, stores loaded per drive,
-    the notify connection); attach and detach order with windows (with
+  - left: virtio-blk option; attach and detach order with windows (with
     task 5)
   - 9d done: `ATTACH_VOLUME` names the guest interface (optional
     `interface u8 | rsvd [3]`, 24 bytes; 1 virtio_blk or 2 nvme), and
@@ -243,6 +241,16 @@ oar-blk's block layer.
     hull now writes into page 0 of the function's doorbell file, mapped
     at 2 MiB boundaries through sysfs `resource2`. StorageRole uses it
     in the storage VM.
+  - 9g done: `ak-storage-vm`, the storage VM's program. SPDK's app with
+    the JSON config that attaches the drives (bdev auto examine off);
+    `StorageVmService` adds the vfio-user transport, loads the store on
+    each `--drive` and makes one on each `--format-drive` (a drive with
+    no store is an error, never formatted unasked), and serves helm's
+    sideband on vsock port 2050 as VsockLink frames (helm's
+    VsockBinding), one connection at a time. The notify connection to
+    the host (CID 2, port 2049) is dialled before any controller and
+    redialled at the same descriptor number when it drops. SIGTERM
+    cleans every function and unloads the stores before SPDK stops.
 
 - [ ] 10. Network and image back ends in the storage VM
   - storage network function (oar-net infrastructure NIC by default,

@@ -774,6 +774,14 @@ if(AK_HAS_SPDK)
   target_compile_options(ak_oar_blk_spdk PRIVATE -Wno-pedantic)
   # The controllers' firmware revision is the oar-blk release.
   target_compile_definitions(ak_oar_blk_spdk PRIVATE AK_RELEASE="${PROJECT_VERSION}")
+  # The storage VM's oar-blk role as helm drives it (task 9), apart from
+  # the data path as ak_oar_blk_role is, since it takes helm's library.
+  add_library(ak_oar_blk_spdk_role oar/blk/spdk/storage_role.cpp)
+  add_library(ak::oar_blk_spdk_role ALIAS ak_oar_blk_spdk_role)
+  target_link_libraries(ak_oar_blk_spdk_role
+    PUBLIC ak::oar_blk_spdk ak::helm
+    PRIVATE ak::warnings ak::hardening)
+  target_compile_options(ak_oar_blk_spdk_role PRIVATE -Wno-pedantic)
 endif()
 if(NOT AK_HAS_SPDK)
   message(STATUS "SPDK not found (or libvfio-user lacks the storage VM's patches): "

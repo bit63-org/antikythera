@@ -219,13 +219,21 @@ oar-blk's block layer.
     and the doorbell file already spares the guest's exit, so
     Requirement 2.4 now asks for exit-free doorbells (design
     "Doorbells").
-  - left: virtio-blk
-    option; oar-blk sideband over vsock; attach and detach order with
-    windows (with task 5)
+  - left: virtio-blk option; the storage VM's oar-blk program (the role
+    on SocketBinding over vsock, the SPDK app, stores loaded per drive);
+    controllers on the relay's vsock ports instead of directories (SPDK
+    choosing libvfio-user's vsock transport, and vfu_setup_irq_notify);
+    attach and detach order with windows (with task 5)
   - 9d done: `ATTACH_VOLUME` names the guest interface (optional
     `interface u8 | rsvd [3]`, 24 bytes; 1 virtio_blk or 2 nvme), and
     helm passes it to `prepare_function` for local and network volumes.
     Kythira's controller sends it once its placement picks NVMe.
+  - 9e done: `oar/blk/spdk/storage_role` (StorageRole, an OarHandler):
+    local volumes on the drives' stores (create on the drive with the
+    most free space, delete = crypto-erase and release), prepare an
+    `nvme` function for the volume's owner (AK bdev + VolumeController
+    on the function's vfio-user directory), deliver and drop keys, clean.
+    virtio-blk, image and network volumes answer unsupported for now.
 
 - [ ] 10. Network and image back ends in the storage VM
   - storage network function (oar-net infrastructure NIC by default,

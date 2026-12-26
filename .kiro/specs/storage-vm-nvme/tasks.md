@@ -240,8 +240,11 @@ oar-blk's block layer.
     callback when a client attaches. `oar/blk/spdk/storage_vm_endpoints`
     listens each function there and, at each attach, adds exactly the
     windows named by the window record (`proto/storage_vm_layout.hpp`)
-    hull now writes into page 0 of the function's doorbell file, mapped
-    at 2 MiB boundaries through sysfs `resource2`. StorageRole uses it
+    hull writes into the function's slot of the storage VM's record
+    table (device `ak-rec` at segment 5, device 31; first in page 0 of
+    the doorbell file, moved because the tenant's VMM holds that file
+    whole and could rewrite its record to reach other tenants' windows),
+    windows mapped at 2 MiB boundaries through sysfs `resource2`. StorageRole uses it
     in the storage VM.
 
 - [ ] 10. Network and image back ends in the storage VM

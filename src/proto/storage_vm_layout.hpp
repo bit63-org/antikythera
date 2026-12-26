@@ -15,21 +15,23 @@
 // memory is BAR2, which the storage VM maps through sysfs (`resource2`).
 //
 // The window record tells the storage VM which windows function f's
-// tenant may map. hull writes it into page 0 of the function's doorbell
-// file before it hands the controller to the relay, and zeroes it when the
-// function detaches. The tenant maps only the doorbells (BAR0 offset
-// 0x1000, the relay's sparse-mmap area), and SPDK touches only those, so
-// page 0 is hull's and the storage VM's alone. The storage VM reads the
-// record each time a client attaches and adds exactly those windows to
-// the controller's vfio-user context, so a controller resolves only its
-// own tenant's windows even if the relay were wrong.
+// tenant may map. hull writes it into the storage VM's record table before
+// it hands the controller to the relay, and zeroes it when the function
+// detaches. The table is one file per storage VM (device "ak-rec" at
+// storage_vm_record_slot), slot f at storage_vm_record_offset(f), which
+// only hull and the storage VM's VMM open: the tenant's VMM is given its
+// doorbell file, whole, and could write anything in it, so no record may
+// live there. The storage VM reads the record each time a client attaches
+// and adds exactly those windows to the controller's vfio-user context, so
+// a controller resolves only its own tenant's windows even if the relay
+// or the tenant's VMM were wrong.
 //
-// Record (little-endian, at doorbell file offset 0):
+// Record (little-endian, at its slot's offset 0):
 //   0x00  magic    u32  'AKWR'
 //   0x04  version  u16  1
 //   0x06  count    u16  1..max_record_windows
 //   0x08  windows  [count] u32, each 1..max_storage_vm_windows, no repeats
-// then zero up to window_record_size. An all-zero page means no tenant.
+// then zero up to window_record_size. An all-zero slot means no tenant.
 
 #include <algorithm>
 #include <array>
@@ -83,12 +85,29 @@ inline constexpr std::uint32_t storage_vm_devices_per_segment = 31;
         .device = static_cast<std::uint8_t>(1 + (function % storage_vm_devices_per_segment))};
 }
 
+// The record table: a slot per function, each holding one record.
+inline constexpr std::uint16_t max_storage_vm_functions = 64;  // hull.conf's storage-vm functions
+inline constexpr std::uint64_t storage_vm_record_stride = 128;
+inline constexpr std::uint64_t storage_vm_record_table_size =
+    max_storage_vm_functions * storage_vm_record_stride;
+// Past the doorbells (function 63's is segment 5, device 2).
+inline constexpr PciSlot storage_vm_record_slot{.segment = 5, .device = 31};
+[[nodiscard]] constexpr auto storage_vm_record_offset(std::uint16_t function) noexcept
+    -> std::uint64_t {
+    return std::uint64_t{function} * storage_vm_record_stride;
+}
+
 inline constexpr std::uint32_t window_record_magic = 0x5257'4B41;  // "AKWR" as little-endian bytes
 inline constexpr std::uint16_t window_record_version = 1;
 // The relay's own limit on a tenant's windows (hull/storage_relay/
 // window_table.hpp max_windows).
 inline constexpr std::size_t max_record_windows = 16;
 inline constexpr std::size_t window_record_size = 8 + (4 * max_record_windows);
+static_assert(window_record_size <= storage_vm_record_stride);
+static_assert(storage_vm_doorbell_slot(max_storage_vm_functions - 1).segment <
+                  storage_vm_record_slot.segment ||
+              storage_vm_doorbell_slot(max_storage_vm_functions - 1).device <
+                  storage_vm_record_slot.device);
 
 enum class WindowRecordError : std::uint8_t {
     truncated,       // fewer than window_record_size bytes

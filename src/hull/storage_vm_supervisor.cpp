@@ -118,6 +118,38 @@ auto doorbell_file(const fs::path& dir, std::uint8_t number, std::uint16_t funct
     return dir / ("sv-" + std::to_string(number)) / ("fn-" + std::to_string(function));
 }
 
+auto record_file(const fs::path& dir, std::uint8_t number) -> fs::path {
+    return dir / ("sv-" + std::to_string(number)) / "records";
+}
+
+namespace {
+
+// Opens `file` (creating it 0600 if missing), sizes it to `size` if it is
+// not (an existing one keeps its contents), and gives it group `gid`, 0660.
+auto prepare_shared_file(const fs::path& file, std::uint64_t size, gid_t gid) -> int {
+    const int fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return errno;
+    }
+    struct stat st{};
+    int err = ::fstat(fd, &st) != 0 ? errno : 0;
+    if (err == 0 && !S_ISREG(st.st_mode)) {
+        err = EINVAL;
+    }
+    // ftruncate only a new or wrong-sized file: an existing doorbell file
+    // holds a tenant's live doorbells, an existing record table the
+    // records of controllers that outlive a storage VM restart.
+    if (err == 0 && ((static_cast<std::uint64_t>(st.st_size) != size &&
+                      ::ftruncate(fd, static_cast<off_t>(size)) != 0) ||
+                     ::fchown(fd, static_cast<uid_t>(-1), gid) != 0 || ::fchmod(fd, 0660) != 0)) {
+        err = errno;
+    }
+    ::close(fd);
+    return err;
+}
+
+}  // namespace
+
 auto prepare_doorbells(const fs::path& dir, const StorageVmRule& rule, gid_t gid)
     -> std::expected<std::vector<IvshmemDevice>, int> {
     const auto vm_dir = dir / ("sv-" + std::to_string(rule.number));
@@ -130,25 +162,7 @@ auto prepare_doorbells(const fs::path& dir, const StorageVmRule& rule, gid_t gid
     std::vector<IvshmemDevice> out;
     for (std::uint16_t f = 0; f < rule.functions; ++f) {
         auto file = doorbell_file(dir, rule.number, f);
-        const int fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd < 0) {
-            return std::unexpected(errno);
-        }
-        struct stat st{};
-        int err = ::fstat(fd, &st) != 0 ? errno : 0;
-        if (err == 0 && !S_ISREG(st.st_mode)) {
-            err = EINVAL;
-        }
-        // ftruncate only a new or wrong-sized file: an existing one holds a
-        // tenant's live doorbells.
-        if (err == 0 &&
-            ((static_cast<std::uint64_t>(st.st_size) != storage_vm_doorbell_size &&
-              ::ftruncate(fd, static_cast<off_t>(storage_vm_doorbell_size)) != 0) ||
-             ::fchown(fd, static_cast<uid_t>(-1), gid) != 0 || ::fchmod(fd, 0660) != 0)) {
-            err = errno;
-        }
-        ::close(fd);
-        if (err != 0) {
+        if (const int err = prepare_shared_file(file, storage_vm_doorbell_size, gid); err != 0) {
             return std::unexpected(err);
         }
         const auto at = doorbell_address(f);
@@ -158,6 +172,16 @@ auto prepare_doorbells(const fs::path& dir, const StorageVmRule& rule, gid_t gid
                                     .segment = at.segment,
                                     .device = at.device});
     }
+    auto records = record_file(dir, rule.number);
+    if (const int err = prepare_shared_file(records, proto::storage_vm_record_table_size, gid);
+        err != 0) {
+        return std::unexpected(err);
+    }
+    out.push_back(IvshmemDevice{.id = std::string{record_device_id},
+                                .file = std::move(records),
+                                .size = proto::storage_vm_record_table_size,
+                                .segment = proto::storage_vm_record_slot.segment,
+                                .device = proto::storage_vm_record_slot.device});
     return out;
 }
 

@@ -709,7 +709,9 @@ BOOST_AUTO_TEST_CASE(storage_vm_controllers_map_only_their_windows) {
     BOOST_TEST(e->doorbell_path(1) == root / "pci" / "0003:00:02.0" / "resource2");
     BOOST_TEST(e->window_path(32) == root / "pci" / "0002:00:01.0" / "resource2");
     constexpr std::size_t window_size = std::size_t{4} << 20U;
+    BOOST_TEST(e->records_path() == root / "pci" / "0005:00:1f.0" / "resource2");
     file(e->doorbell_path(1), ak::proto::storage_vm_doorbell_size);
+    file(e->records_path(), ak::proto::storage_vm_record_table_size);
     file(e->window_path(1), window_size);
     file(e->window_path(2), window_size);
     file(e->window_path(3), window_size);
@@ -718,7 +720,8 @@ BOOST_AUTO_TEST_CASE(storage_vm_controllers_map_only_their_windows) {
     {
         const std::vector<std::uint32_t> windows{1, 3};
         const auto record = ak::proto::encode_window_record(windows);
-        std::ofstream db{e->doorbell_path(1), std::ios::binary | std::ios::in | std::ios::out};
+        std::ofstream db{e->records_path(), std::ios::binary | std::ios::in | std::ios::out};
+        db.seekp(static_cast<std::streamoff>(ak::proto::storage_vm_record_offset(1)));
         db.write(reinterpret_cast<const char*>(record.data()),
                  static_cast<std::streamsize>(record.size()));
     }

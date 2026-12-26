@@ -18,7 +18,8 @@
 //
 // StorageVmEndpoints adds the windows. Each time a client attaches to
 // function f's controller (SPDK's attach callback, before any message),
-// it reads the window record from page 0 of f's doorbell page, drops the
+// it reads f's window record from the record table (the ivshmem device
+// at storage_vm_record_slot, which no tenant is given), drops the
 // windows the context had and adds those named, each mapped once through
 // its ivshmem device's sysfs `resource2` and shared by the controllers of
 // one tenant. A record that is zero or bad leaves the context with no
@@ -86,6 +87,7 @@ public:
 
     [[nodiscard]] auto doorbell_path(std::uint16_t function) const -> std::filesystem::path;
     [[nodiscard]] auto window_path(std::uint32_t window) const -> std::filesystem::path;
+    [[nodiscard]] auto records_path() const -> std::filesystem::path;
 
     // Drops the windows function f's context holds (the function was
     // cleaned and its controller destroyed).

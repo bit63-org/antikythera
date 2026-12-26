@@ -11,9 +11,11 @@
 //   attach   the tenant's RAM files get the storage VM VMM's group, the
 //            supervisor adds them as windows (open_window), and the relay
 //            gets the controller: a listener at socket(entry), the
-//            function's doorbell file, and the window table; page 0 of
-//            the doorbell file gets the window record the storage VM
-//            reads to know the tenant's windows. If the
+//            function's doorbell file, and the window table; the
+//            function's slot in the storage VM's record table gets the
+//            window record the storage VM reads to know the tenant's
+//            windows (never the doorbell file, which the tenant's VMM
+//            holds and could rewrite). If the
 //            storage VM is up, hull connects to the controller's vsock
 //            port and hands the stream over (storage_up). VmSupervisor
 //            then gives the socket to the tenant's VMM.
@@ -56,10 +58,11 @@
 namespace ak::hull {
 
 // Writes the window record (proto/storage_vm_layout.hpp) for `windows`
-// into page 0 of a function's doorbell file, or zeroes it for none. False
-// if the list breaks the record's rules or the write fails.
-[[nodiscard]] auto write_window_record(int doorbell, std::span<const std::uint32_t> windows)
-    -> bool;
+// into function `function`'s slot of a storage VM's record table, or
+// zeroes it for none. False if the list breaks the record's rules or the
+// write fails.
+[[nodiscard]] auto write_window_record(int records, std::uint16_t function,
+                                       std::span<const std::uint32_t> windows) -> bool;
 
 // One running relay process.
 class RelayProcess {
@@ -167,6 +170,7 @@ private:
         std::map<std::uint16_t, Controller> controllers;  // by function
         std::optional<std::filesystem::path> vsock;       // while the storage VM is up
         Fd notify;
+        Fd records;  // the storage VM's record table, opened at first attach
     };
 
     [[nodiscard]] auto socket_path(std::uint8_t number, std::uint16_t function) const
@@ -175,6 +179,7 @@ private:
     [[nodiscard]] auto find(std::uint8_t number) const -> const Relay*;
     auto start(Relay& r) -> bool;
     auto stop(Relay& r) -> void;
+    [[nodiscard]] auto records(Relay& r) -> int;
     auto add(Relay& r, std::uint16_t function, const Controller& c) -> bool;
     auto connect(Relay& r, std::uint16_t function) -> void;
     auto storage_up(Relay& r, const std::filesystem::path& vsock) -> void;

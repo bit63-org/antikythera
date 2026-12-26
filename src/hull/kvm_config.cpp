@@ -549,6 +549,7 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
     if (net != nullptr && !functions.insert(net->uplink_bdf).second) {
         return std::unexpected("oar-net's uplink is also the control port or the helm disk");
     }
+    std::set<std::uint16_t> storage_vlans;
     for (const auto& v : cfg.storage_vms) {
         for (const auto& d : v.drives) {
             if (!functions.insert(d).second) {
@@ -566,6 +567,10 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
                 cfg.control_port.vlan == v.net.vlan) {
                 return std::unexpected("a storage VM's VLAN is helm's control VLAN");
             }
+            if (!storage_vlans.insert(v.net.vlan).second) {
+                return std::unexpected("two storage VMs on one VLAN");
+            }
+            net->storage_vlans.push_back({.number = v.number, .vlan = v.net.vlan});
         }
     }
     return std::optional<KvmConfig>{std::move(cfg)};

@@ -44,6 +44,8 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "oar/net/edge/frame_port.hpp"
 #include "oar/net/edge/outside_link.hpp"
@@ -108,10 +110,12 @@ public:
     }
     [[nodiscard]] auto link() const noexcept -> const edge::OutsideLink& { return *_link; }
 
-    // The control port's VLAN (task 9b): frames tagged with `vid` go to
-    // `tap`, tag and all, instead of being dropped; one tap at a time.
+    // A VLAN bridged to a function of the role's own (task 9b's control
+    // port; a storage VM's port, storage-vm-nvme task 5): frames tagged
+    // with `vid` go to `tap`, tag and all, instead of being dropped. One
+    // tap per VLAN; setting one for a VLAN that has one replaces it.
     auto set_vlan_tap(std::uint16_t vid, std::function<void(std::span<std::byte>)> tap) -> void;
-    auto clear_vlan_tap() -> void;
+    auto clear_vlan_tap(std::uint16_t vid) -> void;
     // Sends one whole Ethernet frame as given, at once.
     [[nodiscard]] auto send_frame(std::span<const std::byte> frame) -> bool;
     [[nodiscard]] auto port() noexcept -> UplinkPort& { return *_port; }
@@ -125,8 +129,7 @@ private:
     std::unique_ptr<edge::OutsideLink> _link;
     edge::LinkClock::time_point _last_tick{};
     UplinkEndpointCounters _counters{};
-    std::uint16_t _tap_vid{0};
-    std::function<void(std::span<std::byte>)> _tap;
+    std::vector<std::pair<std::uint16_t, std::function<void(std::span<std::byte>)>>> _taps;
 };
 
 }  // namespace ak::oar::net

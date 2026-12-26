@@ -143,6 +143,15 @@ struct BoardRule {
     // oar-net's uplink (task 9): the board serves that port as a function
     // of its own, bridged to the VLAN.
     std::optional<std::uint16_t> control_vlan{};
+    // oar-net only. Set by finish() for each storage VM whose network is
+    // a VLAN on the uplink (storage-vm-nvme task 5): the board serves its
+    // port the same way, as storage_net_socket() of that VM's number.
+    struct StorageVlan {
+        std::uint8_t number{0};
+        std::uint16_t vlan{0};
+        friend auto operator==(const StorageVlan&, const StorageVlan&) -> bool = default;
+    };
+    std::vector<StorageVlan> storage_vlans{};
     // oar-net only, filled from sysfs by resolve_board_uplinks(): what
     // --uplink names (vfio:BDF, dpdk:BDF, or the netdev for xdp) and, for
     // a VFIO uplink, its IOMMU group, which the board's jail is given.

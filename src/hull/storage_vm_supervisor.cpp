@@ -183,8 +183,7 @@ auto to_string(WindowError e) noexcept -> const char* {
 }
 
 auto storage_net_socket(const fs::path& board_dir, std::uint8_t number) -> fs::path {
-    return board_dir / board_name(proto::SoftwareBoard::oar_net) /
-           ("storage-" + std::to_string(number) + ".sock");
+    return board_storage_socket(board_dir, number);
 }
 
 auto storage_vm_plans(const KvmConfig& config, const fs::path& sysfs, const fs::path& board_dir)

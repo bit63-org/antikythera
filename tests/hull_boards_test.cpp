@@ -88,6 +88,14 @@ BOOST_AUTO_TEST_CASE(command_line_paths_and_limits,
                 "--control-vlan", "10", "--control-function",
                 "/run/hull/boards/oar-net/control.sock", "--underlay-mtu", "9000"}),
         boost::test_tools::per_element());
+    // Storage VMs' ports on VLANs too (storage-vm-nvme task 5).
+    wired.storage_vlans = {{.number = 1, .vlan = 20}, {.number = 3, .vlan = 22}};
+    const auto with_storage = ak::hull::board_argv(wired, config);
+    BOOST_TEST((std::vector<std::string>{with_storage.end() - 6, with_storage.end() - 2}) ==
+                   (std::vector<std::string>{
+                       "--storage-port", "20:/run/hull/boards/oar-net/storage-1.sock",
+                       "--storage-port", "22:/run/hull/boards/oar-net/storage-3.sock"}),
+               boost::test_tools::per_element());
     // oar-blk takes neither.
     auto bare = blk_rule();
     bare.uplink = "x";

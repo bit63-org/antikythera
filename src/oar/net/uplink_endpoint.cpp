@@ -119,12 +119,12 @@ auto UplinkEndpoint::send_to(const Ipv6Address& dst, std::uint16_t dst_port,
 
 auto UplinkEndpoint::set_vlan_tap(std::uint16_t vid, std::function<void(std::span<std::byte>)> tap)
     -> void {
-    _tap_vid = vid;
-    _tap = std::move(tap);
+    clear_vlan_tap(vid);
+    _taps.emplace_back(vid, std::move(tap));
 }
 
-auto UplinkEndpoint::clear_vlan_tap() -> void {
-    _tap = nullptr;
+auto UplinkEndpoint::clear_vlan_tap(std::uint16_t vid) -> void {
+    std::erase_if(_taps, [vid](const auto& t) { return t.first == vid; });
 }
 
 auto UplinkEndpoint::send_frame(std::span<const std::byte> frame) -> bool {
@@ -144,11 +144,16 @@ auto UplinkEndpoint::receive(std::span<std::byte> buffer) -> std::optional<Datag
     // One frame at a time, until a datagram or nothing is left.
     for (;;) {
         const auto got = _port->receive(1, [&](std::span<std::byte> f) {
-            if (_tap && f.size() >= eth_size + 4 && get16(f, 12) == 0x8100 &&
-                (get16(f, 14) & 0x0FFFU) == _tap_vid) {
-                ++_counters.rx_vlan;
-                _tap(f);
-                return;
+            if (!_taps.empty() && f.size() >= eth_size + 4 && get16(f, 12) == 0x8100) {
+                const auto vid = static_cast<std::uint16_t>(get16(f, 14) & 0x0FFFU);
+                // A few VLANs at most (helm's and the storage VMs'): a scan.
+                for (const auto& [v, tap] : _taps) {
+                    if (v == vid) {
+                        ++_counters.rx_vlan;
+                        tap(f);
+                        return;
+                    }
+                }
             }
             if (_link->receive(f, now)) {
                 ++_counters.rx_neighbor;

@@ -941,6 +941,16 @@ BOOST_AUTO_TEST_CASE(several_storage_vms, *boost::unit_test::timeout(unit_timeou
     BOOST_TEST(two.net.bdf == "0000:19:00.3");
     // 4096 MiB is 4 pages, 3000 rounds up to 3.
     BOOST_TEST(ak::hull::kvm_storage_vm_hugepages(k) == 7U);
+    // oar-net serves storage VM 1's port on its VLAN.
+    const auto* net = &k.boards.at(0);
+    BOOST_TEST_REQUIRE((net->board == ak::proto::SoftwareBoard::oar_net));
+    BOOST_TEST((net->storage_vlans ==
+                std::vector<ak::hull::BoardRule::StorageVlan>{{.number = 1, .vlan = 20}}));
+    BOOST_TEST(refusal(with_storage("storage-vm 1 cpus 6-8 slot 9 functions 2\n"
+                                    "storage-vm 2 cpus 9-11 slot 10 functions 1\n"
+                                    "storage-vm-net 1 oar-net vlan 20\n"
+                                    "storage-vm-net 2 oar-net vlan 20")) ==
+               "two storage VMs on one VLAN");
 }
 
 BOOST_AUTO_TEST_CASE(storage_vm_lines_are_strict,

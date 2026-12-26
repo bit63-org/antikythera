@@ -28,13 +28,20 @@ auto valid_width(std::size_t width) -> bool {
 
 VfioPciFunction::VfioPciFunction(VfioDevice vfio) : _vfio{std::move(vfio)} {}
 
-auto VfioPciFunction::open(const std::string& bdf, const std::string& sysfs, const std::string& dev)
+auto VfioPciFunction::open(const std::string& bdf, const std::string& sysfs, const std::string& dev,
+                           std::size_t window_bytes)
     -> std::expected<std::unique_ptr<VfioPciFunction>, VfioError> {
+    constexpr std::size_t page = 4096;
+    if (window_bytes == 0) {
+        return std::unexpected(VfioError{.step = "DMA window size", .error = EINVAL});
+    }
+    window_bytes = (window_bytes + page - 1) & ~(page - 1);
     auto vfio = VfioDevice::open(bdf, sysfs, dev);
     if (!vfio) {
         return std::unexpected(vfio.error());
     }
     std::unique_ptr<VfioPciFunction> f{new VfioPciFunction(std::move(*vfio))};
+    f->_window_size = window_bytes;
 
     const auto config = f->_vfio.region(VFIO_PCI_CONFIG_REGION_INDEX);
     if (!config) {
@@ -49,7 +56,7 @@ auto VfioPciFunction::open(const std::string& bdf, const std::string& sysfs, con
     }
 
     // The DMA window: locked so it stays where the IOMMU maps it.
-    void* window = ::mmap(nullptr, window_size, PROT_READ | PROT_WRITE,
+    void* window = ::mmap(nullptr, window_bytes, PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED | MAP_POPULATE, -1, 0);
     if (window == MAP_FAILED) {
         return std::unexpected(VfioError{.step = "mmap DMA window", .error = errno});
@@ -61,7 +68,7 @@ auto VfioPciFunction::open(const std::string& bdf, const std::string& sysfs, con
     map.vaddr = reinterpret_cast<std::uintptr_t>(
         window);  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
     map.iova = window_iova;
-    map.size = window_size;
+    map.size = window_bytes;
     if (::ioctl(f->_vfio.container(), VFIO_IOMMU_MAP_DMA, &map) < 0) {
         return std::unexpected(VfioError{.step = "VFIO_IOMMU_MAP_DMA", .error = errno});
     }
@@ -81,11 +88,11 @@ VfioPciFunction::~VfioPciFunction() {
         vfio_iommu_type1_dma_unmap unmap{};
         unmap.argsz = sizeof(unmap);
         unmap.iova = window_iova;
-        unmap.size = window_size;
+        unmap.size = _window_size;
         (void)::ioctl(_vfio.container(), VFIO_IOMMU_UNMAP_DMA, &unmap);
     }
     if (_window != nullptr) {
-        ::munmap(_window, window_size);
+        ::munmap(_window, _window_size);
     }
 }
 
@@ -135,7 +142,7 @@ auto VfioPciFunction::bar_write(std::uint8_t bar, std::uint64_t offset, std::siz
 }
 
 auto VfioPciFunction::dma() -> DmaWindow {
-    return {.memory = {static_cast<std::byte*>(_window), window_size}, .iova = window_iova};
+    return {.memory = {static_cast<std::byte*>(_window), _window_size}, .iova = window_iova};
 }
 
 }  // namespace ak::hull

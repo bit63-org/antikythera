@@ -8,7 +8,8 @@
 // (.kiro/specs/dpu-profiles/ Requirement 2.2 and 2.4, task 3).
 //
 // Unlike the BAR0 mailbox, this function does DMA: one window of
-// `window_size` bytes, anonymous and locked, is mapped into its IOMMU
+// `window_size` bytes by default (more for oar-net's raw uplink, task 8b
+// of helm-kvm-guests), anonymous and locked, is mapped into its IOMMU
 // domain at `window_iova` and nothing else is, so the card can reach only
 // the rings and buffers the driver keeps there. The IOMMU must run in
 // strict mode (iommu.strict=1) so an unmap takes effect at once
@@ -38,7 +39,8 @@ public:
     static constexpr std::uint64_t window_iova = 0x1000'0000;
 
     [[nodiscard]] static auto open(const std::string& bdf, const std::string& sysfs = "/sys",
-                                   const std::string& dev = "/dev")
+                                   const std::string& dev = "/dev",
+                                   std::size_t window = window_size)
         -> std::expected<std::unique_ptr<VfioPciFunction>, VfioError>;
 
     VfioPciFunction(const VfioPciFunction&) = delete;
@@ -74,6 +76,7 @@ private:
     Region _config;
     std::array<Region, bars> _bars{};
     void* _window{nullptr};
+    std::size_t _window_size{window_size};
     bool _mapped{false};
 };
 

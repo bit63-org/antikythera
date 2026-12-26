@@ -125,11 +125,14 @@ processes.
     open question 1
   - 8a built: `UplinkEndpoint` (IPv6 VTEP with its own neighbor
     discovery on a `FramePort`), `ak-oar-net --uplink`, veth test in
-    kernel-interop. Left: 8b `VfioVirtioUplink` sharing hull's
-    virtio-net transport (move it out of `ak_hull` first); the
-    `XdpUplink` hull kernel fragment (after the BlueField-2 kernel
-    changes land); 8c `VfioPmdUplink` scaffold behind `AK_HAS_DPDK`
-    with its `DEPENDENCIES.md` entry
+    kernel-interop
+  - 8b built: `VfioVirtioUplink` on hull's virtio-net driver in raw mode
+    (rings up to 256, any ethertype, batched sends), the driver and VFIO
+    access moved into the shared `ak_host_pci` library,
+    `ak-oar-net --uplink vfio:BDF`. Left: the `XdpUplink` hull kernel
+    fragment (after the BlueField-2 kernel changes land); 8c
+    `VfioPmdUplink` scaffold behind `AK_HAS_DPDK` with its
+    `DEPENDENCIES.md` entry
   - _Requirements: 6.2, 6.3_
 
 - [ ] 9. Control port

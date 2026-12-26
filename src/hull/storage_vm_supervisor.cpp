@@ -16,6 +16,8 @@
 #include <utility>
 
 #include "hull/device_inventory.hpp"
+#include "hull/host_setup.hpp"
+#include "hull/software_board.hpp"
 #include "hull/storage_relay/window_table.hpp"
 
 namespace ak::hull {
@@ -59,7 +61,11 @@ public:
 
     auto revoke_all() -> void override {
         for (const auto& f : _functions) {
-            (void)_vmm->revoke_group(f.iommu_group);
+            if (f.socket.empty()) {
+                (void)_vmm->revoke_group(f.iommu_group);
+            } else {
+                (void)_vmm->revoke_socket(f.socket);
+            }
         }
     }
 
@@ -176,6 +182,51 @@ auto to_string(WindowError e) noexcept -> const char* {
     return "unknown";
 }
 
+auto storage_net_socket(const fs::path& board_dir, std::uint8_t number) -> fs::path {
+    return board_dir / board_name(proto::SoftwareBoard::oar_net) /
+           ("storage-" + std::to_string(number) + ".sock");
+}
+
+auto storage_vm_plans(const KvmConfig& config, const fs::path& sysfs, const fs::path& board_dir)
+    -> std::expected<std::vector<StorageVmPlan>, std::string> {
+    std::vector<StorageVmPlan> out;
+    for (const auto& rule : config.storage_vms) {
+        const auto prefix = "ak-sv" + std::to_string(rule.number);
+        const auto pci = [&sysfs](
+                             std::string id,
+                             const std::string& bdf) -> std::expected<HelmFunction, std::string> {
+            const auto group = isolated_group(bdf, sysfs);
+            if (!group) {
+                return std::unexpected(id + " " + bdf + ": " + group.error().detail);
+            }
+            return HelmFunction{.device_id = std::move(id), .bdf = bdf, .iommu_group = *group};
+        };
+        StorageVmPlan plan{.rule = rule, .functions = {}};
+        for (std::size_t i = 0; i < rule.drives.size(); ++i) {
+            auto drive = pci(prefix + "-drive-" + std::to_string(i), rule.drives[i]);
+            if (!drive) {
+                return std::unexpected(drive.error());
+            }
+            plan.functions.push_back(std::move(*drive));
+        }
+        if (rule.net.kind == StorageNetKind::pci) {
+            auto net = pci(prefix + "-net", rule.net.bdf);
+            if (!net) {
+                return std::unexpected(net.error());
+            }
+            plan.functions.push_back(std::move(*net));
+        } else {
+            plan.functions.push_back(
+                HelmFunction{.device_id = prefix + "-net",
+                             .bdf = {},
+                             .iommu_group = 0,
+                             .socket = storage_net_socket(board_dir, rule.number)});
+        }
+        out.push_back(std::move(plan));
+    }
+    return out;
+}
+
 auto storage_vm_allocation(const StorageVmRule& rule) -> Allocation {
     return Allocation{.vm_id = storage_vm_vm_id(rule.number),
                       .vcpus = static_cast<std::uint16_t>(rule.cpus.size()),
@@ -213,30 +264,37 @@ auto JailedStorageVmLauncher::launch(const StorageVmRule& rule,
     // Drives and the network function before boot, so the guest finds
     // them at enumeration and their BARs are placed before any window.
     std::vector<HelmFunction> granted;
-    for (const auto& f : functions) {
-        if (!(*vmm)->grant_group(f.iommu_group)) {
-            for (const auto& g : granted) {
+    const auto give_back = [&] {
+        for (const auto& g : granted) {
+            if (g.socket.empty()) {
                 (void)(*vmm)->revoke_group(g.iommu_group);
+            } else {
+                (void)(*vmm)->revoke_socket(g.socket);
             }
-            return exited("grant " + f.bdf);
+        }
+    };
+    for (const auto& f : functions) {
+        // A PCI function by its VFIO group, oar-net's by its socket.
+        const bool user = !f.socket.empty();
+        if (user ? !(*vmm)->grant_socket(f.socket) : !(*vmm)->grant_group(f.iommu_group)) {
+            give_back();
+            return exited("grant " + f.device_id);
         }
         granted.push_back(f);
-        if (!api.add_device(f.device_id, pci_device_path("/sys", f.bdf))) {
-            // The VMM is killed when `vmm` goes; the groups come back after.
+        const auto added = user ? api.add_user_device(f.device_id, f.socket)
+                                : api.add_device(f.device_id, pci_device_path("/sys", f.bdf));
+        if (!added) {
+            // Only once the VMM is gone may the functions go back.
             (*vmm)->kill();
             (void)(*vmm)->wait();
-            for (const auto& g : granted) {
-                (void)(*vmm)->revoke_group(g.iommu_group);
-            }
-            return exited("add " + f.bdf);
+            give_back();
+            return exited("add " + f.device_id);
         }
     }
     if (!api.boot()) {
         (*vmm)->kill();
         (void)(*vmm)->wait();
-        for (const auto& g : granted) {
-            (void)(*vmm)->revoke_group(g.iommu_group);
-        }
+        give_back();
         return exited("vm.boot");
     }
     return std::make_unique<JailedStorageVm>(std::move(*vmm), std::move(socket),

@@ -124,8 +124,12 @@ oar-blk's block layer.
     tenant on one storage VM only); `VmSupervisor::set_storage_functions`
     (every tenant's RAM as zone files on such a host, storage functions
     attached by the relay's socket, released by closing the controller).
-  - left (5c): IOMMU group check of
-    each drive at boot, storage role certificate, tenant pinned to its
+  - 5c-4 done: `storage_vm_plans` (each PCI drive and NIC alone in its
+    IOMMU group or the storage VM is refused, by name; an oar-net VLAN
+    network function is the socket `<boards>/oar-net/storage-<n>.sock`,
+    cold-plugged with vm.add-user-device).
+  - left (5c): oar-net serving storage VLAN functions, storage role
+    certificate, tenant pinned to its
     own storage VM, hull-init and agent wiring (waits on the helm KVM
     thread's hull-init work)
 

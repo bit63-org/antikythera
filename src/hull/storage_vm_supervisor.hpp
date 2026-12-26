@@ -213,8 +213,23 @@ private:
 
 struct StorageVmPlan {
     StorageVmRule rule;
-    std::vector<HelmFunction> functions;  // drives, then a PCI network function
+    std::vector<HelmFunction> functions;  // drives, then the network function
 };
+
+// Storage VM `number`'s network function served by oar-net on one VLAN
+// of its uplink (`storage-vm-net <n> oar-net vlan <v>`): its vfio-user
+// socket in the board directory.
+[[nodiscard]] auto storage_net_socket(const std::filesystem::path& board_dir, std::uint8_t number)
+    -> std::filesystem::path;
+
+// Every storage VM's plan from hull.conf: its drives ("ak-sv<n>-drive-<i>")
+// and then its network function ("ak-sv<n>-net"). A PCI drive or NIC must
+// be alone in its IOMMU group (Requirement 1.4: the storage VM reaches
+// nothing else, and no tenant shares a group with it); the first that is
+// not is named in the error. An oar-net function is its socket.
+[[nodiscard]] auto storage_vm_plans(const KvmConfig& config, const std::filesystem::path& sysfs,
+                                    const std::filesystem::path& board_dir)
+    -> std::expected<std::vector<StorageVmPlan>, std::string>;
 
 struct StorageVmSupervisorConfig {
     std::vector<StorageVmPlan> vms;

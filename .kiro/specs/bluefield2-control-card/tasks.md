@@ -108,6 +108,14 @@ because its answers decide details in them.
     controller link within their timeouts while the data roles are
     saturated)
   - _Requirements: 9.5, 3.1-3.6, 4.6, 4.7, 6.7_
+  - Done: `harbor/bluefield2.sh faults` on the combined card: a card
+    reset under a running host, the BMC unreachable and host firmware
+    drift (both keep the host parked), cold start by AC loss, and both
+    slots refused (OOB fallback, reinstall). Open: everything that needs
+    a controller (enrollment window, HTTP boot of hull, guests with NICs
+    and volumes, image update, decommission), a helm crash, the data
+    role killed for memory, the split placement's sideband cable, and
+    the load test of task 8.
 
 - [ ] 12. Migration paths
   - harbor tests combined to split and split to combined, with guests

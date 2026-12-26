@@ -291,6 +291,7 @@ harbor/bf2/build.sh --arch x86_64 --bin-dir build/src --linux-src ~/linux \
 harbor/bluefield2.sh prepare --image-dir /tmp/bf2/image \
     --installer /tmp/bf2/installer/installer.efi --cert /tmp/bf2/db.crt --pki /tmp/bf2/pki
 harbor/bluefield2.sh smoke                 # the per-change check
+harbor/bluefield2.sh faults                # task 11's faults that need no controller
 harbor/bluefield2.sh install && harbor/bluefield2.sh up && harbor/bluefield2.sh power on
 harbor/bluefield2.sh bmc '{"op":"ac","present":false}'
 harbor/bluefield2.sh nic add g2
@@ -307,6 +308,26 @@ on, and checks five things:
 - the host network-boots from the host port;
 - a guest NIC plugs in and unplugs;
 - a warm reset leaves the card alone, and power off stops both VMs.
+
+`faults` installs and boots the same way, then drives five faults
+through ak-bmc-sim's control socket and checks that each ends with helm
+serving the host again:
+
+1. the card reset alone under a running host (the host VM keeps running);
+2. the BMC unreachable at a card boot: the BIOS cannot be read, so helm
+   keeps the host parked (no DHCP or HTTP on the host port) until a boot
+   that reaches it;
+3. host firmware drift (`PxeDev1EnDis` turned on behind helm's back):
+   parked until put back;
+4. cold start by AC loss: both VMs stop, and when AC returns the BMC's
+   recovery policy powers the host on and the card with it;
+5. both slots refused by Secure Boot: the card's UEFI falls back to its
+   out-of-band port (second in its boot order), and a reinstall brings
+   helm back.
+
+helm.conf carries the R640 firmware policy and `up` gives ak-bmc-sim a
+BIOS that meets it. `BF2_BMC_TIME_SCALE=0.05` shortens ak-bmc-sim's AC
+recovery delay.
 
 Under KVM it takes a few minutes. Under TCG, with no `/dev/kvm`, the
 installer and the card's boot take about four minutes each.

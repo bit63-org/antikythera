@@ -45,6 +45,12 @@
 #   smoke         the per-change check: install, power on, the card boots
 #                 its eMMC under Secure Boot to helm, hot-plug and unplug a
 #                 guest NIC, a warm reset keeps the card, power off stops both
+#   faults        task 11's faults that need no controller, on the combined
+#                 card: a card reset under a running host, the BMC
+#                 unreachable, host firmware drift (both park the host
+#                 until fixed), cold start by AC loss, and both slots
+#                 refused (OOB fallback, then a reinstall); with
+#                 BF2_BMC_TIME_SCALE scaling ak-bmc-sim's delays
 #   down          power off and stop ak-bmc-sim
 #
 # The scenarios of tasks 11 and 12 drive these commands. What the card's
@@ -209,11 +215,24 @@ cmd_prepare() {
 
 vm_running() { [[ -f "${run}/$1.pid" ]] && kill -0 "$(cat "${run}/$1.pid")" 2>/dev/null; }
 
-# Wait for REGEX on VM $1's console, up to $3 seconds; fails on timeout.
+# The console of VM $1 from its mark on: a card reset keeps its QEMU and
+# its console file, so a fault's checks start where the fault did. A
+# console shorter than its mark is a new QEMU's, read whole.
+console_mark() { stat -c %s "${run}/$1-console.log" 2>/dev/null >"${run}/$1.mark" || echo 0 >"${run}/$1.mark"; }
+console_since() {
+    local file="${run}/$1-console.log" mark=0
+    [[ -f "${run}/$1.mark" ]] && mark="$(cat "${run}/$1.mark")"
+    [[ -f "${file}" ]] || return 0
+    (($(stat -c %s "${file}") >= mark)) || mark=0
+    tail -c "+$((mark + 1))" "${file}"
+}
+
+# Wait for REGEX on VM $1's console since its mark, up to $3 seconds;
+# fails on timeout.
 wait_console() {
     local vm="$1" regex="$2" timeout="${3:-${boot_timeout_s}}" deadline
     deadline=$((SECONDS + timeout))
-    while ! grep -aEq "${regex}" "${run}/${vm}-console.log" 2>/dev/null; do
+    while ! console_since "${vm}" | grep -aEq "${regex}"; do
         ((SECONDS < deadline)) || die "${vm}: no '${regex}' on the console after ${timeout} s"
         vm_running "${vm}" || die "${vm}: the VM exited before '${regex}' (see ${run}/${vm}-console.log)"
         sleep 2
@@ -223,7 +242,7 @@ wait_console() {
 cmd_install() {
     load_env
     vm_running card && die "the card VM is running: power off first"
-    rm -f "${run}/card-console.log"
+    rm -f "${run}/card-console.log" "${run}/card.mark"
     BF2_CARD_EXTRA_DISK="${run}/install.img" "${bf2}/vm.sh" "${run}" card start
     local deadline=$((SECONDS + install_timeout_s))
     while vm_running card; do
@@ -279,6 +298,16 @@ CMDS
 bmc_url() { printf 'https://127.0.0.1:%s\n' "$(cat "${run}/bmc.port")"; }
 bmc_pid_running() { [[ -f "${run}/bmc.pid" ]] && kill -0 "$(cat "${run}/bmc.pid")" 2>/dev/null; }
 
+# A BIOS that meets the R640 firmware policy in harbor/bf2/build.sh's
+# helm.conf (helm/host_firmware_policy.cpp), so the card serves the host.
+policy_bios=(
+    --attribute BootSeqRetry=Enabled --attribute HttpDev1Interface=NIC.Slot.2-1-1
+    --attribute UefiBootSeq=NIC.HttpDevice.1-1 --attribute PxeDev2EnDis=Disabled
+    --attribute PxeDev3EnDis=Disabled --attribute PxeDev4EnDis=Disabled
+    --attribute UsbPorts=OnlyBackPortsOn --attribute SecureBootPolicy=Custom
+    --attribute AcPwrRcvry=On --attribute AcPwrRcvryDelay=User
+)
+
 cmd_up() {
     load_env
     bmc_pid_running && { log "ak-bmc-sim already running"; return 0; }
@@ -287,7 +316,8 @@ cmd_up() {
     python3 -I "${HARBOR_DIR}/bmc_sim.py" --cert "${run}/bmc.crt" --key "${run}/bmc.key" \
         --port-file "${run}/bmc.port" --log "${run}/bmc.log" --control "${run}/bmc.control" \
         --host-cmd "${bf2}/vm.sh ${run} host" --card-cmd "${bf2}/vm.sh ${run} card" \
-        --warm-reset "${BF2_WARM_RESET}" >>"${run}/bmc.stderr" 2>&1 &
+        --warm-reset "${BF2_WARM_RESET}" --time-scale "${BF2_BMC_TIME_SCALE:-1}" \
+        "${policy_bios[@]}" >>"${run}/bmc.stderr" 2>&1 &
     printf '%s\n' "$!" >"${run}/bmc.pid"
     local i
     for i in $(seq 1 100); do
@@ -412,6 +442,126 @@ cmd_smoke() {
     log "smoke PASS"
 }
 
+# The card's helm up and serving the host: the BMC credentials in its
+# store, the firmware policy met, the mailbox and HTTP Boot open.
+wait_serving() {
+    wait_console card "ak-card-init: started helm"
+    wait_console card "mailbox: Ethernet on pf0mb" 600
+    wait_console card "http-boot: serving on pf0hpf" 600
+    wait_console card "ak-helm: boot: " 600
+}
+
+# helm up with the host parked: no DHCP or HTTP on the host port
+# (Requirement 3.1), for the reason REGEX on the console.
+wait_parked() {
+    wait_console card "ak-card-init: started helm"
+    wait_console card "$1" 600
+    wait_console card "http-boot: host parked, not serving on pf0hpf" 600
+    wait_console card "ak-helm: boot: " 600
+    ! console_since card | grep -aq "http-boot: serving on" ||
+        die "the card served the host although it should be parked"
+}
+
+# Reset the card alone under the running host, as its watchdog or a
+# crash would; the host must keep running (Requirement 3.6, 4.6).
+card_reset() {
+    local host_pid
+    host_pid="$(cat "${run}/host.pid")"
+    console_mark card
+    cmd_bmc '{"op":"card","action":"restart"}' >/dev/null
+    if [[ "$(cat "${run}/host.pid")" != "${host_pid}" ]] || ! kill -0 "${host_pid}"; then
+        die "the host VM did not survive a card reset"
+    fi
+}
+
+# Refuse both card slots: flip bytes inside each signed UKI on the ESP so
+# Secure Boot rejects them (the eMMC is the card's; the card is off).
+break_slots() {
+    local slot tmp
+    tmp="$(mktemp -d)"
+    for slot in a b; do
+        mcopy -n -i "${run}/emmc.img@@1M" "::/EFI/ak/card-${slot}.efi" "${tmp}/card.efi"
+        python3 -I -c '
+import sys
+with open(sys.argv[1], "r+b") as f:
+    f.seek(0, 2)
+    size = f.tell()
+    f.seek(size // 2)
+    b = f.read(64)
+    f.seek(size // 2)
+    f.write(bytes(x ^ 0xFF for x in b))' "${tmp}/card.efi"
+        mcopy -o -i "${run}/emmc.img@@1M" "${tmp}/card.efi" "::/EFI/ak/card-${slot}.efi"
+    done
+    rm -rf "${tmp}"
+}
+
+# The fault scenarios of task 11 that need no controller, on the
+# combined card. Each ends with helm serving the host again.
+cmd_faults() {
+    load_env
+    cmd_install
+    cmd_up
+    cmd_power on
+    wait_serving
+    log "boot: helm serves the host"
+
+    card_reset
+    wait_serving
+    log "fault 1 PASS: the card reset under a running host and served it again"
+
+    cmd_bmc '{"op":"reachable","value":false}' >/dev/null
+    card_reset
+    wait_parked "host firmware: BIOS unreadable"
+    cmd_bmc '{"op":"reachable","value":true}' >/dev/null
+    card_reset
+    wait_serving
+    log "fault 2 PASS: with the BMC unreachable helm kept the host parked"
+
+    cmd_bmc '{"op":"set_attribute","name":"PxeDev1EnDis","value":"Enabled"}' >/dev/null
+    card_reset
+    wait_parked "host firmware: PxeDev1EnDis differs from the policy"
+    cmd_bmc '{"op":"set_attribute","name":"PxeDev1EnDis","value":"Disabled"}' >/dev/null
+    card_reset
+    wait_serving
+    log "fault 3 PASS: host firmware drift kept the host parked until put back"
+
+    cmd_bmc '{"op":"ac","present":false}' >/dev/null
+    local i
+    for i in $(seq 1 30); do
+        { vm_running card || vm_running host; } || break
+        sleep 1
+    done
+    { vm_running card || vm_running host; } && die "a VM still runs with AC pulled"
+    # The VMs start again with new consoles, read whole.
+    rm -f "${run}/card.mark" "${run}/host.mark"
+    cmd_bmc '{"op":"ac","present":true}' >/dev/null
+    for i in $(seq 1 600); do
+        vm_running host && break
+        sleep 1
+    done
+    vm_running host || die "the host did not power on after AC returned"
+    grep -q PowerRestorePolicy "${run}/bmc.log" || die "the host came back without AC recovery"
+    wait_serving
+    log "fault 4 PASS: cold start by AC loss: the BMC powered the host on and helm served it"
+
+    cmd_power off
+    break_slots
+    rm -f "${run}/card.mark" "${run}/host.mark"
+    cmd_power on
+    wait_console card "Access Denied" 1200
+    wait_console card 'Start (PXE|HTTP) over|Boot[0-9A-F]+ "UEFI (PXE|HTTP)' 1200
+    console_since card | grep -aq "ak-card-init:" && die "the card booted a refused slot"
+    log "fault 5: both slots refused, the card fell back to its OOB port"
+    cmd_power off
+    cmd_install
+    cmd_power on
+    wait_serving
+    log "fault 5 PASS: both slots bad: OOB fallback, reinstall, helm serves again"
+
+    cmd_down
+    log "faults PASS"
+}
+
 cmd_down() {
     if bmc_pid_running; then
         cmd_power off 2>/dev/null || true
@@ -436,6 +586,7 @@ case "${command}" in
     wait) load_env; wait_console "$@" ;;
     cmdline) "${bf2}/vm.sh" "${run}" "${1:-card}" cmdline ;;
     smoke) cmd_smoke ;;
+    faults) cmd_faults ;;
     down) cmd_down ;;
     *) die "unknown command: ${command} (--help)" ;;
 esac

@@ -110,6 +110,11 @@ jobs:
             --cert "$RUNNER_TEMP/bf2/db.crt" --pki "$RUNNER_TEMP/bf2/pki"
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" smoke
 
+      - name: Faults
+        env:
+          BF2_BMC_TIME_SCALE: "0.05"
+        run: harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" faults
+
       - name: Stop
         if: always()
         run: harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" down || true

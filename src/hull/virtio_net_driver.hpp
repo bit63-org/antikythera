@@ -35,15 +35,23 @@
 // DEVICE_NEEDS_RESET is counted and the link reports failure; hull starts
 // the driver again.
 //
+// The same driver carries raw frames for oar-net's VfioVirtioUplink
+// (.kiro/specs/helm-kvm-guests/ task 8b), created with create_raw():
+// whole Ethernet frames of any ethertype, larger rings (up to
+// max_raw_queue_size), and sends batched until flush(). In that mode the
+// mailbox send() and receive() refuse; in mailbox mode the raw calls do.
+//
 // Not thread-safe: hull's agent loop makes every call.
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "helm/frame_link.hpp"
@@ -71,6 +79,17 @@ inline constexpr std::size_t ethernet_header_size = 14;
 inline constexpr std::size_t max_payload = 1500;
 // Rings and buffers of both queues; the window must be at least this big.
 inline constexpr std::size_t dma_window_size = std::size_t{128} * 1024;
+// A raw driver's rings: each fits one page per part.
+inline constexpr std::uint16_t max_raw_queue_size = 256;
+// The longest raw frame: a buffer less the virtio header.
+inline constexpr std::size_t max_raw_frame = buffer_size - header_size;
+
+// The window a driver with rings of up to `queue_size` entries needs:
+// three pages of ring per queue, then one buffer per entry.
+[[nodiscard]] constexpr auto dma_window_for(std::uint16_t queue_size) -> std::size_t {
+    return (std::size_t{6} * 4096) + (std::size_t{2} * queue_size * buffer_size);
+}
+static_assert(dma_window_for(max_queue_size) <= dma_window_size);
 
 // Source MAC when the function offers none: locally administered, "AKMB".
 inline constexpr std::array<std::uint8_t, 6> fallback_mac{0x02, 'A', 'K', 'M', 'B', 0x00};
@@ -102,11 +121,21 @@ struct VirtioNetStats {
     std::uint64_t needs_reset{0};        // the function reported DEVICE_NEEDS_RESET
 };
 
+struct VirtioNetRawConfig {
+    // Entries per ring, at most max_raw_queue_size; the function's own
+    // maximum may make it smaller (rounded down to a power of two).
+    std::uint16_t queue_size{virtio_net::max_raw_queue_size};
+};
+
 class VirtioNetDriver final : public helm::FrameLink {
 public:
     // Resets and initializes `function`, which outlives the driver, for
     // frames of `ethertype` only.
     [[nodiscard]] static auto create(HostFunction& function, std::uint16_t ethertype)
+        -> std::expected<std::unique_ptr<VirtioNetDriver>, VirtioNetError>;
+    // The same, for raw frames of every ethertype (task 8b). The window
+    // must hold dma_window_for(config.queue_size).
+    [[nodiscard]] static auto create_raw(HostFunction& function, VirtioNetRawConfig config = {})
         -> std::expected<std::unique_ptr<VirtioNetDriver>, VirtioNetError>;
 
     VirtioNetDriver(const VirtioNetDriver&) = delete;
@@ -120,6 +149,20 @@ public:
     [[nodiscard]] auto send(std::span<const std::byte> payload) -> bool override;
     [[nodiscard]] auto receive(std::span<std::byte> buffer) -> std::optional<std::size_t> override;
     [[nodiscard]] auto fd() const noexcept -> int override { return _function->irq_fd(); }
+
+    // Raw mode. Queues one whole Ethernet frame (at most max_raw_frame
+    // bytes); false when the ring is full, the frame too long, or the
+    // driver is not raw or not healthy. The function sees it on flush().
+    [[nodiscard]] auto send_frame(std::span<const std::byte> frame) -> bool;
+    // Publishes queued frames and rings the doorbell once.
+    auto flush() -> void;
+    // Calls `handle` for up to `budget` received frames, each the
+    // Ethernet frame in place in its ring buffer (valid only during the
+    // call), and returns how many it handled.
+    auto receive_frames(std::size_t budget, const std::function<void(std::span<std::byte>)>& handle)
+        -> std::size_t;
+    [[nodiscard]] auto raw() const noexcept -> bool { return !_ethertype.has_value(); }
+    [[nodiscard]] auto queue_size() const noexcept -> std::uint16_t { return _tx.size; }
 
     // False once the function has reported DEVICE_NEEDS_RESET or a broken
     // ring; the link then carries nothing until hull creates a new driver.
@@ -145,7 +188,13 @@ private:
         std::uint16_t last_used{0};
     };
 
-    VirtioNetDriver(HostFunction& function, std::uint16_t ethertype);
+    VirtioNetDriver(HostFunction& function, std::optional<std::uint16_t> ethertype,
+                    std::uint16_t max_queue);
+    auto claim_tx() -> std::optional<std::uint16_t>;
+    // The next used receive entry: its id and length, nullopt when none
+    // (or the ring is broken: fail() has run).
+    auto next_rx() -> std::optional<std::pair<std::uint16_t, std::uint32_t>>;
+    auto clear_irq() -> void;
 
     auto init() -> std::expected<void, VirtioNetError>;
     auto find_capabilities() -> std::expected<void, VirtioNetError>;
@@ -171,7 +220,10 @@ private:
     auto reap_tx() -> void;
 
     HostFunction* _function;
-    std::uint16_t _ethertype;
+    std::optional<std::uint16_t> _ethertype;  // nullopt: raw mode
+    std::uint16_t _max_queue;
+    std::size_t _window_needed;
+    bool _tx_pending{false};
     DmaWindow _dma;
     Location _common;
     Location _notify;

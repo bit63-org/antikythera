@@ -137,6 +137,7 @@
 #include "oar/net/edge/packet_socket_port.hpp"
 #include "oar/net/edge/frame_port.hpp"
 #include "oar/net/uplink_endpoint.hpp"
+#include "oar/net/vfio_virtio_uplink.hpp"
 #include "oar/net/xdp_endpoint.hpp"
 #include "oar/net/mtu.hpp"
 #include "oar/net/net_role.hpp"
@@ -403,6 +404,7 @@ constexpr std::string_view arg_role_cert = "--role-cert";
 constexpr std::string_view arg_role_key = "--role-key";
 constexpr std::string_view arg_frame_store = "--frame-store";
 constexpr std::string_view role_log = "ak-oar-net";
+constexpr std::size_t max_bdf_size = 12;  // dddd:bb:dd.f
 constexpr std::uint64_t max_bus_addr = 0x7F;
 constexpr std::uint64_t max_eid = 0xFE;
 constexpr std::size_t key_hex_digits = 2 * ak::hull::ed25519_public_key_size;
@@ -416,7 +418,7 @@ auto role_usage() -> int {
                  "usage: {} {} ADDR {} N {} N [{} N] {} ID:HEX [...] {} PATH {} A {} A {} E {} E "
                  "{} SOCKET [...] [{} P] [{} N] [{} IFINDEX] [{} TUN]\n"
                  "       [--serial TEXT [--firmware TEXT]] [--cell-id N]\n"
-                 "       [--xdp-underlay IFNAME | --uplink IFNAME [--uplink-prefix N]\n"
+                 "       [--xdp-underlay IFNAME | --uplink IFNAME|vfio:BDF [--uplink-prefix N]\n"
                  "        [--uplink-gateway ADDR]]\n"
                  "       [{} ADDR {} FILE {} FILE {} FILE [{} HOST:PORT ...]]\n"
                  "       (or --edge CONFIG for the functions)\n"
@@ -520,8 +522,9 @@ struct RoleOptions {
     std::optional<std::string> metadata;      // the TUN's name
     std::optional<std::string> edge;          // the edge config file: edge mode
     std::optional<std::string> xdp_underlay;  // the underlay netdev for AF_XDP
-    // --uplink: a netdev the role owns outright, with no kernel address:
-    // the role answers neighbor discovery for the VTEP itself (kvm boards,
+    // --uplink: a netdev the role owns outright, with no kernel address,
+    // or vfio:BDF, a virtio-net function it drives through VFIO: the role
+    // answers neighbor discovery for the VTEP itself (kvm boards,
     // helm-kvm-guests task 8).
     std::optional<std::string> uplink;
     std::uint64_t uplink_prefix{64};
@@ -608,7 +611,10 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
             }
             o.xdp_underlay = value;
         } else if (arg == arg_uplink) {
-            if (value.empty() || value.size() >= IFNAMSIZ) {
+            // A netdev name, or vfio:BDF / dpdk:BDF (tasks 8b, 8c).
+            const bool pci = value.starts_with("vfio:") || value.starts_with("dpdk:");
+            if (pci ? value.size() > 5 + max_bdf_size || value.size() == 5
+                    : value.empty() || value.size() >= IFNAMSIZ) {
                 return std::nullopt;
             }
             o.uplink = value;
@@ -727,23 +733,40 @@ public:
 auto open_underlay(const RoleOptions& opts)
     -> std::expected<std::unique_ptr<net::DatagramEndpoint>, std::string> {
     if (opts.uplink) {
-        auto opened = net::edge::open_frame_port(*opts.uplink, net::edge::EdgeIo::automatic, 0);
-        if (!opened) {
-            return std::unexpected(std::format("uplink {}: {}", *opts.uplink, opened.error()));
+        // vfio:BDF is a virtio-net function the role drives itself
+        // (task 8b); anything else is a netdev, AF_XDP else AF_PACKET.
+        constexpr std::string_view vfio_prefix = "vfio:";
+        std::unique_ptr<net::UplinkPort> port;
+        std::string description;
+        if (opts.uplink->starts_with(vfio_prefix)) {
+            auto up = net::open_vfio_virtio_uplink(opts.uplink->substr(vfio_prefix.size()));
+            if (!up) {
+                return std::unexpected(std::format("uplink {}: {}", *opts.uplink, up.error()));
+            }
+            description =
+                std::format("virtio-net over VFIO, {} entries a ring", (*up)->queue_size());
+            port = std::move(*up);
+        } else {
+            auto opened = net::edge::open_frame_port(*opts.uplink, net::edge::EdgeIo::automatic, 0);
+            if (!opened) {
+                return std::unexpected(std::format("uplink {}: {}", *opts.uplink, opened.error()));
+            }
+            description = std::move(opened->description);
+            port = std::move(opened->port);
         }
         auto ep = net::UplinkEndpoint::create(
-            std::move(opened->port), {.vtep = *opts.vtep,
-                                      .prefix = static_cast<std::uint8_t>(opts.uplink_prefix),
-                                      .gateway = opts.uplink_gateway,
-                                      .port = static_cast<std::uint16_t>(opts.port),
-                                      .source_port_base = net::flow_port_base,
-                                      .source_ports = static_cast<std::uint16_t>(opts.source_ports),
-                                      .mtu = static_cast<std::size_t>(*opts.underlay_mtu)});
+            std::move(port), {.vtep = *opts.vtep,
+                              .prefix = static_cast<std::uint8_t>(opts.uplink_prefix),
+                              .gateway = opts.uplink_gateway,
+                              .port = static_cast<std::uint16_t>(opts.port),
+                              .source_port_base = net::flow_port_base,
+                              .source_ports = static_cast<std::uint16_t>(opts.source_ports),
+                              .mtu = static_cast<std::size_t>(*opts.underlay_mtu)});
         if (!ep) {
             return std::unexpected(std::format("uplink {}: {}", *opts.uplink, ep.error()));
         }
         std::println(stderr, "{}: underlay on uplink {} ({}), neighbors answered here", role_log,
-                     *opts.uplink, opened->description);
+                     *opts.uplink, description);
         return std::unique_ptr<net::DatagramEndpoint>{std::move(*ep)};
     }
     auto udp =

@@ -318,8 +318,15 @@ which implementation is built first (open question 1).
   opens the interface with `open_frame_port` (AF_XDP, else AF_PACKET),
   which is the `XdpUplink` path on a host whose NIC keeps its kernel
   driver; it excludes `--xdp-underlay`, where the kernel owns the
-  address. Left for later parts: `VfioVirtioUplink` (8b) moves hull's
-  virtio-net transport out of `ak_hull` so oar-net can share it; the
+  address.
+- As built (task 8b, `oar/net/vfio_virtio_uplink.hpp`):
+  `--uplink vfio:BDF` drives a virtio-net function through VFIO with the
+  driver hull carries its BlueField-2 mailbox on. That driver, with
+  `VfioDevice` and `VfioPciFunction`, is now the `ak_host_pci` library
+  both link; in raw mode it takes whole frames of every ethertype, rings
+  of up to 256 entries, and batches sends until `flush()`. The DMA
+  window grows to fit the rings (about 1 MiB) and is still the only
+  memory the NIC can reach. Left: the
   hull kernel fragment for `XdpUplink` NIC drivers waits for the
   BlueField-2 kernel changes to land; `VfioPmdUplink` and
   `AK_HAS_DPDK` (8c) follow open question 1.

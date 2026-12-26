@@ -13,6 +13,19 @@ add_library(ak_proto INTERFACE)
 add_library(ak::proto ALIAS ak_proto)
 target_link_libraries(ak_proto INTERFACE ak::common)
 
+# Userspace PCI drivers shared by hull and oar-net (helm-kvm-guests task
+# 8b): VFIO device access and the minimal virtio-net driver, which carries
+# hull's Ethernet mailbox on a BlueField-2 and oar-net's VfioVirtioUplink
+# on a kvm host. The sources stay under hull/, where they started.
+add_library(ak_host_pci
+  hull/vfio_device.cpp
+  hull/vfio_pci_function.cpp
+  hull/virtio_net_driver.cpp)
+add_library(ak::host_pci ALIAS ak_host_pci)
+target_link_libraries(ak_host_pci
+  PUBLIC ak::common
+  PRIVATE ak::warnings ak::hardening)
+
 # oar-net: Geneve encapsulation, VTEP ingress policy and runtime, the
 # WireGuard underlay and its controller peer sets, the controller mapping
 # table, the VSwitch and the virtio-net function (network data plane).
@@ -41,6 +54,7 @@ add_library(ak_oar_net
   oar/net/edge/xdp_port.cpp
   oar/net/edge/frame_port.cpp
   oar/net/uplink_endpoint.cpp
+  oar/net/vfio_virtio_uplink.cpp
   oar/net/xdp.cpp
   oar/net/xdp_endpoint.cpp
   oar/net/security_rules.cpp
@@ -61,7 +75,7 @@ add_library(ak_oar_net
   oar/net/wireguard.cpp)
 add_library(ak::oar_net ALIAS ak_oar_net)
 target_link_libraries(ak_oar_net
-  PUBLIC ak::common ak::proto ak::oar_virtio
+  PUBLIC ak::common ak::proto ak::oar_virtio ak::host_pci
   PRIVATE ak::warnings ak::hardening)
 
 # oar/virtio: the shared virtio device core (guest memory, split virtqueue,
@@ -264,17 +278,14 @@ add_library(ak_hull
   hull/storage_relay/relay_session.cpp
   hull/storage_relay/vfio_user_wire.cpp
   hull/storage_relay/window_table.cpp
-  hull/vfio_device.cpp
   hull/vfio_mailbox.cpp
-  hull/vfio_pci_function.cpp
-  hull/virtio_net_driver.cpp
   hull/vm_cgroup.cpp
   hull/vm_supervisor.cpp
   hull/vmm_api.cpp
   hull/vmm_launcher.cpp)
 add_library(ak::hull ALIAS ak_hull)
 target_link_libraries(ak_hull
-  PUBLIC ak::common ak::helm OpenSSL::Crypto
+  PUBLIC ak::common ak::helm ak::host_pci OpenSSL::Crypto
   PRIVATE ak::warnings ak::hardening)
 
 # The controller public keys compiled into hull-agent (Requirement 4.1):

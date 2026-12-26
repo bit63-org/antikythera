@@ -89,8 +89,9 @@ constexpr std::size_t mac_size = 6;
 }
 
 // The largest power of two no greater than both.
-[[nodiscard]] constexpr auto queue_size_for(std::uint16_t device_max) -> std::uint16_t {
-    return std::bit_floor(std::min(device_max, vn::max_queue_size));
+[[nodiscard]] constexpr auto queue_size_for(std::uint16_t device_max, std::uint16_t driver_max)
+    -> std::uint16_t {
+    return std::bit_floor(std::min(device_max, driver_max));
 }
 
 }  // namespace
@@ -119,12 +120,32 @@ auto to_string(VirtioNetError e) noexcept -> const char* {
     return "unknown";
 }
 
-VirtioNetDriver::VirtioNetDriver(HostFunction& function, std::uint16_t ethertype)
-    : _function{&function}, _ethertype{ethertype}, _dma{function.dma()} {}
+VirtioNetDriver::VirtioNetDriver(HostFunction& function, std::optional<std::uint16_t> ethertype,
+                                 std::uint16_t max_queue)
+    : _function{&function},
+      _ethertype{ethertype},
+      _max_queue{max_queue},
+      _window_needed{ethertype ? vn::dma_window_size : vn::dma_window_for(max_queue)},
+      _dma{function.dma()} {}
 
 auto VirtioNetDriver::create(HostFunction& function, std::uint16_t ethertype)
     -> std::expected<std::unique_ptr<VirtioNetDriver>, VirtioNetError> {
-    std::unique_ptr<VirtioNetDriver> d{new VirtioNetDriver(function, ethertype)};
+    std::unique_ptr<VirtioNetDriver> d{
+        new VirtioNetDriver(function, ethertype, vn::max_queue_size)};
+    if (auto ok = d->init(); !ok) {
+        (void)d->set_status(status_failed);
+        return std::unexpected(ok.error());
+    }
+    return d;
+}
+
+auto VirtioNetDriver::create_raw(HostFunction& function, VirtioNetRawConfig config)
+    -> std::expected<std::unique_ptr<VirtioNetDriver>, VirtioNetError> {
+    if (config.queue_size == 0 || config.queue_size > vn::max_raw_queue_size) {
+        return std::unexpected(VirtioNetError::queue_unavailable);
+    }
+    std::unique_ptr<VirtioNetDriver> d{
+        new VirtioNetDriver(function, std::nullopt, std::bit_floor(config.queue_size))};
     if (auto ok = d->init(); !ok) {
         (void)d->set_status(status_failed);
         return std::unexpected(ok.error());
@@ -273,7 +294,7 @@ auto VirtioNetDriver::setup_queue(Queue& q, std::size_t at, std::uint16_t vector
     if (*max == 0) {
         return std::unexpected(VirtioNetError::queue_unavailable);
     }
-    q.size = queue_size_for(static_cast<std::uint16_t>(*max));
+    q.size = queue_size_for(static_cast<std::uint16_t>(*max), _max_queue);
     q.desc = at;
     q.avail = at + page;
     q.used = at + (2 * page);
@@ -304,7 +325,7 @@ auto VirtioNetDriver::setup_queue(Queue& q, std::size_t at, std::uint16_t vector
 }
 
 auto VirtioNetDriver::init() -> std::expected<void, VirtioNetError> {
-    if (_dma.memory.size() < vn::dma_window_size) {
+    if (_dma.memory.size() < _window_needed) {
         return std::unexpected(VirtioNetError::dma_window_too_small);
     }
     if (auto ok = find_capabilities(); !ok) {
@@ -325,7 +346,7 @@ auto VirtioNetDriver::init() -> std::expected<void, VirtioNetError> {
     if (!reset) {
         return std::unexpected(VirtioNetError::access_failed);
     }
-    std::ranges::fill(_dma.memory.first(vn::dma_window_size), std::byte{0});
+    std::ranges::fill(_dma.memory.first(_window_needed), std::byte{0});
     if (!set_status(status_acknowledge) || !set_status(status_acknowledge | status_driver)) {
         return std::unexpected(VirtioNetError::access_failed);
     }
@@ -355,7 +376,7 @@ auto VirtioNetDriver::init() -> std::expected<void, VirtioNetError> {
     }
     _rx.buffers = *at;
     _tx.buffers = _rx.buffers + (std::size_t{_rx.size} * vn::buffer_size);
-    if (_tx.buffers + (std::size_t{_tx.size} * vn::buffer_size) > vn::dma_window_size) {
+    if (_tx.buffers + (std::size_t{_tx.size} * vn::buffer_size) > _window_needed) {
         return std::unexpected(VirtioNetError::dma_window_too_small);
     }
 
@@ -476,7 +497,7 @@ auto VirtioNetDriver::reap_tx() -> void {
 }
 
 auto VirtioNetDriver::send(std::span<const std::byte> payload) -> bool {
-    if (!_healthy) {
+    if (!_healthy || raw()) {
         return false;
     }
     if (payload.size() > vn::max_payload) {
@@ -500,8 +521,8 @@ auto VirtioNetDriver::send(std::span<const std::byte> payload) -> bool {
     std::ranges::fill(eth.first(mac_size), std::byte{0xFF});
     std::ranges::transform(_mac, eth.begin() + mac_size,
                            [](std::uint8_t b) { return static_cast<std::byte>(b); });
-    eth[ethertype_offset] = static_cast<std::byte>(_ethertype >> 8U);
-    eth[ethertype_offset + 1] = static_cast<std::byte>(_ethertype & 0xFFU);
+    eth[ethertype_offset] = static_cast<std::byte>(*_ethertype >> 8U);
+    eth[ethertype_offset + 1] = static_cast<std::byte>(*_ethertype & 0xFFU);
     std::ranges::copy(payload, buffer.begin() + vn::header_size + vn::ethernet_header_size);
     post(_tx, id,
          static_cast<std::uint32_t>(vn::header_size + vn::ethernet_header_size + payload.size()),
@@ -513,6 +534,9 @@ auto VirtioNetDriver::send(std::span<const std::byte> payload) -> bool {
 }
 
 auto VirtioNetDriver::receive(std::span<std::byte> buffer) -> std::optional<std::size_t> {
+    if (raw()) {
+        return std::nullopt;
+    }
     bool drained = false;
     while (_healthy) {
         const std::uint16_t idx = used_idx(_rx);
@@ -554,7 +578,7 @@ auto VirtioNetDriver::receive(std::span<std::byte> buffer) -> std::optional<std:
             const auto type = static_cast<std::uint16_t>(
                 (std::to_integer<unsigned>(eth[ethertype_offset]) << 8U) |
                 std::to_integer<unsigned>(eth[ethertype_offset + 1]));
-            if (type != _ethertype) {
+            if (type != *_ethertype) {
                 ++_stats.dropped_ethertype;
             } else {
                 const auto body = eth.subspan(vn::ethernet_header_size);
@@ -571,6 +595,128 @@ auto VirtioNetDriver::receive(std::span<std::byte> buffer) -> std::optional<std:
         }
     }
     return std::nullopt;
+}
+
+auto VirtioNetDriver::claim_tx() -> std::optional<std::uint16_t> {
+    reap_tx();
+    if (!_healthy) {
+        return std::nullopt;
+    }
+    if (_tx_free.empty()) {
+        ++_stats.tx_full;
+        return std::nullopt;
+    }
+    const std::uint16_t id = _tx_free.back();
+    _tx_free.pop_back();
+    return id;
+}
+
+auto VirtioNetDriver::send_frame(std::span<const std::byte> frame) -> bool {
+    if (!_healthy || !raw()) {
+        return false;
+    }
+    if (frame.size() > vn::max_raw_frame) {
+        ++_stats.too_long;
+        return false;
+    }
+    if (frame.size() < vn::ethernet_header_size) {
+        ++_stats.dropped_short;
+        return false;
+    }
+    const auto id = claim_tx();
+    if (!id) {
+        return false;
+    }
+    const auto buffer =
+        _dma.memory.subspan(_tx.buffers + (std::size_t{*id} * vn::buffer_size), vn::buffer_size);
+    std::ranges::fill(buffer.first(vn::header_size), std::byte{0});
+    std::ranges::copy(frame, buffer.begin() + vn::header_size);
+    post(_tx, *id, static_cast<std::uint32_t>(vn::header_size + frame.size()), false);
+    _tx_pending = true;
+    ++_stats.frames_out;
+    return true;
+}
+
+auto VirtioNetDriver::flush() -> void {
+    if (!_tx_pending || !_healthy) {
+        return;
+    }
+    _tx_pending = false;
+    publish(_tx);
+    notify(_tx);
+}
+
+auto VirtioNetDriver::clear_irq() -> void {
+    if (const int fd = _function->irq_fd(); fd >= 0) {
+        std::uint64_t count = 0;
+        [[maybe_unused]] const ssize_t n = ::read(fd, &count, sizeof(count));
+    }
+}
+
+auto VirtioNetDriver::next_rx() -> std::optional<std::pair<std::uint16_t, std::uint32_t>> {
+    const std::uint16_t idx = used_idx(_rx);
+    if (idx == _rx.last_used) {
+        return std::nullopt;
+    }
+    if (static_cast<std::uint16_t>(idx - _rx.last_used) > _rx.size) {
+        fail();
+        return std::nullopt;
+    }
+    const std::size_t e =
+        _rx.used + ring_header +
+        (std::size_t{static_cast<std::uint16_t>(_rx.last_used % _rx.size)} * used_elem_size);
+    const std::uint32_t id = get32(e);
+    const std::uint32_t len = get32(e + 4);
+    ++_rx.last_used;
+    if (id >= _rx.size || len > vn::buffer_size) {
+        fail();
+        return std::nullopt;
+    }
+    return std::pair{static_cast<std::uint16_t>(id), len};
+}
+
+auto VirtioNetDriver::receive_frames(std::size_t budget,
+                                     const std::function<void(std::span<std::byte>)>& handle)
+    -> std::size_t {
+    if (!_healthy || !raw()) {
+        return 0;
+    }
+    std::size_t handled = 0;
+    std::size_t reposted = 0;
+    bool cleared = false;
+    while (handled < budget && _healthy) {
+        auto next = next_rx();
+        if (!next && _healthy && !cleared) {
+            // Clear the interrupt, then look once more, so a frame that
+            // landed in between is not left waiting on a cleared fd.
+            clear_irq();
+            cleared = true;
+            next = next_rx();
+        }
+        if (!next) {
+            break;
+        }
+        const auto [id, len] = *next;
+        const auto buffer =
+            _dma.memory.subspan(_rx.buffers + (std::size_t{id} * vn::buffer_size), len);
+        if (len < vn::header_size + vn::ethernet_header_size) {
+            ++_stats.dropped_short;
+        } else {
+            ++_stats.frames_in;
+            ++handled;
+            handle(buffer.subspan(vn::header_size));
+        }
+        post(_rx, id, vn::buffer_size, true);
+        ++reposted;
+    }
+    if (reposted != 0 && _healthy) {
+        publish(_rx);
+        notify(_rx);
+    }
+    if (handled == 0 && _healthy) {
+        (void)check_status();
+    }
+    return handled;
 }
 
 }  // namespace ak::hull

@@ -36,6 +36,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -108,9 +109,17 @@ struct LayoutProblem {
 
 [[nodiscard]] auto to_string(LayoutError e) noexcept -> const char*;
 
-// Finds the partitions by the PARTNAME= of each SYS_BLOCK/*/uevent (the
-// card has no udev, so no /dev/disk/by-partlabel); the device is
-// DEV/<DEVNAME>, the size SYS_BLOCK/*/size sectors.
+// Finds each of `labels` by the PARTNAME= of each SYS_BLOCK/*/uevent
+// (the card and the helm guest have no udev, so no
+// /dev/disk/by-partlabel); the device is DEV/<DEVNAME>, the size
+// SYS_BLOCK/*/size sectors. Every label must be on exactly one device.
+[[nodiscard]] auto find_partitions(std::span<const std::string_view> labels,
+                                   const std::filesystem::path& sys_block,
+                                   const std::filesystem::path& dev)
+    -> std::expected<std::map<std::string, CardPartition, std::less<>>, LayoutProblem>;
+
+// The card's layout, found as above; the store at least
+// min_card_store_size.
 [[nodiscard]] auto find_card_layout(const std::filesystem::path& sys_block = "/sys/class/block",
                                     const std::filesystem::path& dev = "/dev")
     -> std::expected<CardLayout, LayoutProblem>;
@@ -136,10 +145,18 @@ enum class BootControlError : std::uint8_t {
 
 [[nodiscard]] auto to_string(BootControlError e) noexcept -> const char*;
 
+// The boot entries' descriptions that name the two slots.
+struct SlotEntries {
+    std::string_view a{card_entry_a};
+    std::string_view b{card_entry_b};
+};
+
 class CardBootControl {
 public:
-    // `vars` is not owned and must outlive this.
-    explicit CardBootControl(EfiVariables& vars) noexcept : _vars{&vars} {}
+    // `vars` is not owned and must outlive this. The card's entries by
+    // default; the helm disk's on a kvm host (helm/helm_disk.hpp).
+    explicit CardBootControl(EfiVariables& vars, SlotEntries entries = {}) noexcept
+        : _vars{&vars}, _entries{entries} {}
 
     [[nodiscard]] auto read() -> std::expected<CardBootState, BootControlError>;
     // BootNext: the slot boots once, at the card's next boot.
@@ -152,6 +169,7 @@ public:
 
 private:
     EfiVariables* _vars;
+    SlotEntries _entries;
 };
 
 // ---- slot storage ------------------------------------------------------------
@@ -164,6 +182,19 @@ enum class SlotWriteError : std::uint8_t {
 };
 
 [[nodiscard]] auto to_string(SlotWriteError e) noexcept -> const char*;
+
+// Writes `files` (paths relative to the ESP) whole and durably: each to
+// a ".new" file, fsynced, renamed over the old one, the directory
+// fsynced. The ESP (`esp_device`, vfat) is mounted at `esp_dir` for the
+// writes only when `mount_esp`; otherwise `esp_dir` already holds it.
+struct EspFile {
+    std::filesystem::path path;
+    std::span<const std::byte> data;
+};
+[[nodiscard]] auto write_esp_files(const std::filesystem::path& esp_device,
+                                   const std::filesystem::path& esp_dir, bool mount_esp,
+                                   std::span<const EspFile> files)
+    -> std::expected<void, SlotWriteError>;
 
 class CardSlotStorage {
 public:

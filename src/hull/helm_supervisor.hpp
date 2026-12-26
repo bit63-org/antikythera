@@ -100,7 +100,7 @@ enum class HelmImageError : std::uint8_t {
                                            const SignatureVerifier& image_keys)
     -> std::expected<proto::HostImage, HelmImageError>;
 
-// Reads `image` and its descriptor (`image` with ".akhi" appended) and
+// Reads `image` and its descriptor (`image` with ".akhi.raw" appended) and
 // checks them. Reads at most proto::max_host_image_size bytes of image.
 [[nodiscard]] auto load_helm_guest_image(const std::filesystem::path& image,
                                          const SignatureVerifier& image_keys)

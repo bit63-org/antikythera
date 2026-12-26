@@ -38,8 +38,9 @@
 #                      yet a required check)
 #   hull-image         builds the strict kernel, hull-init and hull-agent,
 #                      the signed hull UKI, and boots it in QEMU under
-#                      Secure Boot with a software TPM (hull task 10;
-#                      not required)
+#                      Secure Boot with a software TPM (hull task 10),
+#                      then installs a kvm host's helm disk and boots it
+#                      (helm-kvm-guests task 10c; not required)
 #   harbor-host        shellcheck over harbor/ and harbor/check-host.sh
 #                      in report-only mode, on a hosted runner (not
 #                      required)
@@ -365,7 +366,7 @@ jobs:
   hull-image:
     name: hull-image
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AK_SELF_HOSTED_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
 
@@ -383,7 +384,7 @@ jobs:
             g++-14 cmake ninja-build libboost-test-dev libbpf-dev pkg-config \
             systemd-ukify systemd-boot-efi sbsigntool zstd curl ca-certificates \
             qemu-system-x86 ovmf swtpm swtpm-tools python3-virt-firmware dosfstools mtools \
-            binutils openssl
+            binutils openssl gdisk cpio e2fsprogs
           mkdir -p "$RUNNER_TEMP/linux"
           tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
             -C "$RUNNER_TEMP/linux" --strip-components=1
@@ -413,6 +414,37 @@ jobs:
             --key "$keys/db.key" --cert "$keys/db.crt" \
             --cmdline-extra "hugepages=1 hull.server_id=7" --out "$RUNNER_TEMP/hull-image"
           hull/boot-smoke.sh --image-dir "$RUNNER_TEMP/hull-image" --cert "$keys/db.crt"
+
+      # helm-kvm-guests task 10c: a kvm host's installer writes a blank
+      # helm disk under OVMF, and the disk then boots its slot A, whose
+      # hull image finds the helm guest image systemd-stub delivered and
+      # measured into PCR 13. The guest image is random bytes with an
+      # unsigned descriptor: hull-init only matches it at boot.
+      - name: Install a helm disk and boot it
+        run: |
+          keys="$RUNNER_TEMP/hull-keys"
+          w="$RUNNER_TEMP/host-install"
+          mkdir -p "$w/packed"
+          harbor/kernel/build.sh --src "$RUNNER_TEMP/linux" --variant host-installer --build \
+            -j "$AK_JOBS"
+          cmake --build build --target ak-host-install ak-image-pack
+          printf '%s\n' 'server-id cmdline' 'profile kvm' 'helm-guest cpus 0 memory 1024' \
+            'helm-control-port pci 0000:00:03.0' 'helm-disk pci 0000:00:04.0' >"$keys/kvm.conf"
+          hull/build-image.sh --bin-dir build/src \
+            --kernel harbor/.run/kernel/hull/arch/x86/boot/bzImage \
+            --hull-conf "$keys/kvm.conf" --guest-firmware "$keys/guest-firmware" \
+            --key "$keys/db.key" --cert "$keys/db.crt" \
+            --cmdline-extra "hugepages=1 hull.server_id=7" --out "$w/hull-image"
+          head -c 3145728 /dev/urandom >"$w/helm-guest.raw"
+          build/src/ak-image-pack --host --out "$w/packed" --image-version 1 --signing-key-id 1 \
+            --kind helm-guest "$w/helm-guest.raw"
+          cp "$w"/packed/*/descriptor.unsigned "$w/helm-guest.raw.akhi.raw"
+          hull/build-installer.sh --bin-dir build/src --hull-image-dir "$w/hull-image" \
+            --helm-guest "$w/helm-guest.raw" --helm-guest-descriptor "$w/helm-guest.raw.akhi.raw" \
+            --out "$w/installer" --initramfs-only
+          hull/install-smoke.sh --hull-image-dir "$w/hull-image" --installer-dir "$w/installer" \
+            --installer-kernel harbor/.run/kernel/host-installer/arch/x86/boot/bzImage \
+            --helm-guest "$w/helm-guest.raw"
 
   harbor-host:
     name: harbor-host

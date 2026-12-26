@@ -93,6 +93,22 @@ enum class HelmImageError : std::uint8_t {
 
 [[nodiscard]] auto to_string(HelmImageError e) noexcept -> const char*;
 
+// Checks that `image` is the one `descriptor` describes: a descriptor of
+// `kind`, its size and its digest. Not its signature, so not enough to
+// start a guest from; hull-init reports it at boot (task 10c).
+[[nodiscard]] auto match_host_image(proto::HostImageKind kind,
+                                    std::span<const std::byte> descriptor,
+                                    std::span<const std::byte> image)
+    -> std::expected<proto::HostImage, HelmImageError>;
+[[nodiscard]] auto match_helm_guest_image(std::span<const std::byte> descriptor,
+                                          std::span<const std::byte> image)
+    -> std::expected<proto::HostImage, HelmImageError>;
+
+// Reads `image` and its descriptor beside it (as load_helm_guest_image
+// below) and matches them, without the signature.
+[[nodiscard]] auto inspect_helm_guest_image(const std::filesystem::path& image)
+    -> std::expected<proto::HostImage, HelmImageError>;
+
 // Checks a host image of `kind` (a helm guest's, a storage VM's) against
 // its descriptor and the image keys; the descriptor when both hold.
 [[nodiscard]] auto verify_host_image(proto::HostImageKind kind,

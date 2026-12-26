@@ -494,6 +494,17 @@ BOOST_AUTO_TEST_CASE(load_reads_the_image_and_its_descriptor,
     write(dir / "helm-guest.raw.akhi.raw", s.descriptor);
     r = ak::hull::load_helm_guest_image(img, keys());
     BOOST_TEST(r.has_value());
+    // Matched without the keys (hull-init's boot report, task 10c), and
+    // caught when the image is not the descriptor's.
+    BOOST_TEST(ak::hull::inspect_helm_guest_image(img).has_value());
+    auto other = s.image;
+    other.back() ^= std::byte{1};
+    write(img, other);
+    r = ak::hull::inspect_helm_guest_image(img);
+    BOOST_TEST((!r && r.error() == HelmImageError::wrong_digest));
+    other.push_back(std::byte{0});
+    BOOST_TEST((ak::hull::match_helm_guest_image(s.descriptor, other).error() ==
+                HelmImageError::wrong_size));
     fs::remove_all(dir);
 }
 

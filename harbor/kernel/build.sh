@@ -7,7 +7,7 @@
 # then checks the resolved .config with check-config.py.
 #
 # Usage: harbor/kernel/build.sh --src LINUX_TREE [--out DIR]
-#            [--variant hull|hull-packet|l1-debug|card|card-installer]
+#            [--variant hull|hull-packet|l1-debug|card|card-installer|host-installer]
 #            [--arch x86_64|arm64] [--build]
 #            [-j N]
 #   --src      a Linux source tree (kernel.org tarball or Ubuntu's
@@ -23,7 +23,9 @@
 #              card-<arch>.config: arm64 for the card, x86_64 for
 #              harbor's native card VM; bluefield2-control-card task 5)
 #              or card-installer (the card kernel with an initramfs, for
-#              the factory installer; task 7)
+#              the factory installer; task 7) or host-installer (x86_64
+#              only: card-installer plus NVMe and AHCI, for a kvm host's
+#              installer; helm-kvm-guests task 10c)
 #   --build    also build the kernel image (bzImage on x86_64, Image on
 #              arm64)
 #
@@ -65,10 +67,13 @@ case "${variant}" in
         [[ "${variant}" == l1-debug ]] && fragments+=("${kernel_dir}/l1-debug.config")
         [[ "${variant}" == hull-packet ]] && fragments+=("${kernel_dir}/hull-packet.config")
         ;;
-    card | card-installer)
+    card | card-installer | host-installer)
         [[ -f "${kernel_dir}/card-${arch}.config" ]] || die "no card fragment for arch ${arch}"
+        [[ "${variant}" != host-installer || "${arch}" == x86_64 ]] ||
+            die "host-installer is x86_64 only"
         fragments=("${kernel_dir}/card.config" "${kernel_dir}/card-${arch}.config")
-        [[ "${variant}" == card-installer ]] && fragments+=("${kernel_dir}/card-installer.config")
+        [[ "${variant}" != card ]] && fragments+=("${kernel_dir}/card-installer.config")
+        [[ "${variant}" == host-installer ]] && fragments+=("${kernel_dir}/host-installer.config")
         ;;
     *) die "unknown variant: ${variant}" ;;
 esac

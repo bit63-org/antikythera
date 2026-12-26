@@ -39,6 +39,13 @@ iSCSI target.
   gains `fr`, the firmware revision Identify Controller and the Firmware
   Slot Information log page report (empty keeps SPDK's version). The
   storage VM reports the oar-blk release (Requirement 2.1).
+- **Patch `0007`:** ours, not upstream: a vfio-user listener can serve
+  the host relay over vsock (listen opts `vsock_port`, `doorbells`,
+  `dma_windows`, `irq_notify_fd`, `irq_notify_controller`), and
+  `spdk/nvmf_vfio_user.h` adds a callback run when a client attaches, so
+  the storage VM adds the windows that client may map. It needs the
+  libvfio-user overlay's patches 0003 to 0005. (`0006` is the iSCSI
+  target's.)
 - **Options:** `configure-options.cmake`, shared with
   `.github/scripts/build-spdk.sh`. Everything that needs hardware or
   libraries the storage VM does not have is off (RDMA, FC, io_uring, Ceph,
@@ -62,5 +69,5 @@ portfile carries no antikythera copyright notice.
 
 To bump SPDK, change the three `*_REF` lines together (DPDK and ISA-L to
 the commits the new release's tree pins), set `version-string`, check
-whether patches `0001`, `0002`, `0004` and `0005` are upstream, refresh `0003`, and re-run
+whether patches `0001`, `0002`, `0004` and `0005` are upstream, refresh `0003` and `0007`, and re-run
 `.github/scripts/build-spdk.sh` and `spdk_link_test`.

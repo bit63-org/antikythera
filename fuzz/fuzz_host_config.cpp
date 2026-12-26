@@ -59,6 +59,23 @@ extern "C" auto LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t siz
             for (const auto& b : k.boards) {
                 listed += b.cpus.size();
             }
+            // storage-vm-nvme task 5: at most eight storage VMs, by
+            // number, each with at least three CPUs and some controllers,
+            // never beside board oar-blk.
+            unsigned last = 0;
+            for (const auto& v : k.storage_vms) {
+                listed += v.cpus.size();
+                if (v.number <= last || v.number > max_storage_vms ||
+                    v.cpus.size() < min_storage_vm_cpus || v.functions == 0 || v.memory_mib == 0) {
+                    std::abort();
+                }
+                last = v.number;
+                for (const auto& b : k.boards) {
+                    if (b.board == ak::proto::SoftwareBoard::oar_blk || b.slot == v.slot) {
+                        std::abort();
+                    }
+                }
+            }
             const auto reserved = kvm_reserved_cpus(k);
             if (reserved.size() != listed) {
                 std::abort();

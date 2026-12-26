@@ -40,9 +40,13 @@ enum class ResetMethod : std::uint8_t {
 // on `kvm`, which Cloud Hypervisor attaches with --user-device. A
 // vfio-user function has no address, group or reset method of its own:
 // the board resets it when its client disconnects.
+// A storage_vm function (storage-vm-nvme task 5) is an emulated NVMe
+// controller the storage VM serves through hull's relay; the relay's
+// tenant socket is what Cloud Hypervisor attaches with --user-device.
 enum class FunctionKind : std::uint8_t {
     pci,
     vfio_user,
+    storage_vm,
 };
 
 struct InventoryEntry {
@@ -53,6 +57,7 @@ struct InventoryEntry {
     FunctionKind kind{FunctionKind::pci};
     proto::SoftwareBoard board{proto::SoftwareBoard::oar_net};  // vfio_user
     std::uint16_t board_function{0};  // vfio_user: the board's own function number
+    std::uint8_t storage_vm{0};       // storage_vm: which storage VM (1 to 8)
 
     friend auto operator==(const InventoryEntry&, const InventoryEntry&) -> bool = default;
 };

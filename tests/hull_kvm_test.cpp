@@ -226,13 +226,13 @@ BOOST_AUTO_TEST_CASE(nothing_is_in_two_places, *boost::unit_test::timeout(unit_t
                             "board oar-blk cpus 5 memory 64 slot 9 functions 1")) ==
                "a board's slot is also a slot line's");
     BOOST_TEST(refusal(with("board oar-blk cpus 48 memory 64 slot 9 functions 1")) ==
-               "a CPU is in two helm seats or boards");
+               "a CPU is in two helm seats, boards or storage VMs");
     BOOST_TEST(refusal(R"(server-id cmdline
 profile kvm
 helm-guest cpus 0 memory 1024 max 2 standby-cpus 0 standby-memory 512
 helm-control-port pci 0000:19:00.1
 helm-disk pci 0000:3b:00.0
-)") == "a CPU is in two helm seats or boards");
+)") == "a CPU is in two helm seats, boards or storage VMs");
     BOOST_TEST(refusal(R"(server-id cmdline
 profile kvm
 helm-guest cpus 0 memory 1024
@@ -862,6 +862,174 @@ BOOST_AUTO_TEST_CASE(helm_group_resizes_within_the_seats,
     BOOST_TEST_REQUIRE(s.boards.size() == 1U);
     BOOST_TEST(s.boards[0].restarts == 2U);
     BOOST_TEST(h.supervisor.stats().groups_applied == 2U);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// .kiro/specs/storage-vm-nvme/ task 5: the storage VM lines.
+BOOST_AUTO_TEST_SUITE(storage_vm_config)
+
+namespace {
+
+constexpr std::string_view net_board =
+    "board oar-net cpus 3-5 memory 4096 uplink pci 0000:19:00.0 driver vfio slot 8 functions 4";
+
+auto with_storage(std::string_view extra) -> std::string {
+    return with(std::string{net_board} + "\n" + std::string{extra});
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_harbor_example_parses, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // Lines may come in any order: drives and network before their VM.
+    const auto k =
+        kvm_of(with_storage("storage-vm-drive 1 pci 0000:00:05.0\n"
+                            "storage-vm 1 cpus 6-8 slot 9 functions 16\n"
+                            "storage-vm-drive 1 pci 0000:00:06.0\n"
+                            "storage-vm-net 1 oar-net vlan 20"));
+    BOOST_TEST_REQUIRE(k.storage_vms.size() == 1U);
+    const auto& v = k.storage_vms[0];
+    BOOST_TEST(v.number == 1);
+    BOOST_TEST(v.cpus == (std::vector<CpuId>{6, 7, 8}), boost::test_tools::per_element());
+    BOOST_TEST(v.memory_mib == ak::hull::default_storage_vm_memory_mib);
+    BOOST_TEST(v.image == fs::path{ak::hull::default_storage_vm_image});
+    BOOST_TEST(v.slot == 9);
+    BOOST_TEST(v.functions == 16U);
+    BOOST_TEST(v.drives == (std::vector<std::string>{"0000:00:05.0", "0000:00:06.0"}),
+               boost::test_tools::per_element());
+    BOOST_TEST((v.net.kind == ak::hull::StorageNetKind::oar_net_vlan));
+    BOOST_TEST(v.net.vlan == 20U);
+    BOOST_TEST(ak::hull::find_storage_vm(k, 1) == &v);
+    BOOST_TEST(ak::hull::find_storage_vm(k, 2) == nullptr);
+
+    // Its cores and pages are held back like helm's (Requirement 8).
+    BOOST_TEST(ak::hull::kvm_reserved_cpus(k) == (std::vector<CpuId>{0, 3, 4, 5, 6, 7, 8, 48}),
+               boost::test_tools::per_element());
+    BOOST_TEST(ak::hull::kvm_storage_vm_hugepages(k) == 4U);
+
+    // Its controllers are in the inventory, after the boards' functions,
+    // and the inventory text round-trips.
+    const auto inv = ak::hull::kvm_board_inventory(k);
+    BOOST_TEST_REQUIRE(inv.size() == 4U + 16U);
+    BOOST_TEST((inv[4].kind == ak::hull::FunctionKind::storage_vm));
+    BOOST_TEST(inv[4].storage_vm == 1);
+    BOOST_TEST((inv[19].ref ==
+                ak::helm::mailbox::DeviceRef{
+                    .slot = 9, .type = ak::helm::mailbox::DeviceType::blk_fn, .function = 15}));
+    const auto text = ak::hull::format_inventory(inv);
+    BOOST_TEST(text.find("9 blk_fn 15 vfio-user storage-vm 1\n") != std::string::npos);
+    BOOST_TEST((ak::hull::parse_inventory(text).value() == inv));
+}
+
+BOOST_AUTO_TEST_CASE(several_storage_vms, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto k =
+        kvm_of(with_storage("storage-vm 2 cpus 9-11 memory 3000 slot 10 functions 1 "
+                            "image /vm/storage-2.img\n"
+                            "storage-vm 1 cpus 6-8 slot 9 functions 2\n"
+                            "storage-vm-net 1 oar-net vlan 20\n"
+                            "storage-vm-net 2 pci 0000:19:00.3\n"
+                            "storage-vm-drive 2 pci 0000:5e:00.0"));
+    BOOST_TEST_REQUIRE(k.storage_vms.size() == 2U);
+    BOOST_TEST(k.storage_vms[0].number == 1);  // by number
+    BOOST_TEST(k.storage_vms[0].drives.empty());
+    const auto& two = k.storage_vms[1];
+    BOOST_TEST(two.memory_mib == 3000U);
+    BOOST_TEST(two.image == fs::path{"/vm/storage-2.img"});
+    BOOST_TEST((two.net.kind == ak::hull::StorageNetKind::pci));
+    BOOST_TEST(two.net.bdf == "0000:19:00.3");
+    // 4096 MiB is 4 pages, 3000 rounds up to 3.
+    BOOST_TEST(ak::hull::kvm_storage_vm_hugepages(k) == 7U);
+}
+
+BOOST_AUTO_TEST_CASE(storage_vm_lines_are_strict,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const std::string net = "\nstorage-vm-net 1 oar-net vlan 20";
+    const auto vm = [&](std::string_view line) {
+        return refusal(with_storage(std::string{line} + net));
+    };
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 2").empty());
+    BOOST_TEST(vm("storage-vm 0 cpus 6-8 slot 9 functions 2") == "storage-vm number is 1 to 8");
+    BOOST_TEST(vm("storage-vm 9 cpus 6-8 slot 9 functions 2") == "storage-vm number is 1 to 8");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-7 slot 9 functions 2") ==
+               "storage-vm cpus is a list of at least three");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 0") == "storage-vm functions is 1 to 64");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 65") ==
+               "storage-vm functions is 1 to 64");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 255 functions 2") == "bad storage-vm slot");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 memory 0 slot 9 functions 2") == "bad storage-vm memory");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 2 image rel.img") ==
+               "storage-vm image is not an absolute normal path");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 cpus 6-8 slot 9 functions 2") ==
+               "unknown or repeated storage-vm key");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9") == "storage-vm needs cpus, slot and functions");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions").starts_with("storage-vm <n> cpus"));
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 2\nstorage-vm 1 cpus 9-11 slot 10 "
+                  "functions 2") == "storage-vm listed twice");
+
+    const std::string one = "storage-vm 1 cpus 6-8 slot 9 functions 2\n";
+    BOOST_TEST(refusal(with_storage(one + "storage-vm-drive 1 pci 0000:00:05")) ==
+               "bad storage-vm-drive address");
+    BOOST_TEST(refusal(with_storage(one + "storage-vm-drive 1 0000:00:05.0")) ==
+               "storage-vm-drive <n> pci <bdf>");
+    BOOST_TEST(refusal(with_storage(one + "storage-vm-net 1 oar-net vlan 4095")) ==
+               "storage-vm-net vlan is 1 to 4094");
+    BOOST_TEST(refusal(with_storage(one + "storage-vm-net 1 oar-net vlan 20" + net)) ==
+               "second storage-vm-net line for one storage VM");
+}
+
+BOOST_AUTO_TEST_CASE(storage_vms_fit_with_the_rest,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const std::string net = "\nstorage-vm-net 1 oar-net vlan 20";
+    // Requirement 1.1: oar-blk runs as a board or in storage VMs.
+    BOOST_TEST(refusal(with_storage("board oar-blk cpus 9 memory 64 slot 10 functions 1\n"
+                                    "storage-vm 1 cpus 6-8 slot 9 functions 2" +
+                                    net)) == "a host runs board oar-blk or storage VMs, not both");
+    BOOST_TEST(refusal(with_storage("storage-vm 1 cpus 6-8 slot 9 functions 2")) ==
+               "every storage VM needs a storage-vm-net line");
+    BOOST_TEST(refusal(with_storage("storage-vm-drive 2 pci 0000:00:05.0\n"
+                                    "storage-vm 1 cpus 6-8 slot 9 functions 2" +
+                                    net)) ==
+               "storage-vm-drive names a storage VM with no storage-vm line");
+    BOOST_TEST(refusal(with_storage("storage-vm-net 1 oar-net vlan 20")) ==
+               "storage-vm-drive and storage-vm-net need their storage-vm line");
+    BOOST_TEST(refusal(with_storage("storage-vm 1 cpus 5-7 slot 9 functions 2" + net)) ==
+               "a CPU is in two helm seats, boards or storage VMs");
+    BOOST_TEST(refusal(with_storage("storage-vm 1 cpus 6-8 slot 8 functions 2" + net)) ==
+               "a storage VM's slot is another board's or storage VM's");
+    BOOST_TEST(refusal(with_storage("storage-vm 1 cpus 6-8 slot 9 functions 2\n"
+                                    "storage-vm-drive 1 pci 0000:3b:00.0" +
+                                    net)) == "a storage-vm-drive names a function already in use");
+    BOOST_TEST(refusal(with_storage("storage-vm 1 cpus 6-8 slot 9 functions 2\n"
+                                    "storage-vm-drive 1 pci 0000:00:05.0\n"
+                                    "storage-vm-net 1 pci 0000:00:05.0")) ==
+               "a storage-vm-net names a function already in use");
+    // A VLAN on oar-net needs oar-net, and not helm's own VLAN.
+    BOOST_TEST(refusal(with("storage-vm 1 cpus 6-8 slot 9 functions 2" + net)) ==
+               "storage-vm-net oar-net needs board oar-net");
+    BOOST_TEST(refusal(R"(server-id cmdline
+profile kvm
+helm-guest cpus 0,48 memory 2048
+helm-control-port oar-net vlan 20
+helm-disk pci 0000:3b:00.0
+board oar-net cpus 3-5 memory 4096 uplink pci 0000:19:00.0 driver vfio slot 8 functions 4
+storage-vm 1 cpus 6-8 slot 9 functions 2
+storage-vm-net 1 oar-net vlan 20
+)") == "a storage VM's VLAN is helm's control VLAN");
+    // Without kvm, as the other kvm lines.
+    BOOST_TEST(refusal("mailbox 1af4:1041\nserver-id cmdline\nstorage-vm 1 cpus 6-8 slot 9 "
+                       "functions 2\n")
+                   .starts_with("helm-guest, helm-control-port"));
+}
+
+BOOST_AUTO_TEST_CASE(storage_vm_inventory_lines_are_strict,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // Inventory lines for storage VM controllers are blk_fn only.
+    BOOST_TEST(!ak::hull::parse_inventory("9 nic_vf 0 vfio-user storage-vm 1\n").has_value());
+    BOOST_TEST(!ak::hull::parse_inventory("9 blk_fn 0 vfio-user storage-vm 0\n").has_value());
+    BOOST_TEST(!ak::hull::parse_inventory("9 blk_fn 0 vfio-user storage-vm 9\n").has_value());
+    BOOST_TEST(!ak::hull::parse_inventory("9 blk_fn 0 vfio-user storage-vm 1\n"
+                                          "9 blk_fn 0 vfio-user storage-vm 2\n")
+                    .has_value());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -105,6 +105,12 @@ auto KvmConfigParser::line(std::span<const std::string_view> w)
         r = board(w);
     } else if (keyword == "tpm-proxy") {
         r = tpm_proxy(w);
+    } else if (keyword == "storage-vm") {
+        r = storage_vm(w);
+    } else if (keyword == "storage-vm-drive") {
+        r = storage_vm_drive(w);
+    } else if (keyword == "storage-vm-net") {
+        r = storage_vm_net(w);
     } else {
         return std::nullopt;
     }
@@ -347,12 +353,143 @@ auto KvmConfigParser::tpm_proxy(std::span<const std::string_view> w) -> Result {
     return {};
 }
 
+namespace {
+
+auto storage_vm_number(std::string_view s) -> std::optional<std::uint8_t> {
+    const auto n = decimal<unsigned>(s, max_storage_vms);
+    if (!n || *n == 0) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint8_t>(*n);
+}
+
+}  // namespace
+
+auto KvmConfigParser::storage_vm(std::span<const std::string_view> w) -> Result {
+    if (w.size() < 2 || w.size() % 2 != 0) {
+        return bad(
+            "storage-vm <n> cpus <list> [memory <MiB>] slot <n> functions <n> [image <path>]");
+    }
+    StorageVmRule rule;
+    const auto number = storage_vm_number(w[1]);
+    if (!number) {
+        return bad("storage-vm number is 1 to 8");
+    }
+    rule.number = *number;
+    bool have_cpus = false;
+    bool have_memory = false;
+    bool have_slot = false;
+    bool have_functions = false;
+    bool have_image = false;
+    for (std::size_t i = 2; i + 1 < w.size(); i += 2) {
+        const auto key = w[i];
+        const auto value = w[i + 1];
+        if (key == "cpus" && !have_cpus) {
+            auto c = cpus(value);
+            if (!c || c->size() < min_storage_vm_cpus) {
+                return bad("storage-vm cpus is a list of at least three");
+            }
+            rule.cpus = std::move(*c);
+            have_cpus = true;
+        } else if (key == "memory" && !have_memory) {
+            const auto m = memory(value);
+            if (!m) {
+                return bad("bad storage-vm memory");
+            }
+            rule.memory_mib = *m;
+            have_memory = true;
+        } else if (key == "slot" && !have_slot) {
+            const auto slot = decimal<unsigned>(value, 0xFE);
+            if (!slot) {
+                return bad("bad storage-vm slot");
+            }
+            rule.slot = static_cast<std::uint8_t>(*slot);
+            have_slot = true;
+        } else if (key == "functions" && !have_functions) {
+            const auto f = decimal<unsigned>(value, max_board_functions);
+            if (!f || *f == 0) {
+                return bad("storage-vm functions is 1 to 64");
+            }
+            rule.functions = static_cast<std::uint16_t>(*f);
+            have_functions = true;
+        } else if (key == "image" && !have_image) {
+            if (!absolute_normal(value)) {
+                return bad("storage-vm image is not an absolute normal path");
+            }
+            rule.image = std::filesystem::path{value};
+            have_image = true;
+        } else {
+            return bad("unknown or repeated storage-vm key");
+        }
+    }
+    if (!have_cpus || !have_slot || !have_functions) {
+        return bad("storage-vm needs cpus, slot and functions");
+    }
+    for (const auto& v : _storage_vms) {
+        if (v.number == rule.number) {
+            return bad("storage-vm listed twice");
+        }
+    }
+    _storage_vms.push_back(std::move(rule));
+    return {};
+}
+
+auto KvmConfigParser::storage_vm_drive(std::span<const std::string_view> w) -> Result {
+    if (w.size() != 4 || w[2] != "pci") {
+        return bad("storage-vm-drive <n> pci <bdf>");
+    }
+    const auto number = storage_vm_number(w[1]);
+    if (!number) {
+        return bad("storage-vm number is 1 to 8");
+    }
+    if (!valid_bdf(w[3])) {
+        return bad("bad storage-vm-drive address");
+    }
+    _drives.emplace_back(*number, std::string{w[3]});
+    return {};
+}
+
+auto KvmConfigParser::storage_vm_net(std::span<const std::string_view> w) -> Result {
+    if (w.size() < 2) {
+        return bad("storage-vm-net <n> pci <bdf> | storage-vm-net <n> oar-net vlan <n>");
+    }
+    const auto number = storage_vm_number(w[1]);
+    if (!number) {
+        return bad("storage-vm number is 1 to 8");
+    }
+    for (const auto& [n, _] : _nets) {
+        if (n == *number) {
+            return bad("second storage-vm-net line for one storage VM");
+        }
+    }
+    if (w.size() == 4 && w[2] == "pci") {
+        if (!valid_bdf(w[3])) {
+            return bad("bad storage-vm-net address");
+        }
+        _nets.emplace_back(
+            *number,
+            StorageNetRule{.kind = StorageNetKind::pci, .bdf = std::string{w[3]}, .vlan = 0});
+        return {};
+    }
+    if (w.size() == 5 && w[2] == "oar-net" && w[3] == "vlan") {
+        const auto vlan = decimal<unsigned>(w[4], 4094);
+        if (!vlan || *vlan == 0) {
+            return bad("storage-vm-net vlan is 1 to 4094");
+        }
+        _nets.emplace_back(*number, StorageNetRule{.kind = StorageNetKind::oar_net_vlan,
+                                                   .bdf = {},
+                                                   .vlan = static_cast<std::uint16_t>(*vlan)});
+        return {};
+    }
+    return bad("storage-vm-net <n> pci <bdf> | storage-vm-net <n> oar-net vlan <n>");
+}
+
 auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, std::string> {
     if (!_profile) {
         if (_any) {
             return std::unexpected(
-                "helm-guest, helm-control-port, helm-disk, board and "
-                "tpm-proxy need profile kvm");
+                "helm-guest, helm-control-port, helm-disk, board, tpm-proxy and "
+                "storage-vm lines need profile kvm");
         }
         return std::optional<KvmConfig>{};
     }
@@ -363,8 +500,13 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
                   .control_port = *_control_port,
                   .helm_disk = *_helm_disk,
                   .boards = _boards,
-                  .tpm = _tpm};
+                  .tpm = _tpm,
+                  .storage_vms = _storage_vms};
     std::ranges::sort(cfg.boards, {}, &BoardRule::board);
+    std::ranges::sort(cfg.storage_vms, {}, &StorageVmRule::number);
+    if (auto r = attach_storage_lines(cfg); !r) {
+        return std::unexpected(std::move(r.error()));
+    }
     const auto* net = [&]() -> const BoardRule* {
         for (const auto& b : cfg.boards) {
             if (b.board == proto::SoftwareBoard::oar_net) {
@@ -389,8 +531,11 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
     for (const auto& b : cfg.boards) {
         take(b.cpus);
     }
+    for (const auto& v : cfg.storage_vms) {
+        take(v.cpus);
+    }
     if (seen.size() != listed) {
-        return std::unexpected("a CPU is in two helm seats or boards");
+        return std::unexpected("a CPU is in two helm seats, boards or storage VMs");
     }
     // No PCI function in two places.
     std::set<std::string_view> functions{cfg.helm_disk};
@@ -401,7 +546,80 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
     if (net != nullptr && !functions.insert(net->uplink_bdf).second) {
         return std::unexpected("oar-net's uplink is also the control port or the helm disk");
     }
+    for (const auto& v : cfg.storage_vms) {
+        for (const auto& d : v.drives) {
+            if (!functions.insert(d).second) {
+                return std::unexpected("a storage-vm-drive names a function already in use");
+            }
+        }
+        if (v.net.kind == StorageNetKind::pci && !functions.insert(v.net.bdf).second) {
+            return std::unexpected("a storage-vm-net names a function already in use");
+        }
+        if (v.net.kind == StorageNetKind::oar_net_vlan) {
+            if (net == nullptr) {
+                return std::unexpected("storage-vm-net oar-net needs board oar-net");
+            }
+            if (cfg.control_port.kind == ControlPortKind::oar_net_vlan &&
+                cfg.control_port.vlan == v.net.vlan) {
+                return std::unexpected("a storage VM's VLAN is helm's control VLAN");
+            }
+        }
+    }
     return std::optional<KvmConfig>{std::move(cfg)};
+}
+
+auto KvmConfigParser::attach_storage_lines(KvmConfig& cfg) const -> Result {
+    if (cfg.storage_vms.empty()) {
+        if (!_drives.empty() || !_nets.empty()) {
+            return bad("storage-vm-drive and storage-vm-net need their storage-vm line");
+        }
+        return {};
+    }
+    // Requirement 1.1: the storage VM is oar-blk's placement on this host.
+    for (const auto& b : cfg.boards) {
+        if (b.board == proto::SoftwareBoard::oar_blk) {
+            return bad("a host runs board oar-blk or storage VMs, not both");
+        }
+    }
+    std::set<std::uint8_t> slots;
+    for (const auto& b : cfg.boards) {
+        slots.insert(b.slot);
+    }
+    for (const auto& v : cfg.storage_vms) {
+        if (!slots.insert(v.slot).second) {
+            return bad("a storage VM's slot is another board's or storage VM's");
+        }
+    }
+    auto find = [&cfg](std::uint8_t n) -> StorageVmRule* {
+        for (auto& v : cfg.storage_vms) {
+            if (v.number == n) {
+                return &v;
+            }
+        }
+        return nullptr;
+    };
+    for (const auto& [n, bdf] : _drives) {
+        auto* v = find(n);
+        if (v == nullptr) {
+            return bad("storage-vm-drive names a storage VM with no storage-vm line");
+        }
+        v->drives.push_back(bdf);
+    }
+    std::set<std::uint8_t> netted;
+    for (const auto& [n, rule] : _nets) {
+        auto* v = find(n);
+        if (v == nullptr) {
+            return bad("storage-vm-net names a storage VM with no storage-vm line");
+        }
+        v->net = rule;
+        netted.insert(n);
+    }
+    for (const auto& v : cfg.storage_vms) {
+        if (!netted.contains(v.number)) {
+            return bad("every storage VM needs a storage-vm-net line");
+        }
+    }
+    return {};
 }
 
 auto kvm_seats(const KvmConfig& config) -> std::vector<HelmSeat> {
@@ -417,6 +635,9 @@ auto kvm_reserved_cpus(const KvmConfig& config) -> std::vector<CpuId> {
     }
     for (const auto& b : config.boards) {
         all.insert(b.cpus.begin(), b.cpus.end());
+    }
+    for (const auto& v : config.storage_vms) {
+        all.insert(v.cpus.begin(), v.cpus.end());
     }
     return {all.begin(), all.end()};
 }
@@ -441,6 +662,23 @@ auto kvm_helm_hugepages(const KvmConfig& config) -> std::uint32_t {
     return pages;
 }
 
+auto kvm_storage_vm_hugepages(const KvmConfig& config) -> std::uint32_t {
+    std::uint32_t pages = 0;
+    for (const auto& v : config.storage_vms) {
+        pages += pages_for(v.memory_mib);
+    }
+    return pages;
+}
+
+auto find_storage_vm(const KvmConfig& config, std::uint8_t number) -> const StorageVmRule* {
+    for (const auto& v : config.storage_vms) {
+        if (v.number == number) {
+            return &v;
+        }
+    }
+    return nullptr;
+}
+
 auto kvm_board_inventory(const KvmConfig& config) -> std::vector<InventoryEntry> {
     std::vector<InventoryEntry> out;
     for (const auto& b : config.boards) {
@@ -453,6 +691,15 @@ auto kvm_board_inventory(const KvmConfig& config) -> std::vector<InventoryEntry>
             e.kind = FunctionKind::vfio_user;
             e.board = b.board;
             e.board_function = f;
+            out.push_back(std::move(e));
+        }
+    }
+    for (const auto& v : config.storage_vms) {
+        for (std::uint16_t f = 0; f < v.functions; ++f) {
+            InventoryEntry e;
+            e.ref = {.slot = v.slot, .type = helm::mailbox::DeviceType::blk_fn, .function = f};
+            e.kind = FunctionKind::storage_vm;
+            e.storage_vm = v.number;
             out.push_back(std::move(e));
         }
     }

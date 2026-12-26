@@ -151,6 +151,11 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
     if (entry == nullptr) {
         return mb::Status::unknown_device;
     }
+    if (entry->kind == FunctionKind::storage_vm) {
+        // The relay socket and memory window come with the storage VM
+        // supervisor (storage-vm-nvme task 5b); until then, refused.
+        return mb::Status::unsupported;
+    }
     if (holder_of(ref) != nullptr) {
         return mb::Status::conflict;
     }

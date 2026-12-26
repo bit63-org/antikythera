@@ -46,7 +46,7 @@
 //       so has no boot function, the frame helm answers on the mailbox
 //       link (hull/provision_fetch.hpp), measured the same way;
 //   profile kvm, helm-guest, helm-control-port, helm-disk, board,
-//   tpm-proxy
+//   tpm-proxy, storage-vm, storage-vm-drive, storage-vm-net
 //       a server with no helm card that runs helm in its own guests
 //       (hull/kvm_config.hpp); it has no mailbox line;
 //
@@ -211,7 +211,10 @@ struct SetupFailure {
 // One function per line: "<slot> <type> <function> <bdf> <group> <reset>",
 // for example "3 nic_vf 1 0000:03:00.1 11 flr", or for a software board's
 // function on `kvm` "<slot> <type> <function> vfio-user <board> <n>", for
-// example "8 nic_vf 0 vfio-user oar-net 0" (helm-kvm-guests task 4).
+// example "8 nic_vf 0 vfio-user oar-net 0" (helm-kvm-guests task 4), or
+// for a storage VM's emulated NVMe controller "<slot> blk_fn <function>
+// vfio-user storage-vm <n>", for example "9 blk_fn 0 vfio-user
+// storage-vm 1" (storage-vm-nvme task 5).
 // Written by init, read by the agent, strictly.
 
 [[nodiscard]] auto format_inventory(const std::vector<InventoryEntry>& entries) -> std::string;

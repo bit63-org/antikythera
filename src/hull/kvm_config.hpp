@@ -38,13 +38,34 @@
 //       functions it serves (1 to 64; NICs for oar-net, disks for
 //       oar-blk), and any arguments of the role's own that hull passes
 //       after the sideband and function sockets;
+//   storage-vm <n> cpus <list> [memory <MiB>] slot <n> functions <n>
+//              [image <absolute path>]
+//       storage VM n (1 to 8; .kiro/specs/storage-vm-nvme/ task 5,
+//       Requirements 1.1, 1.4, 8.1, 8.2, 9.3): oar-blk in a VM of its own
+//       in place of the oar-blk board, which a host then may not have.
+//       Its vCPUs are pinned one to one to `cpus` (at least three: control,
+//       SPDK reactor, backend worker; the reactor is vCPU 1 and should be
+//       alone on its core), its memory (default 4096 MiB) is locked 1 GiB
+//       pages, the backplane slot helm names its emulated NVMe
+//       controllers by, and how many it may serve at once (1 to 64);
+//       `image` is the storage VM image the boot loader delivered
+//       (default /.extra/storage-vm.img, descriptor beside it with
+//       ".akhi" appended);
+//   storage-vm-drive <n> pci <bdf>
+//       a whole NVMe drive passed through to storage VM n (one line per
+//       drive; each alone in its IOMMU group, checked at boot);
+//   storage-vm-net <n> pci <bdf> | storage-vm-net <n> oar-net vlan <1-4094>
+//       storage VM n's one network function for khold and hold: a NIC
+//       port or VF passed through, or a VLAN on oar-net's uplink (the
+//       default shape: an infrastructure NIC helm programs);
 //   tpm-proxy <absolute device path> nv-range 0x<first>-0x<last>
 //       the host TPM helm keeps its keys in through hull's filtering proxy
 //       (task 6), and the NV indices helm may use. Without it helm's keys
 //       are software-held (KeyCustody::software).
 //
 // Every CPU list is in the kernel's cpulist form ("0,48", "2-5") and
-// strictly ascending. No CPU may be in two seats or boards. The CPUs are
+// strictly ascending. No CPU may be in two seats, boards or storage VMs,
+// and no PCI function in two places. The CPUs are
 // taken out of the tenant pool whether or not anything runs on them yet,
 // so the cores the profile costs are fixed by the image, not by the
 // group's current size.
@@ -56,6 +77,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "hull/cpu_topology.hpp"
@@ -119,6 +141,35 @@ struct BoardRule {
     friend auto operator==(const BoardRule&, const BoardRule&) -> bool = default;
 };
 
+inline constexpr std::uint8_t max_storage_vms = 8;
+inline constexpr std::size_t min_storage_vm_cpus = 3;
+inline constexpr std::uint32_t default_storage_vm_memory_mib = 4096;
+inline constexpr std::string_view default_storage_vm_image = "/.extra/storage-vm.img";
+
+enum class StorageNetKind : std::uint8_t {
+    pci,           // a NIC port or VF passed through whole
+    oar_net_vlan,  // a VLAN on oar-net's uplink
+};
+
+struct StorageNetRule {
+    StorageNetKind kind{StorageNetKind::oar_net_vlan};
+    std::string bdf;        // pci
+    std::uint16_t vlan{0};  // oar_net_vlan
+    friend auto operator==(const StorageNetRule&, const StorageNetRule&) -> bool = default;
+};
+
+struct StorageVmRule {
+    std::uint8_t number{0};   // 1 to max_storage_vms
+    std::vector<CpuId> cpus;  // vCPU i runs on cpus[i]
+    std::uint32_t memory_mib{default_storage_vm_memory_mib};
+    std::uint8_t slot{0};
+    std::uint16_t functions{0};
+    std::filesystem::path image{default_storage_vm_image};
+    std::vector<std::string> drives;  // PCI addresses, in hull.conf order
+    StorageNetRule net;
+    friend auto operator==(const StorageVmRule&, const StorageVmRule&) -> bool = default;
+};
+
 struct TpmProxyRule {
     std::filesystem::path device;
     std::uint32_t nv_first{0};
@@ -132,6 +183,7 @@ struct KvmConfig {
     std::string helm_disk;          // the helm disk's PCI address
     std::vector<BoardRule> boards;  // at most one per board, in board order
     std::optional<TpmProxyRule> tpm;
+    std::vector<StorageVmRule> storage_vms;  // by number
     friend auto operator==(const KvmConfig&, const KvmConfig&) -> bool = default;
 };
 
@@ -158,6 +210,11 @@ private:
     auto helm_disk(std::span<const std::string_view> w) -> std::expected<void, std::string>;
     auto board(std::span<const std::string_view> w) -> std::expected<void, std::string>;
     auto tpm_proxy(std::span<const std::string_view> w) -> std::expected<void, std::string>;
+    auto storage_vm(std::span<const std::string_view> w) -> std::expected<void, std::string>;
+    auto storage_vm_drive(std::span<const std::string_view> w) -> std::expected<void, std::string>;
+    auto storage_vm_net(std::span<const std::string_view> w) -> std::expected<void, std::string>;
+    [[nodiscard]] auto attach_storage_lines(KvmConfig& cfg) const
+        -> std::expected<void, std::string>;
 
     bool _profile{false};
     bool _any{false};  // any kvm line other than `profile`
@@ -166,10 +223,15 @@ private:
     std::optional<std::string> _helm_disk;
     std::vector<BoardRule> _boards;
     std::optional<TpmProxyRule> _tpm;
+    std::vector<StorageVmRule> _storage_vms;
+    // Drive and network lines, checked against their storage-vm line in
+    // finish() so the lines may come in any order.
+    std::vector<std::pair<std::uint8_t, std::string>> _drives;
+    std::vector<std::pair<std::uint8_t, StorageNetRule>> _nets;
 };
 
-// Every host CPU the profile holds back from tenants: every seat's and
-// every board's, ascending.
+// Every host CPU the profile holds back from tenants: every seat's, every
+// board's and every storage VM's, ascending.
 [[nodiscard]] auto kvm_reserved_cpus(const KvmConfig& config) -> std::vector<CpuId>;
 
 // The CPUs tenants may use: `guest_cpus` (normally the isolated set) less
@@ -184,10 +246,20 @@ private:
 // limited by their cgroup, not given pages.
 [[nodiscard]] auto kvm_helm_hugepages(const KvmConfig& config) -> std::uint32_t;
 
+// The 1 GiB pages the storage VMs take, each one's memory rounded up to
+// whole pages; locked, like the helm seats', and subtracted from tenant
+// memory in the capacity report (Requirement 8.4).
+[[nodiscard]] auto kvm_storage_vm_hugepages(const KvmConfig& config) -> std::uint32_t;
+
 // The boards' vfio-user functions as inventory entries: oar-net's are
 // nic_vf, oar-blk's blk_fn, in the board's slot, function i being the
-// board's function i.
+// board's function i. Then each storage VM's emulated NVMe controllers,
+// blk_fn in its slot, of kind storage_vm.
 [[nodiscard]] auto kvm_board_inventory(const KvmConfig& config) -> std::vector<InventoryEntry>;
+
+// The storage VM `number`, or null.
+[[nodiscard]] auto find_storage_vm(const KvmConfig& config, std::uint8_t number)
+    -> const StorageVmRule*;
 
 // The seats in id order: guest 1 is the active seat, guests 2 and 3 the
 // standbys'.

@@ -93,6 +93,19 @@ enum class HelmImageError : std::uint8_t {
 
 [[nodiscard]] auto to_string(HelmImageError e) noexcept -> const char*;
 
+// Checks a host image of `kind` (a helm guest's, a storage VM's) against
+// its descriptor and the image keys; the descriptor when both hold.
+[[nodiscard]] auto verify_host_image(proto::HostImageKind kind,
+                                     std::span<const std::byte> descriptor,
+                                     std::span<const std::byte> image,
+                                     const SignatureVerifier& image_keys)
+    -> std::expected<proto::HostImage, HelmImageError>;
+// Reads `image` and its descriptor (`image` with ".akhi" appended) and
+// checks them as verify_host_image does.
+[[nodiscard]] auto load_host_image(proto::HostImageKind kind, const std::filesystem::path& image,
+                                   const SignatureVerifier& image_keys)
+    -> std::expected<proto::HostImage, HelmImageError>;
+
 // Checks a helm guest image against its descriptor and the helm image
 // keys; the descriptor when both hold.
 [[nodiscard]] auto verify_helm_guest_image(std::span<const std::byte> descriptor,

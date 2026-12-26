@@ -392,6 +392,13 @@ auto ChApiClient::add_user_device(std::string_view id, const std::filesystem::pa
     return drop_body(call("PUT", "vm.add-user-device", body));
 }
 
+auto ChApiClient::add_ivshmem(std::string_view id, const std::filesystem::path& file,
+                              std::uint64_t size) -> Result {
+    const auto body = "{\"path\":" + json::quote(file.native()) +
+                      ",\"size\":" + std::to_string(size) + ",\"id\":" + json::quote(id) + "}";
+    return drop_body(call("PUT", "vm.add-ivshmem", body));
+}
+
 auto ChApiClient::remove_device(std::string_view id) -> Result {
     const auto body = "{\"id\":" + json::quote(id) + "}";
     return drop_body(call("PUT", "vm.remove-device", body));

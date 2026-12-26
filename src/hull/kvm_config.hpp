@@ -159,14 +159,14 @@ struct StorageNetRule {
 };
 
 struct StorageVmRule {
-    std::uint8_t number{0};   // 1 to max_storage_vms
-    std::vector<CpuId> cpus;  // vCPU i runs on cpus[i]
+    std::uint8_t number{0};     // 1 to max_storage_vms
+    std::vector<CpuId> cpus{};  // vCPU i runs on cpus[i]
     std::uint32_t memory_mib{default_storage_vm_memory_mib};
     std::uint8_t slot{0};
     std::uint16_t functions{0};
     std::filesystem::path image{default_storage_vm_image};
-    std::vector<std::string> drives;  // PCI addresses, in hull.conf order
-    StorageNetRule net;
+    std::vector<std::string> drives{};  // PCI addresses, in hull.conf order
+    StorageNetRule net{};
     friend auto operator==(const StorageVmRule&, const StorageVmRule&) -> bool = default;
 };
 

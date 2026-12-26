@@ -516,6 +516,18 @@ helm disk (dedicated drive, e.g. a Dell BOSS or an M.2 NVMe; >= 32 GB)
   certificates come from `--etc`; one image per fleet with enrollment
   by TPM or window replaces them once the enrollment client lands
   (task 7b).
+- As built (task 12b, `harbor/kvm.sh`): one cardless server is an L1 VM
+  with OVMF Secure Boot (the hull image's throwaway certificate as PK,
+  KEK and db), swtpm, the helm disk as a virtio disk at `00:04.0` and
+  the control port as a virtio NIC at `00:03.0` on QEMU's user network.
+  The host installer writes both slots and the boot entries; hull then
+  runs from slot A and passes both functions to the active guest. The
+  emulated IOMMU is 48 bits wide: Cloud Hypervisor maps the passed-through
+  disk's BARs, which q35 puts above QEMU's 39-bit default. A VMM's run
+  directory is the agent's with the VM's group (0770) and its API socket
+  is the agent's listening socket, handed down as fd 3, because the
+  agent runs without CAP_DAC_OVERRIDE and Cloud Hypervisor makes the
+  socket it binds itself 0600.
 
 ## Power
 

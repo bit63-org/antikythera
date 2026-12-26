@@ -346,12 +346,45 @@ listening, helm keeps the host parked and retries its link. The host
 fetching hull from helm's HTTP Boot waits on the provisioning carrier
 (the note on #217).
 
+## kvm mode: a cardless server on nested KVM
+
+For servers without a helm card
+([`.kiro/specs/helm-kvm-guests/`](../.kiro/specs/helm-kvm-guests/), task
+12): the server is an L1 VM with no card at all. It boots its helm disk
+under UEFI Secure Boot with a software TPM, and hull starts the helm group
+as Cloud Hypervisor guests inside it. That needs nested KVM on L0.
+
+- **L1:** q35 with an emulated IOMMU, OVMF with the hull image's
+  throwaway certificate as PK, KEK and db, and swtpm. The helm disk is a
+  virtio disk at `00:04.0` and the control port a virtio NIC at `00:03.0`
+  on QEMU's user network. hull passes both to the active guest.
+- **helm guest:** `hull/build-helm-guest.sh`'s image with a throwaway PKI.
+  Its descriptor is signed with the run's image key. Its helm.conf
+  dials a controller at 10.0.2.2:7443, which is L0's port 7443.
+
+```bash
+harbor/kvm.sh keys                         # prints the CMake arguments
+cmake -B build-kvm -DCMAKE_BUILD_TYPE=Release -DAK_VFIO_USER=OFF <those arguments>
+cmake --build build-kvm --target hull-init hull-agent ak-host-install ak-card-init ak-helm ak-image-pack
+harbor/kvm.sh build --bin-dir build-kvm/src --linux /path/to/linux
+harbor/kvm.sh smoke                        # install, boot, helm guest 1 on the mailbox
+```
+
+`install`, `up`, `wait REGEX`, `console` and `down` run the steps one at a
+time. hull-agent prints each change in the helm group on L1's console:
+`helm guest N active`, `helm guest N fenced` and `helm mailbox:
+connected`, and the image passes `--vmm-stderr` so Cloud Hypervisor's
+errors land there too. Without `/dev/kvm`, L1 runs on TCG: hull starts
+and promotes helm guest 1 on the emulated SVM, but the guest is too slow
+to dial the mailbox before it is fenced, so `smoke` refuses to run.
+
 ## Layout
 
 | Path | Purpose |
 |---|---|
 | `lib.sh` | shared paths, pins and helpers |
 | `check-host.sh` | prerequisites check; reports every problem at once |
+| `kvm.sh` | kvm mode: a cardless server L1 running hull and its helm guests |
 | `deps.sh` | pinned QEMU build and verified L1 image download |
 | `l1/run.sh`, `l1/stop.sh` | start and stop one server (board processes, then QEMU) |
 | `l1/phase1-check.sh`, `l1/testdev_mmio.py` | the checks that run inside L1 |

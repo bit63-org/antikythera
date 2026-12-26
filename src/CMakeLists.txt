@@ -248,6 +248,10 @@ add_library(ak_hull
   hull/cell_keys.cpp
   hull/signature_verifier.cpp
   hull/standing_starts.cpp
+  hull/storage_relay/notify.cpp
+  hull/storage_relay/relay_session.cpp
+  hull/storage_relay/vfio_user_wire.cpp
+  hull/storage_relay/window_table.cpp
   hull/vfio_device.cpp
   hull/vfio_mailbox.cpp
   hull/vfio_pci_function.cpp

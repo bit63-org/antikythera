@@ -256,6 +256,16 @@ processes.
     checks before and after and the drain refusing while a guest runs;
     load test of Requirement 4.6. May split into several PRs.
   - _Requirements: 4.6, 11.2-11.6, 12.1-12.4_
+  - 12a built: the real helm guest image. `hull/build-helm-guest.sh`
+    (ak-card-init as /init, `hull/helm-guest-init.conf`, ak-helm and an
+    `--etc` with its kvm helm.conf, built into the new x86_64
+    `helm-guest` kernel variant's vmlinux with a PVH entry; unsigned
+    descriptor from ak-image-pack), `harbor/kernel/build.sh
+    --initramfs`, and `hull/helm-guest-smoke.sh` in CI's hull-image job
+    (QEMU boots the image as its kernel to helm serving its vsock
+    mailbox). The installer smoke now installs this image instead of
+    random bytes. Left: the harbor `kvm` mode itself (L1 on nested KVM,
+    hull starting the guests under Cloud Hypervisor) and its scenarios
 
 - [ ] 13. Confidential helm guest check (paper)
   - whether Cloud Hypervisor's KVM backend runs SEV-SNP (EPYC 7003, as

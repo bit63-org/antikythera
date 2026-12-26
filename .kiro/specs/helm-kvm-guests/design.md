@@ -503,6 +503,19 @@ helm disk (dedicated drive, e.g. a Dell BOSS or an M.2 NVMe; >= 32 GB)
   own entries: systemd-stub's PCR 13 is non-zero and hull-init finds
   the helm guest image matching its descriptor (its signature waits
   for the helm image keys of task 5b).
+- As built (task 12a, `hull/build-helm-guest.sh`): the helm guest image is
+  one ELF, the vmlinux of a new x86_64 `helm-guest` kernel variant (the
+  card installer kernel plus `PVH`, vsock, the CRB TPM and NVMe) with
+  the initramfs built in, because hull-agent hands Cloud Hypervisor the
+  image alone as the kernel, with no command line (the variant's
+  built-in one names the serial console). PID 1 is ak-card-init with
+  one cgroup and helm as its only service: the guest's seat is its
+  budget, so nothing is pinned inside it. Missing partitions and
+  ak-state are logged and ignored, as on a card, which is what a
+  standby guest without the helm disk sees. The image's helm.conf and
+  certificates come from `--etc`; one image per fleet with enrollment
+  by TPM or window replaces them once the enrollment client lands
+  (task 7b).
 
 ## Power
 

@@ -7,8 +7,8 @@
 # then checks the resolved .config with check-config.py.
 #
 # Usage: harbor/kernel/build.sh --src LINUX_TREE [--out DIR]
-#            [--variant hull|hull-packet|l1-debug|card|card-installer|host-installer]
-#            [--arch x86_64|arm64] [--build]
+#            [--variant hull|hull-packet|l1-debug|card|card-installer|host-installer|helm-guest]
+#            [--arch x86_64|arm64] [--initramfs CPIO] [--build]
 #            [-j N]
 #   --src      a Linux source tree (kernel.org tarball or Ubuntu's
 #              linux-source package); it is not modified, output goes to
@@ -25,7 +25,11 @@
 #              or card-installer (the card kernel with an initramfs, for
 #              the factory installer; task 7) or host-installer (x86_64
 #              only: card-installer plus NVMe and AHCI, for a kvm host's
-#              installer; helm-kvm-guests task 10c)
+#              installer; helm-kvm-guests task 10c) or helm-guest
+#              (x86_64 only: card-installer plus the PVH entry, vsock and
+#              the CRB TPM, for a kvm host's helm guest; task 12)
+#   --initramfs  build this cpio into the kernel (CONFIG_INITRAMFS_SOURCE):
+#              the helm guest image is one file, the vmlinux
 #   --build    also build the kernel image (bzImage on x86_64, Image on
 #              arm64)
 #
@@ -44,6 +48,7 @@ out=""
 variant="hull"
 arch="x86_64"
 build=0
+initramfs=""
 jobs="$(nproc)"
 
 while [[ $# -gt 0 ]]; do
@@ -53,6 +58,7 @@ while [[ $# -gt 0 ]]; do
         --variant) variant="$2"; shift 2 ;;
         --arch) arch="$2"; shift 2 ;;
         --build) build=1; shift ;;
+        --initramfs) initramfs="$2"; shift 2 ;;
         -j) jobs="$2"; shift 2 ;;
         *) die "unknown argument: $1" ;;
     esac
@@ -67,13 +73,14 @@ case "${variant}" in
         [[ "${variant}" == l1-debug ]] && fragments+=("${kernel_dir}/l1-debug.config")
         [[ "${variant}" == hull-packet ]] && fragments+=("${kernel_dir}/hull-packet.config")
         ;;
-    card | card-installer | host-installer)
+    card | card-installer | host-installer | helm-guest)
         [[ -f "${kernel_dir}/card-${arch}.config" ]] || die "no card fragment for arch ${arch}"
-        [[ "${variant}" != host-installer || "${arch}" == x86_64 ]] ||
-            die "host-installer is x86_64 only"
+        [[ "${variant}" == card || "${variant}" == card-installer || "${arch}" == x86_64 ]] ||
+            die "${variant} is x86_64 only"
         fragments=("${kernel_dir}/card.config" "${kernel_dir}/card-${arch}.config")
         [[ "${variant}" != card ]] && fragments+=("${kernel_dir}/card-installer.config")
         [[ "${variant}" == host-installer ]] && fragments+=("${kernel_dir}/host-installer.config")
+        [[ "${variant}" == helm-guest ]] && fragments+=("${kernel_dir}/helm-guest.config")
         ;;
     *) die "unknown variant: ${variant}" ;;
 esac
@@ -92,6 +99,15 @@ fi
 out="${out:-${RUN_DIR}/kernel/${variant}}"
 mkdir -p "${out}"
 out="$(cd "${out}" && pwd)"
+
+# The built-in initramfs is a fragment of its own, written into --out: its
+# path is the caller's, so check-config.py compares it like any other.
+if [[ -n "${initramfs}" ]]; then
+    [[ -f "${initramfs}" ]] || die "--initramfs: no such file: ${initramfs}"
+    initramfs="$(cd "$(dirname "${initramfs}")" && pwd)/$(basename "${initramfs}")"
+    printf 'CONFIG_INITRAMFS_SOURCE="%s"\n' "${initramfs}" >"${out}/initramfs.config"
+    fragments+=("${out}/initramfs.config")
+fi
 
 # KCONFIG_ALLCONFIG pins every option the fragments name while allnoconfig
 # turns everything else off; later fragments override earlier ones.

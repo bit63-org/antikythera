@@ -20,7 +20,7 @@ The card variant (.kiro/specs/bluefield2-control-card/ task 5) has its own
 required and forbidden lists, for arm64 (the BlueField-2) and x86_64
 (harbor's native card VM).
 
-Usage: check-config.py --config .config --variant hull|hull-packet|l1-debug|card|card-installer|host-installer
+Usage: check-config.py --config .config --variant hull|hull-packet|l1-debug|card|card-installer|host-installer|helm-guest
                        [--arch x86_64|arm64] FRAGMENT...
 Exits 0 when every check passes, 1 otherwise, listing every problem.
 """
@@ -175,13 +175,27 @@ REQUIRED_HOST_INSTALLER = [
     "CONFIG_EFIVAR_FS",
 ]
 
+# A kvm host's helm guest (helm-kvm-guests task 12): the x86_64 card
+# installer's initramfs kernel plus Cloud Hypervisor's PVH entry, the vsock
+# its mailbox and sidebands use, the CRB its vTPM appears as, and the
+# NVMe helm disk the active guest is given.
+REQUIRED_HELM_GUEST = [
+    "CONFIG_PVH",
+    "CONFIG_VSOCKETS",
+    "CONFIG_VIRTIO_VSOCKETS",
+    "CONFIG_TCG_TPM",
+    "CONFIG_TCG_CRB",
+    "CONFIG_BLK_DEV_NVME",
+]
+
 # The AF_PACKET mailbox (dpu-profiles task 3): what hull-packet adds to
 # hull, every one of them required, and what it must still leave out.
 HULL_PACKET_ALLOWED = ["CONFIG_INET", "CONFIG_NETDEVICES", "CONFIG_ETHERNET"]
 REQUIRED_HULL_PACKET = ["CONFIG_INET", "CONFIG_PACKET", "CONFIG_MLX5_CORE", "CONFIG_MLX5_CORE_EN"]
 FORBIDDEN_HULL_PACKET = ["CONFIG_IPV6", "CONFIG_NETFILTER", "CONFIG_BRIDGE", "CONFIG_TUN"]
 
-VARIANTS = ("hull", "hull-packet", "l1-debug", "card", "card-installer", "host-installer")
+VARIANTS = ("hull", "hull-packet", "l1-debug", "card", "card-installer", "host-installer",
+            "helm-guest")
 
 
 def parse(lines):
@@ -207,10 +221,11 @@ def check(config, fragments, variant, arch):
     """Return a list of problems; empty means the .config passes."""
     if variant not in VARIANTS:
         raise ValueError(f"unknown variant: {variant}")
-    card = variant in ("card", "card-installer", "host-installer")
-    installer = variant in ("card-installer", "host-installer")
+    card = variant in ("card", "card-installer", "host-installer", "helm-guest")
+    installer = variant in ("card-installer", "host-installer", "helm-guest")
     arches = REQUIRED_CARD_ARCH if card else REQUIRED_ARCH
-    if arch not in arches or (variant == "host-installer" and arch != "x86_64"):
+    x86_only = variant in ("host-installer", "helm-guest")
+    if arch not in arches or (x86_only and arch != "x86_64"):
         raise ValueError(f"unknown arch for {variant}: {arch}")
 
     wanted = {}
@@ -228,6 +243,8 @@ def check(config, fragments, variant, arch):
         required = required + INSTALLER_CARD
     if variant == "host-installer":
         required = required + REQUIRED_HOST_INSTALLER
+    if variant == "helm-guest":
+        required = required + REQUIRED_HELM_GUEST
     if variant == "hull-packet":
         required = required + REQUIRED_HULL_PACKET
     for name in required:

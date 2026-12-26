@@ -29,6 +29,7 @@ vcpkg_from_git(
         0005-nvmf-let-a-subsystem-set-its-firmware-revision.patch
         0006-iscsi-add-an-api-for-embedding-the-target.patch
         0007-nvmf-vfio-user-serve-a-host-relay-over-vsock.patch
+        0008-vfu-serve-a-virtio-blk-endpoint-to-a-host-relay.patch
 )
 vcpkg_from_git(
     OUT_SOURCE_PATH DPDK_PATH

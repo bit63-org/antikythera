@@ -114,3 +114,40 @@ hull names a tenant's windows to the relay as: `u16 count` (1 to 16),
 `u16 0`, `u32 0`, then `count` entries of `{u64 dev, u64 ino, u64 size,
 u32 window, u32 0}`, little-endian. Sizes are non-zero multiples of
 4 KiB; no file or window ID appears twice.
+
+## The process
+
+`ak-storage-relay --control PATH` (`src/hull/storage_relay/relay.cpp`,
+`relay_main.cpp`) serves one storage VM. It is a single epoll loop with no
+threads and no polling core (Requirement 3.6); writes are queued and
+flushed on `EPOLLOUT`, so a slow peer stalls no one else, and a peer that
+stops reading for more than 8 MiB is dropped.
+
+hull starts it in its per-VMM jail (`relay_jail_spec()`): its own UID and
+GID, fresh namespaces, no capabilities, and a Landlock ruleset that allows
+only the executable and the control socket's directory. The relay opens
+nothing itself. Everything it serves arrives over hull's `SOCK_SEQPACKET`
+control socket as file descriptors (`control.hpp`):
+
+| Frame | Direction | Carries |
+|---|---|---|
+| `add_controller` (1) | hull → relay | doorbell size and window table; fds: the tenant's listening socket, the doorbell file |
+| `remove_controller` (2) | hull → relay | |
+| `storage_up` (3) | hull → relay | fd: the stream hull connected to the storage VM's vfio-user port for the controller |
+| `storage_down` (4) | hull → relay | hull fenced the storage VM |
+| `notify_listener` (5) | hull → relay | fd: the listening socket the storage VM's notify connections reach |
+| `fault` (0x81) | relay → hull | the controller and the fault, to report as a host fault |
+| `tenant_closed` (0x82) | relay → hull | the tenant's VMM hung up |
+| `storage_lost` (0x83) | relay → hull | the relay dropped the storage VM's stream |
+
+Frames are `u16 type, u16 0, u32 controller`, then the body,
+little-endian. hull does the Cloud Hypervisor hybrid-vsock work (the
+`CONNECT <port>` line to the storage VM, and the `<socket>_<port>`
+listener for the notify port), so the relay never needs a path to the
+storage VM's sockets.
+
+Each controller takes one tenant connection; a second is closed. Fds on
+the tenant's stream are matched to the message they arrived with. When the
+tenant hangs up, the relay starts a fresh session for the next one and
+drops the storage stream, which belonged to the old client; hull
+reconnects it.

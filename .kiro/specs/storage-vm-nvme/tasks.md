@@ -46,11 +46,15 @@ oar-blk's block layer.
     `fuzz_window_table`, `fuzz_relay_notify`. A message-level proxy
     rather than a libvfio-user device; rules in
     `docs/storage-vm-relay.md`.
-  - 4b left: the relay process (tenant sockets with `SCM_RIGHTS`, vsock
-    to the storage VM, notify port, event loop, jail, reconnect, host
-    fault reports), and libvfio-user overlay patch 0005 for the storage
-    VM's side of the notify protocol (slots in `DEVICE_SET_IRQS` over
-    vsock, notify frames instead of eventfd writes), tested together
+  - 4b done: `ak-storage-relay` (epoll loop, hull's control channel with
+    fds, tenant `SCM_RIGHTS`, notify connections to irqfds, reconnect,
+    fault reports) and `relay_jail_spec()`; tests
+    `storage_relay_process_test` over real sockets, fuzz target
+    `fuzz_relay_control`. hull starting it and doing the hybrid-vsock
+    connects is task 5.
+  - 4c left: libvfio-user overlay patch 0005 for the storage VM's side of
+    the notify protocol (slots in `DEVICE_SET_IRQS` over vsock, notify
+    frames instead of eventfd writes), tested against the relay
 
 - [ ] 5. hull: storage VM, windows and inventory
   - `hull.conf` directives (`storage-vm`, `storage-vm-drive`,

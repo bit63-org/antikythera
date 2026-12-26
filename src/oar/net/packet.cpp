@@ -408,6 +408,11 @@ auto ipv6_packet(const MacAddress& dst_mac, const MacAddress& src_mac, const Ipv
 
 }  // namespace
 
+auto ipv6_transport_checksum(const Ipv6Address& src, const Ipv6Address& dst, std::uint8_t protocol,
+                             std::span<const std::byte> l4) noexcept -> std::uint16_t {
+    return ipv6_l4_checksum(src, dst, protocol, l4);
+}
+
 auto build_ipv4_udp(const MacAddress& dst_mac, const MacAddress& src_mac, const Ipv4Address& src,
                     const Ipv4Address& dst, std::uint16_t src_port, std::uint16_t dst_port,
                     std::span<const std::byte> payload) -> std::vector<std::byte> {

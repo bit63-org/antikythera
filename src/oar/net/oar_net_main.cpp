@@ -136,6 +136,7 @@
 #include "oar/net/edge/edge_role.hpp"
 #include "oar/net/edge/packet_socket_port.hpp"
 #include "oar/net/edge/frame_port.hpp"
+#include "oar/net/uplink_endpoint.hpp"
 #include "oar/net/xdp_endpoint.hpp"
 #include "oar/net/mtu.hpp"
 #include "oar/net/net_role.hpp"
@@ -393,6 +394,9 @@ constexpr std::string_view arg_scope = "--scope";
 constexpr std::string_view arg_metadata = "--metadata";
 constexpr std::string_view arg_edge = "--edge";
 constexpr std::string_view arg_xdp_underlay = "--xdp-underlay";
+constexpr std::string_view arg_uplink = "--uplink";
+constexpr std::string_view arg_uplink_prefix = "--uplink-prefix";
+constexpr std::string_view arg_uplink_gateway = "--uplink-gateway";
 constexpr std::string_view arg_control_addr = "--control-addr";
 constexpr std::string_view arg_role_ca = "--role-ca";
 constexpr std::string_view arg_role_cert = "--role-cert";
@@ -412,7 +416,8 @@ auto role_usage() -> int {
                  "usage: {} {} ADDR {} N {} N [{} N] {} ID:HEX [...] {} PATH {} A {} A {} E {} E "
                  "{} SOCKET [...] [{} P] [{} N] [{} IFINDEX] [{} TUN]\n"
                  "       [--serial TEXT [--firmware TEXT]] [--cell-id N]\n"
-                 "       [--xdp-underlay IFNAME]\n"
+                 "       [--xdp-underlay IFNAME | --uplink IFNAME [--uplink-prefix N]\n"
+                 "        [--uplink-gateway ADDR]]\n"
                  "       [{} ADDR {} FILE {} FILE {} FILE [{} HOST:PORT ...]]\n"
                  "       (or --edge CONFIG for the functions)\n"
                  "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
@@ -515,7 +520,13 @@ struct RoleOptions {
     std::optional<std::string> metadata;      // the TUN's name
     std::optional<std::string> edge;          // the edge config file: edge mode
     std::optional<std::string> xdp_underlay;  // the underlay netdev for AF_XDP
-    ak::helm::oar::RoleIdentity identity;     // --serial, --firmware, --drive-serial
+    // --uplink: a netdev the role owns outright, with no kernel address:
+    // the role answers neighbor discovery for the VTEP itself (kvm boards,
+    // helm-kvm-guests task 8).
+    std::optional<std::string> uplink;
+    std::uint64_t uplink_prefix{64};
+    std::optional<net::Ipv6Address> uplink_gateway;
+    ak::helm::oar::RoleIdentity identity;  // --serial, --firmware, --drive-serial
     bool has_identity{false};
     // The bulk channel's identity (task 10): all or none.
     std::optional<net::Ipv6Address> control_addr;
@@ -596,6 +607,22 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
                 return std::nullopt;
             }
             o.xdp_underlay = value;
+        } else if (arg == arg_uplink) {
+            if (value.empty() || value.size() >= IFNAMSIZ) {
+                return std::nullopt;
+            }
+            o.uplink = value;
+        } else if (arg == arg_uplink_prefix) {
+            auto v = parse_bounded(value, 128);
+            if (!v || *v == 0) {
+                return std::nullopt;
+            }
+            o.uplink_prefix = *v;
+        } else if (arg == arg_uplink_gateway) {
+            o.uplink_gateway = parse_ipv6(value);
+            if (!o.uplink_gateway) {
+                return std::nullopt;
+            }
         } else if (arg == arg_metadata) {
             if (value.empty() || value.size() >= IFNAMSIZ) {
                 return std::nullopt;
@@ -653,6 +680,11 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
     if (o.cell && o.keys.empty()) {
         return std::nullopt;
     }
+    // One underlay; the uplink's settings only with an uplink.
+    if ((o.uplink && o.xdp_underlay) ||
+        (!o.uplink && (o.uplink_gateway || o.uplink_prefix != 64))) {
+        return std::nullopt;
+    }
     return o;
 }
 
@@ -694,6 +726,26 @@ public:
 // for neighbors the kernel has not resolved yet.
 auto open_underlay(const RoleOptions& opts)
     -> std::expected<std::unique_ptr<net::DatagramEndpoint>, std::string> {
+    if (opts.uplink) {
+        auto opened = net::edge::open_frame_port(*opts.uplink, net::edge::EdgeIo::automatic, 0);
+        if (!opened) {
+            return std::unexpected(std::format("uplink {}: {}", *opts.uplink, opened.error()));
+        }
+        auto ep = net::UplinkEndpoint::create(
+            std::move(opened->port), {.vtep = *opts.vtep,
+                                      .prefix = static_cast<std::uint8_t>(opts.uplink_prefix),
+                                      .gateway = opts.uplink_gateway,
+                                      .port = static_cast<std::uint16_t>(opts.port),
+                                      .source_port_base = net::flow_port_base,
+                                      .source_ports = static_cast<std::uint16_t>(opts.source_ports),
+                                      .mtu = static_cast<std::size_t>(*opts.underlay_mtu)});
+        if (!ep) {
+            return std::unexpected(std::format("uplink {}: {}", *opts.uplink, ep.error()));
+        }
+        std::println(stderr, "{}: underlay on uplink {} ({}), neighbors answered here", role_log,
+                     *opts.uplink, opened->description);
+        return std::unique_ptr<net::DatagramEndpoint>{std::move(*ep)};
+    }
     auto udp =
         net::UdpEndpoint::create({.bind = *opts.vtep,
                                   .port = static_cast<std::uint16_t>(opts.port),

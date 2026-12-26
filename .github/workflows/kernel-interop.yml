@@ -91,6 +91,11 @@ jobs:
           install -D -m 0755 build/tests/fake_vmm /tmp/ak-fake-vmm/fake_vmm
           sudo build/tests/vmm_launcher_test --log_level=message -- /tmp/ak-fake-vmm/fake_vmm
 
+      # oar-net's IPv6 uplink (helm-kvm-guests task 8): two VTEPs over a
+      # veth pair in a private namespace, neighbor discovery included.
+      - name: Uplink endpoint over veth
+        run: sudo build/tests/uplink_endpoint_test --log_level=message
+
       # tests/wireguard_interop.sh also needs root: the Tunnel against
       # a kernel wg device. The wireguard module ships in linux-modules.
       - name: Kernel WireGuard interop

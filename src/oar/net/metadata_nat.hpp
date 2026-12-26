@@ -19,8 +19,9 @@
 //
 // The IPv4 header checksum and the TCP checksum are updated incrementally
 // (RFC 1624), so a guest's bad checksum stays bad and the kernel drops it.
-// Only TCP to port 80 goes to the kernel, and only TCP from port 80 comes
-// back: anything else, ICMP errors and fragments included, is dropped and
+// Only TCP to the service's ports goes to the kernel (port 80 for the
+// metadata service, 3260 and 4420 for the storage target), and only TCP
+// from them comes back: anything else, ICMP errors and fragments included, is dropped and
 // counted by the caller. Both directions read packets a guest or the
 // kernel built, so they are fuzzed (fuzz/fuzz_metadata_nat.cpp).
 //
@@ -113,17 +114,32 @@ enum class NatDrop : std::uint8_t {
     malformed,      // not a whole IPv4 or IPv6 packet
     fragment,       // an IPv4 fragment
     not_tcp,        // another protocol, or IPv6 extension headers
-    wrong_address,  // not to (or from) the metadata address
-    wrong_port,     // not to (or from) port 80
+    wrong_address,  // not to (or from) the service's address
+    wrong_port,     // not to (or from) one of the service's ports
     no_alias,       // the pool is exhausted
     unknown_alias,  // to an address no pair holds
 };
 
 [[nodiscard]] auto to_string(NatDrop d) noexcept -> const char*;
 
+// The service a translation is for: its two addresses and the TCP ports
+// it serves. The metadata service is port 80 at 169.254.169.254 and
+// fd00:ec2::254; the storage target (dpu-profiles task 8) is 3260 and
+// 4420 at 169.254.169.252 and fd00:ec2::252 (vswitch.hpp). wrong_address
+// and wrong_port then mean the service's.
+struct NatService {
+    IpAddress v4;
+    IpAddress v6;
+    std::span<const std::uint16_t> ports;
+};
+
+[[nodiscard]] auto metadata_service() -> NatService;
+[[nodiscard]] auto storage_service() -> NatService;
+
 // A guest packet (IP header onward) from `nic`, rewritten for the kernel.
 [[nodiscard]] auto to_kernel(geneve::NicId nic, std::span<const std::byte> ip_packet,
-                             AliasTable& aliases, AliasTable::Clock::time_point now)
+                             AliasTable& aliases, AliasTable::Clock::time_point now,
+                             const NatService& service = metadata_service())
     -> std::expected<std::vector<std::byte>, NatDrop>;
 
 struct ToGuest {
@@ -132,7 +148,8 @@ struct ToGuest {
 };
 
 // A kernel packet, rewritten for the guest it answers.
-[[nodiscard]] auto to_guest(std::span<const std::byte> ip_packet, const AliasTable& aliases)
+[[nodiscard]] auto to_guest(std::span<const std::byte> ip_packet, const AliasTable& aliases,
+                            const NatService& service = metadata_service())
     -> std::expected<ToGuest, NatDrop>;
 
 }  // namespace ak::oar::net

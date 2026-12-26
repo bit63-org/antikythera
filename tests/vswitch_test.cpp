@@ -1851,6 +1851,148 @@ BOOST_AUTO_TEST_CASE(injected_replies_checked, *boost::unit_test::timeout(unit_t
 
 BOOST_AUTO_TEST_SUITE_END()
 
+// dpu-profiles task 8 (Requirement 7.1; storage-vm-nvme 14.3): a NIC
+// reaches the storage target only on its attachments' ports.
+BOOST_FIXTURE_TEST_SUITE(storage_target, Fixture)
+
+namespace {
+
+class FakeTarget final : public net::StorageEndpoint {
+public:
+    auto deliver(NicId nic, std::span<const std::byte> ip) -> void override {
+        got.push_back({nic, {ip.begin(), ip.end()}});
+    }
+    struct Got {
+        NicId nic;
+        std::vector<std::byte> ip;
+    };
+    std::vector<Got> got;
+};
+
+constexpr std::uint16_t iscsi = net::storage_target_iscsi_port;
+constexpr std::uint16_t nvme = net::storage_target_nvme_tcp_port;
+
+auto ip_part(const std::vector<std::byte>& frame) -> std::vector<std::byte> {
+    return {frame.begin() + ethernet_header_size, frame.end()};
+}
+
+auto syn(NicId from, const nb::Ipv4Address& src, std::uint16_t port) -> std::vector<std::byte> {
+    return fr::ipv4(gateway::gw_mac(), mac_of(from), src, net::storage_target_ipv4, pk::ipproto_tcp,
+                    fr::tcp(40000, port));
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(only_open_ports_of_the_nic_reach_the_target,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    BOOST_REQUIRE(sw.set_vpc_config(vpc, gateway::config()));
+    FakeTarget ep;
+    sw.set_storage_endpoint(&ep);
+    // No attachment: nothing reaches the target.
+    send(nic_a, syn(nic_a, ip4(11), iscsi));
+    BOOST_TEST(ep.got.empty());
+    BOOST_TEST(sw.counters().storage_drop_denied == 1);
+
+    sw.set_storage_access(nic_a, {.iscsi = true});
+    send(nic_a, syn(nic_a, ip4(11), iscsi));
+    BOOST_REQUIRE(ep.got.size() == 1);
+    BOOST_TEST((ep.got[0].nic == nic_a));
+    BOOST_TEST(ep.got[0].ip == ip_part(syn(nic_a, ip4(11), iscsi)));
+    // Not its interface, not a target port, not TCP.
+    send(nic_a, syn(nic_a, ip4(11), nvme));
+    send(nic_a, syn(nic_a, ip4(11), 22));
+    send(nic_a, fr::ipv4(gateway::gw_mac(), mac_of(nic_a), ip4(11), net::storage_target_ipv4,
+                         pk::ipproto_udp, fr::udp(40000, iscsi, {})));
+    BOOST_TEST(ep.got.size() == 1);
+    BOOST_TEST(sw.counters().storage_drop_denied == 4);
+    // Another NIC's access is its own.
+    send(nic_b, syn(nic_b, ip4(22), iscsi));
+    BOOST_TEST(ep.got.size() == 1);
+    // A forged source never gets here (the source check comes first).
+    send(nic_a, syn(nic_a, ip4(22), iscsi));
+    BOOST_TEST(ep.got.size() == 1);
+    BOOST_TEST(sw.counters().tx_drop_ip_spoofed == 1);
+
+    sw.set_storage_access(nic_b, {.nvme_tcp = true});
+    send(nic_b, fr::ipv6(gateway::gw_mac(), mac_of(nic_b), ip6(22), net::storage_target_ipv6,
+                         pk::ipproto_tcp, fr::tcp(40001, nvme)));
+    BOOST_REQUIRE(ep.got.size() == 2);
+    BOOST_TEST((ep.got[1].nic == nic_b));
+    BOOST_TEST(sw.counters().storage_tx == 2);
+    BOOST_TEST(nothing_delivered());  // never into the fabric or to a guest
+
+    // Access goes with detach, and none lets nothing through.
+    sw.set_storage_access(nic_b, {});
+    send(nic_b, fr::ipv6(gateway::gw_mac(), mac_of(nic_b), ip6(22), net::storage_target_ipv6,
+                         pk::ipproto_tcp, fr::tcp(40001, nvme)));
+    BOOST_TEST(ep.got.size() == 2);
+    BOOST_TEST(sw.detach(nic_a));
+    BOOST_TEST(!sw.storage_access(nic_a).any());
+}
+
+BOOST_AUTO_TEST_CASE(without_an_endpoint_nothing_is_sent,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    BOOST_REQUIRE(sw.set_vpc_config(vpc, gateway::config()));
+    sw.set_storage_access(nic_a, {.iscsi = true, .nvme_tcp = true});
+    send(nic_a, syn(nic_a, ip4(11), iscsi));
+    BOOST_TEST(sw.counters().storage_no_endpoint == 1);
+    BOOST_TEST(nothing_delivered());
+}
+
+BOOST_AUTO_TEST_CASE(the_target_answers_neighbours_only_with_access,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    BOOST_REQUIRE(sw.set_vpc_config(vpc, gateway::config()));
+    send(nic_a, arp_request(nic_a, ip4(11), net::storage_target_ipv4));
+    send(nic_a, neighbor_solicitation(nic_a, ip6(11), net::storage_target_ipv6));
+    BOOST_TEST(port_a.frames.empty());
+    sw.set_storage_access(nic_a, {.iscsi = true});
+    send(nic_a, arp_request(nic_a, ip4(11), net::storage_target_ipv4));
+    send(nic_a, neighbor_solicitation(nic_a, ip6(11), net::storage_target_ipv6));
+    BOOST_REQUIRE(port_a.frames.size() == 2);
+    const auto reply = nb::parse_arp(port_a.frames[0]);
+    BOOST_REQUIRE(reply.has_value());
+    BOOST_TEST((reply->sender_mac == gateway::gw_mac()));
+    BOOST_TEST((reply->sender_ip == net::storage_target_ipv4));
+    // Not a router: R clear.
+    constexpr std::size_t na_flags = ethernet_header_size + nb::ipv6_header_size + 4;
+    BOOST_TEST(std::to_integer<int>(port_a.frames[1][na_flags]) == 0x60);
+    // b has no access and still gets no answer.
+    send(nic_b, arp_request(nic_b, ip4(22), net::storage_target_ipv4));
+    BOOST_TEST(port_b.frames.empty());
+}
+
+BOOST_AUTO_TEST_CASE(injected_replies_come_only_from_open_ports,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    BOOST_REQUIRE(sw.set_vpc_config(vpc, gateway::config()));
+    const auto reply = ip_part(fr::ipv4(mac_of(nic_a), gateway::gw_mac(), net::storage_target_ipv4,
+                                        ip4(11), pk::ipproto_tcp, fr::tcp(iscsi, 40000)));
+    BOOST_TEST(!sw.inject_storage(nic_a, reply));  // no access yet
+    sw.set_storage_access(nic_a, {.iscsi = true});
+    BOOST_TEST(sw.inject_storage(nic_a, reply));
+    BOOST_REQUIRE(port_a.frames.size() == 1);
+    BOOST_TEST(std::ranges::equal(std::span{port_a.frames[0]}.subspan(mac_size, mac_size),
+                                  gateway::gw_mac()));
+    // Refused: from a port it has no access to; from another address; to
+    // b's address through a; garbage; a NIC that is not attached.
+    BOOST_TEST(!sw.inject_storage(
+        nic_a, ip_part(fr::ipv4(mac_of(nic_a), gateway::gw_mac(), net::storage_target_ipv4, ip4(11),
+                                pk::ipproto_tcp, fr::tcp(nvme, 40000)))));
+    BOOST_TEST(!sw.inject_storage(
+        nic_a, ip_part(fr::ipv4(mac_of(nic_a), gateway::gw_mac(), net::metadata_ipv4, ip4(11),
+                                pk::ipproto_tcp, fr::tcp(iscsi, 40000)))));
+    BOOST_TEST(!sw.inject_storage(
+        nic_a, ip_part(fr::ipv4(mac_of(nic_a), gateway::gw_mac(), net::storage_target_ipv4, ip4(22),
+                                pk::ipproto_tcp, fr::tcp(iscsi, 40000)))));
+    BOOST_TEST(!sw.inject_storage(nic_a, std::vector<std::byte>(10, std::byte{0x45})));
+    BOOST_TEST(!sw.inject_storage(nic_x, reply));
+    BOOST_TEST(sw.counters().storage_inject_refused == 6);
+    BOOST_TEST(sw.counters().storage_rx == 1);
+    BOOST_TEST(port_a.frames.size() == 1);
+    BOOST_TEST(underlay.sent.empty());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
 // Requirement 11.10 and 12.7 (oar-net task 22): NICs whose mapping turns
 // the source/destination check off, and VpcConfig routes that send
 // packets for the gateway to them.

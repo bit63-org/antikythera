@@ -34,6 +34,8 @@ constexpr std::uint64_t placeholder_nic_base = 0xFFFF'FFFE'0000'0000;
 constexpr std::chrono::seconds vswitch_poll_interval{1};
 // Metadata packets read from the TUN per poll().
 constexpr std::size_t metadata_budget = 64;
+// Storage replies per poll: a guest's I/O, so more than metadata's.
+constexpr std::size_t storage_budget = 256;
 // Frames read from one guest port per poll().
 constexpr std::size_t guest_port_budget = 64;
 
@@ -343,6 +345,9 @@ auto NetRole::create(NetRoleConfig config, const std::vector<NetTransport*>& tra
     // MapUpdates and InstanceMetadata frames.
     role->_metadata =
         std::make_unique<MetadataStore>(role->_config.server_id, function_count, role->_verifier);
+    if (role->_config.storage_tun_fd >= 0) {
+        role->start_storage();
+    }
     if (role->_config.metadata) {
         if (auto r = role->start_metadata(); !r) {
             return std::unexpected(std::format("metadata: {}", r.error()));
@@ -476,6 +481,28 @@ auto NetRole::prepare_function(const oar::PrepareFunction& request) -> oar::Stat
     return oar::Status::ok;
 }
 
+auto NetRole::start_storage() -> void {
+    const int fd = std::exchange(_config.storage_tun_fd, -1);  // owned by the tap
+    _st_aliases = std::make_unique<AliasTable>();
+    // The VSwitch hands over only what a NIC's access allows, so the tap
+    // need not ask again.
+    _st_tap = std::make_unique<MetadataTap>(
+        fd, *_st_aliases, [](geneve::NicId) { return true; },
+        [this](geneve::NicId nic, std::span<const std::byte> packet) {
+            return _vswitch->inject_storage(nic, packet);
+        },
+        _config.clock, storage_service());
+    _vswitch->set_storage_endpoint(_st_tap.get());
+}
+
+auto NetRole::set_storage_access(oar::FunctionNumber fn, StorageAccess access) -> bool {
+    if (fn >= _slots.size() || !_slots[fn].nic) {
+        return false;
+    }
+    _vswitch->set_storage_access(*_slots[fn].nic, access);
+    return true;
+}
+
 auto NetRole::start_metadata() -> std::expected<void, std::string> {
     const auto plumbing = *_config.metadata;
     _config.metadata->tun_fd = -1;  // owned below, or closed on failure
@@ -552,6 +579,9 @@ auto NetRole::metadata_view(std::uint64_t nic_id) const -> MetadataView {
 }
 
 auto NetRole::metadata_poll_fds(std::vector<pollfd>& out) const -> void {
+    if (_st_tap) {
+        out.push_back({.fd = _st_tap->fd(), .events = POLLIN, .revents = 0});
+    }
     if (_md_tap) {
         out.push_back({.fd = _md_tap->fd(), .events = POLLIN, .revents = 0});
         _md_server->append_poll_fds(out);
@@ -565,6 +595,9 @@ auto NetRole::release(oar::FunctionNumber fn, Slot& s) -> bool {
         if (_md_server) {
             _md_server->reset_nic(s.nic->value);
             _aliases->release(*s.nic, _config.clock());
+        }
+        if (_st_aliases) {
+            _st_aliases->release(*s.nic, _config.clock());
         }
         s.nic.reset();
     }
@@ -1562,6 +1595,9 @@ auto NetRole::poll() -> bool {
             continue;
         }
         more = s.function->pci().poll() || more;
+    }
+    if (_st_tap) {
+        more = _st_tap->poll(storage_budget) || more;
     }
     if (_md_tap) {
         // The kernel's replies first, then the connections they feed.

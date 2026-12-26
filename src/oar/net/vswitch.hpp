@@ -170,6 +170,24 @@
 // endpoint's replies to that NIC only, and only from the metadata address
 // to one of the NIC's own addresses.
 //
+// Storage target (.kiro/specs/dpu-profiles/ task 8, Requirement 7.1;
+// storage-vm-nvme Requirement 14.3): TCP from a NIC's own address to
+// 169.254.169.252 or fd00:ec2::252 at the gateway MAC goes to the storage
+// endpoint, never into the fabric, and only to a port set_storage_access()
+// opened for that NIC: 3260 for an iSCSI attachment, 4420 for NVMe/TCP.
+// Anything else to the target address (another port, UDP, ICMP, a NIC
+// with no attachment) is storage_drop_denied, and the gateway answers ARP
+// and neighbor solicitations for the address only for a NIC with access,
+// so a NIC without attachments cannot tell the target exists.
+// inject_storage() delivers the endpoint's replies to that NIC only, only
+// from the target address and an open port to one of its own addresses.
+// This is the eswitch rule of the design, done in oar-net: on a
+// BlueField-2 without offloaded flows every guest frame meets it. No
+// rate limit (storage traffic is the guest's own I/O); the guest's
+// security groups do not apply (Requirement 1.5 of vpc-security-groups
+// keeps the gateway's own services out of them). Access is per NIC and
+// goes with detach.
+//
 // Security groups (.kiro/specs/vpc-security-groups/, task 5): a NIC whose
 // mapping entry enforces security groups has its rules and connection
 // tracking applied here, at its own VTEP, in both directions
@@ -308,6 +326,20 @@ public:
     virtual ~MetadataEndpoint() = default;
 
     virtual auto deliver(geneve::NicId nic, std::span<const std::byte> ip_packet) -> void = 0;
+};
+
+// The storage target's side of the intercept: the same contract as the
+// metadata endpoint's, so one TUN endpoint (metadata_tap.hpp) serves both.
+using StorageEndpoint = MetadataEndpoint;
+
+// Which storage target ports a NIC may reach: its attachments'
+// interfaces. Neither: no access (the default).
+struct StorageAccess {
+    bool iscsi{false};
+    bool nvme_tcp{false};
+    [[nodiscard]] auto any() const noexcept -> bool { return iscsi || nvme_tcp; }
+    [[nodiscard]] auto allows(std::uint16_t port) const noexcept -> bool;
+    friend auto operator==(const StorageAccess&, const StorageAccess&) -> bool = default;
 };
 
 struct Ipv4Neighbor {
@@ -686,8 +718,13 @@ struct SwitchCounters {
     std::uint64_t metadata_drop_rate{0};
     std::uint64_t metadata_no_endpoint{0};
     std::uint64_t metadata_inject_refused{0};  // reply not from the metadata address to the NIC
-    std::uint64_t rx_frames{0};                // packets handed to receive()
-    std::uint64_t rx_delivered{0};             // copies delivered to local NICs
+    std::uint64_t storage_tx{0};               // packets handed to the storage endpoint
+    std::uint64_t storage_rx{0};               // endpoint replies delivered
+    std::uint64_t storage_drop_denied{0};      // not TCP to a port the NIC may reach
+    std::uint64_t storage_no_endpoint{0};
+    std::uint64_t storage_inject_refused{0};  // reply not from an open target port to the NIC
+    std::uint64_t rx_frames{0};               // packets handed to receive()
+    std::uint64_t rx_delivered{0};            // copies delivered to local NICs
     std::uint64_t rx_drop_unattached{0};
     std::uint64_t rx_drop_group{0};         // replicated frames this VTEP's policy does not admit
     std::uint64_t rx_drop_ethertype{0};     // inner frame not IPv4, IPv6 or ARP
@@ -869,6 +906,16 @@ public:
     // its addresses (Requirement 13.3).
     auto inject_metadata(geneve::NicId nic, std::span<const std::byte> ip_packet) -> bool;
 
+    // The storage endpoint, or null to drop intercepted packets.
+    auto set_storage_endpoint(StorageEndpoint* endpoint) -> void { _storage = endpoint; }
+    // Which storage target ports `nic` may reach; no access removes it.
+    auto set_storage_access(geneve::NicId nic, StorageAccess access) -> void;
+    [[nodiscard]] auto storage_access(geneve::NicId nic) const -> StorageAccess;
+    // Delivers a reply from the storage endpoint to `nic`; false if the
+    // NIC is gone, has no access to the source port, or the packet is not
+    // TCP from the target address to one of its addresses.
+    auto inject_storage(geneve::NicId nic, std::span<const std::byte> ip_packet) -> bool;
+
     // A frame from a local NIC (FrameSink).
     auto transmit(const TxFrame& tx) -> void override;
 
@@ -990,6 +1037,7 @@ private:
     auto handle_dhcp6(geneve::NicId src, const NicBinding& binding, const packet::ParsedPacket& p)
         -> void;
     auto handle_metadata(geneve::NicId src, const packet::ParsedPacket& p) -> void;
+    auto handle_storage(geneve::NicId src, const packet::ParsedPacket& p) -> void;
     // The NIC the route table of `subnet` sends `p` to: the owner of the
     // destination for a local route, the route's NIC otherwise, which
     // must be in the VNI in `snap` (a blackhole otherwise).
@@ -1074,6 +1122,8 @@ private:
     std::unordered_map<geneve::NicId, Clock::time_point, NicIdHash> _last_ra;
     std::unordered_map<geneve::NicId, Bucket, NicIdHash> _metadata_buckets;
     MetadataEndpoint* _metadata{nullptr};
+    std::unordered_map<geneve::NicId, StorageAccess, NicIdHash> _storage_access;
+    StorageEndpoint* _storage{nullptr};
     std::unordered_map<std::uint32_t, VpcNeighbors> _neighbors;
     std::unordered_map<std::uint32_t, VniGroupPolicy> _group_policies;  // only non-drop VNIs
     std::unordered_map<geneve::NicId, NicGroupState, NicIdHash> _group;

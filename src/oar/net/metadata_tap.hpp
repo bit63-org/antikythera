@@ -66,8 +66,12 @@ public:
     using Inject = std::function<bool(geneve::NicId, std::span<const std::byte>)>;
 
     // Takes `fd` (made non-blocking here). `clock` empty: steady_clock.
+    // `service` is what the TUN serves: the metadata service, or the
+    // storage target (storage_service(), dpu-profiles task 8), whose
+    // packets the VSwitch only hands over for NICs it lets reach it.
     MetadataTap(int fd, AliasTable& aliases, Ready ready, Inject inject,
-                std::function<Clock::time_point()> clock = {});
+                std::function<Clock::time_point()> clock = {},
+                NatService service = metadata_service());
     MetadataTap(const MetadataTap&) = delete;
     auto operator=(const MetadataTap&) -> MetadataTap& = delete;
     MetadataTap(MetadataTap&&) = delete;
@@ -88,6 +92,7 @@ private:
     Ready _ready;
     Inject _inject;
     std::function<Clock::time_point()> _clock;
+    NatService _service;
     MetadataTapCounters _counters;
 };
 
@@ -100,6 +105,20 @@ struct MetadataTun {
 // when IPv6 is available), brings it up and routes the alias prefixes to
 // it. The error is the failing step and errno.
 [[nodiscard]] auto open_metadata_tun(std::string_view name = metadata_tun_name)
+    -> std::expected<MetadataTun, std::string>;
+
+inline constexpr std::string_view storage_tun_name = "akst0";
+
+// Creates the TUN `name` for the storage target (dpu-profiles task 8) in
+// the network namespace at `netns` (a path such as /run/netns/NAME, where
+// the card's oar-blk listens), or in this one if empty: it holds
+// 169.254.169.252/32 and fd00:ec2::252/128, and the alias prefixes are
+// routed to it there. The TUN's file descriptor stays here, so the
+// data-plane thread reads and writes it as the metadata TUN. Run before
+// any other thread starts: entering the namespace is per thread, and
+// this thread returns to its own before returning.
+[[nodiscard]] auto open_storage_tun(std::string_view netns,
+                                    std::string_view name = storage_tun_name)
     -> std::expected<MetadataTun, std::string>;
 
 // A non-blocking listening socket on port `port` of every address in the

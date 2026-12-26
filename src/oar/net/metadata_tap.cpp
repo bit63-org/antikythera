@@ -6,11 +6,13 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 #include <vector>
 
 #include <fcntl.h>
+#include <sched.h>
 #include <linux/if_tun.h>
 #include <net/if.h>
 #include <net/route.h>
@@ -95,12 +97,13 @@ auto set_ipv6(int ifindex, const Ipv6Address& address, std::uint32_t prefix) -> 
 // ---- MetadataTap ----------------------------------------------------------------
 
 MetadataTap::MetadataTap(int fd, AliasTable& aliases, Ready ready, Inject inject,
-                         std::function<Clock::time_point()> clock)
+                         std::function<Clock::time_point()> clock, NatService service)
     : _fd{fd},
       _aliases{aliases},
       _ready{std::move(ready)},
       _inject{std::move(inject)},
-      _clock{clock ? std::move(clock) : std::function<Clock::time_point()>{Clock::now}} {
+      _clock{clock ? std::move(clock) : std::function<Clock::time_point()>{Clock::now}},
+      _service{service} {
     const int flags = ::fcntl(_fd, F_GETFL);
     if (flags >= 0) {
         (void)::fcntl(_fd, F_SETFL, flags | O_NONBLOCK);
@@ -118,7 +121,7 @@ auto MetadataTap::deliver(geneve::NicId nic, std::span<const std::byte> ip_packe
         ++_counters.no_record;
         return;
     }
-    const auto out = to_kernel(nic, ip_packet, _aliases, _clock());
+    const auto out = to_kernel(nic, ip_packet, _aliases, _clock(), _service);
     if (!out) {
         ++_counters.dropped_out;
         return;
@@ -139,7 +142,8 @@ auto MetadataTap::poll(std::size_t budget) -> bool {
             break;  // EAGAIN, or an error the next poll retries
         }
         any = true;
-        const auto in = to_guest(std::span{buf}.first(static_cast<std::size_t>(n)), _aliases);
+        const auto in =
+            to_guest(std::span{buf}.first(static_cast<std::size_t>(n)), _aliases, _service);
         if (!in) {
             ++_counters.dropped_in;
             continue;
@@ -155,7 +159,12 @@ auto MetadataTap::poll(std::size_t budget) -> bool {
 
 // ---- plumbing -------------------------------------------------------------------
 
-auto open_metadata_tun(std::string_view name) -> std::expected<MetadataTun, std::string> {
+namespace {
+
+// Makes the TUN `name` holding `v4`/32 (and `v6`/128 when IPv6 is
+// available), up, with the alias prefixes routed to it.
+auto open_service_tun(std::string_view name, const neighbor::Ipv4Address& v4, const Ipv6Address& v6)
+    -> std::expected<MetadataTun, std::string> {
     Fd tun{::open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK)};
     if (tun.get() < 0) {
         return std::unexpected{failure("open /dev/net/tun")};
@@ -174,7 +183,7 @@ auto open_metadata_tun(std::string_view name) -> std::expected<MetadataTun, std:
     }
     ifreq addr{};
     name_into(addr, device);
-    addr.ifr_addr = ipv4_sockaddr(metadata_ipv4);
+    addr.ifr_addr = ipv4_sockaddr(v4);
     if (::ioctl(s.get(), SIOCSIFADDR, &addr) != 0) {
         return std::unexpected{failure("SIOCSIFADDR")};
     }
@@ -205,8 +214,40 @@ auto open_metadata_tun(std::string_view name) -> std::expected<MetadataTun, std:
     }
 
     const auto ifindex = static_cast<int>(::if_nametoindex(device.c_str()));
-    const bool ipv6 = ifindex > 0 && set_ipv6(ifindex, metadata_ipv6, 128);
+    const bool ipv6 = ifindex > 0 && set_ipv6(ifindex, v6, 128);
     return MetadataTun{.fd = tun.release(), .ipv6 = ipv6};
+}
+
+}  // namespace
+
+auto open_metadata_tun(std::string_view name) -> std::expected<MetadataTun, std::string> {
+    return open_service_tun(name, metadata_ipv4, metadata_ipv6);
+}
+
+auto open_storage_tun(std::string_view netns, std::string_view name)
+    -> std::expected<MetadataTun, std::string> {
+    if (netns.empty()) {
+        return open_service_tun(name, storage_target_ipv4, storage_target_ipv6);
+    }
+    const Fd home{::open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC)};
+    if (home.get() < 0) {
+        return std::unexpected{failure("open /proc/thread-self/ns/net")};
+    }
+    const std::string path{netns};
+    const Fd target{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (target.get() < 0) {
+        return std::unexpected{failure("open " + path)};
+    }
+    if (::setns(target.get(), CLONE_NEWNET) != 0) {
+        return std::unexpected{failure("setns " + path)};
+    }
+    auto tun = open_service_tun(name, storage_target_ipv4, storage_target_ipv6);
+    if (::setns(home.get(), CLONE_NEWNET) != 0) {
+        // Cannot get back: this thread would carry on in the target's
+        // namespace, so stop here.
+        std::abort();
+    }
+    return tun;
 }
 
 auto open_metadata_listener(std::uint16_t port) -> std::expected<int, std::string> {

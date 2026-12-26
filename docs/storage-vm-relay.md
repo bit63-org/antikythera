@@ -1,0 +1,116 @@
+# Storage VM relay: messages and rules
+
+The relay is hull's only new process on the path of a tenant's emulated
+NVMe controller (`.kiro/specs/storage-vm-nvme/`, Requirement 3). It is the
+vfio-user server the tenant's Cloud Hypervisor connects to, and it
+forwards each message to the storage VM's libvfio-user over vsock after
+rewriting the parts that cannot cross: file descriptors. This page records
+the rules the relay applies, so the storage VM's side (overlay patches
+0003 and 0004 of libvfio-user, and SPDK) and hull's side (task 5) agree
+with it.
+
+The rules live in `src/hull/storage_relay/`: `vfio_user_wire` (message
+checks), `window_table`, `notify` and `relay_session` (one controller).
+The session does no I/O; the relay process (task 4b) feeds it whole
+messages and carries out what it returns. Tests are in
+`tests/storage_relay_test.cpp`; fuzz targets `fuzz_relay_session`,
+`fuzz_window_table` and `fuzz_relay_notify`.
+
+## A message proxy, not a libvfio-user device
+
+The task list says "libvfio-user pass-through server". The relay is
+instead a proxy at the vfio-user message level: libvfio-user's server
+API consumes messages itself and hands a device callbacks with the fds
+already mapped, so a pass-through device built on it would have to
+rebuild each message from callbacks, map tenant memory it must never
+touch, and carry all of libvfio-user's message handling on the host. The
+proxy reads only the message headers and the few bodies it rewrites, and
+never maps tenant memory (Requirement 3.3).
+
+## What is checked
+
+Every message from either side is length-checked against its header,
+which must be at most 1 MiB of data plus headers, with known flag bits.
+A tenant whose stream is out of step (a bad header, or a reply where a
+command belongs) is disconnected; a storage VM that sends anything
+malformed, or a reply nobody asked for, is treated as gone (below).
+
+## Tenant commands
+
+| Command | What the relay does |
+|---|---|
+| `VERSION` | Forwarded; kept for replay. Only once per connection. Held until a storage VM is up if the tenant is first. |
+| `DMA_MAP` | One fd, whose `(st_dev, st_ino)` must be one of the tenant's windows and whose range must lie inside it; else refused with `EPERM` and reported as a host fault. Rewritten with flag bit 31 and `{u32 window, u32 0}` after the struct; the fd is closed. Page-aligned, no overlap with an existing map. |
+| `DMA_UNMAP` | Must name an existing map exactly; no dirty bitmap. |
+| `DEVICE_SET_IRQS` | `DATA_EVENTFD` with `ACTION_TRIGGER` only, one fd per vector: the fds stay in the relay and the storage VM gets `count` u32 notify slots as the data, where kernel VFIO puts the eventfds. Other data types carry no fds and pass through. |
+| `REGION_READ`, `REGION_WRITE` | Passed through; BAR0 registers and config space reads are noted for the shadow. |
+| `DEVICE_GET_INFO`, `GET_REGION_INFO`, `GET_IRQ_INFO` | Passed through; replies cached for while the storage VM is away. |
+| `DEVICE_RESET` | Passed through. |
+| Everything else | Refused with `EOPNOTSUPP`: IO fds (no ioeventfds in phase 1), device features, migration and DMA logging (tenants with emulated drives do not live-migrate yet), multi-write. |
+
+Any fd on a command other than `DMA_MAP` and `DEVICE_SET_IRQS` is refused
+with `EINVAL`.
+
+## Storage VM replies and commands
+
+- `GET_REGION_INFO` for BAR0 with a sparse-mmap capability gets hull's
+  doorbell file as its fd, with the region offset set to 0: the doorbell
+  file mirrors BAR0's layout, so a sparse area at `0x1000` is at `0x1000`
+  in the file, and every area must fit in it. Any other mmap offer has its
+  `MMAP` and `CAPS` flags cleared, since no fd crosses vsock; the tenant
+  then reads and writes those regions through messages.
+- `DMA_READ` and `DMA_WRITE` from the storage VM are refused with `EPERM`:
+  every DMA goes through a window, and the relay never touches tenant
+  memory on the storage VM's behalf.
+- Region read replies must match the request's offset, region and count.
+- A storage VM error reply to `DMA_MAP` takes the map back out of the
+  relay's table.
+
+## Notify protocol (phase 1 interrupts)
+
+The storage VM sends frames on the relay's notify vsock port: `u16
+count` (1 to 512), `u16 0`, then `count` records of `{u32 controller, u32
+slot}`, little-endian. A slot is `(irq index << 16) | vector`, the number
+the relay put in the rewritten `DEVICE_SET_IRQS`. The relay writes the
+tenant's irqfd for each record. A frame that breaks these rules closes the
+notify connection.
+
+The storage VM's libvfio-user does not yet take slots in place of
+eventfds, or write these frames: that is an overlay patch (0005) in task
+4b, which also tests the two halves together.
+
+## While the storage VM is away
+
+The relay shadows CAP, VS, CC, CSTS, AQA, ASQ and ACQ from the register
+traffic it forwards (a tenant's write never sets CAP, VS or CSTS), and
+config space from the tenant's reads. While no storage VM is connected:
+
+- BAR0 reads come from the shadow with `CSTS.CFS` set, so the driver
+  resets the controller; writing `CC.EN = 0` clears `CSTS.RDY` and a
+  shutdown request completes, so the driver gets as far as re-enabling.
+  Reads elsewhere in BAR0, or of other regions, return zeros; unread
+  config space returns `0xFF`.
+- Config writes are queued (at most 64) for the next storage VM.
+- DMA maps, unmaps and interrupt set-up update the relay's tables and
+  succeed.
+- Info queries are answered from the cache.
+- Requests in flight when the storage VM went are answered the same way.
+
+## Replay
+
+When hull reconnects a restarted storage VM (only once helm has prepared
+the function again and delivered the key, Requirement 7.3), the relay
+sends, before anything of the tenant's: the tenant's `VERSION`, every DMA
+map, the interrupt slots (one `DEVICE_SET_IRQS` per run of consecutive
+vectors), queued config writes, and, if the tenant had the controller
+enabled, AQA, ASQ, ACQ and then CC. Tenant messages that arrive meanwhile
+wait (at most 64) and go through in order once the last replayed message
+is answered. A storage VM that refuses a replayed message is reported as
+a host fault and dropped.
+
+## Window table
+
+hull names a tenant's windows to the relay as: `u16 count` (1 to 16),
+`u16 0`, `u32 0`, then `count` entries of `{u64 dev, u64 ino, u64 size,
+u32 window, u32 0}`, little-endian. Sizes are non-zero multiples of
+4 KiB; no file or window ID appears twice.

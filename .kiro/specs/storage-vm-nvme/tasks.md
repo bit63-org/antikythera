@@ -39,6 +39,18 @@ oar-blk's block layer.
     is away; replay of DMA maps and IRQs on reconnect; jail; unit tests
     and fuzz targets for the rewriter and the notify protocol
   - _Requirements: 3.1-3.6, 4.4, 7.2, 12.1_
+  - 4a done: `src/hull/storage_relay/` (vfio-user message checks, window
+    table and its wire form, notify frames, one controller's session with
+    the rewriting, shadow, away answers and replay; no I/O), unit tests
+    `storage_relay_test`, fuzz targets `fuzz_relay_session`,
+    `fuzz_window_table`, `fuzz_relay_notify`. A message-level proxy
+    rather than a libvfio-user device; rules in
+    `docs/storage-vm-relay.md`.
+  - 4b left: the relay process (tenant sockets with `SCM_RIGHTS`, vsock
+    to the storage VM, notify port, event loop, jail, reconnect, host
+    fault reports), and libvfio-user overlay patch 0005 for the storage
+    VM's side of the notify protocol (slots in `DEVICE_SET_IRQS` over
+    vsock, notify frames instead of eventfd writes), tested together
 
 - [ ] 5. hull: storage VM, windows and inventory
   - `hull.conf` directives (`storage-vm`, `storage-vm-drive`,

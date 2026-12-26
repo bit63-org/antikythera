@@ -1,0 +1,163 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#include "oar/blk/spdk/storage_vm_service.hpp"
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <format>
+#include <optional>
+#include <utility>
+
+#include "helm/mctp.hpp"
+#include "helm/vsock_binding.hpp"
+#include "helm/vsock_link.hpp"
+
+namespace ak::oar::blk::spdk {
+
+namespace {
+
+using namespace std::chrono_literals;
+
+// Runs `op(finish)` on the app thread and returns what it finished with.
+template<typename T, typename Op> auto await(const SpdkRun& run, Op op) -> T {
+    std::optional<T> out;
+    run([&](std::move_only_function<void()> done) {
+        op([&out, d = std::move(done)](T v) mutable {
+            out.emplace(std::move(v));
+            d();
+        });
+    });
+    return std::move(*out);
+}
+
+using StoreResult = std::expected<std::unique_ptr<VolumeStore>, int>;
+
+}  // namespace
+
+auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) -> Started {
+    if (config.functions == 0 || config.functions > max_storage_functions) {
+        return std::unexpected(
+            std::format("functions: {} (1 to {})", config.functions, max_storage_functions));
+    }
+    const SpdkRun run = run_on(app);
+    const auto cap = config.queue_cap;
+    if (auto t = await<TransportAdded>(
+            run, [cap](auto finish) { add_vfio_user_transport(cap, std::move(finish)); });
+        !t && t.error().kind != TransportFailure::Kind::exists) {
+        return std::unexpected(
+            std::format("vfio-user transport: {} ({})", to_string(t.error().kind), t.error().rc));
+    }
+    std::vector<std::unique_ptr<VolumeStore>> stores;
+    // Unload what was loaded if a later step fails.
+    const auto unload_all = [&run, &stores] {
+        for (auto& s : stores) {
+            static_cast<void>(await<int>(
+                run, [&s](auto finish) { VolumeStore::unload(std::move(s), std::move(finish)); }));
+        }
+        stores.clear();
+    };
+    for (const auto& drive : config.drives) {
+        auto r = await<StoreResult>(
+            run, [&drive](auto finish) { VolumeStore::load(drive, std::move(finish)); });
+        if (!r) {
+            unload_all();
+            return std::unexpected(std::format("drive {}: no volume store ({})", drive, r.error()));
+        }
+        stores.push_back(std::move(*r));
+    }
+    for (const auto& drive : config.format_drives) {
+        auto r = await<StoreResult>(run, [&drive](auto finish) {
+            VolumeStore::init(drive, default_cluster_bytes, std::move(finish));
+        });
+        if (!r) {
+            unload_all();
+            return std::unexpected(std::format("drive {}: format failed ({})", drive, r.error()));
+        }
+        stores.push_back(std::move(*r));
+    }
+
+    std::unique_ptr<StorageVmService> s{new StorageVmService()};
+    s->_config = std::move(config);
+    s->_worker = BackendWorker::create();
+    s->_endpoints = StorageVmEndpoints::create(s->_config.endpoints);
+    if (!s->_worker || !s->_endpoints) {
+        unload_all();
+        return std::unexpected(std::string{"backend worker or endpoints"});
+    }
+    s->_role = StorageRole::create(
+        {.functions = s->_config.functions, .function_dir = {}, .endpoints = s->_endpoints.get()},
+        std::move(stores), *s->_worker, run);
+    if (!s->_role) {
+        return std::unexpected(std::string{"storage role"});
+    }
+    return s;
+}
+
+StorageVmService::~StorageVmService() {
+    // Functions cleaned and stores unloaded on the app thread, before the
+    // endpoints go (the controllers are gone by then) and the worker.
+    _role.reset();
+    _endpoints.reset();
+    _worker.reset();
+}
+
+auto StorageVmService::serve(int listen_fd, const std::atomic<bool>& stop,
+                             const std::function<void()>& tick) -> void {
+    std::unique_ptr<helm::VsockBinding> sideband;
+    std::unique_ptr<helm::OarEndpoint> endpoint;
+    auto last_tick = std::chrono::steady_clock::now();
+    while (!stop.load()) {
+        pollfd p{
+            .fd = sideband ? sideband->link().fd() : listen_fd, .events = POLLIN, .revents = 0};
+        if (sideband && sideband->link().unsent() > 0) {
+            p.events = static_cast<short>(p.events | POLLOUT);
+        }
+        if (::poll(&p, 1, 200) < 0 && errno != EINTR) {
+            return;
+        }
+        if (const auto now = std::chrono::steady_clock::now(); now - last_tick >= 1s) {
+            last_tick = now;
+            if (tick) {
+                tick();
+            }
+        }
+        if (!sideband) {
+            if ((p.revents & POLLIN) == 0) {
+                continue;
+            }
+            const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+            if (fd < 0) {
+                continue;
+            }
+            auto link = helm::VsockLink::adopt(fd, helm::mctp::max_packet_size);
+            if (!link) {
+                continue;
+            }
+            sideband = std::make_unique<helm::VsockBinding>(std::move(*link));
+            endpoint = std::make_unique<helm::OarEndpoint>(*sideband, _config.link);
+            ++_connections;
+            continue;
+        }
+        // Drain what arrived; each call takes one packet.
+        for (;;) {
+            auto r = endpoint->serve_one(*_role, 0ms);
+            if (r) {
+                continue;
+            }
+            if (r.error() != helm::BindingError::timed_out) {
+                // helm went (restart, failover to a standby): wait for the
+                // next connection, as a board does.
+                endpoint.reset();
+                sideband.reset();
+            }
+            break;
+        }
+    }
+}
+
+}  // namespace ak::oar::blk::spdk

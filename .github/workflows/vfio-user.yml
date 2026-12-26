@@ -41,6 +41,7 @@ on:
       - "tests/volume_controller_test.cpp"
       - "tests/storage_role_test.cpp"
       - "tests/iscsi_target_test.cpp"
+      - "tests/storage_vm_service_test.cpp"
       - "src/oar/blk/drive_health*"
       - "tests/spdk_test_app.hpp"
       - "tests/vfio_user_client.hpp"
@@ -68,6 +69,7 @@ on:
       - "tests/volume_controller_test.cpp"
       - "tests/storage_role_test.cpp"
       - "tests/iscsi_target_test.cpp"
+      - "tests/storage_vm_service_test.cpp"
       - "src/oar/blk/drive_health*"
       - "tests/spdk_test_app.hpp"
       - "tests/vfio_user_client.hpp"
@@ -127,9 +129,10 @@ jobs:
           cmake --build build --parallel "$(nproc)" --target \
             ak-testdev ak-helm ak-oar-net ak-oar-blk mailbox_vfu_probe vfu_storage_test \
             spdk_link_test ak_bdev_test lvol_backend_test drive_admin_test volume_controller_test \
-            storage_role_test iscsi_target_test
+            storage_role_test iscsi_target_test storage_vm_service_test \
+            ak-storage-vm
 
       - name: Test
         env:
           AK_REQUIRE_VSOCK_LOOPBACK: "1"
-        run: ctest --test-dir build --output-on-failure -R '^(mailbox_vfu_smoke|vfu_storage_test|spdk_link_test|ak_bdev_test|lvol_backend_test|drive_admin_test|volume_controller_test|storage_role_test|iscsi_target_test)$'
+        run: ctest --test-dir build --output-on-failure -R '^(mailbox_vfu_smoke|vfu_storage_test|spdk_link_test|ak_bdev_test|lvol_backend_test|drive_admin_test|volume_controller_test|storage_role_test|iscsi_target_test|storage_vm_service_test)$'

@@ -1,0 +1,84 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// The storage VM's oar-blk as one service (.kiro/specs/storage-vm-nvme/
+// task 9): what ak-storage-vm runs once SPDK's app is up.
+//
+//   start()   on a thread of its own, never the SPDK app thread: adds the
+//             vfio-user transport with the queue cap (one already there is
+//             kept, so a service can start again in one app), loads the volume
+//             store on each --drive and makes a new one on each
+//             --format-drive (the controller assigns a drive once, after
+//             sanitizing it; a drive that should hold a store and does not
+//             is an error, never silently formatted), then makes the
+//             endpoints and the StorageRole over them.
+//   serve()   helm's sideband: accepts stream connections on a listening
+//             socket (vsock port storage_vm_sideband_port in the storage
+//             VM, which hull joins to the active helm guest), one at a
+//             time, each packet a VsockLink frame (helm's VsockBinding),
+//             and answers OarLink requests with the role until `stop` is
+//             set. `tick` runs at least once a second, for the caller's
+//             upkeep (the notify connection).
+//   destroy   the role cleans every function and unloads the stores, on
+//             the app thread, which must still be running.
+
+#include <atomic>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "helm/oar_link.hpp"
+#include "oar/blk/spdk/storage_role.hpp"
+#include "oar/blk/spdk/storage_transport.hpp"
+#include "oar/blk/spdk/storage_vm_endpoints.hpp"
+#include "oar/blk/volume_engine.hpp"
+
+struct spdk_thread;
+
+namespace ak::oar::blk::spdk {
+
+struct StorageVmServiceConfig {
+    std::uint16_t functions{0};
+    std::uint16_t queue_cap{default_queue_cap};
+    std::vector<std::string> drives;         // bdevs holding a volume store
+    std::vector<std::string> format_drives;  // bdevs to make a new store on
+    StorageVmEndpointsConfig endpoints{};
+    helm::LinkConfig link{};
+};
+
+class StorageVmService {
+public:
+    // What failed, for the log.
+    using Started = std::expected<std::unique_ptr<StorageVmService>, std::string>;
+    [[nodiscard]] static auto start(StorageVmServiceConfig config, spdk_thread* app) -> Started;
+
+    StorageVmService(const StorageVmService&) = delete;
+    auto operator=(const StorageVmService&) -> StorageVmService& = delete;
+    StorageVmService(StorageVmService&&) = delete;
+    auto operator=(StorageVmService&&) -> StorageVmService& = delete;
+    ~StorageVmService();
+
+    // `listen_fd`: a listening stream socket (vsock or, in tests, unix).
+    auto serve(int listen_fd, const std::atomic<bool>& stop, const std::function<void()>& tick)
+        -> void;
+
+    [[nodiscard]] auto role() -> StorageRole& { return *_role; }
+    [[nodiscard]] auto endpoints() -> StorageVmEndpoints& { return *_endpoints; }
+    [[nodiscard]] auto connections() const noexcept -> std::uint64_t { return _connections; }
+
+private:
+    StorageVmService() = default;
+
+    StorageVmServiceConfig _config;
+    std::unique_ptr<BackendWorker> _worker;
+    std::unique_ptr<StorageVmEndpoints> _endpoints;
+    std::unique_ptr<StorageRole> _role;
+    std::uint64_t _connections{0};
+};
+
+}  // namespace ak::oar::blk::spdk

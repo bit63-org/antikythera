@@ -1,0 +1,347 @@
+Subject: [PATCH] nvmf/vfio-user: serve a host relay over vsock
+
+In antikythera's storage VM (storage-vm-nvme task 9) the vfio-user
+client is a host relay on the far side of vsock, not a VMM on the same
+host: no fd crosses, tenant RAM arrives as memory windows, interrupts
+go back as notify records, and BAR0's doorbells live in a shared memory
+BAR the host also maps into the tenant. libvfio-user carries the pieces
+(overlay patches 0003 vsock transport, 0004 memory windows, 0005 irq
+notify); this lets a listener use them:
+
+- listen opts "vsock_port" (VFU_TRANS_VSOCK, needs "doorbells"),
+  "doorbells" (an existing file of at least BAR0's size mapped as BAR0's
+  memory, instead of creating <traddr>/bar0), "dma_windows"
+  (vfu_setup_dma_windows() before realize), "irq_notify_fd" and
+  "irq_notify_controller" (vfu_setup_irq_notify()).
+- spdk_nvmf_vfio_user_set_attach_fn() in a new spdk/nvmf_vfio_user.h:
+  a process-wide callback run each time a client attaches, before its
+  messages, so the server adds the windows that client may map.
+
+Without the new options nothing changes. Not upstream.
+
+diff --git a/include/spdk/nvmf_vfio_user.h b/include/spdk/nvmf_vfio_user.h
+new file mode 100644
+index 0000000..0668a17
+--- /dev/null
++++ b/include/spdk/nvmf_vfio_user.h
+@@ -0,0 +1,58 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Clark Rawlins.
++ *   All rights reserved.
++ */
++
++/** \file
++ * NVMe-oF vfio-user transport: options for a server whose client is a host
++ * relay (AntiKythera's storage VM), not carried upstream.
++ *
++ * A listener's transport-specific options (spdk_nvmf_listen_opts.
++ * transport_specific, or the params of nvmf_subsystem_add_listener) may
++ * carry, beside "numa_id":
++ *
++ * - "vsock_port" (uint32): listen on this AF_VSOCK port (any CID) with
++ *   libvfio-user's vsock transport instead of "<traddr>/cntrl". traddr is
++ *   then only the listener's name. Needs "doorbells".
++ * - "doorbells" (string): an existing file, at least BAR0's size, mapped as
++ *   BAR0's memory (the doorbells at 0x1000) instead of creating
++ *   "<traddr>/bar0". In the storage VM it is the shared memory BAR the host
++ *   also maps into the tenant.
++ * - "dma_windows" (bool): DMA maps must name memory windows
++ *   (vfu_setup_dma_windows()); the attach callback adds them.
++ * - "irq_notify_fd" (int32) and "irq_notify_controller" (uint32):
++ *   interrupts go out as notify records on the fd (vfu_setup_irq_notify()).
++ *   An fd is only meaningful in the process that listens.
++ */
++
++#ifndef SPDK_NVMF_VFIO_USER_H
++#define SPDK_NVMF_VFIO_USER_H
++
++#include "spdk/stdinc.h"
++#include "spdk/nvme.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * Called on the endpoint's accept thread each time a client attaches, before
++ * any of its messages are handled.
++ *
++ * \param vfu_ctx the endpoint's vfu_ctx_t.
++ * \param trid the listener's transport ID.
++ * \param arg the argument given to spdk_nvmf_vfio_user_set_attach_fn().
++ */
++typedef void (*spdk_nvmf_vfio_user_attach_fn)(void *vfu_ctx,
++		const struct spdk_nvme_transport_id *trid, void *arg);
++
++/**
++ * Sets (or with NULL clears) the process-wide attach callback.
++ */
++void spdk_nvmf_vfio_user_set_attach_fn(spdk_nvmf_vfio_user_attach_fn fn, void *arg);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/nvmf/spdk_nvmf.map b/lib/nvmf/spdk_nvmf.map
+index 1ab7125..84da10a 100644
+--- a/lib/nvmf/spdk_nvmf.map
++++ b/lib/nvmf/spdk_nvmf.map
+@@ -3,6 +3,7 @@
+ 
+ 	# public functions in nvmf.h
+ 	spdk_nvmf_tgt_add_referral;
++	spdk_nvmf_vfio_user_set_attach_fn;
+ 	spdk_nvmf_tgt_remove_referral;
+ 	spdk_nvmf_tgt_get_first_referral;
+ 	spdk_nvmf_tgt_referral_get_next;
+diff --git a/lib/nvmf/vfio_user.c b/lib/nvmf/vfio_user.c
+index ceffdcf..d2d8d03 100644
+--- a/lib/nvmf/vfio_user.c
++++ b/lib/nvmf/vfio_user.c
+@@ -22,6 +22,7 @@
+ #include "spdk/string.h"
+ #include "spdk/util.h"
+ #include "spdk/log.h"
++#include "spdk/nvmf_vfio_user.h"
+ 
+ #include "transport.h"
+ 
+@@ -380,6 +381,10 @@ struct nvmf_vfio_user_endpoint {
+ 	struct msixcap				*msix;
+ 	vfu_pci_config_space_t			*pci_config_space;
+ 	int					devmem_fd;
++	/* Listen options from spdk/nvmf_vfio_user.h. */
++	bool					dma_windows;
++	int32_t					irq_notify_fd;
++	uint32_t				irq_notify_controller;
+ 	int					accept_intr_fd;
+ 	struct spdk_interrupt			*accept_intr;
+ 
+@@ -3420,6 +3425,23 @@ vfio_user_dev_info_fill(struct nvmf_vfio_user_transport *vu_transport,
+ 
+ 	vfu_setup_device_quiesce_cb(vfu_ctx, vfio_user_dev_quiesce_cb);
+ 
++	if (endpoint->dma_windows) {
++		ret = vfu_setup_dma_windows(vfu_ctx);
++		if (ret < 0) {
++			SPDK_ERRLOG("vfu_ctx %p failed to setup dma windows\n", vfu_ctx);
++			return ret;
++		}
++	}
++
++	if (endpoint->irq_notify_fd != -1) {
++		ret = vfu_setup_irq_notify(vfu_ctx, endpoint->irq_notify_fd,
++					   endpoint->irq_notify_controller);
++		if (ret < 0) {
++			SPDK_ERRLOG("vfu_ctx %p failed to setup irq notify\n", vfu_ctx);
++			return ret;
++		}
++	}
++
+ 	ret = vfu_realize_ctx(vfu_ctx);
+ 	if (ret < 0) {
+ 		SPDK_ERRLOG("vfu_ctx %p failed to realize\n", vfu_ctx);
+@@ -3591,14 +3613,67 @@ out:
+ 
+ struct nvmf_vfio_user_listen_opts {
+ 	int32_t numa_id;
++	uint32_t vsock_port;
++	char *doorbells;
++	bool dma_windows;
++	int32_t irq_notify_fd;
++	uint32_t irq_notify_controller;
+ };
+ 
+ static const struct spdk_json_object_decoder vfio_user_listen_opts_decoder[] = {
+ 	{
+ 		"numa_id", offsetof(struct nvmf_vfio_user_listen_opts, numa_id), spdk_json_decode_int32, true
+ 	},
++	{
++		"vsock_port", offsetof(struct nvmf_vfio_user_listen_opts, vsock_port), spdk_json_decode_uint32, true
++	},
++	{
++		"doorbells", offsetof(struct nvmf_vfio_user_listen_opts, doorbells), spdk_json_decode_string, true
++	},
++	{
++		"dma_windows", offsetof(struct nvmf_vfio_user_listen_opts, dma_windows), spdk_json_decode_bool, true
++	},
++	{
++		"irq_notify_fd", offsetof(struct nvmf_vfio_user_listen_opts, irq_notify_fd), spdk_json_decode_int32, true
++	},
++	{
++		"irq_notify_controller", offsetof(struct nvmf_vfio_user_listen_opts, irq_notify_controller), spdk_json_decode_uint32, true
++	},
+ };
+ 
++static spdk_nvmf_vfio_user_attach_fn g_vfio_user_attach_fn;
++static void *g_vfio_user_attach_arg;
++
++void
++spdk_nvmf_vfio_user_set_attach_fn(spdk_nvmf_vfio_user_attach_fn fn, void *arg)
++{
++	g_vfio_user_attach_fn = fn;
++	g_vfio_user_attach_arg = arg;
++}
++
++/* Maps an existing file (the host's doorbell file, seen here as a shared memory BAR) as BAR0's memory. */
++static int
++vfio_user_open_doorbells(struct nvmf_vfio_user_endpoint *endpoint, const char *path)
++{
++	struct stat st;
++	int fd;
++
++	fd = open(path, O_RDWR | O_CLOEXEC);
++	if (fd == -1) {
++		SPDK_ERRLOG("%s: failed to open doorbells %s: %s.\n",
++			    endpoint_id(endpoint), path, spdk_strerror(errno));
++		return -errno;
++	}
++	if (fstat(fd, &st) != 0 || st.st_size < (off_t)NVME_REG_BAR0_SIZE) {
++		SPDK_ERRLOG("%s: doorbells %s are smaller than BAR0 (%#lx).\n",
++			    endpoint_id(endpoint), path, (unsigned long)NVME_REG_BAR0_SIZE);
++		close(fd);
++		return -EINVAL;
++	}
++	endpoint->devmem_fd = fd;
++	return 0;
++}
++
+ static int
+ nvmf_vfio_user_listen(struct spdk_nvmf_transport *transport,
+ 		      const struct spdk_nvme_transport_id *trid,
+@@ -3626,15 +3701,26 @@ nvmf_vfio_user_listen(struct spdk_nvmf_transport *transport,
+ 	pthread_mutex_unlock(&vu_transport->lock);
+ 
+ 	vu_listen_opts.numa_id = SPDK_ENV_NUMA_ID_ANY;
++	vu_listen_opts.irq_notify_fd = -1;
+ 	if (listen_opts->transport_specific != NULL &&
+ 	    spdk_json_decode_object_relaxed(listen_opts->transport_specific, vfio_user_listen_opts_decoder,
+ 					    SPDK_COUNTOF(vfio_user_listen_opts_decoder), &vu_listen_opts)) {
+ 		SPDK_ERRLOG("spdk_json_decode_object_relaxed failed\n");
++		free(vu_listen_opts.doorbells);
++		return -EINVAL;
++	}
++	if (vu_listen_opts.irq_notify_fd < -1 ||
++	    (vu_listen_opts.vsock_port != 0 && vu_listen_opts.doorbells == NULL) ||
++	    vu_listen_opts.vsock_port == UINT32_MAX) {
++		/* Over vsock no directory holds BAR0's file, so the doorbells must be named. */
++		SPDK_ERRLOG("%s: bad vsock_port, doorbells or irq_notify_fd\n", trid->traddr);
++		free(vu_listen_opts.doorbells);
+ 		return -EINVAL;
+ 	}
+ 
+ 	endpoint = calloc(1, sizeof(*endpoint));
+ 	if (!endpoint) {
++		free(vu_listen_opts.doorbells);
+ 		return -ENOMEM;
+ 	}
+ 
+@@ -3643,6 +3729,9 @@ nvmf_vfio_user_listen(struct spdk_nvmf_transport *transport,
+ 	memcpy(&endpoint->trid, trid, sizeof(endpoint->trid));
+ 	endpoint->transport = vu_transport;
+ 	endpoint->numa_id = vu_listen_opts.numa_id;
++	endpoint->dma_windows = vu_listen_opts.dma_windows;
++	endpoint->irq_notify_fd = vu_listen_opts.irq_notify_fd;
++	endpoint->irq_notify_controller = vu_listen_opts.irq_notify_controller;
+ 
+ 	/*
+ 	 * Endpoint cannot require NUMA for which there is no poll group.
+@@ -3664,28 +3753,35 @@ nvmf_vfio_user_listen(struct spdk_nvmf_transport *transport,
+ 		}
+ 	}
+ 
+-	ret = snprintf(path, PATH_MAX, "%s/bar0", endpoint_id(endpoint));
+-	if (ret < 0 || ret >= PATH_MAX) {
+-		SPDK_ERRLOG("%s: error to get socket path: %s.\n", endpoint_id(endpoint), spdk_strerror(errno));
+-		ret = -1;
+-		goto out;
+-	}
+-
+-	ret = open(path, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
+-	if (ret == -1) {
+-		SPDK_ERRLOG("%s: failed to open device memory at %s: %s.\n",
+-			    endpoint_id(endpoint), path, spdk_strerror(errno));
+-		goto out;
+-	}
+-	unlink(path);
++	if (vu_listen_opts.doorbells != NULL) {
++		ret = vfio_user_open_doorbells(endpoint, vu_listen_opts.doorbells);
++		if (ret != 0) {
++			goto out;
++		}
++	} else {
++		ret = snprintf(path, PATH_MAX, "%s/bar0", endpoint_id(endpoint));
++		if (ret < 0 || ret >= PATH_MAX) {
++			SPDK_ERRLOG("%s: error to get socket path: %s.\n", endpoint_id(endpoint), spdk_strerror(errno));
++			ret = -1;
++			goto out;
++		}
+ 
+-	endpoint->devmem_fd = ret;
+-	ret = ftruncate(endpoint->devmem_fd,
+-			NVME_DOORBELLS_OFFSET + NVMF_VFIO_USER_DOORBELLS_SIZE);
+-	if (ret != 0) {
+-		SPDK_ERRLOG("%s: error to ftruncate file %s: %s.\n", endpoint_id(endpoint), path,
+-			    spdk_strerror(errno));
+-		goto out;
++		ret = open(path, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
++		if (ret == -1) {
++			SPDK_ERRLOG("%s: failed to open device memory at %s: %s.\n",
++				    endpoint_id(endpoint), path, spdk_strerror(errno));
++			goto out;
++		}
++		unlink(path);
++
++		endpoint->devmem_fd = ret;
++		ret = ftruncate(endpoint->devmem_fd,
++				NVME_DOORBELLS_OFFSET + NVMF_VFIO_USER_DOORBELLS_SIZE);
++		if (ret != 0) {
++			SPDK_ERRLOG("%s: error to ftruncate file %s: %s.\n", endpoint_id(endpoint), path,
++				    spdk_strerror(errno));
++			goto out;
++		}
+ 	}
+ 
+ 	/*
+@@ -3705,14 +3801,19 @@ nvmf_vfio_user_listen(struct spdk_nvmf_transport *transport,
+ 	}
+ 	endpoint->bar0_doorbells = (uint32_t *)(((unsigned long)endpoint->bar0) + NVME_DOORBELLS_OFFSET);
+ 
+-	ret = snprintf(uuid, PATH_MAX, "%s/cntrl", endpoint_id(endpoint));
++	if (vu_listen_opts.vsock_port != 0) {
++		ret = snprintf(uuid, PATH_MAX, "%u", vu_listen_opts.vsock_port);
++	} else {
++		ret = snprintf(uuid, PATH_MAX, "%s/cntrl", endpoint_id(endpoint));
++	}
+ 	if (ret < 0 || ret >= PATH_MAX) {
+ 		SPDK_ERRLOG("%s: error to get ctrlr file path: %s\n", endpoint_id(endpoint), spdk_strerror(errno));
+ 		ret = -1;
+ 		goto out;
+ 	}
+ 
+-	endpoint->vfu_ctx = vfu_create_ctx(VFU_TRANS_SOCK, uuid, LIBVFIO_USER_FLAG_ATTACH_NB,
++	endpoint->vfu_ctx = vfu_create_ctx(vu_listen_opts.vsock_port != 0 ? VFU_TRANS_VSOCK : VFU_TRANS_SOCK,
++					   uuid, LIBVFIO_USER_FLAG_ATTACH_NB,
+ 					   endpoint, VFU_DEV_TYPE_PCI);
+ 	if (endpoint->vfu_ctx == NULL) {
+ 		SPDK_ERRLOG("%s: error creating libmuser context: %m\n",
+@@ -3744,6 +3845,7 @@ nvmf_vfio_user_listen(struct spdk_nvmf_transport *transport,
+ 	pthread_mutex_unlock(&vu_transport->lock);
+ 
+ out:
++	free(vu_listen_opts.doorbells);
+ 	if (ret != 0) {
+ 		nvmf_vfio_user_destroy_endpoint(endpoint);
+ 	}
+@@ -3986,6 +4088,10 @@ nvmf_vfio_user_accept(void *ctx)
+ 	err = vfu_attach_ctx(endpoint->vfu_ctx);
+ 	if (err == 0) {
+ 		SPDK_DEBUGLOG(nvmf_vfio, "attach succeeded\n");
++		if (g_vfio_user_attach_fn != NULL) {
++			/* Before any of the client's messages: a DMA map may need a window added here. */
++			g_vfio_user_attach_fn(endpoint->vfu_ctx, &endpoint->trid, g_vfio_user_attach_arg);
++		}
+ 		err = nvmf_vfio_user_create_ctrlr(vu_transport, endpoint);
+ 		if (err == 0) {
+ 			/*

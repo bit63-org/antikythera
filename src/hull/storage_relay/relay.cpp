@@ -435,7 +435,9 @@ auto Relay::on_notify(int fd) -> void {
             const int irq = c->second.session->irq_fd(rec.slot);
             if (irq >= 0) {
                 const std::uint64_t one = 1;
-                (void)::write(irq, &one, sizeof(one));  // EAGAIN: already pending
+                // EAGAIN: already pending. A (void) cast does not silence
+                // glibc's warn_unused_result under _FORTIFY_SOURCE.
+                [[maybe_unused]] const auto sent = ::write(irq, &one, sizeof(one));
             }
         }
     }

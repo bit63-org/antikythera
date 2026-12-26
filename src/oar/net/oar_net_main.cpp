@@ -37,6 +37,13 @@
 // process's network namespace, which needs CAP_NET_ADMIN there. Without it
 // guests' metadata requests are dropped.
 //
+// --storage-target NETNS (dpu-profiles task 8, metadata_tap.hpp) makes the
+// storage target's TUN (akst0, 169.254.169.252 and fd00:ec2::252) in the
+// network namespace at path NETNS, where the card's oar-blk serves its
+// iSCSI and NVMe/TCP targets, and reads and writes it here. A guest NIC
+// reaches it only on the ports its attachments open. Without it guests'
+// storage packets are dropped.
+//
 // --vtep is this board's underlay IPv6 address; the Vtep listens on it at
 // --port (6081) and sends from --source-ports sockets (0: the listening one)
 // so ECMP sees flows apart (udp_endpoint.hpp). --scope is the interface
@@ -411,6 +418,7 @@ constexpr std::string_view arg_port = "--port";
 constexpr std::string_view arg_source_ports = "--source-ports";
 constexpr std::string_view arg_scope = "--scope";
 constexpr std::string_view arg_metadata = "--metadata";
+constexpr std::string_view arg_storage_target = "--storage-target";
 constexpr std::string_view arg_edge = "--edge";
 constexpr std::string_view arg_xdp_underlay = "--xdp-underlay";
 constexpr std::string_view arg_uplink = "--uplink";
@@ -449,7 +457,7 @@ auto role_usage() -> int {
         "        [--control-vlan N --control-function SOCKET [--control-mac MAC]]\n"
         "        [--storage-port VLAN:SOCKET ...]]\n"
         "       [--guest-port REP,vf|REP,virtio-net,PF[.VF]|REP,veth,[NS:]IF ...\n"
-        "        [--guest-port-io automatic|packet|xdp]]\n"
+        "        [--guest-port-io automatic|packet|xdp]] [--storage-target NETNS]\n"
         "       [{} ADDR {} FILE {} FILE {} FILE [{} HOST:PORT ...]]\n"
         "       (or --edge CONFIG for the functions)\n"
         "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
@@ -548,9 +556,10 @@ struct RoleOptions {
     std::uint64_t port{net::geneve::udp_port};
     std::uint64_t source_ports{0};
     std::uint64_t scope{0};
-    std::optional<std::string> metadata;      // the TUN's name
-    std::optional<std::string> edge;          // the edge config file: edge mode
-    std::optional<std::string> xdp_underlay;  // the underlay netdev for AF_XDP
+    std::optional<std::string> metadata;        // the TUN's name
+    std::optional<std::string> storage_target;  // a network namespace path
+    std::optional<std::string> edge;            // the edge config file: edge mode
+    std::optional<std::string> xdp_underlay;    // the underlay netdev for AF_XDP
     // --uplink: a netdev the role owns outright, with no kernel address,
     // vfio:BDF, a virtio-net function it drives through VFIO, or dpdk:BDF,
     // a NIC with a DPDK poll-mode driver: the role
@@ -720,6 +729,11 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
                 return std::nullopt;
             }
             o.metadata = value;
+        } else if (arg == arg_storage_target) {
+            if (value.empty() || !value.starts_with('/')) {
+                return std::nullopt;
+            }
+            o.storage_target = value;
         } else if (const auto taken =
                        ak::helm::oar::parse_identity_option(arg, value, o.identity)) {
             if (!*taken) {
@@ -765,7 +779,8 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
     }
     // A host role serves functions; an edge role serves none and no
     // metadata.
-    if (o.edge ? (!o.functions.empty() || !o.guest_ports.empty() || o.metadata.has_value())
+    if (o.edge ? (!o.functions.empty() || !o.guest_ports.empty() || o.metadata.has_value() ||
+                  o.storage_target.has_value())
                : o.functions.empty() && o.guest_ports.empty()) {
         return std::nullopt;
     }
@@ -1143,6 +1158,18 @@ auto run_role(const RoleOptions& opts) -> int {
         std::println(stderr, "{}: metadata service on {}{}", role_log, *opts.metadata,
                      tun->ipv6 ? "" : " (IPv4 only)");
     }
+    int storage_tun = -1;
+    if (opts.storage_target) {
+        auto tun = net::open_storage_tun(*opts.storage_target);
+        if (!tun) {
+            std::println(stderr, "{}: storage target in {}: {}", role_log, *opts.storage_target,
+                         tun.error());
+            return EXIT_FAILURE;
+        }
+        storage_tun = tun->fd;
+        std::println(stderr, "{}: storage target in {}{}", role_log, *opts.storage_target,
+                     tun->ipv6 ? "" : " (IPv4 only)");
+    }
     auto role = net::NetRole::create(
         {.vtep = *opts.vtep,
          .server_id = *opts.server_id,
@@ -1156,7 +1183,8 @@ auto run_role(const RoleOptions& opts) -> int {
          .tunnel = tunnel ? std::optional<net::TunnelConfig>{net::TunnelConfig{}} : std::nullopt,
          .mtu_grace = {},
          .clock = {},
-         .metadata = metadata},
+         .metadata = metadata,
+         .storage_tun_fd = storage_tun},
         raw,
         [verifier](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
                    std::uint16_t key_id) { return verifier->verify(msg, sig, key_id).has_value(); },

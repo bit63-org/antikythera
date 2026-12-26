@@ -482,6 +482,10 @@ auto metadata_destination(const packet::ParsedPacket& p) noexcept -> bool {
     return is_ipv6(p) ? p.dst6 == metadata_ipv6 : p.dst4 == metadata_ipv4;
 }
 
+auto storage_destination(const packet::ParsedPacket& p) noexcept -> bool {
+    return is_ipv6(p) ? p.dst6 == storage_target_ipv6 : p.dst4 == storage_target_ipv4;
+}
+
 // Lowers a routed packet's TTL or hop limit by one in `out`, a copy of the
 // frame `p` was parsed from (RFC 1624 incremental checksum update).
 auto lower_ttl(std::span<std::byte> out, std::span<const std::byte> frame,
@@ -861,7 +865,10 @@ auto VSwitch::handle_gateway_arp(geneve::NicId src, const NicBinding& binding,
     }
     // transmit() already dropped a NIC without a subnet in this VPC.
     const VpcSubnet* const subnet = find_subnet(*cfg, binding.subnet_id);
-    if (arp.target_ip != metadata_ipv4 && (subnet == nullptr || arp.target_ip != subnet->gateway)) {
+    // The storage target answers only a NIC that may reach it.
+    const bool storage = arp.target_ip == storage_target_ipv4 && storage_access(src).any();
+    if (arp.target_ip != metadata_ipv4 && !storage &&
+        (subnet == nullptr || arp.target_ip != subnet->gateway)) {
         // Another subnet's gateway is not on this NIC's link (Requirement 3).
         if (std::ranges::any_of(cfg->subnets,
                                 [&](const VpcSubnet& o) { return o.gateway == arp.target_ip; })) {
@@ -892,11 +899,13 @@ auto VSwitch::handle_gateway_nd(geneve::NicId src, const NicBinding& binding,
     if (!ns || all_zero(ns->source_ip)) {
         return false;  // the proxy path counts spoofing; DAD is never answered
     }
-    if (ns->target_ip != gateway_link_local(cfg->gateway_mac) && ns->target_ip != metadata_ipv6) {
+    const bool storage = ns->target_ip == storage_target_ipv6 && storage_access(src).any();
+    if (ns->target_ip != gateway_link_local(cfg->gateway_mac) && ns->target_ip != metadata_ipv6 &&
+        !storage) {
         return false;
     }
-    // The gateway's own address is a router's; the metadata address is not.
-    const bool router = ns->target_ip != metadata_ipv6;
+    // The gateway's own address is a router's; the service addresses are not.
+    const bool router = ns->target_ip == gateway_link_local(cfg->gateway_mac);
     if (deliver(src, neighbor::build_neighbor_advertisement(*ns, cfg->gateway_mac, router))) {
         ++_counters.nd_replies;
     }
@@ -1178,6 +1187,65 @@ auto VSwitch::handle_metadata(geneve::NicId src, const packet::ParsedPacket& p) 
     ++_counters.metadata_tx;
 }
 
+auto StorageAccess::allows(std::uint16_t port) const noexcept -> bool {
+    return (iscsi && port == storage_target_iscsi_port) ||
+           (nvme_tcp && port == storage_target_nvme_tcp_port);
+}
+
+auto VSwitch::set_storage_access(geneve::NicId nic, StorageAccess access) -> void {
+    if (access.any()) {
+        _storage_access[nic] = access;
+    } else {
+        _storage_access.erase(nic);
+    }
+}
+
+auto VSwitch::storage_access(geneve::NicId nic) const -> StorageAccess {
+    const auto it = _storage_access.find(nic);
+    return it == _storage_access.end() ? StorageAccess{} : it->second;
+}
+
+auto VSwitch::handle_storage(geneve::NicId src, const packet::ParsedPacket& p) -> void {
+    // Whole TCP segments to an open port only: a fragment carries no port
+    // to check after the first, so none are let through.
+    if (p.protocol != packet::ipproto_tcp || p.fragment || !p.l4 ||
+        !storage_access(src).allows(p.l4->dst_port)) {
+        ++_counters.storage_drop_denied;
+        return;
+    }
+    if (_storage == nullptr) {
+        ++_counters.storage_no_endpoint;
+        return;
+    }
+    _storage->deliver(src, p.ip);
+    ++_counters.storage_tx;
+}
+
+auto VSwitch::inject_storage(geneve::NicId nic, std::span<const std::byte> ip_packet) -> bool {
+    const auto snap = _mappings->snapshot();
+    const auto binding = snap->lookup(nic);
+    const VpcConfig* const cfg = binding ? vpc_config(binding->vni) : nullptr;
+    if (!binding || !snap->is_local(nic) || !attached(nic) || cfg == nullptr) {
+        ++_counters.storage_inject_refused;
+        return false;
+    }
+    const auto frame = packet::build_ethernet(binding->mac, cfg->gateway_mac, ip_packet);
+    const auto p = packet::parse(frame);
+    const bool from_target =
+        p && (is_ipv6(*p) ? p->src6 == storage_target_ipv6 : p->src4 == storage_target_ipv4) &&
+        p->protocol == packet::ipproto_tcp && !p->fragment && p->l4 &&
+        storage_access(nic).allows(p->l4->src_port);
+    if (!from_target || owner(binding->vni, *p, false) != nic) {
+        ++_counters.storage_inject_refused;
+        return false;
+    }
+    if (!deliver(nic, frame)) {
+        return false;
+    }
+    ++_counters.storage_rx;
+    return true;
+}
+
 auto VSwitch::inject_metadata(geneve::NicId nic, std::span<const std::byte> ip_packet) -> bool {
     const auto snap = _mappings->snapshot();
     const auto binding = snap->lookup(nic);
@@ -1452,6 +1520,7 @@ auto VSwitch::detach(geneve::NicId nic) -> bool {
     _mtus.erase(nic);
     _last_ra.erase(nic);
     _metadata_buckets.erase(nic);
+    _storage_access.erase(nic);
     const auto it = _group.find(nic);
     if (_security) {
         const auto meter = _security->meter(nic.value);
@@ -1787,6 +1856,8 @@ auto VSwitch::transmit(const TxFrame& tx) -> void {
         state != nullptr && dst_mac == state->config.gateway_mac) {
         if (metadata_destination(*pkt)) {
             handle_metadata(tx.source, *pkt);
+        } else if (storage_destination(*pkt)) {
+            handle_storage(tx.source, *pkt);
         } else {
             // subnet is set: a NIC without one was dropped above.
             route(*snap, tx.source, *binding, *state, *subnet, tx.frame, *pkt);

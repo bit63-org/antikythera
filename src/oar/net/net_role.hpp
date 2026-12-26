@@ -303,6 +303,11 @@ struct NetRoleConfig {
         int listen_fd{-1};
     };
     std::optional<Metadata> metadata;
+    // The storage target (dpu-profiles task 8): a TUN from
+    // open_storage_tun(), owned by the role from create(), or -1 for none
+    // (intercepted storage packets are then dropped and counted). Which
+    // NIC reaches which port is set_storage_access()'s.
+    int storage_tun_fd{-1};
     // The security groups' flow table: the role's flow budget and the
     // flow limit of NICs whose tracking entry names none
     // (vpc-security-groups Requirement 4.1; task 10 sizes the budget per
@@ -599,6 +604,12 @@ public:
     [[nodiscard]] auto metadata_server() noexcept -> MetadataServer* { return _md_server.get(); }
     [[nodiscard]] auto metadata_tap() noexcept -> MetadataTap* { return _md_tap.get(); }
     [[nodiscard]] auto metadata_aliases() noexcept -> AliasTable* { return _aliases.get(); }
+    // The storage target's TUN endpoint; null without storage_tun_fd.
+    [[nodiscard]] auto storage_tap() noexcept -> MetadataTap* { return _st_tap.get(); }
+    // Lets function `fn`'s NIC reach the storage target on its
+    // attachments' ports (none closes it). False if `fn` has no NIC; a
+    // clean or a new prepare of `fn` closes it.
+    auto set_storage_access(helm::oar::FunctionNumber fn, StorageAccess access) -> bool;
     // What the metadata service answers a NIC from (Requirement 13.4).
     [[nodiscard]] auto metadata_view(std::uint64_t nic_id) const -> MetadataView;
     // Appends the metadata service's descriptors, so the caller's poll
@@ -619,6 +630,7 @@ private:
     // Disconnects the slot's NIC and puts its placeholder back.
     auto release(helm::oar::FunctionNumber fn, Slot& s) -> bool;
     auto start_metadata() -> std::expected<void, std::string>;
+    auto start_storage() -> void;
     // Whether a pending vpc_stream notice's VNI has reached its sequence.
     [[nodiscard]] auto notice_superseded(const proto::FrameNotice& n) const -> bool;
     // The lookup worker, on the bulk channel's stores, once that started.
@@ -705,6 +717,8 @@ private:
     std::unique_ptr<AliasTable> _aliases;
     std::unique_ptr<MetadataServer> _md_server;
     std::unique_ptr<MetadataTap> _md_tap;
+    std::unique_ptr<AliasTable> _st_aliases;
+    std::unique_ptr<MetadataTap> _st_tap;
     StreamApplier _streams;
     LookupCache _lookups;  // after _config, which sizes it
     RoleCounters _counters;

@@ -6,7 +6,9 @@
 // build the packets to_kernel reads, and the kernel's replies to an alias
 // go through to_guest. A translated packet is never longer than its input,
 // keeps its source or destination on the metadata address, and comes back
-// to the NIC it went out from.
+// to the NIC it went out from. The storage target's translation
+// (dpu-profiles task 8) is the same code with another address and ports,
+// and gets the same input.
 
 #include <algorithm>
 #include <chrono>
@@ -21,13 +23,15 @@
 
 namespace net = ak::oar::net;
 
-extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
-    const auto raw = std::as_bytes(std::span{data, size});
+namespace {
+
+auto one(std::span<const std::byte> raw, const net::NatService& service) -> void {
+    const std::size_t size = raw.size();
     net::AliasTable aliases;
     const auto now = net::AliasTable::Clock::time_point{} + std::chrono::hours{1};
     const net::geneve::NicId nic{7};
 
-    const auto out = net::to_kernel(nic, raw, aliases, now);
+    const auto out = net::to_kernel(nic, raw, aliases, now, service);
     if (out) {
         if (out->size() > size || aliases.size() != 1) {
             std::abort();
@@ -44,7 +48,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         }
         std::swap(echo[tcp], echo[tcp + 2]);
         std::swap(echo[tcp + 1], echo[tcp + 3]);
-        const auto back = net::to_guest(echo, aliases);
+        const auto back = net::to_guest(echo, aliases, service);
         if (!back || back->nic != nic || back->packet.size() != echo.size() ||
             !std::equal(raw.begin() + static_cast<std::ptrdiff_t>(src),
                         raw.begin() + static_cast<std::ptrdiff_t>(src + len),
@@ -52,6 +56,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             std::abort();
         }
     }
-    (void)net::to_guest(raw, aliases);
+    (void)net::to_guest(raw, aliases, service);
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
+    const auto raw = std::as_bytes(std::span{data, size});
+    one(raw, net::metadata_service());
+    one(raw, net::storage_service());
     return 0;
 }

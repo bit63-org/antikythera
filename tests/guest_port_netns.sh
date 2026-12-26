@@ -22,7 +22,13 @@
 #   3. ping between the two guest ports (routed between subnets on one
 #      role) and from a guest port to the TAP on the other role, and TCP
 #      across roles.
-#   4. A guest that changes its own MAC is cut off: its pings stop (the
+#   4. The storage target (dpu-profiles task 8): role 1 makes its TUN in
+#      namespace st, where a listener stands in for the card's oar-blk,
+#      and opens it to ga on the iSCSI port only. ga reaches
+#      169.254.169.252:3260 and the target sees an alias address, not
+#      ga's; ga cannot reach port 4420, and gc, with no attachment, cannot
+#      reach the target at all.
+#   5. A guest that changes its own MAC is cut off: its pings stop (the
 #      VSwitch drops a source MAC that is not the NIC's).
 #
 # Needs root, iproute2, dhclient, ping and python3. Exits 77 (ctest
@@ -64,6 +70,7 @@ r2=akgp-r2-$suffix
 ga=akgp-ga-$suffix
 gb=akgp-gb-$suffix
 gc=akgp-gc-$suffix
+st=akgp-st-$suffix
 workdir=$(mktemp -d)
 role_pids=()
 
@@ -85,7 +92,7 @@ cleanup() {
             [[ -f $log ]] && { echo "--- $(basename "$log")"; cat "$log"; }
         done
     fi
-    for ns in "$r1" "$r2" "$ga" "$gb" "$gc"; do
+    for ns in "$r1" "$r2" "$ga" "$gb" "$gc" "$st"; do
         ip netns del "$ns" 2>/dev/null
     done
     rm -rf "$workdir"
@@ -114,7 +121,7 @@ retry() {
     return 1
 }
 
-for ns in "$r1" "$r2" "$ga" "$gb" "$gc"; do
+for ns in "$r1" "$r2" "$ga" "$gb" "$gc" "$st"; do
     ip netns add "$ns"
     ip -n "$ns" link set lo up
 done
@@ -138,6 +145,7 @@ ip -n "$r2" tuntap add dev tapb mode tap
 # role's port finishes them (packet_socket_port.hpp, xdp_port.hpp).
 ip netns exec "$r1" "$role_bin" --role 1 --vtep1 "$vtep1" --vtep2 "$vtep2" \
     --guest-port "rep_a,veth,$ga:guest_a=0x11" --guest-port "rep_c,veth,$gc:guest_c=0x33" \
+    --storage-target "$st" --storage-access 0x11=iscsi \
     >"$workdir/r1.out" 2>"$workdir/r1.err" &
 role_pids+=($!)
 ip netns exec "$r2" "$role_bin" --role 2 --vtep1 "$vtep1" --vtep2 "$vtep2" \
@@ -206,7 +214,47 @@ wait "$(cat "$workdir/server.pid")" || true
 [[ $(cat "$workdir/tcp.got" 2>/dev/null) == 1048576 ]] || fail "TCP from a to b lost data"
 echo "PASS: traffic through the guest ports"
 
-# 4. The guest changes its MAC: its frames no longer pass the VSwitch.
+# 4. The storage target: a stand-in for oar-blk's targets in st, on both
+# ports, echoing a line and recording who connected.
+in_ns "$st" python3 -c "
+import selectors, socket
+sel = selectors.DefaultSelector()
+for port in (3260, 4420):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(('0.0.0.0', port)); s.listen(4); sel.register(s, selectors.EVENT_READ)
+while True:
+    for key, _ in sel.select():
+        c, peer = key.fileobj.accept()
+        open('$workdir/target.peers', 'a').write(peer[0] + '\n')
+        c.settimeout(5); c.sendall(c.recv(64)); c.close()
+" &
+echo $! >"$workdir/target.pid"
+sleep 0.5
+reach() {  # reach NS PORT: true if a line comes back from the target
+    in_ns "$1" python3 -c "
+import socket, sys
+try:
+    s = socket.create_connection(('169.254.169.252', $2), timeout=3)
+    s.sendall(b'hello\n')
+    sys.exit(0 if s.recv(64) == b'hello\n' else 1)
+except OSError:
+    sys.exit(1)
+"
+}
+retry 5 reach "$ga" 3260 || fail "a cannot reach its iSCSI target"
+peer=$(head -n1 "$workdir/target.peers" 2>/dev/null)
+[[ $peer == 100.* ]] || fail "the target saw $peer, not an alias address"
+[[ $peer != "$ip_a" ]] || fail "the target saw the guest's own address"
+if reach "$ga" 4420; then
+    fail "a reaches the NVMe/TCP port it has no attachment on"
+fi
+if reach "$gc" 3260; then
+    fail "c, with no attachment, reaches the storage target"
+fi
+[[ $(wc -l <"$workdir/target.peers") -eq 1 ]] || fail "the target saw more than a's connection"
+echo "PASS: the storage target, only on a's attachment's port"
+
+# 5. The guest changes its MAC: its frames no longer pass the VSwitch.
 in_ns "$ga" ip link set guest_a address 02:00:00:00:00:99
 in_ns "$ga" ip neigh flush dev guest_a
 if in_ns "$ga" ping -c3 -W1 "$ip_c" >/dev/null 2>&1; then

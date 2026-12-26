@@ -202,6 +202,27 @@ boot. The guest firmware hull starts must be built with it, and the
 target's IQN and address reach the guest through the firmware's iSCSI
 configuration, set by hull from the launch parameters.
 
+Built (task 8, `oar/blk/spdk/attach_keys`, `oar/blk/spdk/iscsi_target`,
+the storage target in `oar/net/vswitch.hpp`):
+
+- An NVMe/TCP controller admits one host, the attachment's NQN, with its
+  DH-HMAC-CHAP secret (and optionally the controller's, for
+  bidirectional authentication). The secrets live in an in-memory SPDK
+  keyring module that never writes them to a config or RPC dump and
+  wipes them when the attachment goes.
+- An iSCSI target per attachment (IQN `iqn.2026-12.org.bit63.kythira:`
+  plus the volume ID) admits one initiator name with CHAP, and mutual
+  CHAP when asked. SPDK can only configure iSCSI over JSON-RPC, so
+  overlay patch 0006 adds a small C API for embedding the target.
+- The eswitch rule is oar-net's: the card's VSwitch already sees every
+  guest frame, so a NIC reaches the storage target address
+  (169.254.169.252, fd00:ec2::252) only on the ports its attachments
+  open (3260, 4420), and nothing else on the card. Allowed connections
+  are translated to a per-NIC alias address, as for the metadata
+  service, and written to a TUN that oar-net creates inside oar-blk's
+  network namespace (`--storage-target NETNS`); oar-blk listens there
+  and sees which NIC connected from the alias.
+
 The cost is EC2 parity: a guest sees an iSCSI or NVMe/TCP disk instead of
 an NVMe device, and an operating system image needs those initiators.
 BlueField-3 removes the difference.

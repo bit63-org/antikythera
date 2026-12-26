@@ -18,9 +18,12 @@
 #include <utility>
 #include <vector>
 
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sched.h>
+#include <csignal>
+#include <string>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -296,6 +299,128 @@ BOOST_AUTO_TEST_CASE(the_kernel_answers_through_the_tun) {
             ::_exit(v4(buf, 12) == md4 && v4(buf, 16) == alias && syn_ack ? 0 : 4);
         }
         ::_exit(5);
+    }
+    int status = 0;
+    BOOST_REQUIRE(::waitpid(child, &status, 0) == child);
+    BOOST_REQUIRE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == skip) {
+        BOOST_TEST_MESSAGE("no user and network namespace here: skipped");
+        return;
+    }
+    BOOST_TEST(WEXITSTATUS(status) == 0);
+}
+
+// dpu-profiles task 8: the same translation for the storage target, on
+// its two ports only.
+BOOST_AUTO_TEST_CASE(the_storage_target_translates_on_its_ports) {
+    net::AliasTable t;
+    const auto now = net::AliasTable::Clock::now();
+    const auto svc = net::storage_service();
+    const pk::Ipv4 st4 = net::storage_target_ipv4;
+    const auto iscsi = pk::tcp4(guest4, st4, 40000, net::storage_target_iscsi_port);
+    const auto out = net::to_kernel(nic_a, iscsi, t, now, svc);
+    BOOST_REQUIRE(out.has_value());
+    const auto alias = v4(*out, 12);
+    BOOST_TEST((v4(*out, 16) == st4));
+    BOOST_TEST(net::to_kernel(nic_a,
+                              pk::tcp4(guest4, st4, 40001, net::storage_target_nvme_tcp_port), t,
+                              now, svc)
+                   .has_value());
+    BOOST_TEST((net::to_kernel(nic_a, pk::tcp4(guest4, st4, 40000, 80), t, now, svc).error() ==
+                NatDrop::wrong_port));
+    // The metadata address is not the storage service's, nor the reverse.
+    BOOST_TEST((net::to_kernel(nic_a, pk::tcp4(guest4, md4, 40000, 3260), t, now, svc).error() ==
+                NatDrop::wrong_address));
+    BOOST_TEST((net::to_kernel(nic_a, iscsi, t, now).error() == NatDrop::wrong_address));
+    const auto back =
+        net::to_guest(pk::tcp4(st4, alias, net::storage_target_iscsi_port, 40000), t, svc);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((back->nic == nic_a));
+    BOOST_TEST((v4(back->packet, 16) == guest4));
+    BOOST_TEST(
+        (net::to_guest(pk::tcp4(st4, alias, 22, 40000), t, svc).error() == NatDrop::wrong_port));
+    const auto v6 =
+        pk::tcp6(guest6(), net::storage_target_ipv6, 40000, net::storage_target_nvme_tcp_port);
+    BOOST_TEST(net::to_kernel(nic_a, v6, t, now, svc).has_value());
+}
+
+// The storage TUN made in another network namespace (where the card's
+// oar-blk listens), its descriptor kept here: a SYN written to it reaches
+// a listener on 3260 there, and the SYN-ACK comes back through it. This
+// namespace gets no such device.
+BOOST_AUTO_TEST_CASE(the_storage_tun_lives_in_the_targets_namespace) {
+    constexpr int skip = 77;
+    const pid_t child = ::fork();
+    BOOST_REQUIRE(child >= 0);
+    if (child == 0) {
+        if (::unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) {
+            ::_exit(skip);
+        }
+        std::array<int, 2> ready{};
+        if (::pipe(ready.data()) != 0) {
+            ::_exit(2);
+        }
+        // The target's namespace: a listener on the storage target port.
+        const pid_t target = ::fork();
+        if (target == 0) {
+            ::close(ready[0]);
+            if (::unshare(CLONE_NEWNET) != 0) {
+                ::_exit(1);  // closes ready[1]: the read below sees EOF
+            }
+            const auto listener = net::open_metadata_listener(net::storage_target_iscsi_port);
+            const char c = listener ? 'y' : 'n';
+            if (::write(ready[1], &c, 1) != 1) {
+                ::_exit(1);
+            }
+            ::pause();
+            ::_exit(0);
+        }
+        // Only the target holds the write end now, so its exit ends the
+        // read instead of leaving it waiting (a user namespace that may not
+        // make a network namespace of its own, as on Ubuntu 24.04 runners).
+        ::close(ready[1]);
+        char c = 0;
+        if (target < 0 || ::read(ready[0], &c, 1) != 1 || c != 'y') {
+            if (target > 0) {
+                ::kill(target, SIGKILL);
+                ::waitpid(target, nullptr, 0);
+            }
+            ::_exit(skip);
+        }
+        const std::string path = "/proc/" + std::to_string(target) + "/ns/net";
+        const auto tun = net::open_storage_tun(path);
+        int rc = 0;
+        if (!tun) {
+            rc = skip;
+        } else if (::if_nametoindex(std::string{net::storage_tun_name}.c_str()) != 0) {
+            rc = 6;  // the device stayed here
+        } else {
+            const pk::Ipv4 alias{std::byte{100}, std::byte{64}, std::byte{0}, std::byte{1}};
+            const pk::Ipv4 st4 = net::storage_target_ipv4;
+            const auto syn = pk::tcp4(alias, st4, 40000, net::storage_target_iscsi_port);
+            rc = 5;
+            if (::write(tun->fd, syn.data(), syn.size()) != static_cast<ssize_t>(syn.size())) {
+                rc = 3;
+            }
+            std::array<std::byte, 2048> buf{};
+            for (int tries = 0; rc == 5 && tries < 50; ++tries) {
+                pollfd p{.fd = tun->fd, .events = POLLIN, .revents = 0};
+                if (::poll(&p, 1, 100) <= 0) {
+                    continue;
+                }
+                const auto n = ::read(tun->fd, buf.data(), buf.size());
+                if (n < 40 || (std::to_integer<unsigned>(buf[0]) >> 4U) != 4) {
+                    continue;
+                }
+                const auto flags = std::to_integer<unsigned>(buf[20 + 13]);
+                const bool syn_ack =
+                    (flags & (pk::tcp_syn | pk::tcp_ack)) == (pk::tcp_syn | pk::tcp_ack);
+                rc = v4(buf, 12) == st4 && v4(buf, 16) == alias && syn_ack ? 0 : 4;
+            }
+        }
+        ::kill(target, SIGKILL);
+        ::waitpid(target, nullptr, 0);
+        ::_exit(rc);
     }
     int status = 0;
     BOOST_REQUIRE(::waitpid(child, &status, 0) == child);

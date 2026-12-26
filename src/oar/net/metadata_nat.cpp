@@ -4,6 +4,7 @@
 #include "oar/net/metadata_nat.hpp"
 
 #include <algorithm>
+#include <array>
 
 #include "common/wire.hpp"
 #include "oar/net/vswitch.hpp"
@@ -282,17 +283,30 @@ auto to_string(NatDrop d) noexcept -> const char* {
     return "unknown";
 }
 
+auto metadata_service() -> NatService {
+    static constexpr std::array<std::uint16_t, 1> ports{metadata_port};
+    return {.v4 = metadata_address(false), .v6 = metadata_address(true), .ports = ports};
+}
+
+auto storage_service() -> NatService {
+    static constexpr std::array<std::uint16_t, 2> ports{storage_target_iscsi_port,
+                                                        storage_target_nvme_tcp_port};
+    return {.v4 = IpAddress::from(storage_target_ipv4),
+            .v6 = IpAddress::from(storage_target_ipv6),
+            .ports = ports};
+}
+
 auto to_kernel(geneve::NicId nic, std::span<const std::byte> ip_packet, AliasTable& aliases,
-               AliasTable::Clock::time_point now)
+               AliasTable::Clock::time_point now, const NatService& service)
     -> std::expected<std::vector<std::byte>, NatDrop> {
     const auto l = parse(ip_packet);
     if (!l) {
         return std::unexpected{l.error()};
     }
-    if (address_at(ip_packet, *l, l->dst) != metadata_address(l->v6)) {
+    if (address_at(ip_packet, *l, l->dst) != (l->v6 ? service.v6 : service.v4)) {
         return std::unexpected{NatDrop::wrong_address};
     }
-    if (port_at(ip_packet, l->tcp + 2) != metadata_port) {
+    if (!std::ranges::contains(service.ports, port_at(ip_packet, l->tcp + 2))) {
         return std::unexpected{NatDrop::wrong_port};
     }
     const auto alias = aliases.alias(nic, address_at(ip_packet, *l, l->src), now);
@@ -302,16 +316,16 @@ auto to_kernel(geneve::NicId nic, std::span<const std::byte> ip_packet, AliasTab
     return rewrite(ip_packet, *l, l->src, *alias);
 }
 
-auto to_guest(std::span<const std::byte> ip_packet, const AliasTable& aliases)
-    -> std::expected<ToGuest, NatDrop> {
+auto to_guest(std::span<const std::byte> ip_packet, const AliasTable& aliases,
+              const NatService& service) -> std::expected<ToGuest, NatDrop> {
     const auto l = parse(ip_packet);
     if (!l) {
         return std::unexpected{l.error()};
     }
-    if (address_at(ip_packet, *l, l->src) != metadata_address(l->v6)) {
+    if (address_at(ip_packet, *l, l->src) != (l->v6 ? service.v6 : service.v4)) {
         return std::unexpected{NatDrop::wrong_address};
     }
-    if (port_at(ip_packet, l->tcp) != metadata_port) {
+    if (!std::ranges::contains(service.ports, port_at(ip_packet, l->tcp))) {
         return std::unexpected{NatDrop::wrong_port};
     }
     const auto pair = aliases.lookup(address_at(ip_packet, *l, l->dst));

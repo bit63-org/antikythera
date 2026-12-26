@@ -81,6 +81,20 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
   - iSCSI and NVMe/TCP front ends for oar-blk, eswitch
     rule per VF, guest firmware with `IScsiDxe`
   - _Requirements: 7.1-7.2_
+  - Built: NVMe/TCP controllers take one host per attachment, its NQN
+    and DH-HMAC-CHAP secret (bidirectional optional) held in an
+    in-memory SPDK keyring (`oar/blk/spdk/attach_keys`); iSCSI targets
+    per attachment with CHAP and mutual CHAP through SPDK patch 0006
+    (`oar/blk/spdk/iscsi_target`); the "eswitch rule" is oar-net's
+    storage target intercept, 169.254.169.252 / fd00:ec2::252 on ports
+    3260 and 4420, opened per NIC (`StorageAccess`) and NATed into a
+    TUN in oar-blk's namespace (`ak-oar-net --storage-target NETNS`),
+    checked by `tests/guest_port_netns.sh`. The storage-vm-nvme
+    network target (its task 17) reuses all three.
+  - Left: an OarLink record for helm to set a NIC's storage access per
+    attachment (with the controller's attach flow); guest firmware
+    with `IScsiDxe` and the iSCSI boot settings from launch
+    parameters (hull/harbor side); SPDK's port on arm64 for the card.
 
 - [ ] 9. BlueField-3 checks (paper, before any BlueField-3 is bought)
   - DevEmu for a BAR-only mailbox; fTPM on the chosen card; SNAP-4

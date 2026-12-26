@@ -17,6 +17,7 @@
 //                  [--control FIFO] [--security on]
 //                  [--tap NAME=NIC_ID,MAC[@NETNS] ...]
 //                  [--guest-port REP,veth,NS:IF=NIC_ID ...]
+//                  [--storage-target NETNS] [--storage-access NIC_ID=PORTS ...]
 //
 // --role (1 or 2, or 3 with --vtep3) picks this role's VTEP and server ID;
 // the others are its WireGuard peers. Each --tap opens an existing TAP device NAME in this
@@ -32,6 +33,11 @@
 // idle virtio-net one. Once the frames are applied the process prepares
 // that function for NIC_ID as helm would, so the role sets IF's MAC from
 // the "card" (ip link) and attaches the port.
+// --storage-target (dpu-profiles task 8) makes the storage target's TUN in
+// the named namespace NETNS (where the card's oar-blk would listen), and
+// each --storage-access then opens the target to a guest port's NIC on
+// PORTS (iscsi, nvme-tcp or both) once it is prepared, as helm would per
+// attachment.
 // Once everything is applied it prints "ready MTU" (the guest MTU) on
 // stdout, then runs until SIGTERM or SIGINT and prints the VSwitch's
 // non-zero counters on stderr as it exits, with each TAP's security meter.
@@ -905,8 +911,12 @@ auto usage() -> int {
 auto print_counters(const net::SwitchCounters& c) -> void {
     // Enough to tell a routing failure from a delivery one, and the
     // gateway paths' drops.
-    const std::array<std::pair<std::string_view, std::uint64_t>, 38> named{{
+    const std::array<std::pair<std::string_view, std::uint64_t>, 42> named{{
         {"tx_frames", c.tx_frames},
+        {"storage_tx", c.storage_tx},
+        {"storage_rx", c.storage_rx},
+        {"storage_drop_denied", c.storage_drop_denied},
+        {"storage_inject_refused", c.storage_inject_refused},
         {"tx_local", c.tx_local},
         {"tx_remote", c.tx_remote},
         {"tx_routed", c.tx_routed},
@@ -992,6 +1002,8 @@ struct Options {
     };
     std::vector<Tap> taps;
     std::vector<std::pair<net::GuestPortSpec, std::uint64_t>> guest_ports;
+    std::string storage_target;  // a named namespace
+    std::vector<std::pair<std::uint64_t, net::StorageAccess>> storage_access;
 };
 
 auto parse(int argc, char** argv) -> std::optional<Options> {
@@ -1044,6 +1056,26 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
                 return std::nullopt;
             }
             o.guest_ports.emplace_back(std::move(*spec), nic);
+        } else if (arg == "--storage-target") {
+            if (value.empty() || value.find('/') != std::string::npos) {
+                return std::nullopt;
+            }
+            o.storage_target = value;
+        } else if (arg == "--storage-access") {
+            const auto eq = value.find('=');
+            if (eq == std::string::npos) {
+                return std::nullopt;
+            }
+            const std::string id = value.substr(0, eq);
+            const std::string_view ports = std::string_view{value}.substr(eq + 1);
+            char* end = nullptr;
+            const auto nic = std::strtoull(id.c_str(), &end, 0);
+            net::StorageAccess a{.iscsi = ports == "iscsi" || ports == "both",
+                                 .nvme_tcp = ports == "nvme-tcp" || ports == "both"};
+            if (end == id.c_str() || *end != '\0' || !a.any()) {
+                return std::nullopt;
+            }
+            o.storage_access.emplace_back(nic, a);
         } else if (arg == "--tap") {
             const auto eq = value.find('=');
             const auto comma = value.find(',');
@@ -1137,6 +1169,16 @@ auto main(int argc, char** argv) -> int {
         guest_ports.push_back(std::move(p->port));
         raw_ports.push_back(guest_ports.back().get());
     }
+    // Before any thread: the TUN is made from inside the target namespace.
+    int storage_tun = -1;
+    if (!opts->storage_target.empty()) {
+        auto tun = net::open_storage_tun("/run/netns/" + opts->storage_target);
+        if (!tun) {
+            std::println(stderr, "{}: storage target: {}", log_name, tun.error());
+            return EXIT_FAILURE;
+        }
+        storage_tun = tun->fd;
+    }
     auto role = net::NetRole::create(
         {.vtep = self,
          .server_id = server,
@@ -1148,6 +1190,7 @@ auto main(int argc, char** argv) -> int {
          .mtu_grace = {},
          .clock = {},
          .metadata = std::nullopt,
+         .storage_tun_fd = storage_tun,
          .flows = {}},
         transports,
         [shared](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
@@ -1238,6 +1281,12 @@ auto main(int argc, char** argv) -> int {
             std::println(stderr, "{}: prepare_function {} for NIC {:#x} refused", log_name, fn,
                          nic);
             return EXIT_FAILURE;
+        }
+        for (const auto& [n, access] : opts->storage_access) {
+            if (n == nic && !(*role)->set_storage_access(fn, access)) {
+                std::println(stderr, "{}: storage access for NIC {:#x} refused", log_name, nic);
+                return EXIT_FAILURE;
+            }
         }
     }
 
@@ -1441,7 +1490,8 @@ auto main(int argc, char** argv) -> int {
             fds.push_back({.fd = t->fd, .events = POLLIN, .revents = 0});
         }
         (*role)->guest_poll_fds(fds);
-        (*role)->bulk_poll_fds(fds);  // after the TAPs, before the control FIFO
+        (*role)->metadata_poll_fds(fds);  // the storage target's TUN
+        (*role)->bulk_poll_fds(fds);      // after the TAPs, before the control FIFO
         if (control >= 0) {
             fds.push_back({.fd = control, .events = POLLIN, .revents = 0});
         }
@@ -1506,6 +1556,12 @@ auto main(int argc, char** argv) -> int {
         if (const auto m = (*role)->vswitch().security_meter(net::geneve::NicId{t->nic})) {
             print_meter(t->nic, *m);
         }
+    }
+    if (auto* tap = (*role)->storage_tap(); tap != nullptr) {
+        const auto& c = tap->counters();
+        std::println(stderr,
+                     "{}: storage tap to_kernel {} to_guest {} dropped_out {} dropped_in {}",
+                     log_name, c.to_kernel, c.to_guest, c.dropped_out, c.dropped_in);
     }
     for (std::size_t i = 0; i < guest_ports.size(); ++i) {
         const auto& c = guest_ports[i]->counters();

@@ -173,9 +173,18 @@ processes.
     slot's ESP files, UEFI `BootNext` one-shot with fallback, promotion
     once keep_image named both digests within 300 s), `boot_image`
     accepts kind `helm_guest`, hull's default image path is the stub's
-    `/.extra/sysext/helm-guest.raw`. Left: the installer (10b), helm
-    daemon wiring with the `kvm` profile (7b), hull-init end to end on
-    the hull UKI (#265)
+    `/.extra/sysext/helm-guest.raw`. Left: helm daemon wiring with the
+    `kvm` profile (7b), hull-init end to end on the hull UKI (#265)
+  - 10b built: `ak-host-install` (IOMMU group check of `--check-device`
+    functions first, helm disk GPT planned by `plan_helm_disk_layout`,
+    store and state kept on request, ESP and state formatted, both
+    slots written, `ak-helm-a`/`-b` first in BootOrder by `efivars`),
+    sharing the card installer's GPT, boot entry and store rules through
+    `InstallProfile` and its /init helpers (`card/install_support`).
+    Left: the installer image build and its QEMU smoke test (as
+    `card/build-installer.sh` and `install-smoke.sh`, after #265),
+    Redfish boot order where the firmware resets `efivars`, and the
+    metal boot layer's marked-host rule (kythira)
   - _Requirements: 8.1-8.7_
 
 - [ ] 11. `HullPower`

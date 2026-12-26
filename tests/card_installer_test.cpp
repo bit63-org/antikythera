@@ -7,6 +7,8 @@
 // smoke.sh), strict decoding, the slot boot entries and the rule for
 // keeping the sealed store on a reinstall. Also the Secure Boot and
 // debug image facts helm reports for the card (Requirements 4.2, 5.3).
+// The helm_disk suite checks the same pieces for a kvm host's helm disk
+// (ak-host-install, helm-kvm-guests task 10b).
 
 #define BOOST_TEST_MODULE card_installer_test
 #include <boost/test/unit_test.hpp>
@@ -24,6 +26,8 @@
 #include "helm/card_checks.hpp"
 #include "helm/card_slots.hpp"
 #include "helm/efi_vars.hpp"
+#include "helm/helm_disk.hpp"
+#include "proto/host_image.hpp"
 #include "test_support.hpp"
 
 namespace card = ak::card;
@@ -231,6 +235,80 @@ BOOST_AUTO_TEST_CASE(a_card_with_no_boot_order_gets_one) {
     const auto e = card::install_boot_entries(efi, plan()).value();
     BOOST_TEST(helm::parse_boot_order(efi.vars.at("BootOrder")).value() ==
                (std::vector<std::uint16_t>{e.a, e.b}));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// .kiro/specs/helm-kvm-guests/ task 10b: the same pieces for a kvm host's
+// helm disk (ak-host-install).
+BOOST_AUTO_TEST_SUITE(helm_disk, *boost::unit_test::timeout(unit_timeout_seconds))
+
+auto helm_plan(std::uint64_t bytes = 32 * gib) -> card::GptLayout {
+    return card::plan_helm_disk_layout(bytes, {}, counter_guids()).value();
+}
+
+BOOST_AUTO_TEST_CASE(the_layout_fits_two_slots_on_the_esp) {
+    const auto l = helm_plan();
+    BOOST_TEST_REQUIRE(l.partitions.size() == 4U);
+    const char* names[] = {"ak-helm-esp", "ak-helm-store", "ak-helm-state", "ak-helm-cache"};
+    for (std::size_t i = 0; i < 4; ++i) {
+        BOOST_TEST(l.partitions[i].name == names[i]);
+        BOOST_TEST(l.partitions[i].first_lba % card::gpt_alignment == 0U);
+    }
+    BOOST_TEST((l.partitions[0].type == card::esp_type));
+    BOOST_TEST((l.partitions[1].type == card::linux_data_type));
+    // Two slots of two largest images, and one more being written.
+    BOOST_TEST(l.find("ak-helm-esp")->sectors() * card::sector_size >=
+               5 * ak::proto::max_host_image_size);
+    BOOST_TEST(l.find("ak-helm-store")->sectors() * card::sector_size >=
+               helm::min_helm_disk_store_size);
+    BOOST_TEST((card::plan_helm_disk_layout(8 * gib, {}, counter_guids()).error() ==
+                GptError::disk_too_small));
+    // The table it writes decodes to the same plan, and helm finds the
+    // names it looks for.
+    BOOST_TEST((card::decode_gpt(primary(l)).value().partitions == l.partitions));
+}
+
+BOOST_AUTO_TEST_CASE(the_store_is_kept_by_the_helm_disk_names) {
+    const auto old = helm_plan();
+    auto again = card::plan_helm_disk_layout(32 * gib, {}, [] {
+                     card::Guid g{};
+                     g.fill(std::byte{0xEE});
+                     return g;
+                 }).value();
+    BOOST_TEST_REQUIRE(card::keep_store(again, old, card::helm_disk_profile).has_value());
+    BOOST_TEST((again.find("ak-helm-store")->unique == old.find("ak-helm-store")->unique));
+    BOOST_TEST((again.find("ak-helm-state")->unique == old.find("ak-helm-state")->unique));
+    // A card's table is not a helm disk's.
+    auto p = helm_plan();
+    BOOST_TEST((card::keep_store(p, plan(), card::helm_disk_profile).error() ==
+                card::KeepStoreError::no_store));
+}
+
+BOOST_AUTO_TEST_CASE(host_entries_go_first_and_pxe_stays_after) {
+    FakeEfi efi;
+    const helm::HardDriveNode none{};
+    efi.vars["Boot0000"] = helm::encode_load_option(1, "Integrated NIC 1 PXE", none, "\\x");
+    efi.vars["Boot0001"] = helm::encode_load_option(1, "UEFI HTTPv6", none, "\\y");
+    efi.vars["BootOrder"] = helm::encode_boot_order(std::vector<std::uint16_t>{0, 1});
+    const auto l = helm_plan();
+    const auto e = card::install_boot_entries(efi, l, card::helm_disk_profile).value();
+    BOOST_TEST(helm::parse_boot_order(efi.vars.at("BootOrder")).value() ==
+               (std::vector<std::uint16_t>{e.a, e.b, 0, 1}));
+    const auto a = helm::parse_load_option(efi.vars.at(helm::boot_option_name(e.a))).value();
+    BOOST_TEST(a.description == "ak-helm-a");
+    // HD node (42 bytes) + file path ("\EFI\ak\hull-a.efi": 4 + 2 * 19) + end (4).
+    BOOST_TEST(a.file_path_length == 42 + 42 + 4);
+    // helm's disk updater finds what the installer wrote.
+    efi.vars["BootCurrent"] = efi.vars["BootOrder"];
+    efi.vars["BootCurrent"].resize(2);
+    helm::CardBootControl control{efi, helm::helm_slot_entries};
+    const auto st = control.read().value();
+    BOOST_TEST(st.entry_b == e.b);
+    BOOST_TEST((st.running == ak::proto::CardSlot::a));
+    // The card's entries are not the host's: a card switcher finds none.
+    helm::CardBootControl card_control{efi};
+    BOOST_TEST((card_control.read().error() == helm::BootControlError::no_entries));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -443,7 +443,15 @@ helm disk (dedicated drive, e.g. a Dell BOSS or an M.2 NVMe; >= 32 GB)
   `boot_image` now accepts kind `helm_guest`, kept by its own
   `BootImageKeeper` (`helm.helm-guest-image`). Left: wiring both
   keepers to the updater in helm's daemon (once its `kvm` profile is
-  accepted, task 7b), and the installer (10b).
+  accepted, task 7b).
+- As built (task 10b, `ak-host-install`): the card installer's code
+  with the helm disk's names (`card::InstallProfile`). The ESP is 3 GiB:
+  two slots of two images of up to 512 MiB, and room for one more being
+  written beside the file it replaces. `--disk` has no default (a
+  host's helm disk has no fixed name), and the payload is read before
+  the disk is touched. The boot order is set through `efivars` on every
+  host, since the installer runs on the host's own UEFI; Redfish
+  `Boot.BootOrder` is left for firmware that rewrites it.
 
 ## Power
 

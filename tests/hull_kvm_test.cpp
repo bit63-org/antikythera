@@ -877,6 +877,32 @@ BOOST_AUTO_TEST_CASE(helm_group_resizes_within_the_seats,
     BOOST_TEST(h.supervisor.stats().groups_applied == 2U);
 }
 
+// Task 11: before a power order the group stops: every guest fenced,
+// nothing started or promoted again, no resize.
+BOOST_AUTO_TEST_CASE(a_stopped_group_stays_down, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    supervisor::Harness h;
+    h.supervisor.poll();
+    h.up(1);
+    BOOST_TEST(h.supervisor.resize(2));
+    h.supervisor.poll();
+    BOOST_TEST(h.launcher.launches.size() == 2U);
+    BOOST_TEST(h.supervisor.stop() == 2U);
+    BOOST_TEST(h.supervisor.stopped());
+    BOOST_TEST(!h.supervisor.active().has_value());
+    BOOST_TEST(h.supervisor.state(1) == State::fenced);
+    BOOST_TEST(h.supervisor.state(2) == State::fenced);
+    // The active guest's grants went back after its VMM was gone.
+    BOOST_TEST(
+        h.launcher.logs.at(1)->calls ==
+            (std::vector<std::string>{"attach ak-helm-ctl", "attach ak-helm-disk", "kill", "wait",
+                                      "revoke ak-helm-ctl", "revoke ak-helm-disk", "gone"}),
+        boost::test_tools::per_element());
+    BOOST_TEST(!h.supervisor.poll());
+    BOOST_TEST(!h.supervisor.resize(1));
+    BOOST_TEST(h.launcher.launches.size() == 2U);
+    BOOST_TEST(h.supervisor.exit_fds().empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // .kiro/specs/storage-vm-nvme/ task 5: the storage VM lines.

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <array>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -260,6 +261,24 @@ auto read_record(const fs::path& table, std::uint16_t function) -> std::vector<s
     return r ? *r : std::vector<std::uint32_t>{};
 }
 
+// Function `function`'s held word in a record table.
+auto held_word(const fs::path& table, std::uint16_t function) -> std::uint32_t {
+    std::ifstream in{table, std::ios::binary};
+    in.seekg(static_cast<std::streamoff>(ak::proto::storage_vm_held_offset(function)));
+    std::array<unsigned char, 4> b{};
+    in.read(reinterpret_cast<char*>(b.data()), b.size());
+    return static_cast<std::uint32_t>(b[0]) | (static_cast<std::uint32_t>(b[1]) << 8U) |
+           (static_cast<std::uint32_t>(b[2]) << 16U) | (static_cast<std::uint32_t>(b[3]) << 24U);
+}
+
+// What the storage VM does when it has let go of a function's windows.
+auto clear_held(const fs::path& table, std::uint16_t function) -> void {
+    std::fstream out{table, std::ios::binary | std::ios::in | std::ios::out};
+    out.seekp(static_cast<std::streamoff>(ak::proto::storage_vm_held_offset(function)));
+    const std::array<char, 4> zero{};
+    out.write(zero.data(), zero.size());
+}
+
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(a_controller_goes_from_attach_to_detach,
@@ -297,12 +316,58 @@ BOOST_AUTO_TEST_CASE(a_controller_goes_from_attach_to_detach,
     BOOST_TEST((h.attach->open(e, 0x21, h.zones).error() == mb::Status::conflict));
     BOOST_TEST((h.attach->open(entry(3, 0), 0x20, h.zones).error() == mb::Status::unknown_device));
 
+    // The function is held: the storage VM still uses the windows.
+    BOOST_TEST((held_word(table, 1) == ak::proto::window_held_magic));
+    BOOST_TEST(held_word(table, 0) == 0U);
+
     h.attach->close(e, 0x20);
     BOOST_TEST(h.attach->controllers(1) == 0U);
     BOOST_TEST(!fs::exists(h.attach->socket(e)));
+    BOOST_TEST(read_record(table, 1).empty());
+    // Detached, but the windows stay until the storage VM lets go, and
+    // the function cannot be attached again meanwhile.
+    BOOST_TEST(h.attach->releasing() == 1U);
+    BOOST_TEST(h.attach->stats().release_waits == 1U);
+    BOOST_TEST(h.vms.window_holders(1, 0x20) == 1U);
+    BOOST_TEST(h.vm_launcher.live->windows == 2);
+    BOOST_TEST((h.attach->open(e, 0x20, h.zones).error() == mb::Status::conflict));
+    h.attach->poll();
+    BOOST_TEST(h.attach->releasing() == 1U);
+    // The storage VM cleans the function (StorageVmEndpoints::release).
+    clear_held(table, 1);
+    h.attach->poll();
+    BOOST_TEST(h.attach->releasing() == 0U);
     BOOST_TEST(h.vms.window_holders(1, 0x20) == 0U);
     BOOST_TEST(h.vm_launcher.live->windows == 0);
-    BOOST_TEST(read_record(table, 1).empty());
+
+    // Cleaned before the detach, as helm usually does: the windows go at once.
+    BOOST_TEST_REQUIRE(h.attach->open(e, 0x20, h.zones).has_value());
+    clear_held(table, 1);
+    h.attach->close(e, 0x20);
+    BOOST_TEST(h.attach->releasing() == 0U);
+    BOOST_TEST(h.vm_launcher.live->windows == 0);
+}
+
+BOOST_AUTO_TEST_CASE(a_storage_vm_that_goes_lets_go_of_its_windows,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    h.up();
+    const auto e = entry(1, 0);
+    BOOST_TEST_REQUIRE(h.attach->open(e, 0x20, h.zones).has_value());
+    h.attach->close(e, 0x20);
+    BOOST_TEST(h.attach->releasing() == 1U);
+    BOOST_TEST(h.vms.window_holders(1, 0x20) == 1U);
+    h.attach->on_event(ak::hull::StorageVmLost{.number = 1});
+    BOOST_TEST(h.attach->releasing() == 0U);
+    BOOST_TEST(h.vms.window_holders(1, 0x20) == 0U);
+    // And a detach while it is down does not wait.
+    h.attach->on_event(
+        ak::hull::StorageVmUp{.number = 1, .restarted = true, .vsock_socket = h.vsock});
+    BOOST_TEST_REQUIRE(h.attach->open(e, 0x20, h.zones).has_value());
+    h.attach->on_event(ak::hull::StorageVmLost{.number = 1});
+    h.attach->close(e, 0x20);
+    BOOST_TEST(h.attach->releasing() == 0U);
+    BOOST_TEST(h.vms.window_holders(1, 0x20) == 0U);
 }
 
 BOOST_AUTO_TEST_CASE(a_controller_waits_for_a_storage_vm_that_is_down,

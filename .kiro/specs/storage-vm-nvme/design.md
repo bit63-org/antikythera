@@ -296,7 +296,14 @@ The storage VM's TCP stack is its own kernel's; hull still has none.
   (if it is the tenant's first controller), helm prepares the function,
   hull attaches the relay socket to the tenant with `--user-device`, the
   tenant's VMM resets the function, helm delivers the key. Detach runs it
-  backwards, and the window goes after the last controller.
+  backwards, and the window goes after the last controller, once the
+  storage VM has let go of it: hull marks each function's slot of the
+  record table held when it opens the windows, the storage VM clears the
+  mark when helm cleans the function and its controller is gone, and hull
+  unplugs a tenant's windows only when none of its slots is held (or the
+  storage VM is down). Unplugging an ivshmem device the storage VM still
+  maps revokes the mapping under SPDK, and a late DMA there would kill
+  the storage VM. A function still releasing cannot be attached again.
 - Identify data: serial = the volume ID (`vol-` and 17 hex digits, as
   kythira shows it) without its dash, since the field is 20 bytes
   (`vol0123456789abcdef0`, as EC2's EBS NVMe devices show it), model = `Kythira Block Volume` (fixed per release),

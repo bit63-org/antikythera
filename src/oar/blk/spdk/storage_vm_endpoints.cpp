@@ -293,15 +293,28 @@ auto StorageVmEndpoints::on_attach(void* vfu_ctx, std::string_view traddr) -> vo
 
 auto StorageVmEndpoints::release(std::uint16_t function) -> void {
     const std::scoped_lock lock{_lock};
-    auto it = _functions.find(function);
-    if (it == _functions.end()) {
+    if (auto it = _functions.find(function); it != _functions.end()) {
+        // The controller is gone, and its vfu_ctx with it: nothing to
+        // remove the windows from.
+        it->second.vfu_ctx = nullptr;
+        drop(it->second);
+        _functions.erase(it);
+    }
+    // Tell hull this function no longer holds its tenant's windows, so it
+    // may unplug them (proto/storage_vm_layout.hpp, the held word).
+    if (function >= proto::max_storage_vm_functions) {
         return;
     }
-    // The controller is gone, and its vfu_ctx with it: nothing to remove
-    // the windows from.
-    it->second.vfu_ctx = nullptr;
-    drop(it->second);
-    _functions.erase(it);
+    const auto table = map_file(records_path(), true);
+    const auto at = proto::storage_vm_held_offset(function);
+    if (table.base == nullptr || at + 4 > table.size) {
+        ++_stats.release_failures;
+    } else {
+        std::memset(static_cast<std::byte*>(table.base) + at, 0, 4);
+    }
+    if (table.base != nullptr) {
+        ::munmap(table.base, table.size);
+    }
 }
 
 auto StorageVmEndpoints::stats() const -> Stats {

@@ -19,8 +19,13 @@
 //            storage VM is up, hull connects to the controller's vsock
 //            port and hands the stream over (storage_up). VmSupervisor
 //            then gives the socket to the tenant's VMM.
-//   detach   the controller goes from the relay, its window record is
-//            zeroed, then the tenant's windows go with its last controller.
+//   detach   the controller goes from the relay and its window record is
+//            zeroed. The tenant's windows go with its last controller,
+//            but only once the storage VM has let go of them: until it
+//            clears the function's held word (helm cleaning the
+//            function), the function is releasing, poll() checks it, and
+//            a new attach of it is refused. A storage VM that goes away
+//            lets go of everything.
 //   storage VM up      a notify listener on "<vsock>_2049" for the relay,
 //                      then storage_up for every controller.
 //   storage VM lost    storage_down for every controller; the relay keeps
@@ -63,6 +68,11 @@ namespace ak::hull {
 // write fails.
 [[nodiscard]] auto write_window_record(int records, std::uint16_t function,
                                        std::span<const std::uint32_t> windows) -> bool;
+// Sets function `function`'s held word (proto/storage_vm_layout.hpp), or
+// reads whether the storage VM still holds its windows (nullopt if the
+// read fails).
+[[nodiscard]] auto write_window_held(int records, std::uint16_t function) -> bool;
+[[nodiscard]] auto window_held(int records, std::uint16_t function) -> std::optional<bool>;
 
 // One running relay process.
 class RelayProcess {
@@ -126,6 +136,7 @@ struct StorageAttachStats {
     std::uint64_t connect_failures{0};
     std::uint64_t faults{0};  // relay fault reports
     std::uint64_t tenant_closes{0};
+    std::uint64_t release_waits{0};  // detaches that waited for the storage VM to let go
 };
 
 class StorageAttach final : public StorageFunctions {
@@ -154,6 +165,9 @@ public:
     [[nodiscard]] auto fds() const -> std::vector<int>;
 
     [[nodiscard]] auto controllers(std::uint8_t number) const -> std::size_t;
+    // Functions detached whose windows the storage VM still holds. While
+    // any are, the agent should call poll() on a short timer.
+    [[nodiscard]] auto releasing() const -> std::size_t;
     [[nodiscard]] auto stats() const noexcept -> const StorageAttachStats& { return _stats; }
 
 private:
@@ -171,6 +185,7 @@ private:
         std::optional<std::filesystem::path> vsock;       // while the storage VM is up
         Fd notify;
         Fd records;  // the storage VM's record table, opened at first attach
+        std::map<std::uint16_t, VmId> releasing;  // detached, windows still held; by function
     };
 
     [[nodiscard]] auto socket_path(std::uint8_t number, std::uint16_t function) const
@@ -183,6 +198,8 @@ private:
     auto add(Relay& r, std::uint16_t function, const Controller& c) -> bool;
     auto connect(Relay& r, std::uint16_t function) -> void;
     auto storage_up(Relay& r, const std::filesystem::path& vsock) -> void;
+    auto finish_release(Relay& r, VmId tenant) -> void;
+    auto check_releases(Relay& r) -> void;
 
     StorageAttachConfig _config;
     StorageVmSupervisor* _storage_vms;

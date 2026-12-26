@@ -9,7 +9,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstddef>
+#include <optional>
 #include <system_error>
 #include <utility>
 
@@ -190,6 +194,47 @@ auto StorageAttach::stop(Relay& r) -> void {
     r.notify = Fd{};
 }
 
+namespace {
+
+auto pwrite_all(int fd, const void* data, std::size_t size, std::uint64_t offset) -> bool {
+    ssize_t n = -1;
+    do {
+        n = ::pwrite(fd, data, size, static_cast<off_t>(offset));
+    } while (n < 0 && errno == EINTR);
+    return n == static_cast<ssize_t>(size);
+}
+
+}  // namespace
+
+auto write_window_held(int records, std::uint16_t function) -> bool {
+    if (function >= proto::max_storage_vm_functions) {
+        return false;
+    }
+    const std::uint32_t m = proto::window_held_magic;
+    const std::array<std::byte, 4> word{std::byte{static_cast<std::uint8_t>(m)},
+                                        std::byte{static_cast<std::uint8_t>(m >> 8U)},
+                                        std::byte{static_cast<std::uint8_t>(m >> 16U)},
+                                        std::byte{static_cast<std::uint8_t>(m >> 24U)}};
+    return pwrite_all(records, word.data(), word.size(), proto::storage_vm_held_offset(function));
+}
+
+auto window_held(int records, std::uint16_t function) -> std::optional<bool> {
+    if (function >= proto::max_storage_vm_functions) {
+        return std::nullopt;
+    }
+    std::array<std::byte, 4> word{};
+    ssize_t n = -1;
+    do {
+        n = ::pread(records, word.data(), word.size(),
+                    static_cast<off_t>(proto::storage_vm_held_offset(function)));
+    } while (n < 0 && errno == EINTR);
+    if (n != static_cast<ssize_t>(word.size())) {
+        return std::nullopt;
+    }
+    // Anything but zero is held: a storage VM lets go by zeroing it.
+    return std::ranges::any_of(word, [](std::byte b) { return b != std::byte{0}; });
+}
+
 auto StorageAttach::records(Relay& r) -> int {
     if (r.records.get() < 0) {
         const auto file = record_file(_config.doorbell_dir, r.number);
@@ -260,7 +305,9 @@ auto StorageAttach::open(const InventoryEntry& entry, VmId vm_id, std::span<cons
         return std::unexpected(mb::Status::conflict);
     }
     const auto function = entry.ref.function;
-    if (r->controllers.contains(function)) {
+    // A function still releasing is not free yet: its last tenant's
+    // windows may still be in use in the storage VM.
+    if (r->controllers.contains(function) || r->releasing.contains(function)) {
         return std::unexpected(mb::Status::conflict);
     }
     if (!r->host) {
@@ -280,7 +327,8 @@ auto StorageAttach::open(const InventoryEntry& entry, VmId vm_id, std::span<cons
     const auto db = doorbell_file(_config.doorbell_dir, r->number, function);
     Fd doorbell{::open(db.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
     const int rec = records(*r);
-    if (!table || doorbell.get() < 0 || rec < 0 || !write_window_record(rec, function, *ids)) {
+    if (!table || doorbell.get() < 0 || rec < 0 || !write_window_held(rec, function) ||
+        !write_window_record(rec, function, *ids)) {
         undo();
         return std::unexpected(mb::Status::internal_error);
     }
@@ -310,10 +358,42 @@ auto StorageAttach::close(const InventoryEntry& entry, VmId vm_id) -> void {
     static_cast<void>(::unlink(socket(entry).c_str()));
     static_cast<void>(write_window_record(r->records.get(), entry.ref.function, {}));
     r->controllers.erase(it);
-    static_cast<void>(_storage_vms->close_window(r->number, vm_id));
-    if (_storage_vms->window_holders(r->number, vm_id) == 0) {
-        _tenant_vm.erase(vm_id);
+    // The windows stay until the storage VM has let go of them (helm
+    // cleans the function, usually before this). Unreadable counts as held.
+    if (r->vsock && window_held(r->records.get(), entry.ref.function).value_or(true)) {
+        ++_stats.release_waits;
+        r->releasing.emplace(entry.ref.function, vm_id);
+        return;
     }
+    finish_release(*r, vm_id);
+}
+
+auto StorageAttach::finish_release(Relay& r, VmId tenant) -> void {
+    static_cast<void>(_storage_vms->close_window(r.number, tenant));
+    if (_storage_vms->window_holders(r.number, tenant) == 0) {
+        _tenant_vm.erase(tenant);
+    }
+}
+
+auto StorageAttach::check_releases(Relay& r) -> void {
+    for (auto it = r.releasing.begin(); it != r.releasing.end();) {
+        // A storage VM that is down maps nothing.
+        if (!r.vsock || !window_held(r.records.get(), it->first).value_or(true)) {
+            const VmId tenant = it->second;
+            it = r.releasing.erase(it);
+            finish_release(r, tenant);
+        } else {
+            ++it;
+        }
+    }
+}
+
+auto StorageAttach::releasing() const -> std::size_t {
+    std::size_t n = 0;
+    for (const auto& r : _relays) {
+        n += r.releasing.size();
+    }
+    return n;
 }
 
 auto StorageAttach::on_event(const StorageVmEvent& event) -> void {
@@ -330,6 +410,7 @@ auto StorageAttach::on_event(const StorageVmEvent& event) -> void {
     }
     r->vsock.reset();
     r->notify = Fd{};
+    check_releases(*r);
     if (r->host) {
         for (const auto& [f, _] : r->controllers) {
             static_cast<void>(r->host->storage_down(f));
@@ -339,6 +420,7 @@ auto StorageAttach::on_event(const StorageVmEvent& event) -> void {
 
 auto StorageAttach::poll() -> void {
     for (auto& r : _relays) {
+        check_releases(r);
         if (r.process) {
             pollfd p{.fd = r.process->pidfd(), .events = POLLIN, .revents = 0};
             if (p.fd >= 0 && ::poll(&p, 1, 0) == 1) {

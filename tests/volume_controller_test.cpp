@@ -769,9 +769,24 @@ BOOST_AUTO_TEST_CASE(storage_vm_controllers_map_only_their_windows) {
     BOOST_TEST(e->stats().attaches == 1U);
     BOOST_TEST(e->stats().bad_records == 0U);
     v.destroy();
+    {
+        // hull marked the function held when it opened the windows.
+        std::fstream rec{e->records_path(), std::ios::binary | std::ios::in | std::ios::out};
+        rec.seekp(static_cast<std::streamoff>(ak::proto::storage_vm_held_offset(1)));
+        rec.write("AKWH", 4);
+    }
     e->release(1);
     BOOST_TEST(e->windows_of(1).empty());
     BOOST_TEST(e->stats().windows_mapped == 0U);
+    // Let go: the held word is zero, so hull may unplug the windows.
+    {
+        std::ifstream rec{e->records_path(), std::ios::binary};
+        rec.seekg(static_cast<std::streamoff>(ak::proto::storage_vm_held_offset(1)));
+        std::array<char, 4> word{'x', 'x', 'x', 'x'};
+        rec.read(word.data(), word.size());
+        BOOST_TEST((word == std::array<char, 4>{}));
+    }
+    BOOST_TEST(e->stats().release_failures == 0U);
     e.reset();
     std::filesystem::remove_all(root);
 }

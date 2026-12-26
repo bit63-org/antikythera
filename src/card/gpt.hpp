@@ -94,6 +94,23 @@ struct CardLayoutSizes {
                                     const std::function<Guid()>& guids)
     -> std::expected<GptLayout, GptError>;
 
+// A kvm host's helm disk (helm_disk.hpp names; .kiro/specs/
+// helm-kvm-guests/ task 10b): the ESP holding both slots' hull UKI and
+// helm guest image, the sealed store, helm's files and the cache taking
+// the rest. The ESP fits two slots of two images of up to
+// proto::max_host_image_size each, plus one more being written beside
+// the file it replaces.
+struct HelmDiskLayoutSizes {
+    std::uint64_t esp{std::uint64_t{3} << 30};
+    std::uint64_t store{std::uint64_t{4} << 30};
+    std::uint64_t state{std::uint64_t{64} << 20};
+    std::uint64_t min_cache{std::uint64_t{1} << 30};
+};
+
+[[nodiscard]] auto plan_helm_disk_layout(std::uint64_t disk_bytes, const HelmDiskLayoutSizes& sizes,
+                                         const std::function<Guid()>& guids)
+    -> std::expected<GptLayout, GptError>;
+
 struct GptImage {
     std::vector<std::byte> primary;  // LBA 0 .. gpt_primary_sectors - 1
     std::vector<std::byte> backup;   // the last gpt_primary_sectors - 1 sectors

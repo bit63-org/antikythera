@@ -11,7 +11,8 @@
 
 namespace ak::card {
 
-auto install_boot_entries(helm::EfiVariables& vars, const GptLayout& layout)
+auto install_boot_entries(helm::EfiVariables& vars, const GptLayout& layout,
+                          const InstallProfile& profile)
     -> std::expected<BootEntries, helm::EfiError> {
     std::vector<std::uint16_t> order;
     auto bytes = vars.read("BootOrder");
@@ -35,9 +36,9 @@ auto install_boot_entries(helm::EfiVariables& vars, const GptLayout& layout)
         const auto o = *opt ? helm::parse_load_option(**opt)
                             : std::expected<helm::LoadOption, helm::EfiError>{
                                   std::unexpected(helm::EfiError::truncated)};
-        if (o && o->description == helm::card_entry_a && !a) {
+        if (o && o->description == profile.entry_a && !a) {
             a = n;
-        } else if (o && o->description == helm::card_entry_b && !b) {
+        } else if (o && o->description == profile.entry_b && !b) {
             b = n;
         } else if (std::ranges::find(rest, n) == rest.end()) {
             rest.push_back(n);
@@ -68,7 +69,7 @@ auto install_boot_entries(helm::EfiVariables& vars, const GptLayout& layout)
             *slot = *n;
         }
     }
-    const auto* esp = layout.find(helm::card_esp_label);
+    const auto* esp = layout.find(profile.esp);
     if (esp == nullptr) {
         return std::unexpected(helm::EfiError::truncated);
     }
@@ -78,7 +79,7 @@ auto install_boot_entries(helm::EfiVariables& vars, const GptLayout& layout)
                                    .sectors = esp->sectors(),
                                    .unique = esp->unique};
     const std::pair<std::uint16_t, std::pair<std::string_view, std::string_view>> entries[] = {
-        {*a, {helm::card_entry_a, esp_path_a}}, {*b, {helm::card_entry_b, esp_path_b}}};
+        {*a, {profile.entry_a, profile.path_a}}, {*b, {profile.entry_b, profile.path_b}}};
     for (const auto& [n, what] : entries) {
         const auto option =
             helm::encode_load_option(helm::load_option_active, what.first, disk, what.second);
@@ -99,18 +100,19 @@ auto to_string(KeepStoreError e) noexcept -> const char* {
         case KeepStoreError::no_table:
             return "no partition table to keep the store from";
         case KeepStoreError::no_store:
-            return "the old table has no ak-store";
+            return "the old table has no sealed store";
         case KeepStoreError::moved:
-            return "the new ak-store would move";
+            return "the new sealed store would move";
         case KeepStoreError::no_state:
-            return "the old table has no ak-state";
+            return "the old table has no state partition";
         case KeepStoreError::state_moved:
-            return "the new ak-state would move";
+            return "the new state partition would move";
     }
     return "unknown";
 }
 
-auto keep_store(GptLayout& plan, const GptLayout& old) -> std::expected<void, KeepStoreError> {
+auto keep_store(GptLayout& plan, const GptLayout& old, const InstallProfile& profile)
+    -> std::expected<void, KeepStoreError> {
     struct Kept {
         std::string_view label;
         KeepStoreError missing;
@@ -119,8 +121,8 @@ auto keep_store(GptLayout& plan, const GptLayout& old) -> std::expected<void, Ke
     // Both are checked before either GUID is taken, so a refusal leaves
     // the plan as it was.
     const Kept kept[] = {
-        {helm::card_store_label, KeepStoreError::no_store, KeepStoreError::moved},
-        {helm::card_state_label, KeepStoreError::no_state, KeepStoreError::state_moved},
+        {profile.store, KeepStoreError::no_store, KeepStoreError::moved},
+        {profile.state, KeepStoreError::no_state, KeepStoreError::state_moved},
     };
     std::vector<std::pair<GptPartition*, Guid>> take;
     for (const auto& k : kept) {

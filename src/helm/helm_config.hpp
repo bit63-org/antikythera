@@ -74,7 +74,8 @@
 //   boot-layer PATH             the metal boot layer as an image store file
 //                               (objstore/image_store_config.hpp), where an
 //                               assigned image not in the store is fetched;
-//                               requires boot-function or http-boot.
+//                               requires boot-function or http-boot, or
+//                               profile kvm (the helm disk's images).
 //                               Optional: without, only stored images boot
 //   boot-cache PATH             a rack boot cache as an image store file,
 //                               asked before the boot layer; repeatable, in
@@ -83,7 +84,7 @@
 //                               chunk from the first store that serves it
 //                               right (kythira fleet-cells task 9,
 //                               helm/release_fetch.hpp); requires
-//                               boot-function or http-boot
+//                               boot-function or http-boot, or profile kvm
 //   host-start-timeout-ms N     how long hull's agent has to come up before
 //                               helm reboots the host once onto another
 //                               image (default 120000 with a mailbox; with

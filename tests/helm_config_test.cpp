@@ -361,6 +361,11 @@ BOOST_AUTO_TEST_CASE(kvm_profile_parses_vsock_mailbox_and_slots) {
     BOOST_TEST(c->slots.at(1).process.argv.empty());
     BOOST_TEST(c->slots.at(1).process.ready_path.empty());
     BOOST_TEST(contains(error_of(base + "profile kvm1\n"), "bluefield3 or kvm)"));
+    // The rack caches and the boot layer feed the helm disk on kvm.
+    const auto cached = helm::parse_helm_config(
+        kvm_base + "mailbox-vsock 1024\nslot 1 vsock:1025 0x08 0x10 8 9\nboot-cache /c.conf\n");
+    BOOST_REQUIRE_MESSAGE(cached.has_value(), cached.error());
+    BOOST_TEST(cached->boot_caches.size() == 1U);
 }
 
 BOOST_AUTO_TEST_CASE(kvm_profile_refuses_what_drives_a_host) {

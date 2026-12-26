@@ -252,7 +252,9 @@ public:
         if (_config.card_slots && (!_config.card_efivars || !_config.store)) {
             return std::unexpected("card-slots without card-efivars and store");
         }
-        const bool delivers = _config.boot_function || _config.http_boot;
+        // On kvm the rack caches and the boot layer feed the helm disk.
+        const bool delivers =
+            _config.boot_function || _config.http_boot || _config.profile == proto::Profile::kvm;
         if (_config.boot_layer && !delivers) {
             return std::unexpected("boot-layer without boot-function or http-boot");
         }

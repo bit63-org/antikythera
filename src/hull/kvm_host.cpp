@@ -99,6 +99,7 @@ auto KvmHost::accept_mailbox() -> void {
         _client->set_helm_group(_helm);
         _client->set_host_power(_power);
         _client->set_cell_keys(_cell_keys);
+        _client->set_helm_disk_boot(_disk_boot);
         if (!_client->attach()) {
             _client.reset();
             _transport.reset();

@@ -69,6 +69,7 @@
 #include <string_view>
 #include <vector>
 
+#include "helm/efi_vars.hpp"
 #include "helm/mailbox_frame.hpp"
 #include "hull/agent_handler.hpp"
 #include "hull/capabilities.hpp"
@@ -77,6 +78,7 @@
 #include "hull/cpu_topology.hpp"
 #include "hull/ethernet_transport.hpp"
 #include "helm/image_keys.hpp"
+#include "hull/helm_disk_boot.hpp"
 #include "hull/helm_supervisor.hpp"
 #include "hull/host_setup.hpp"
 #include "hull/hull_power.hpp"
@@ -382,6 +384,17 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
                  &boards,
                  &power,
                  cell_keys ? &*cell_keys : nullptr};
+    // The helm disk's boot entries, which helm cannot reach from its
+    // guest (task 5b); hull-init mounted efivarfs where the host has it.
+    const std::filesystem::path efivars{"/sys/firmware/efi/efivars"};
+    std::optional<ak::helm::EfivarfsVariables> vars;
+    std::optional<HelmDiskBoot> disk_boot;
+    const auto boot_order = efivars / ("BootOrder-" + std::string{ak::helm::efi_global_guid});
+    if (std::error_code vars_ec; std::filesystem::exists(boot_order, vars_ec)) {
+        vars.emplace(efivars);
+        disk_boot.emplace(*vars);
+        host.set_helm_disk_boot(&*disk_boot);
+    }
 
     if (auto d = drop_capabilities_except(kvm_agent_capabilities()); !d) {
         die(std::string{"dropping capabilities: "} + std::strerror(d.error()));

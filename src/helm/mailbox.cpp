@@ -76,6 +76,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::cell_key_chunk:
         case Type::host_power:
         case Type::helm_group:
+        case Type::helm_disk_boot:
         case Type::response:
         case Type::vm_exited:
         case Type::device_released:
@@ -166,7 +167,8 @@ constexpr auto valid_status(std::uint16_t raw) noexcept -> bool {
 }
 
 constexpr auto takes_payload(Type command) noexcept -> bool {
-    return command == Type::list_vms || command == Type::vm_status;
+    return command == Type::list_vms || command == Type::vm_status ||
+           command == Type::helm_disk_boot;
 }
 
 auto invalid() noexcept -> std::unexpected<BodyError> {
@@ -598,6 +600,26 @@ auto decode_relay(const Message& msg, Type type, Decode decode) noexcept
     return out;
 }
 
+auto decode_helm_disk_boot(const Message& msg) noexcept -> std::expected<HelmDiskBoot, BodyError> {
+    auto r = check_shape(msg, Type::helm_disk_boot, helm_disk_boot_body_len);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    const std::uint8_t op = *r->u8();
+    const std::uint8_t slot = *r->u8();
+    for (int i = 0; i < 6; ++i) {
+        if (*r->u8() != 0) {
+            return invalid();
+        }
+    }
+    const bool read = op == std::to_underlying(HelmDiskBootOp::read);
+    if (op > std::to_underlying(HelmDiskBootOp::make_primary) ||
+        (read ? slot != 0 : slot != 1 && slot != 2)) {
+        return invalid();
+    }
+    return HelmDiskBoot{.op = static_cast<HelmDiskBootOp>(op), .slot = slot};
+}
+
 // Widens expected<T> to expected<Body>.
 template<typename T>
 auto to_body(std::expected<T, BodyError> r) noexcept -> std::expected<Body, BodyError> {
@@ -619,7 +641,7 @@ auto is_command(Type t) noexcept -> bool {
 
 auto is_helm_command(Type t) noexcept -> bool {
     return t == Type::standing_chunk || t == Type::standing_start || t == Type::cell_key_chunk ||
-           t == Type::host_power || t == Type::helm_group;
+           t == Type::host_power || t == Type::helm_group || t == Type::helm_disk_boot;
 }
 
 auto to_string(DecodeError e) noexcept -> const char* {
@@ -833,6 +855,8 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
                 msg, Type::helm_group, [](std::span<const std::byte> f) {
                     return proto::decode_helm_group(f).has_value();
                 }));
+        case Type::helm_disk_boot:
+            return to_body(decode_helm_disk_boot(msg));
         case Type::response:
             return to_body(decode_response(msg));
         case Type::vm_exited:
@@ -878,6 +902,7 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const CellKeyChunk&) { return Type::cell_key_chunk; },
                           [](const HostPowerRelay&) { return Type::host_power; },
                           [](const HelmGroupRelay&) { return Type::helm_group; },
+                          [](const HelmDiskBoot&) { return Type::helm_disk_boot; },
                       },
                       body);
 }
@@ -1016,6 +1041,13 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                    },
                    [&](const HostPowerRelay& b) { w.bytes(b.frame); },
                    [&](const HelmGroupRelay& b) { w.bytes(b.frame); },
+                   [&](const HelmDiskBoot& b) {
+                       w.u8(std::to_underlying(b.op));
+                       w.u8(b.slot);
+                       for (int i = 0; i < 6; ++i) {
+                           w.u8(0);
+                       }
+                   },
                },
                body);
     return out;
@@ -1092,6 +1124,26 @@ auto decode_vm_list_payload(std::span<const std::byte> payload)
     }
     if (count < out.total && count != max_listed_vms) {
         return invalid();  // a cut list is always a full one
+    }
+    return out;
+}
+
+auto encode_helm_disk_boot_state(const HelmDiskBootState& s)
+    -> std::array<std::byte, helm_disk_boot_state_len> {
+    return {std::byte{s.running}, std::byte{s.primary}, std::byte{s.next}, std::byte{0}};
+}
+
+auto decode_helm_disk_boot_state(std::span<const std::byte> payload) noexcept
+    -> std::expected<HelmDiskBootState, BodyError> {
+    if (payload.size() != helm_disk_boot_state_len) {
+        return std::unexpected(BodyError::wrong_length);
+    }
+    wire::Reader r{payload};
+    HelmDiskBootState out{.running = *r.u8(), .primary = *r.u8(), .next = *r.u8()};
+    const auto slot = [](std::uint8_t v) { return v == 1 || v == 2; };
+    if (*r.u8() != 0 || !slot(out.running) || !slot(out.primary) ||
+        (out.next != helm_disk_no_next && !slot(out.next))) {
+        return std::unexpected(BodyError::invalid_field);
     }
     return out;
 }

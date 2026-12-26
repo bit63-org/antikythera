@@ -115,8 +115,9 @@ enum class Type : std::uint16_t {
     cell_key_chunk = 0x0052,  // part of a cell key certificate or revocation list
     // helm's relays on `kvm` (.kiro/specs/helm-kvm-guests/): unsigned slots
     // whose body is a controller-signed link record, see is_helm_command.
-    host_power = 0x0060,  // a proto::HostPower record: power the host off or cycle it
-    helm_group = 0x0061,  // a proto::HelmGroup record: grow, shrink or hand over the group
+    host_power = 0x0060,      // a proto::HostPower record: power the host off or cycle it
+    helm_group = 0x0061,      // a proto::HelmGroup record: grow, shrink or hand over the group
+    helm_disk_boot = 0x0063,  // read or set the host's helm disk boot entries (0x0062: service_vm)
 
     // Responses (host agent -> control plane).
     response = 0x0100,
@@ -156,6 +157,15 @@ enum class Type : std::uint16_t {
 // itself. A host_power record's seq is in the server's envelope sequence
 // space, so hull's sequence floor refuses a replayed one; a helm_group
 // record is ordered by its group_version.
+//
+// HELM_DISK_BOOT (helm-kvm-guests task 5b) is helm's own request about the
+// host's UEFI boot entries for the helm disk's two slots, which a guest
+// cannot reach: read them, set BootNext to one slot's entry, or put one
+// slot's entry before the other's in BootOrder. hull touches no other
+// variable or entry. It needs no controller signature because it gives
+// helm nothing it lacks: helm already writes both slots' images, and the
+// host's firmware and hull check those images' signatures before running
+// them. Taken at any time, on kvm only.
 [[nodiscard]] auto is_helm_command(Type t) noexcept -> bool;
 
 struct Header {
@@ -694,6 +704,44 @@ struct HelmGroupRelay {
     friend auto operator==(const HelmGroupRelay&, const HelmGroupRelay&) -> bool = default;
 };
 
+// HELM_DISK_BOOT: op u8 | slot u8 | rsvd [6] (zero). Slots are numbered
+// as proto::CardSlot (1 = a, 2 = b); `read` takes slot 0.
+// hull answers `ok` with a HelmDiskBootState payload for every op, the
+// entries as they are after it, `unsupported` off kvm or without UEFI
+// variables, and `internal_error` if the entries are missing or a write
+// failed.
+inline constexpr std::size_t helm_disk_boot_body_len = 8;
+
+enum class HelmDiskBootOp : std::uint8_t {
+    read = 0,
+    arm_next = 1,      // BootNext = the slot's entry: one try at the next boot
+    make_primary = 2,  // the slot's entry first of the two in BootOrder
+};
+
+struct HelmDiskBoot {
+    HelmDiskBootOp op{HelmDiskBootOp::read};
+    std::uint8_t slot{0};  // proto::CardSlot, 0 for read
+    friend auto operator==(const HelmDiskBoot&, const HelmDiskBoot&) -> bool = default;
+};
+
+// running u8 (BootCurrent's slot) | primary u8 | next u8 (0: no
+// BootNext, or one naming neither slot) | rsvd u8 (zero).
+// Slots as above.
+inline constexpr std::size_t helm_disk_boot_state_len = 4;
+inline constexpr std::uint8_t helm_disk_no_next = 0;
+
+struct HelmDiskBootState {
+    std::uint8_t running{1};
+    std::uint8_t primary{1};
+    std::uint8_t next{helm_disk_no_next};
+    friend auto operator==(const HelmDiskBootState&, const HelmDiskBootState&) -> bool = default;
+};
+
+[[nodiscard]] auto encode_helm_disk_boot_state(const HelmDiskBootState& s)
+    -> std::array<std::byte, helm_disk_boot_state_len>;
+[[nodiscard]] auto decode_helm_disk_boot_state(std::span<const std::byte> payload) noexcept
+    -> std::expected<HelmDiskBootState, BodyError>;
+
 // ---- Any body -------------------------------------------------------------
 
 using Body =
@@ -701,7 +749,7 @@ using Body =
                  DeleteVolume, AttachVolume, DetachVolume, RewrapVolume, WithdrawDetach,
                  CreateNetwork, DeleteNetwork, Response, VmExited, DeviceReleased, HostFault,
                  ScrubDone, BootReleased, ConvertVolume, StandingChunk, StandingStart, CellKeyChunk,
-                 HostPowerRelay, HelmGroupRelay>;
+                 HostPowerRelay, HelmGroupRelay, HelmDiskBoot>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

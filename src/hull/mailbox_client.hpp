@@ -113,6 +113,22 @@ public:
         -> helm::mailbox::Status = 0;
 };
 
+// Where HELM_DISK_BOOT goes on `kvm` (helm-kvm-guests task 5b):
+// HelmDiskBoot (hull/helm_disk_boot.hpp), over the host's UEFI variables.
+// Its answer is the whole reply: ok carries a HelmDiskBootState payload.
+class HelmDiskBootHandler {
+public:
+    HelmDiskBootHandler() = default;
+    HelmDiskBootHandler(const HelmDiskBootHandler&) = delete;
+    auto operator=(const HelmDiskBootHandler&) -> HelmDiskBootHandler& = delete;
+    HelmDiskBootHandler(HelmDiskBootHandler&&) = delete;
+    auto operator=(HelmDiskBootHandler&&) -> HelmDiskBootHandler& = delete;
+    virtual ~HelmDiskBootHandler() = default;
+
+    [[nodiscard]] virtual auto helm_disk_boot(const helm::mailbox::HelmDiskBoot& request)
+        -> CommandOutcome = 0;
+};
+
 struct MailboxClientStats {
     std::uint64_t commands{0};         // reached the handler
     std::uint64_t signed_accepted{0};  // signed commands whose signature and sequence passed
@@ -173,6 +189,9 @@ public:
     // Where helm's HOST_POWER relays go (not owned; helm-kvm-guests task
     // 11). With none they are answered `unsupported`.
     auto set_host_power(HostPowerHandler* handler) noexcept -> void { _host_power = handler; }
+    auto set_helm_disk_boot(HelmDiskBootHandler* handler) noexcept -> void {
+        _helm_disk_boot = handler;
+    }
 
     // Checks the transport (on BAR0, MAGIC and VERSION) and takes the
     // doorbell baseline.
@@ -205,6 +224,7 @@ private:
     CellKeyReceiver* _cell_keys{nullptr};
     HelmGroupHandler* _helm_group{nullptr};
     HostPowerHandler* _host_power{nullptr};
+    HelmDiskBootHandler* _helm_disk_boot{nullptr};
     std::uint32_t _last_doorbell{0};
     std::uint64_t _next_seq{1};  // header seq of hull's responses and events
     MailboxClientStats _stats;

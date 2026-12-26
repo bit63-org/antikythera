@@ -114,6 +114,9 @@ public:
     [[nodiscard]] auto client() const noexcept -> const MailboxClient* { return _client.get(); }
     [[nodiscard]] auto relays() const noexcept -> std::size_t { return _relays.size(); }
     [[nodiscard]] auto epoch() const noexcept -> std::uint32_t { return _epoch; }
+    // HELM_DISK_BOOT goes here (not owned; null: answered unsupported).
+    auto set_helm_disk_boot(HelmDiskBootHandler* handler) noexcept -> void { _disk_boot = handler; }
+
     [[nodiscard]] auto stats() const noexcept -> const KvmHostStats& { return _stats; }
 
 private:
@@ -133,6 +136,7 @@ private:
     BoardSupervisor* _boards;
     HullPower* _power;
     CellKeyReceiver* _cell_keys;
+    HelmDiskBootHandler* _disk_boot{nullptr};
 
     std::uint32_t _epoch{0};
     std::unique_ptr<helm::VsockListener> _mailbox_listener;

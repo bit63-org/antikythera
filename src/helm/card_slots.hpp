@@ -151,21 +151,40 @@ struct SlotEntries {
     std::string_view b{card_entry_b};
 };
 
-class CardBootControl {
+// The two slots' boot entries, as an updater sees them: over the UEFI
+// variables here (CardBootControl), or through hull on a kvm host, whose
+// helm guest cannot reach them (helm/helm_disk_boot.hpp).
+class SlotBootControl {
+public:
+    SlotBootControl() = default;
+    SlotBootControl(const SlotBootControl&) = delete;
+    auto operator=(const SlotBootControl&) -> SlotBootControl& = delete;
+    SlotBootControl(SlotBootControl&&) = delete;
+    auto operator=(SlotBootControl&&) -> SlotBootControl& = delete;
+    virtual ~SlotBootControl() = default;
+
+    [[nodiscard]] virtual auto read() -> std::expected<CardBootState, BootControlError> = 0;
+    // BootNext: the slot boots once, at the next boot.
+    virtual auto arm_next(const CardBootState& state, proto::CardSlot slot)
+        -> std::expected<void, BootControlError> = 0;
+    // Puts the slot's entry before the other's in BootOrder, leaving
+    // every other entry where it was.
+    virtual auto make_primary(CardBootState& state, proto::CardSlot slot)
+        -> std::expected<void, BootControlError> = 0;
+};
+
+class CardBootControl final : public SlotBootControl {
 public:
     // `vars` is not owned and must outlive this. The card's entries by
     // default; the helm disk's on a kvm host (helm/helm_disk.hpp).
     explicit CardBootControl(EfiVariables& vars, SlotEntries entries = {}) noexcept
         : _vars{&vars}, _entries{entries} {}
 
-    [[nodiscard]] auto read() -> std::expected<CardBootState, BootControlError>;
-    // BootNext: the slot boots once, at the card's next boot.
+    [[nodiscard]] auto read() -> std::expected<CardBootState, BootControlError> override;
     auto arm_next(const CardBootState& state, proto::CardSlot slot)
-        -> std::expected<void, BootControlError>;
-    // Puts the slot's entry before the other's in BootOrder, leaving
-    // every other entry where it was.
+        -> std::expected<void, BootControlError> override;
     auto make_primary(CardBootState& state, proto::CardSlot slot)
-        -> std::expected<void, BootControlError>;
+        -> std::expected<void, BootControlError> override;
 
 private:
     EfiVariables* _vars;

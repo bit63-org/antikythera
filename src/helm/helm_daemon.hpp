@@ -235,6 +235,8 @@
 #include "helm/mailbox.hpp"
 #include "helm/oar_link.hpp"
 #include "helm/hardware_identity.hpp"
+#include "helm/helm_disk.hpp"
+#include "helm/helm_disk_boot.hpp"
 #include "helm/host_boot.hpp"
 #include "helm/image_cache.hpp"
 #include "helm/power_on.hpp"
@@ -457,6 +459,17 @@ struct DaemonConfig {
     // are refused and counted. boot() reads the slots. Not owned.
     BootImageKeeper* card_images{nullptr};
     CardUpdater* card_updater{nullptr};
+    // A kvm host's helm disk (helm-kvm-guests tasks 10 and 5b): boot_image
+    // records of kind hull go to boot_images and of kind helm_guest to
+    // helm_guest_images; once both hold an assignment, helm_disk writes
+    // the pair to the inactive slot. keep_image naming the running slot's
+    // digests promotes it. disk_boot is the boot entries through hull:
+    // helm reads them at boot (again every few seconds until hull answers)
+    // and only then boots helm_disk. Null: helm guest images are refused
+    // and counted. Not owned.
+    HelmDiskUpdater* helm_disk{nullptr};
+    BootImageKeeper* helm_guest_images{nullptr};
+    RelayedBootControl* disk_boot{nullptr};
     std::chrono::seconds card_fetch_timeout{300};
     // The card's health (bluefield2-control-card task 8): with
     // card_status, helm reports card_status (kind 40) on change and once
@@ -576,6 +589,12 @@ struct DaemonStats {
     std::uint64_t card_watchdog_failures{0};   // pets the watchdog refused
     std::uint64_t card_placements{0};          // kept for the next card boot
     std::uint64_t card_placements_refused{0};  // stale, unverified, another card's
+    // kvm's helm disk (task 5b).
+    std::uint64_t helm_disk_images{0};          // a pair written, re-armed, or already running
+    std::uint64_t helm_disk_images_refused{0};  // refused by a keeper or the updater
+    std::uint64_t helm_disk_promotions{0};
+    std::uint64_t helm_disk_promotions_refused{0};
+    std::uint64_t helm_disk_unread{0};   // hull's entries did not boot the updater
     std::uint64_t card_slots_unread{0};  // boot(): the boot variables did not read     // the BMC
                                          // refused the shutdown after the answer
     std::uint64_t firmware_applies{0};   // host_firmware_apply staged (or already matching)
@@ -1100,6 +1119,11 @@ private:
     auto relay_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
         -> proto::CommandStatus;
     auto on_power_relayed(const proto::HostPower& order, helm::mailbox::Status status) -> void;
+    // kvm's helm disk (task 5b).
+    auto read_disk_boot() -> void;
+    auto on_disk_boot(mailbox::Status status,
+                      const std::optional<mailbox::HelmDiskBootState>& state, bool read) -> void;
+    auto apply_helm_disk() -> void;
     // A host_firmware_apply record: verified, sequenced, staged, reported.
     auto apply_host_firmware(const proto::HostFirmwareApply& order,
                              std::span<const std::byte> frame) -> proto::CommandStatus;
@@ -1198,6 +1222,8 @@ private:
     bool _decommissioned{false};
     bool _mismatch_reported{false};
     bool _card_reported{false};
+    bool _disk_read_pending{false};
+    std::optional<Clock::time_point> _disk_read_at;
     // The card lets helm serve the host (or there is no card).
     [[nodiscard]] auto card_serves() const noexcept -> bool {
         return _config.card_gate == nullptr || _config.card_gate->serve();

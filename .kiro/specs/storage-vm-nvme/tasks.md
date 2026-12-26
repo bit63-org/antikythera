@@ -133,9 +133,24 @@ oar-blk's block layer.
     ControlPort per VLAN, the uplink taps several VLANs); hull fills
     `BoardRule::storage_vlans` and passes them to the board; two storage
     VMs on one VLAN are refused.
-  - left (5c): storage role certificate, tenant pinned to its
-    own storage VM, hull-init and agent wiring (waits on the helm KVM
-    thread's hull-init work)
+  - 5c-6 done: hull-agent's kvm mode starts every storage VM in
+    hull.conf from its image (verified with the helm image keys, its
+    pages and cores kept from tenants), one ak-storage-relay each
+    (`--storage-relay`), and attaches tenants' storage functions
+    through them (`hull/storage_vm_host`, stepped by KvmHost before the
+    tenants); helm's active guest reaches storage VM n's oar-blk
+    sideband on host vsock port 1040 + n, which hull joins to the
+    storage VM's port 2050 frame for frame (SidebandRelay's stream
+    peer), for the active guest only; a dial while the storage VM is
+    down is closed. Sockets the agent makes or uses across UIDs follow
+    the agent's lack of CAP_DAC_OVERRIDE: the relay's control socket is
+    the relay's, the notify listener is shared with the storage VM
+    VMM's group, the storage VM's vsock socket is taken by the agent.
+    The storage role certificate needs no hull code (helm maps storage
+    slots to StorageRole::initiator) and a tenant is held to one
+    storage VM by StorageAttach.
+  - left (5c): the hull image carrying ak-storage-relay and the
+    storage VM image (task 6), capacity's storage VM state from hull
 
 - [ ] 6. Storage VM image
   - minimal kernel (virtio, vsock, no NVMe driver), agent that maps

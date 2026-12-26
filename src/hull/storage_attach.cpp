@@ -76,6 +76,14 @@ auto JailedRelayLauncher::launch(std::uint8_t number, const fs::path& control_so
     if (!ids) {
         return std::unexpected(EAGAIN);
     }
+    // The relay connects to the control socket as its own UID, and the
+    // agent keeps no CAP_DAC_OVERRIDE to have made it for anyone else: the
+    // socket becomes the relay's (0600) before it starts.
+    if (::chown(control_socket.c_str(), ids->uid, ids->gid) != 0) {
+        const int err = errno;
+        _uids->release(id);
+        return std::unexpected(err);
+    }
     auto process = spawn_jailed(sr::relay_jail_spec({.ids = *ids,
                                                      .executable = _executable,
                                                      .control_socket = control_socket,
@@ -224,6 +232,14 @@ auto StorageAttach::storage_up(Relay& r, const fs::path& vsock) -> void {
         return;
     }
     auto notify = hybrid_vsock_listen(vsock, storage_vm_notify_port);
+    // The storage VM's VMM connects to it as its own UID: the socket is
+    // shared with the VMM's group (0660), the run directory keeps others out.
+    const auto gid = _storage_vms->memory_gid(r.number);
+    const auto path = hybrid_vsock_port_path(vsock, storage_vm_notify_port);
+    if (notify && (!gid || ::chown(path.c_str(), static_cast<uid_t>(-1), *gid) != 0 ||
+                   ::chmod(path.c_str(), 0660) != 0)) {
+        notify = std::unexpected(gid ? errno : ESRCH);
+    }
     if (!notify || !r.host->notify_listener(notify->get())) {
         ++_stats.relay_failures;
     } else {

@@ -292,6 +292,16 @@ harbor/bluefield2.sh prepare --image-dir /tmp/bf2/image \
     --installer /tmp/bf2/installer/installer.efi --cert /tmp/bf2/db.crt --pki /tmp/bf2/pki
 harbor/bluefield2.sh smoke                 # the per-change check
 harbor/bluefield2.sh faults                # task 11's faults that need no controller
+```
+
+```bash
+harbor/bf2/build.sh ... --hull build/src   # also the host's signed hull image
+harbor/bluefield2.sh prepare ... --host-cert /tmp/bf2/db.crt --host-tpm --host-mailbox e1000e
+harbor/bluefield2.sh hull-boot --hull-dir /tmp/bf2/hull --pki /tmp/bf2/pki \
+    --controller build/src/ak-test-controller
+```
+
+```bash
 harbor/bluefield2.sh install && harbor/bluefield2.sh up && harbor/bluefield2.sh power on
 harbor/bluefield2.sh bmc '{"op":"ac","present":false}'
 harbor/bluefield2.sh nic add g2
@@ -324,6 +334,20 @@ serving the host again:
 5. both slots refused by Secure Boot: the card's UEFI falls back to its
    out-of-band port (second in its boot order), and a reinstall brings
    helm back.
+
+`hull-boot` is the host's whole boot from the card (dpu-profiles
+Requirement 4, with helm as the provisioning carrier). ak-test-controller
+assigns `hull.efi` with a signed `boot_image` record;
+`harbor/bf2/boot_layer.py`, a read-only path-style object store at
+10.0.2.102:80 on the card's user network, holds the image under
+`v1/images/<sha256>/data`; helm fetches it into its sealed store and
+serves it to the host's UEFI HTTP Boot. The host runs OVMF with Secure
+Boot (the image's signer enrolled), a swtpm TPM, and an e1000e as the
+mailbox, which hull's hull-packet kernel drives. The scenario checks
+that PCR 11 is what `hull/build-image.sh` predicted, that hull-init's
+PCR 15 is exactly one extend of the provisioning frame it asked helm for,
+and that hull-init then starts the agent with server 7 and helm's boot
+epoch.
 
 helm.conf carries the R640 firmware policy and `up` gives ak-bmc-sim a
 BIOS that meets it. `BF2_BMC_TIME_SCALE=0.05` shortens ak-bmc-sim's AC

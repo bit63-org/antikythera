@@ -436,6 +436,16 @@ auto main(int argc, char** argv) -> int {
                 (p.error().sys_errno != 0 ? std::string{": "} + std::strerror(p.error().sys_errno)
                                           : std::string{}));
         }
+        // For the boot log, as PCR 11 above: the frame's digest and what
+        // the extend left, so harbor (or an operator) can check that the
+        // frame hull read is the one the TPM measured.
+        if (const auto digest = sha256(std::as_bytes(std::span{frame}))) {
+            const auto pcr = read_pcr_sha256(opt.sysfs, provisioning_pcr);
+            std::printf("hull-init: provisioning sha256 %s, PCR %u sha256 %s\n",
+                        ak::proto::digest_hex(*digest).c_str(), unsigned{provisioning_pcr},
+                        pcr ? pcr->c_str() : "unreadable");
+            std::fflush(stdout);
+        }
         if (p->mailbox != ak::proto::MailboxTransport::ethernet) {
             die("helm's provisioning frame names a BAR0 mailbox, but it came over frames");
         }

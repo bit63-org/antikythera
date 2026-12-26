@@ -133,6 +133,14 @@
 //                        from the file when the line runs; with a frame
 //                        store attached the frame is put there first
 //                        (fleet-scale-networking task 12)
+//   boot-image ASSIGNMENT_VERSION IMAGE_VERSION FILE
+//                        assigns FILE, a hull UKI, as this server's boot
+//                        image (link record 25): its descriptor (kind hull,
+//                        the file's size and SHA-256) is signed with the
+//                        signing key as the image key, and the assignment
+//                        with it as the controller key. The image itself
+//                        is for the boot layer to serve, under
+//                        v1/images/<sha256>/data (cold-start Requirement 2)
 //   expect STATUS        the last command's outcome must be STATUS
 //                        (ok, accepted, bad_signature, stale_sequence, wrong_server,
 //                        busy, ...)
@@ -159,6 +167,7 @@
 #include <vector>
 
 #include "helm/mailbox.hpp"
+#include "proto/boot_image.hpp"
 #include "proto/envelope.hpp"
 #include "proto/link.hpp"
 #include "proto/group_policy.hpp"
@@ -228,6 +237,11 @@ public:
     [[nodiscard]] auto vtep_credential(const proto::VtepCredential& credential) const
         -> std::optional<std::vector<std::byte>>;
     [[nodiscard]] auto credential_revocations(const proto::CredentialRevocations& list) const
+        -> std::optional<std::vector<std::byte>>;
+    // `assignment` encoded with its descriptor signed first, then the
+    // whole record: harbor's one key stands for both the image key and
+    // the controller key (both signature fields are ignored).
+    [[nodiscard]] auto boot_image(const proto::BootImage& assignment) const
         -> std::optional<std::vector<std::byte>>;
 
 private:
@@ -303,6 +317,13 @@ struct SendFrameNotice {
     std::uint64_t sequence{0};
     std::string path;  // the frame, read when the action runs
 };
+// A hull image assigned to the server (link record 25): the file's
+// SHA-256 and size, signed as a release, inside a signed assignment.
+struct SendBootImage {
+    std::uint64_t assignment_version{0};
+    std::uint64_t image_version{0};
+    std::string path;  // the image, read when the action runs
+};
 struct ExpectOutcome {
     proto::CommandStatus status{proto::CommandStatus::ok};
 };
@@ -310,10 +331,10 @@ struct WaitReport {
     proto::ReportKind kind{proto::ReportKind::inventory};
 };
 
-using Action =
-    std::variant<SendCommand, SendMapUpdate, SendGroupPolicy, SendTunnelPeers, SendVpcConfig,
-                 SendGroupMembers, SendInstanceMetadata, SendSecurityPolicy, SendEdgeMapping,
-                 IssueCredential, SendRevocations, SendFrameNotice, ExpectOutcome, WaitReport>;
+using Action = std::variant<SendCommand, SendMapUpdate, SendGroupPolicy, SendTunnelPeers,
+                            SendVpcConfig, SendGroupMembers, SendInstanceMetadata,
+                            SendSecurityPolicy, SendEdgeMapping, IssueCredential, SendRevocations,
+                            SendFrameNotice, SendBootImage, ExpectOutcome, WaitReport>;
 
 // One script line: an action, nothing (blank or comment), or a message
 // saying what is wrong with it.

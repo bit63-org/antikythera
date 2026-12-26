@@ -19,11 +19,19 @@ namespace {
 
 constexpr std::array<int, 7> agent_caps{CAP_SYS_ADMIN, CAP_SETUID,       CAP_SETGID, CAP_CHOWN,
                                         CAP_FOWNER,    CAP_SYS_RESOURCE, CAP_KILL};
+// On kvm hull powers the host itself (HullPower, helm-kvm-guests task 11).
+constexpr std::array<int, 8> kvm_agent_caps{CAP_SYS_ADMIN, CAP_SETUID,  CAP_SETGID,
+                                            CAP_CHOWN,     CAP_FOWNER,  CAP_SYS_RESOURCE,
+                                            CAP_KILL,      CAP_SYS_BOOT};
 
 }  // namespace
 
 auto agent_capabilities() -> std::span<const int> {
     return agent_caps;
+}
+
+auto kvm_agent_capabilities() -> std::span<const int> {
+    return kvm_agent_caps;
 }
 
 auto drop_capabilities_except(std::span<const int> keep) -> std::expected<void, int> {

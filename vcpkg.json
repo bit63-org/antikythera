@@ -38,6 +38,15 @@
           "platform": "linux & x64"
         }
       ]
+    },
+    "dpdk": {
+      "description": "Build oar-net's DPDK poll-mode uplink (helm-kvm-guests task 8c) for NICs whose poll-mode driver runs on vfio-pci alone. Pulls in DPDK from the vcpkg registry. Linux only. Backs AK_HAS_DPDK.",
+      "dependencies": [
+        {
+          "name": "dpdk",
+          "platform": "linux"
+        }
+      ]
     }
   }
 }

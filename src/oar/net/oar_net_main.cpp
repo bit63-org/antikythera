@@ -137,6 +137,7 @@
 #include "oar/net/edge/packet_socket_port.hpp"
 #include "oar/net/edge/frame_port.hpp"
 #include "oar/net/uplink_endpoint.hpp"
+#include "oar/net/vfio_pmd_uplink.hpp"
 #include "oar/net/vfio_virtio_uplink.hpp"
 #include "oar/net/xdp_endpoint.hpp"
 #include "oar/net/mtu.hpp"
@@ -414,21 +415,21 @@ constexpr std::size_t udp_buffer_size = 65536;  // any UDP payload, so none is c
 constexpr auto no_wait = std::chrono::milliseconds{0};
 
 auto role_usage() -> int {
-    std::println(stderr,
-                 "usage: {} {} ADDR {} N {} N [{} N] {} ID:HEX [...] {} PATH {} A {} A {} E {} E "
-                 "{} SOCKET [...] [{} P] [{} N] [{} IFINDEX] [{} TUN]\n"
-                 "       [--serial TEXT [--firmware TEXT]] [--cell-id N]\n"
-                 "       [--xdp-underlay IFNAME | --uplink IFNAME|vfio:BDF [--uplink-prefix N]\n"
-                 "        [--uplink-gateway ADDR]]\n"
-                 "       [{} ADDR {} FILE {} FILE {} FILE [{} HOST:PORT ...]]\n"
-                 "       (or --edge CONFIG for the functions)\n"
-                 "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
-                 role_log, arg_vtep, arg_server_id, arg_underlay_mtu, arg_tunnel_overhead,
-                 arg_controller_key, arg_sideband, arg_addr, arg_helm_addr, arg_eid, arg_helm_eid,
-                 arg_function, arg_port, arg_source_ports, arg_scope, arg_metadata,
-                 arg_control_addr, arg_role_ca, arg_role_cert, arg_role_key, arg_frame_store,
-                 role_log, arg_socket, arg_nic_id, arg_mac, arg_mtu, arg_underlay_mtu,
-                 arg_tunnel_overhead, arg_tap);
+    std::println(
+        stderr,
+        "usage: {} {} ADDR {} N {} N [{} N] {} ID:HEX [...] {} PATH {} A {} A {} E {} E "
+        "{} SOCKET [...] [{} P] [{} N] [{} IFINDEX] [{} TUN]\n"
+        "       [--serial TEXT [--firmware TEXT]] [--cell-id N]\n"
+        "       [--xdp-underlay IFNAME | --uplink IFNAME|vfio:BDF|dpdk:BDF [--uplink-prefix N]\n"
+        "        [--uplink-gateway ADDR]]\n"
+        "       [{} ADDR {} FILE {} FILE {} FILE [{} HOST:PORT ...]]\n"
+        "       (or --edge CONFIG for the functions)\n"
+        "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
+        role_log, arg_vtep, arg_server_id, arg_underlay_mtu, arg_tunnel_overhead,
+        arg_controller_key, arg_sideband, arg_addr, arg_helm_addr, arg_eid, arg_helm_eid,
+        arg_function, arg_port, arg_source_ports, arg_scope, arg_metadata, arg_control_addr,
+        arg_role_ca, arg_role_cert, arg_role_key, arg_frame_store, role_log, arg_socket, arg_nic_id,
+        arg_mac, arg_mtu, arg_underlay_mtu, arg_tunnel_overhead, arg_tap);
     return exit_usage;
 }
 
@@ -523,7 +524,8 @@ struct RoleOptions {
     std::optional<std::string> edge;          // the edge config file: edge mode
     std::optional<std::string> xdp_underlay;  // the underlay netdev for AF_XDP
     // --uplink: a netdev the role owns outright, with no kernel address,
-    // or vfio:BDF, a virtio-net function it drives through VFIO: the role
+    // vfio:BDF, a virtio-net function it drives through VFIO, or dpdk:BDF,
+    // a NIC with a DPDK poll-mode driver: the role
     // answers neighbor discovery for the VTEP itself (kvm boards,
     // helm-kvm-guests task 8).
     std::optional<std::string> uplink;
@@ -734,7 +736,9 @@ auto open_underlay(const RoleOptions& opts)
     -> std::expected<std::unique_ptr<net::DatagramEndpoint>, std::string> {
     if (opts.uplink) {
         // vfio:BDF is a virtio-net function the role drives itself
-        // (task 8b); anything else is a netdev, AF_XDP else AF_PACKET.
+        // (task 8b), dpdk:BDF a NIC with a DPDK poll-mode driver (8c);
+        // anything else is a netdev, AF_XDP else AF_PACKET.
+        constexpr std::string_view dpdk_prefix = "dpdk:";
         constexpr std::string_view vfio_prefix = "vfio:";
         std::unique_ptr<net::UplinkPort> port;
         std::string description;
@@ -745,6 +749,17 @@ auto open_underlay(const RoleOptions& opts)
             }
             description =
                 std::format("virtio-net over VFIO, {} entries a ring", (*up)->queue_size());
+            port = std::move(*up);
+        } else if (opts.uplink->starts_with(dpdk_prefix)) {
+            const std::string pci = opts.uplink->substr(dpdk_prefix.size());
+            if (auto eal = net::init_dpdk(net::dpdk_args_for(pci)); !eal) {
+                return std::unexpected(std::format("uplink {}: {}", *opts.uplink, eal.error()));
+            }
+            auto up = net::VfioPmdUplink::create({.device = pci});
+            if (!up) {
+                return std::unexpected(std::format("uplink {}: {}", *opts.uplink, up.error()));
+            }
+            description = "DPDK poll-mode driver, polled every pass";
             port = std::move(*up);
         } else {
             auto opened = net::edge::open_frame_port(*opts.uplink, net::edge::EdgeIo::automatic, 0);
@@ -982,8 +997,9 @@ auto run_role(const RoleOptions& opts) -> int {
         (*role)->bulk_poll_fds(fds);
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(next_tick - net::VtepClock::now());
-        const int timeout =
-            more ? poll_now : static_cast<int>(std::max<std::int64_t>(0, wait.count()));
+        const int timeout = more || udp->poll_fd() < 0
+                                ? poll_now
+                                : static_cast<int>(std::max<std::int64_t>(0, wait.count()));
         if (::poll(fds.data(), fds.size(), timeout) < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1019,7 +1035,8 @@ auto run_role(const RoleOptions& opts) -> int {
         }
 
         bool underlay_more = false;
-        if ((fds[1].revents & POLLIN) != 0) {
+        // A poll-mode underlay (task 8c) has no fd: it is read every pass.
+        if (udp->poll_fd() < 0 || (fds[1].revents & POLLIN) != 0) {
             underlay_more = (*role)->pump(*udp, datagram, udp_budget, now) == udp_budget;
         }
 
@@ -1147,8 +1164,9 @@ auto run_edge(const RoleOptions& opts) -> int {
         (*role)->bulk_poll_fds(fds);  // after the rest: served by poll() below
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(next_tick - net::VtepClock::now());
-        const int timeout =
-            more ? poll_now : static_cast<int>(std::max<std::int64_t>(0, wait.count()));
+        const int timeout = more || udp->poll_fd() < 0
+                                ? poll_now
+                                : static_cast<int>(std::max<std::int64_t>(0, wait.count()));
         if (::poll(fds.data(), fds.size(), timeout) < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1182,7 +1200,7 @@ auto run_edge(const RoleOptions& opts) -> int {
             }
         }
         bool busy = false;
-        if ((fds[1].revents & POLLIN) != 0) {
+        if (udp->poll_fd() < 0 || (fds[1].revents & POLLIN) != 0) {
             busy = (*role)->pump(*udp, datagram, udp_budget, now) == udp_budget;
         }
         // The kernel hands receive blocks over on its own timer, so walk

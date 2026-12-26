@@ -119,6 +119,39 @@ if(AK_XDP)
 endif()
 target_compile_definitions(ak_oar_net PUBLIC AK_HAS_XDP=$<BOOL:${AK_HAS_XDP}>)
 
+# The DPDK poll-mode uplink (helm-kvm-guests task 8c): QUIET optional DPDK,
+# found through pkg-config (libdpdk.pc: Ubuntu's libdpdk-dev, or the vcpkg
+# `dpdk` feature). Its flags (-march, a forced include) go on the one
+# source that includes DPDK, an object library of its own, never on the
+# rest of oar-net. Without it oar/net/vfio_pmd_uplink.cpp builds stubs
+# that refuse. AK_DPDK=OFF skips the search.
+option(AK_DPDK "Build the DPDK poll-mode uplink when DPDK is found" ON)
+set(AK_HAS_DPDK OFF CACHE INTERNAL "DPDK found")
+if(AK_DPDK)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(LIBDPDK QUIET libdpdk>=22.11)
+  endif()
+  if(LIBDPDK_FOUND)
+    set(AK_HAS_DPDK ON CACHE INTERNAL "DPDK found")
+    message(STATUS "DPDK ${LIBDPDK_VERSION}: building the poll-mode uplink")
+  else()
+    message(STATUS "DPDK not found: no poll-mode uplink")
+  endif()
+endif()
+add_library(ak_oar_net_dpdk OBJECT oar/net/vfio_pmd_uplink.cpp)
+target_link_libraries(ak_oar_net_dpdk PRIVATE ak::common ak::warnings ak::hardening)
+target_compile_definitions(ak_oar_net_dpdk PUBLIC AK_HAS_DPDK=$<BOOL:${AK_HAS_DPDK}>)
+set_target_properties(ak_oar_net_dpdk PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(AK_HAS_DPDK)
+  # SYSTEM: DPDK's inline headers do not build under our warnings.
+  target_include_directories(ak_oar_net_dpdk SYSTEM PRIVATE ${LIBDPDK_INCLUDE_DIRS})
+  target_compile_options(ak_oar_net_dpdk PRIVATE ${LIBDPDK_CFLAGS_OTHER})
+  target_link_libraries(ak_oar_net PRIVATE ${LIBDPDK_LDFLAGS})
+endif()
+target_sources(ak_oar_net PRIVATE $<TARGET_OBJECTS:ak_oar_net_dpdk>)
+target_compile_definitions(ak_oar_net PUBLIC AK_HAS_DPDK=$<BOOL:${AK_HAS_DPDK}>)
+
 # ak_tls: mutually authenticated TLS 1.3 over TCP for the ControllerLink
 # (helm the client, the controller or harbor's test controller the server),
 # and a storage role's own key, certificate request and certificate

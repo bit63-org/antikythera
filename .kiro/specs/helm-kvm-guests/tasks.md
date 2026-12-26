@@ -129,10 +129,13 @@ processes.
   - 8b built: `VfioVirtioUplink` on hull's virtio-net driver in raw mode
     (rings up to 256, any ethertype, batched sends), the driver and VFIO
     access moved into the shared `ak_host_pci` library,
-    `ak-oar-net --uplink vfio:BDF`. Left: the `XdpUplink` hull kernel
-    fragment (after the BlueField-2 kernel changes land); 8c
-    `VfioPmdUplink` scaffold behind `AK_HAS_DPDK` with its
-    `DEPENDENCIES.md` entry
+    `ak-oar-net --uplink vfio:BDF`
+  - 8c built: `VfioPmdUplink` behind QUIET `AK_HAS_DPDK` (pkg-config
+    `libdpdk`, vcpkg `dpdk` feature, `DEPENDENCIES.md`), one queue each
+    way, tested on DPDK's `net_ring`; `ak-oar-net --uplink dpdk:BDF`,
+    the role polling an underlay that has no fd. Left: the `XdpUplink`
+    hull kernel fragment (after the BlueField-2 kernel changes land),
+    and the first real NIC (open question 1)
   - _Requirements: 6.2, 6.3_
 
 - [ ] 9. Control port

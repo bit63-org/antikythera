@@ -40,6 +40,7 @@ add_library(ak_oar_net
   oar/net/edge/packet_socket_port.cpp
   oar/net/edge/xdp_port.cpp
   oar/net/edge/frame_port.cpp
+  oar/net/uplink_endpoint.cpp
   oar/net/xdp.cpp
   oar/net/xdp_endpoint.cpp
   oar/net/security_rules.cpp

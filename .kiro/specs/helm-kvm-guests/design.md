@@ -303,6 +303,27 @@ socket or `AF_XDP` in harbor and on cards):
 vcpkg port, listed in `DEPENDENCIES.md`). The first host's NIC decides
 which implementation is built first (open question 1).
 
+- As built (task 8a, `oar/net/uplink_endpoint.hpp`): `UplinkPort` is
+  `edge::FramePort`, the raw-frame port the edge role already has
+  (`PacketSocketPort`, `XdpPort`), so every implementation above is a
+  `FramePort` and oar-net forwards on them through one
+  `DatagramEndpoint`, `UplinkEndpoint`. It owns the VTEP address on the
+  uplink and answers neighbor discovery for it itself, through the edge
+  role's `OutsideLink` in on-link mode with IPv4 turned off (ARP is
+  dropped unanswered: the underlay is IPv6). Destinations inside the
+  uplink prefix are resolved directly; the rest go to the configured
+  gateway, which must be inside the prefix. Received frames are taken
+  only if they are IPv6 UDP to the VTEP and port with a good checksum.
+  `ak-oar-net --uplink IF [--uplink-prefix N] [--uplink-gateway A]`
+  opens the interface with `open_frame_port` (AF_XDP, else AF_PACKET),
+  which is the `XdpUplink` path on a host whose NIC keeps its kernel
+  driver; it excludes `--xdp-underlay`, where the kernel owns the
+  address. Left for later parts: `VfioVirtioUplink` (8b) moves hull's
+  virtio-net transport out of `ak_hull` so oar-net can share it; the
+  hull kernel fragment for `XdpUplink` NIC drivers waits for the
+  BlueField-2 kernel changes to land; `VfioPmdUplink` and
+  `AK_HAS_DPDK` (8c) follow open question 1.
+
 ### Control port
 
 By preference the active helm guest gets a NIC function of its own: a

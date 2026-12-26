@@ -68,6 +68,9 @@ struct OutsideLinkConfig {
     Ipv4Address next_hop4{};
     std::optional<Ipv6Address> next_hop6;
     Ipv6Address self_vtep{};  // this role's VTEP, its rendezvous identity
+    // False for an IPv6-only link (the kvm underlay, helm-kvm-guests task
+    // 8): no IPv4 next hop is asked for and ARP is dropped unanswered.
+    bool ipv4{true};
     // A neighbor is re-asked after `reachable`, used until `stale`, then
     // forgotten; requests for one neighbor are at least `retry` apart.
     std::chrono::milliseconds reachable{std::chrono::seconds{30}};

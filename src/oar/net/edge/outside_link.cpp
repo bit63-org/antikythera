@@ -183,18 +183,24 @@ auto OutsideLink::answers_for(const EdgeAddress& address) const -> bool {
 
 auto OutsideLink::next_hop_for(const EdgeAddress& dst) const -> std::optional<EdgeAddress> {
     if (dst.family == proto::edge_family_ipv4) {
+        if (!_config.ipv4) {
+            return std::nullopt;
+        }
         if (_config.mode == EdgeMode::on_link &&
             in_prefix(dst.address, _config.outside4, _config.prefix4)) {
             return dst;
         }
         return v4_key(_config.next_hop4);
     }
-    if (!_config.outside6 || !_config.next_hop6) {
+    if (!_config.outside6) {
         return std::nullopt;
     }
     if (_config.mode == EdgeMode::on_link &&
         in_prefix(dst.address, *_config.outside6, _config.prefix6)) {
         return dst;
+    }
+    if (!_config.next_hop6) {
+        return std::nullopt;
     }
     return v6_key(*_config.next_hop6);
 }
@@ -236,7 +242,9 @@ auto OutsideLink::receive(std::span<const std::byte> frame, LinkClock::time_poin
     }
     const auto type = u16_at(frame, 12);
     if (type == nb::ethertype_arp) {
-        on_arp(frame);
+        if (_config.ipv4) {
+            on_arp(frame);
+        }
         return true;  // ARP is never the forwarder's
     }
     if (type == nb::ethertype_ipv6 && frame.size() >= eth_size + nb::ipv6_header_size + 4 &&
@@ -453,7 +461,10 @@ auto OutsideLink::tick(LinkClock::time_point now) -> void {
     }
     // Keep the next hops fresh: ask again once an entry passes reachable
     // (or was never there), so it never goes stale while in use.
-    std::vector<EdgeAddress> hops{v4_key(_config.next_hop4)};
+    std::vector<EdgeAddress> hops;
+    if (_config.ipv4) {
+        hops.push_back(v4_key(_config.next_hop4));
+    }
     if (_config.outside6 && _config.next_hop6) {
         hops.push_back(v6_key(*_config.next_hop6));
     }
@@ -495,7 +506,7 @@ auto OutsideLink::set_lan_edges(std::vector<Ipv6Address> up, LinkClock::time_poi
 }
 
 auto OutsideLink::next_hop_resolved() const -> bool {
-    if (!_neighbors.contains(v4_key(_config.next_hop4))) {
+    if (_config.ipv4 && !_neighbors.contains(v4_key(_config.next_hop4))) {
         return false;
     }
     return !_config.outside6 || !_config.next_hop6 ||

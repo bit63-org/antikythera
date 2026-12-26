@@ -205,6 +205,12 @@ inline constexpr std::uint8_t reply_hop_limit = 64;
                                   std::uint16_t src_port, std::uint16_t dst_port,
                                   std::span<const std::byte> payload) -> std::vector<std::byte>;
 
+// The TCP, UDP or ICMPv6 checksum of `l4` (its checksum field included)
+// over the IPv6 pseudo-header: 0 when `l4` carries a correct checksum.
+[[nodiscard]] auto ipv6_transport_checksum(const Ipv6Address& src, const Ipv6Address& dst,
+                                           std::uint8_t protocol,
+                                           std::span<const std::byte> l4) noexcept -> std::uint16_t;
+
 [[nodiscard]] auto build_ipv6_udp(const MacAddress& dst_mac, const MacAddress& src_mac,
                                   const Ipv6Address& src, const Ipv6Address& dst,
                                   std::uint16_t src_port, std::uint16_t dst_port,

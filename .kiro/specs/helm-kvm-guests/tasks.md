@@ -123,6 +123,13 @@ processes.
     `VfioPmdUplink` scaffold behind QUIET `AK_HAS_DPDK` with its
     `DEPENDENCIES.md` entry; the first real NIC's implementation follows
     open question 1
+  - 8a built: `UplinkEndpoint` (IPv6 VTEP with its own neighbor
+    discovery on a `FramePort`), `ak-oar-net --uplink`, veth test in
+    kernel-interop. Left: 8b `VfioVirtioUplink` sharing hull's
+    virtio-net transport (move it out of `ak_hull` first); the
+    `XdpUplink` hull kernel fragment (after the BlueField-2 kernel
+    changes land); 8c `VfioPmdUplink` scaffold behind `AK_HAS_DPDK`
+    with its `DEPENDENCIES.md` entry
   - _Requirements: 6.2, 6.3_
 
 - [ ] 9. Control port

@@ -452,6 +452,16 @@ helm disk (dedicated drive, e.g. a Dell BOSS or an M.2 NVMe; >= 32 GB)
   the disk is touched. The boot order is set through `efivars` on every
   host, since the installer runs on the host's own UEFI; Redfish
   `Boot.BootOrder` is left for firmware that rewrites it.
+- As built (task 10c, `hull/build-installer.sh`, `hull/install-smoke.sh`):
+  the installer's kernel is a new `host-installer` variant, the x86_64
+  card installer kernel plus the helm disk's controllers (NVMe, AHCI
+  through the SCSI disk layer). The UKI's command line is fixed, so
+  `--disk` is chosen when the installer is built. The smoke test runs
+  the installer under OVMF without Secure Boot (hull/boot-smoke.sh
+  covers that), then boots the written disk through the installer's
+  own entries: systemd-stub's PCR 13 is non-zero and hull-init finds
+  the helm guest image matching its descriptor (its signature waits
+  for the helm image keys of task 5b).
 
 ## Power
 

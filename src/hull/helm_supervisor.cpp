@@ -123,6 +123,25 @@ auto to_string(HelmImageError e) noexcept -> const char* {
     return "unknown";
 }
 
+auto match_helm_guest_image(std::span<const std::byte> descriptor, std::span<const std::byte> image)
+    -> std::expected<proto::HostImage, HelmImageError> {
+    const auto d = proto::decode_host_image(descriptor);
+    if (!d) {
+        return std::unexpected(HelmImageError::undecodable);
+    }
+    if (d->kind != proto::HostImageKind::helm_guest) {
+        return std::unexpected(HelmImageError::wrong_kind);
+    }
+    if (image.size() != d->size) {
+        return std::unexpected(HelmImageError::wrong_size);
+    }
+    const auto digest = sha256(image);
+    if (!digest || !std::ranges::equal(*digest, d->digest)) {
+        return std::unexpected(HelmImageError::wrong_digest);
+    }
+    return *d;
+}
+
 auto verify_helm_guest_image(std::span<const std::byte> descriptor,
                              std::span<const std::byte> image, const SignatureVerifier& image_keys)
     -> std::expected<proto::HostImage, HelmImageError> {
@@ -140,14 +159,19 @@ auto verify_helm_guest_image(std::span<const std::byte> descriptor,
                                    ? HelmImageError::unknown_key
                                    : HelmImageError::bad_signature);
     }
-    if (image.size() != d->size) {
-        return std::unexpected(HelmImageError::wrong_size);
+    return match_helm_guest_image(descriptor, image);
+}
+
+auto inspect_helm_guest_image(const fs::path& image)
+    -> std::expected<proto::HostImage, HelmImageError> {
+    auto descriptor_path = image;
+    descriptor_path += helm_guest_descriptor_suffix;
+    const auto descriptor = read_bounded(descriptor_path, proto::host_image_size);
+    const auto bytes = read_bounded(image, proto::max_host_image_size);
+    if (!descriptor || !bytes) {
+        return std::unexpected(HelmImageError::unreadable);
     }
-    const auto digest = sha256(image);
-    if (!digest || !std::ranges::equal(*digest, d->digest)) {
-        return std::unexpected(HelmImageError::wrong_digest);
-    }
-    return *d;
+    return match_helm_guest_image(*descriptor, *bytes);
 }
 
 auto load_helm_guest_image(const fs::path& image, const SignatureVerifier& image_keys)

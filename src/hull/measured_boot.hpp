@@ -107,6 +107,10 @@ using Sha256Digest = std::array<std::byte, 32>;
 // host's boot log) compares it with the value hull/build-image.sh
 // predicted at build time.
 inline constexpr std::uint32_t uki_pcr = 11;
+// On a kvm host, systemd-stub measures the boot slot's extra files (the
+// helm guest image and its descriptor, helm-kvm-guests task 10) into PCR
+// 13; hull-init prints it beside the image it found.
+inline constexpr std::uint32_t helm_guest_pcr = 13;
 
 // The SHA-256 bank value of `pcr` as the kernel shows it in
 // <sysfs>/class/tpm/tpm0/pcr-sha256/<pcr>, in lower case; nullopt when

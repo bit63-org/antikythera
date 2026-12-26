@@ -218,6 +218,11 @@ build also works against system packages. See
     against the v54.0 pin below.
 - The kernel is the hull (or hull-packet) variant of
   `harbor/kernel/build.sh --build` (see "hull kernel source").
+- A kvm host's installer (`hull/build-installer.sh`,
+  `hull/install-smoke.sh`, helm-kvm-guests task 10c) also needs `cpio`,
+  `e2fsprogs` (`mke2fs`, staged into the installer) and `gdisk`
+  (`sgdisk`, to read the written table back), and the host-installer
+  kernel variant.
 
 ### NVIDIA virtio-net controller — vendored into the card image
 - **Status**: not yet vendored. `card/vendor.manifest` lists vendored

@@ -106,6 +106,18 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("CONFIG_MODULES: forbidden", problems[0])
 
+    def test_host_installer_needs_the_helm_disk_controllers(self):
+        # helm-kvm-guests task 10c: the x86_64 card installer plus NVMe,
+        # AHCI, the ESP and UEFI variables; never for arm64.
+        base = dict(CONFIG_BLK_DEV_INITRD="y", CONFIG_RD_GZIP="y")
+        full = dict(base, **{name: "y" for name in cc.REQUIRED_HOST_INSTALLER})
+        self.assertEqual(cc.check(card_config("x86_64", **full), [], "host-installer", "x86_64"),
+                         [])
+        problems = cc.check(card_config("x86_64", **base), [], "host-installer", "x86_64")
+        self.assertIn("CONFIG_BLK_DEV_NVME: required built in (host-installer)", problems[0])
+        with self.assertRaises(ValueError):
+            cc.check(card_config(**full), [], "host-installer", "arm64")
+
     def test_dropped_fragment_option_is_reported(self):
         problems = cc.check(full_config(), [{"CONFIG_NEW": "y"}], "hull",
                             "x86_64")
@@ -211,6 +223,13 @@ class CardFragmentTest(unittest.TestCase):
     def test_installer_fragment_adds_the_initramfs(self):
         merged = load("card-installer.config")
         for name in cc.INSTALLER_CARD:
+            self.assertEqual(merged.get(name), "y", name)
+
+    def test_host_installer_fragment_adds_the_disk_controllers(self):
+        merged = self.fragments("x86_64")
+        merged.update(load("card-installer.config"))
+        merged.update(load("host-installer.config"))
+        for name in cc.REQUIRED_HOST_INSTALLER:
             self.assertEqual(merged.get(name), "y", name)
 
     def fragments(self, arch):

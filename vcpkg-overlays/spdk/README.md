@@ -52,6 +52,19 @@ iSCSI target.
   the storage VM adds the windows that client may map. It needs the
   libvfio-user overlay's patches 0003 to 0005. (`0006` is the iSCSI
   target's.)
+- **Patch `0008`:** ours, not upstream: SPDK's virtio-blk over
+  vfio-user endpoint (`vfu_tgt`, `vfu_device`) serves the host relay the
+  same way: `spdk_vfu_endpoint_opts` (`vsock_port`, `bar4_file`,
+  `dma_windows`, `irq_notify_fd`, `irq_notify_controller`) for
+  `spdk_vfu_create_endpoint_ext`, an attach callback, a delete with a
+  completion, a public `spdk/vfu_virtio_blk.h`, and `VIRTIO_BLK_F_RO`
+  for a bdev without writes. BAR4 is then the function's doorbell file
+  rather than a file of SPDK's. It also fixes BAR4 accesses a tenant can
+  reach: an access over 4 bytes to the common configuration overflowed
+  a 4-byte value, and one to the notification area or past BAR4
+  asserted; both now fail with `EINVAL` (the storage-vm-nvme virtio-blk
+  option). A device stopped on its own thread stops its ring poller at
+  once, before the device is freed.
 - **Options:** `configure-options.cmake`, shared with
   `.github/scripts/build-spdk.sh`. Everything that needs hardware or
   libraries the storage VM does not have is off (RDMA, FC, io_uring, Ceph,
@@ -75,5 +88,5 @@ portfile carries no antikythera copyright notice.
 
 To bump SPDK, change the three `*_REF` lines together (DPDK and ISA-L to
 the commits the new release's tree pins), set `version-string`, check
-whether patches `0001`, `0002`, `0004` and `0005` are upstream, refresh `0003` and `0007`, and re-run
+whether patches `0001`, `0002`, `0004` and `0005` are upstream, refresh `0003`, `0007` and `0008`, and re-run
 `.github/scripts/build-spdk.sh` and `spdk_link_test`.

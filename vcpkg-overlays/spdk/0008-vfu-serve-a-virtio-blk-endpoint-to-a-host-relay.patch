@@ -1,0 +1,623 @@
+Subject: [PATCH] vfu: serve a virtio-blk endpoint to a host relay
+
+antikythera's storage VM (storage-vm-nvme task 9) serves virtio-blk as
+well as NVMe to tenants through a host relay over vsock (patch 0007
+does it for nvmf's vfio-user transport). vfu_tgt and the virtio-blk
+device module get the same pieces:
+
+- spdk_vfu_create_endpoint_ext() with struct spdk_vfu_endpoint_opts:
+  "vsock_port" (VFU_TRANS_VSOCK; needs "bar4_file"), "bar4_file" (an
+  existing file of at least BAR4's size mapped as BAR4's device memory,
+  not truncated or removed, instead of creating <basename><name>_bar4:
+  the host's doorbell page, which the relay maps into the tenant),
+  "dma_windows" (vfu_setup_dma_windows()), "irq_notify_fd" and
+  "irq_notify_controller" (vfu_setup_irq_notify()).
+- spdk_vfu_set_attach_fn(): a process-wide callback run each time a
+  client attaches, before its messages, with the endpoint's name, so
+  the server adds the windows that client may map.
+- spdk_vfu_delete_endpoint_ext(): calls back on the app thread once
+  the endpoint's vfu context is destroyed, so the caller knows no DMA
+  reaches the windows any more before it unmaps them.
+- spdk_vfu_virtio_blk_create() in a new spdk/vfu_virtio_blk.h: the
+  endpoint and its bdev in one call, without the RPC; vfu_device gets a
+  map file to export it.
+- virtio-blk offers VIRTIO_BLK_F_RO when the bdev takes no writes, as
+  patch 0004 write-protects such a namespace.
+- BAR4 accesses the client sizes wrongly are refused: a common
+  configuration access of more than 4 bytes was copied into a 4-byte
+  value (a stack overflow a tenant could cause through the relay once
+  asserts are compiled out), and an MMIO access to the notification
+  area or past the regions hit only an assert.
+- virtio-blk stops its ring poller at once when the device is stopped
+  on the endpoint's own thread (a client hanging up, a reset, the
+  endpoint's deletion). The stop was always queued as a message, and
+  the caller then freed the device, so the poller could run once more
+  on freed memory; a tenant hanging up could cause it.
+
+Without the new options nothing changes. Not upstream.
+
+diff --git a/include/spdk/vfu_target.h b/include/spdk/vfu_target.h
+index 62c675f..50bcf05 100644
+--- a/include/spdk/vfu_target.h
++++ b/include/spdk/vfu_target.h
+@@ -258,6 +258,83 @@ int spdk_vfu_create_endpoint(const char *endpoint_name, const char *cpumask_str,
+  */
+ int spdk_vfu_delete_endpoint(const char *endpoint_name);
+ 
++/**
++ * How an endpoint is served (spdk_vfu_create_endpoint_ext()). Without
++ * them it listens on the UNIX socket "<basename><name>" and the device
++ * module makes its own device memory files, as spdk_vfu_create_endpoint()
++ * does.
++ */
++struct spdk_vfu_endpoint_opts {
++	/** sizeof(struct spdk_vfu_endpoint_opts), for compatibility. */
++	size_t opts_size;
++
++	/**
++	 * Non-zero: listen on this AF_VSOCK port (any CID) with libvfio-user's
++	 * vsock transport instead of a UNIX socket.
++	 */
++	uint32_t vsock_port;
++
++	/**
++	 * A device memory file to map as BAR4 instead of making one (a host
++	 * relay's doorbell page, which the client maps in its place). It must
++	 * exist and be at least the BAR's size; it is neither truncated nor
++	 * removed. NULL: the device module makes its own.
++	 */
++	const char *bar4_file;
++
++	/** DMA maps must name memory windows (vfu_setup_dma_windows()). */
++	bool dma_windows;
++
++	/**
++	 * Not -1: interrupts go out as notify records on this fd for
++	 * irq_notify_controller (vfu_setup_irq_notify()).
++	 */
++	int32_t irq_notify_fd;
++	uint32_t irq_notify_controller;
++};
++
++/**
++ * Fill opts with the defaults: a UNIX socket, no windows, no notify fd.
++ */
++void spdk_vfu_endpoint_opts_init(struct spdk_vfu_endpoint_opts *opts, size_t opts_size);
++
++/**
++ * Create a PCI endpoint served as opts says (NULL: as
++ * spdk_vfu_create_endpoint()).
++ *
++ * \return 0 on success, negative errno on failure.
++ */
++int spdk_vfu_create_endpoint_ext(const char *endpoint_name, const char *cpumask_str,
++				 const char *dev_type_name, const struct spdk_vfu_endpoint_opts *opts);
++
++/**
++ * The bar4_file the endpoint was created with, or NULL. For device
++ * modules' init.
++ */
++const char *spdk_vfu_get_endpoint_bar4_file(struct spdk_vfu_endpoint *endpoint);
++
++typedef void (*spdk_vfu_delete_cb)(void *cb_arg);
++
++/**
++ * Delete a PCI endpoint, and call cb on the app thread once it is gone:
++ * its vfu context destroyed, so no more DMA reaches the client's memory.
++ *
++ * \return 0 on success (cb follows), negative errno on failure (it does not).
++ */
++int spdk_vfu_delete_endpoint_ext(const char *endpoint_name, spdk_vfu_delete_cb cb, void *cb_arg);
++
++/**
++ * Called on the endpoint's thread for each client that attaches, before
++ * any of its messages, with the endpoint's name: the place to add the
++ * memory windows its DMA maps will name.
++ */
++typedef void (*spdk_vfu_attach_fn)(vfu_ctx_t *vfu_ctx, const char *endpoint_name, void *arg);
++
++/**
++ * Set the attach callback for every endpoint (NULL to clear).
++ */
++void spdk_vfu_set_attach_fn(spdk_vfu_attach_fn fn, void *arg);
++
+ /**
+  * Set the base path to create socket files.
+  *
+diff --git a/include/spdk/vfu_virtio_blk.h b/include/spdk/vfu_virtio_blk.h
+new file mode 100644
+index 0000000..daef80c
+--- /dev/null
++++ b/include/spdk/vfu_virtio_blk.h
+@@ -0,0 +1,38 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Clark Rawlins.
++ *   All rights reserved.
++ */
++
++/** \file
++ * virtio-blk over vfio-user, for callers that serve one without the RPC
++ */
++
++#ifndef SPDK_VFU_VIRTIO_BLK_H
++#define SPDK_VFU_VIRTIO_BLK_H
++
++#include "spdk/stdinc.h"
++#include "spdk/vfu_target.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * Create a virtio-blk endpoint served as opts says (NULL: a UNIX socket,
++ * as vfu_virtio_create_blk_endpoint) on bdev_name, a split ring of
++ * num_queues queues of qsize entries (0: the defaults). A bdev that takes
++ * no writes is offered read-only (VIRTIO_BLK_F_RO). Call on the thread
++ * that will own the bdev's descriptor. Delete it with
++ * spdk_vfu_delete_endpoint_ext().
++ *
++ * \return 0 on success, negative errno on failure (nothing is left).
++ */
++int spdk_vfu_virtio_blk_create(const char *name, const char *cpumask, const char *bdev_name,
++			       uint16_t num_queues, uint16_t qsize,
++			       const struct spdk_vfu_endpoint_opts *opts);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/vfu_tgt/spdk_vfu_tgt.map b/lib/vfu_tgt/spdk_vfu_tgt.map
+index 28563b2..807dbcc 100644
+--- a/lib/vfu_tgt/spdk_vfu_tgt.map
++++ b/lib/vfu_tgt/spdk_vfu_tgt.map
+@@ -8,6 +8,11 @@
+ 	spdk_vfu_register_endpoint_ops;
+ 	spdk_vfu_create_endpoint;
+ 	spdk_vfu_delete_endpoint;
++	spdk_vfu_endpoint_opts_init;
++	spdk_vfu_create_endpoint_ext;
++	spdk_vfu_get_endpoint_bar4_file;
++	spdk_vfu_delete_endpoint_ext;
++	spdk_vfu_set_attach_fn;
+ 	spdk_vfu_get_endpoint_id;
+ 	spdk_vfu_get_endpoint_name;
+ 	spdk_vfu_get_endpoint_by_name;
+diff --git a/lib/vfu_tgt/tgt_endpoint.c b/lib/vfu_tgt/tgt_endpoint.c
+index 806e59d..aa8d93b 100644
+--- a/lib/vfu_tgt/tgt_endpoint.c
++++ b/lib/vfu_tgt/tgt_endpoint.c
+@@ -29,6 +29,32 @@ static TAILQ_HEAD(, tgt_pci_device_ops) g_pci_device_ops = TAILQ_HEAD_INITIALIZE
+ static char g_endpoint_path_dirname[PATH_MAX] = "";
+ static uint32_t g_fini_endpoint_cnt = 0;
+ static spdk_vfu_fini_cb g_fini_cb = NULL;
++static spdk_vfu_attach_fn g_attach_fn = NULL;
++static void *g_attach_arg = NULL;
++
++void
++spdk_vfu_set_attach_fn(spdk_vfu_attach_fn fn, void *arg)
++{
++	g_attach_fn = fn;
++	g_attach_arg = arg;
++}
++
++void
++spdk_vfu_endpoint_opts_init(struct spdk_vfu_endpoint_opts *opts, size_t opts_size)
++{
++	struct spdk_vfu_endpoint_opts defaults = {
++		.opts_size = sizeof(defaults),
++		.vsock_port = 0,
++		.bar4_file = NULL,
++		.dma_windows = false,
++		.irq_notify_fd = -1,
++		.irq_notify_controller = 0,
++	};
++
++	memset(opts, 0, opts_size);
++	memcpy(opts, &defaults, spdk_min(opts_size, sizeof(defaults)));
++	opts->opts_size = opts_size;
++}
+ 
+ static struct spdk_vfu_endpoint_ops *
+ tgt_get_pci_device_ops(const char *device_type_name)
+@@ -164,6 +190,10 @@ tgt_accept_poller(void *ctx)
+ 
+ 	ret = vfu_attach_ctx(endpoint->vfu_ctx);
+ 	if (ret == 0) {
++		if (g_attach_fn) {
++			/* Before any of the client's messages: a DMA map may need a window added here. */
++			g_attach_fn(endpoint->vfu_ctx, endpoint->name, g_attach_arg);
++		}
+ 		ret = endpoint->ops.attach_device(endpoint);
+ 		if (!ret) {
+ 			SPDK_NOTICELOG("%s: attached successfully\n", spdk_vfu_get_endpoint_id(endpoint));
+@@ -346,7 +376,8 @@ tgt_endpoint_realize(struct spdk_vfu_endpoint *endpoint)
+ 		return ret;
+ 	}
+ 
+-	endpoint->vfu_ctx = vfu_create_ctx(VFU_TRANS_SOCK, endpoint->uuid, LIBVFIO_USER_FLAG_ATTACH_NB,
++	endpoint->vfu_ctx = vfu_create_ctx(endpoint->opts.vsock_port != 0 ? VFU_TRANS_VSOCK : VFU_TRANS_SOCK,
++					   endpoint->uuid, LIBVFIO_USER_FLAG_ATTACH_NB,
+ 					   endpoint, VFU_DEV_TYPE_PCI);
+ 	if (endpoint->vfu_ctx == NULL) {
+ 		SPDK_ERRLOG("%s: error creating libvfio-user context\n", spdk_vfu_get_endpoint_id(endpoint));
+@@ -444,6 +475,23 @@ tgt_endpoint_realize(struct spdk_vfu_endpoint *endpoint)
+ 		goto error;
+ 	}
+ 
++	if (endpoint->opts.dma_windows) {
++		ret = vfu_setup_dma_windows(endpoint->vfu_ctx);
++		if (ret < 0) {
++			SPDK_ERRLOG("vfu_ctx %p failed to setup dma windows\n", endpoint->vfu_ctx);
++			goto error;
++		}
++	}
++
++	if (endpoint->opts.irq_notify_fd != -1) {
++		ret = vfu_setup_irq_notify(endpoint->vfu_ctx, endpoint->opts.irq_notify_fd,
++					   endpoint->opts.irq_notify_controller);
++		if (ret < 0) {
++			SPDK_ERRLOG("vfu_ctx %p failed to setup irq notify\n", endpoint->vfu_ctx);
++			goto error;
++		}
++	}
++
+ 	if (endpoint->ops.reset_device) {
+ 		ret = vfu_setup_device_reset_cb(endpoint->vfu_ctx, tgt_device_reset_cb);
+ 		if (ret < 0) {
+@@ -556,6 +604,9 @@ tgt_endpoint_thread_try_exit(void *arg1)
+ 	spdk_vfu_fini_cb fini_cb;
+ 	int res;
+ 
++	spdk_vfu_delete_cb delete_cb;
++	void *delete_cb_arg;
++
+ 	res = endpoint->ops.destruct(endpoint);
+ 	if (res == -EAGAIN) {
+ 		/* Let's retry */
+@@ -566,7 +617,13 @@ tgt_endpoint_thread_try_exit(void *arg1)
+ 		SPDK_ERRLOG("Endpoint destruct failed with %d\n", res);
+ 	}
+ 
++	delete_cb = endpoint->delete_cb;
++	delete_cb_arg = endpoint->delete_cb_arg;
++	free(endpoint->bar4_file);
+ 	free(endpoint);
++	if (delete_cb) {
++		spdk_thread_send_msg(spdk_thread_get_app_thread(), delete_cb, delete_cb_arg);
++	}
+ 
+ 	pthread_mutex_lock(&g_endpoint_lock);
+ 	if (g_fini_cb) { /* called due to spdk_vfu_fini() */
+@@ -606,6 +663,20 @@ int
+ spdk_vfu_create_endpoint(const char *endpoint_name, const char *cpumask_str,
+ 			 const char *dev_type_name)
+ {
++	return spdk_vfu_create_endpoint_ext(endpoint_name, cpumask_str, dev_type_name, NULL);
++}
++
++const char *
++spdk_vfu_get_endpoint_bar4_file(struct spdk_vfu_endpoint *endpoint)
++{
++	return endpoint->bar4_file;
++}
++
++int
++spdk_vfu_create_endpoint_ext(const char *endpoint_name, const char *cpumask_str,
++			     const char *dev_type_name, const struct spdk_vfu_endpoint_opts *opts)
++{
++	struct spdk_vfu_endpoint_opts endpoint_opts;
+ 	char *basename;
+ 	char uuid[PATH_MAX] = "";
+ 	struct spdk_cpuset cpumask = {};
+@@ -634,8 +705,23 @@ spdk_vfu_create_endpoint(const char *endpoint_name, const char *cpumask_str,
+ 		return -ENOTSUP;
+ 	}
+ 
++	spdk_vfu_endpoint_opts_init(&endpoint_opts, sizeof(endpoint_opts));
++	if (opts) {
++		memcpy(&endpoint_opts, opts, spdk_min(opts->opts_size, sizeof(endpoint_opts)));
++		endpoint_opts.opts_size = sizeof(endpoint_opts);
++	}
++	if (endpoint_opts.irq_notify_fd < -1 || endpoint_opts.vsock_port == UINT32_MAX ||
++	    (endpoint_opts.vsock_port != 0 && endpoint_opts.bar4_file == NULL)) {
++		/* Over vsock no directory holds the device memory file, so it must be named. */
++		SPDK_ERRLOG("%s: bad vsock_port, bar4_file or irq_notify_fd\n", endpoint_name);
++		return -EINVAL;
++	}
++
+ 	basename = tgt_get_base_path();
+-	if (snprintf(uuid, sizeof(uuid), "%s%s", basename, endpoint_name) >= (int)sizeof(uuid)) {
++	if (endpoint_opts.vsock_port != 0) {
++		/* libvfio-user's vsock transport takes the port as its path. */
++		snprintf(uuid, sizeof(uuid), "%u", endpoint_opts.vsock_port);
++	} else if (snprintf(uuid, sizeof(uuid), "%s%s", basename, endpoint_name) >= (int)sizeof(uuid)) {
+ 		SPDK_ERRLOG("Resulting socket path for endpoint %s is too long: %s%s\n",
+ 			    endpoint_name, basename, endpoint_name);
+ 		return -EINVAL;
+@@ -645,9 +731,19 @@ spdk_vfu_create_endpoint(const char *endpoint_name, const char *cpumask_str,
+ 	if (!endpoint) {
+ 		return -ENOMEM;
+ 	}
++	endpoint->opts = endpoint_opts;
++	if (endpoint_opts.bar4_file) {
++		endpoint->bar4_file = strdup(endpoint_opts.bar4_file);
++		if (!endpoint->bar4_file) {
++			free(endpoint);
++			return -ENOMEM;
++		}
++	}
++	endpoint->opts.bar4_file = endpoint->bar4_file;
+ 
+ 	endpoint->endpoint_ctx = ops->init(endpoint, basename, endpoint_name);
+ 	if (!endpoint->endpoint_ctx) {
++		free(endpoint->bar4_file);
+ 		free(endpoint);
+ 		return -EINVAL;
+ 	}
+@@ -660,6 +756,7 @@ spdk_vfu_create_endpoint(const char *endpoint_name, const char *cpumask_str,
+ 	ret = tgt_endpoint_realize(endpoint);
+ 	if (ret) {
+ 		endpoint->ops.destruct(endpoint);
++		free(endpoint->bar4_file);
+ 		free(endpoint);
+ 		return ret;
+ 	}
+@@ -668,6 +765,7 @@ spdk_vfu_create_endpoint(const char *endpoint_name, const char *cpumask_str,
+ 	if (!endpoint->thread) {
+ 		endpoint->ops.destruct(endpoint);
+ 		vfu_destroy_ctx(endpoint->vfu_ctx);
++		free(endpoint->bar4_file);
+ 		free(endpoint);
+ 		return -EFAULT;
+ 	}
+@@ -697,6 +795,12 @@ spdk_vfu_create_endpoint(const char *endpoint_name, const char *cpumask_str,
+ 
+ int
+ spdk_vfu_delete_endpoint(const char *endpoint_name)
++{
++	return spdk_vfu_delete_endpoint_ext(endpoint_name, NULL, NULL);
++}
++
++int
++spdk_vfu_delete_endpoint_ext(const char *endpoint_name, spdk_vfu_delete_cb cb, void *cb_arg)
+ {
+ 	struct spdk_vfu_endpoint *endpoint;
+ 
+@@ -708,6 +812,8 @@ spdk_vfu_delete_endpoint(const char *endpoint_name)
+ 
+ 	SPDK_NOTICELOG("Destruct endpoint %s\n", endpoint_name);
+ 
++	endpoint->delete_cb = cb;
++	endpoint->delete_cb_arg = cb_arg;
+ 	pthread_mutex_lock(&g_endpoint_lock);
+ 	TAILQ_REMOVE(&g_endpoint, endpoint, link);
+ 	pthread_mutex_unlock(&g_endpoint_lock);
+diff --git a/lib/vfu_tgt/tgt_internal.h b/lib/vfu_tgt/tgt_internal.h
+index 0fa2770..1face73 100644
+--- a/lib/vfu_tgt/tgt_internal.h
++++ b/lib/vfu_tgt/tgt_internal.h
+@@ -26,6 +26,11 @@ struct spdk_vfu_endpoint {
+ 
+ 	struct spdk_thread		*thread;
+ 
++	struct spdk_vfu_endpoint_opts	opts;
++	char				*bar4_file;
++	spdk_vfu_delete_cb		delete_cb;
++	void				*delete_cb_arg;
++
+ 	TAILQ_ENTRY(spdk_vfu_endpoint)	link;
+ };
+ 
+diff --git a/module/vfu_device/Makefile b/module/vfu_device/Makefile
+index 1f001c4..d438b3d 100644
+--- a/module/vfu_device/Makefile
++++ b/module/vfu_device/Makefile
+@@ -16,6 +16,6 @@ ifeq ($(CONFIG_FSDEV),y)
+ C_SRCS += vfu_virtio_fs.c
+ endif
+ 
+-SPDK_MAP_FILE = $(SPDK_ROOT_DIR)/mk/spdk_blank.map
++SPDK_MAP_FILE = $(abspath $(CURDIR)/spdk_vfu_device.map)
+ 
+ include $(SPDK_ROOT_DIR)/mk/spdk.lib.mk
+diff --git a/module/vfu_device/spdk_vfu_device.map b/module/vfu_device/spdk_vfu_device.map
+new file mode 100644
+index 0000000..829b6d1
+--- /dev/null
++++ b/module/vfu_device/spdk_vfu_device.map
+@@ -0,0 +1,7 @@
++{
++	global:
++
++	spdk_vfu_virtio_blk_create;
++
++	local: *;
++};
+diff --git a/module/vfu_device/vfu_virtio.c b/module/vfu_device/vfu_virtio.c
+index c9b8093..a8f4b01 100644
+--- a/module/vfu_device/vfu_virtio.c
++++ b/module/vfu_device/vfu_virtio.c
+@@ -1259,8 +1259,23 @@ virtio_vfu_access_bar4(vfu_ctx_t *vfu_ctx, char *buf, size_t count,
+ 		      spdk_vfu_get_endpoint_id(virtio_endpoint->endpoint),
+ 		      is_write ? "write" : "read", start, end - 1, count);
+ 
++	/*
++	 * The client chooses count and pos: a register access is at most 4
++	 * bytes in the common configuration and 8 elsewhere. Anything else is
++	 * refused rather than copied into a 4-byte value (the asserts below
++	 * vanish in a release build).
++	 */
++	if (count == 0 || count > 8 || pos < 0) {
++		errno = EINVAL;
++		return -1;
++	}
++
+ 	if (end < VIRTIO_PCI_COMMON_CFG_OFFSET + VIRTIO_PCI_COMMON_CFG_LENGTH) {
+ 		/* virtio PCI common configuration */
++		if (count > 4) {
++			errno = EINVAL;
++			return -1;
++		}
+ 		return virtio_vfu_pci_common_cfg(virtio_endpoint, buf, count, pos, is_write);
+ 	} else if (start >= VIRTIO_PCI_ISR_ACCESS_OFFSET &&
+ 		   end < VIRTIO_PCI_ISR_ACCESS_OFFSET + VIRTIO_PCI_ISR_ACCESS_LENGTH) {
+@@ -1273,14 +1288,16 @@ virtio_vfu_access_bar4(vfu_ctx_t *vfu_ctx, char *buf, size_t count,
+ 	} else if (start >= VIRTIO_PCI_NOTIFICATIONS_OFFSET &&
+ 		   end < VIRTIO_PCI_NOTIFICATIONS_OFFSET + VIRTIO_PCI_NOTIFICATIONS_LENGTH) {
+ 		/* Notifications */
+-		/* Sparse mmap region by default, there are no MMIO R/W messages */
+-		assert(false);
+-		return count;
+-	} else {
+-		assert(false);
++		/*
++		 * Sparse mmap region by default, there are no MMIO R/W messages
++		 * from a VMM; a client that sends one anyway is refused.
++		 */
++		errno = EINVAL;
++		return -1;
+ 	}
+ 
+-	return 0;
++	errno = EINVAL;
++	return -1;
+ }
+ 
+ int
+@@ -1489,33 +1506,55 @@ vfu_virtio_endpoint_setup(struct vfu_virtio_endpoint *virtio_endpoint,
+ 			  struct vfu_virtio_ops *ops)
+ {
+ 	char path[PATH_MAX] = "";
++	const char *bar4_file;
++	struct stat st;
+ 	int ret;
+ 
+ 	if (!ops) {
+ 		return -EINVAL;
+ 	}
+ 
+-	ret = snprintf(path, PATH_MAX, "%s%s_bar4", basename, endpoint_name);
++	bar4_file = spdk_vfu_get_endpoint_bar4_file(endpoint);
++	if (bar4_file) {
++		/* The caller's file (a host relay's doorbell page): used as it is. */
++		ret = snprintf(path, PATH_MAX, "%s", bar4_file);
++	} else {
++		ret = snprintf(path, PATH_MAX, "%s%s_bar4", basename, endpoint_name);
++	}
+ 	if (ret < 0 || ret >= PATH_MAX) {
+ 		SPDK_ERRLOG("%s: error to get socket path: %s.\n", basename, spdk_strerror(errno));
+ 		return -EINVAL;
+ 	}
+ 
+-	ret = open(path, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
+-	if (ret == -1) {
+-		SPDK_ERRLOG("%s: failed to open device memory at %s.\n",
+-			    path, spdk_strerror(errno));
+-		return ret;
+-	}
+-	unlink(path);
+-
+-	virtio_endpoint->devmem_fd = ret;
+-	ret = ftruncate(virtio_endpoint->devmem_fd, VIRTIO_PCI_BAR4_LENGTH);
+-	if (ret != 0) {
+-		SPDK_ERRLOG("%s: error to ftruncate file %s.\n", path,
+-			    spdk_strerror(errno));
+-		close(virtio_endpoint->devmem_fd);
+-		return ret;
++	if (bar4_file) {
++		ret = open(path, O_RDWR | O_CLOEXEC);
++		if (ret == -1) {
++			SPDK_ERRLOG("%s: failed to open device memory: %s.\n", path, spdk_strerror(errno));
++			return -errno;
++		}
++		virtio_endpoint->devmem_fd = ret;
++		if (fstat(virtio_endpoint->devmem_fd, &st) != 0 || st.st_size < VIRTIO_PCI_BAR4_LENGTH) {
++			SPDK_ERRLOG("%s: device memory is smaller than BAR4.\n", path);
++			close(virtio_endpoint->devmem_fd);
++			return -EINVAL;
++		}
++	} else {
++		ret = open(path, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
++		if (ret == -1) {
++			SPDK_ERRLOG("%s: failed to open device memory at %s.\n",
++				    path, spdk_strerror(errno));
++			return ret;
++		}
++		unlink(path);
++
++		virtio_endpoint->devmem_fd = ret;
++		ret = ftruncate(virtio_endpoint->devmem_fd, VIRTIO_PCI_BAR4_LENGTH);
++		if (ret != 0) {
++			SPDK_ERRLOG("%s: error to ftruncate file %s.\n", path,
++				    spdk_strerror(errno));
++			close(virtio_endpoint->devmem_fd);
++			return ret;
++		}
+ 	}
+ 
+ 	virtio_endpoint->doorbells = mmap(NULL, VIRTIO_PCI_NOTIFICATIONS_LENGTH, PROT_READ | PROT_WRITE,
+diff --git a/module/vfu_device/vfu_virtio_blk.c b/module/vfu_device/vfu_virtio_blk.c
+index 9fd7a02..9d4e74c 100644
+--- a/module/vfu_device/vfu_virtio_blk.c
++++ b/module/vfu_device/vfu_virtio_blk.c
+@@ -21,6 +21,7 @@
+ #include "spdk/string.h"
+ #include "spdk/likely.h"
+ #include "spdk/pci_ids.h"
++#include "spdk/vfu_virtio_blk.h"
+ 
+ #include "vfu_virtio_internal.h"
+ 
+@@ -138,6 +139,13 @@ virtio_blk_stop(struct vfu_virtio_endpoint *virtio_endpoint)
+ 	}
+ 
+ 	SPDK_DEBUGLOG(vfu_virtio_blk, "%s stopping\n", spdk_vfu_get_endpoint_id(virtio_endpoint->endpoint));
++	/* On the endpoint's thread (a client hanging up, a reset, the endpoint's
++	 * deletion), stop now: the caller frees the device next, and a queued
++	 * stop would let the ring poller run once more on the freed device. */
++	if (spdk_get_thread() == virtio_endpoint->thread) {
++		_virtio_blk_stop_msg(blk_endpoint);
++		return 0;
++	}
+ 	spdk_thread_send_msg(virtio_endpoint->thread, _virtio_blk_stop_msg, blk_endpoint);
+ 	return 0;
+ }
+@@ -437,6 +445,11 @@ virtio_blk_get_supported_features(struct vfu_virtio_endpoint *virtio_endpoint)
+ 		features |= (1ULL << VIRTIO_BLK_F_FLUSH);
+ 	}
+ 
++	/* A bdev that takes no writes is a read-only disk to the driver. */
++	if (!spdk_bdev_io_type_supported(bdev, SPDK_BDEV_IO_TYPE_WRITE)) {
++		features |= (1ULL << VIRTIO_BLK_F_RO);
++	}
++
+ 	return features;
+ }
+ 
+@@ -542,6 +555,24 @@ vfu_virtio_blk_add_bdev(const char *name, const char *bdev_name,
+ 	return 0;
+ }
+ 
++int
++spdk_vfu_virtio_blk_create(const char *name, const char *cpumask, const char *bdev_name,
++			   uint16_t num_queues, uint16_t qsize,
++			   const struct spdk_vfu_endpoint_opts *opts)
++{
++	int rc;
++
++	rc = spdk_vfu_create_endpoint_ext(name, cpumask, "virtio_blk", opts);
++	if (rc) {
++		return rc;
++	}
++	rc = vfu_virtio_blk_add_bdev(name, bdev_name, num_queues, qsize, false);
++	if (rc < 0) {
++		spdk_vfu_delete_endpoint(name);
++	}
++	return rc;
++}
++
+ static int
+ vfu_virtio_blk_endpoint_destruct(struct spdk_vfu_endpoint *endpoint)
+ {

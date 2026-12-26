@@ -90,7 +90,11 @@ the file descriptors, wire eventfds) and nothing else:
    device (Cloud Hypervisor's ivshmem device; task 2 confirms its version
    and hot-plug, and adds them by a carried patch if missing). The
    storage VM's agent maps the window's BAR through sysfs (`resource2`)
-   and tells SPDK the window's ID.
+   and tells SPDK the window's ID. Which windows a controller may map
+   comes from hull: a window record in page 0 of the function's doorbell
+   file (`proto/storage_vm_layout.hpp`), which the tenant never maps and
+   the storage VM reads each time a client attaches, so a controller
+   resolves only its own tenant's windows even if the relay were wrong.
 3. **The relay is the tenant's vfio-user server.** It runs libvfio-user
    with a pass-through device: every message from the tenant's Cloud
    Hypervisor goes to the storage VM over vsock, after rewriting:

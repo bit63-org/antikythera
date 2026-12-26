@@ -65,6 +65,7 @@
 #include "hull/vmm_launcher.hpp"
 #include "proto/host_image.hpp"
 #include "proto/report.hpp"
+#include "proto/storage_vm_layout.hpp"
 
 namespace ak::hull {
 
@@ -87,28 +88,20 @@ namespace ak::hull {
     return helm_guest_vm_id_base | (0x10U + number);
 }
 
-inline constexpr std::uint32_t storage_vm_cid = 3;
-// vsock ports. The storage VM's controller for function f listens on
-// storage_vm_controller_port(f) (libvfio-user's vsock transport, one
-// port per controller), where hull connects for the relay. The storage
-// VM connects out to the notify port (hull's listener, handed to the
-// relay) and listens on the oar-blk sideband port helm reaches through
-// hull.
-inline constexpr std::uint32_t storage_vm_notify_port = 2049;
-inline constexpr std::uint32_t storage_vm_sideband_port = 2050;
-inline constexpr std::uint32_t storage_vm_controller_port_base = 4096;
-[[nodiscard]] constexpr auto storage_vm_controller_port(std::uint16_t function) noexcept
-    -> std::uint32_t {
-    return storage_vm_controller_port_base + function;
-}
-
-// Window IDs run from 1 to max_storage_vm_windows; window n is VMM device
-// "ak-win-<n>" at PCI segment 1 + (n - 1) / 31, device 1 + (n - 1) % 31
-// (device 0 of a segment is its host bridge). Function f's doorbell page
-// is device "ak-db-<f>" at segment 3 + f / 31, device 1 + f % 31. A
-// storage VM has storage_vm_pci_segments segments: its own devices on 0.
-inline constexpr std::uint32_t max_storage_vm_windows = 62;
-inline constexpr std::uint16_t storage_vm_pci_segments = 6;
+// vsock ports, window and doorbell slots: proto/storage_vm_layout.hpp,
+// which the storage VM shares. The storage VM's controller for function f
+// listens on storage_vm_controller_port(f) (libvfio-user's vsock
+// transport, one port per controller), where hull connects for the relay.
+// The storage VM connects out to the notify port (hull's listener, handed
+// to the relay) and listens on the oar-blk sideband port helm reaches
+// through hull.
+using proto::max_storage_vm_windows;
+using proto::storage_vm_cid;
+using proto::storage_vm_controller_port;
+using proto::storage_vm_controller_port_base;
+using proto::storage_vm_notify_port;
+using proto::storage_vm_pci_segments;
+using proto::storage_vm_sideband_port;
 inline constexpr std::uint64_t storage_vm_memlock_margin = std::uint64_t{256} << 20U;
 
 [[nodiscard]] auto window_device_id(std::uint32_t window) -> std::string;
@@ -127,7 +120,7 @@ struct WindowAddress {
 // doorbell write is a store its reactor sees. The files outlive storage
 // VM restarts, since a tenant keeps its mapping: <dir>/sv-<n>/fn-<f>,
 // directory 0711, files 0660 owned by root with the VMM's group.
-inline constexpr std::uint64_t storage_vm_doorbell_size = 0x4000;
+using proto::storage_vm_doorbell_size;
 [[nodiscard]] auto doorbell_device_id(std::uint16_t function) -> std::string;
 [[nodiscard]] auto doorbell_address(std::uint16_t function) -> WindowAddress;
 [[nodiscard]] auto doorbell_file(const std::filesystem::path& dir, std::uint8_t number,

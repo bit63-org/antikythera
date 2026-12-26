@@ -101,10 +101,8 @@ auto window_device_id(std::uint32_t window) -> std::string {
 }
 
 auto window_address(std::uint32_t window) -> WindowAddress {
-    constexpr std::uint32_t per_segment = 31;
-    const auto n = window - 1;
-    return WindowAddress{.segment = static_cast<std::uint16_t>(1 + (n / per_segment)),
-                         .device = static_cast<std::uint8_t>(1 + (n % per_segment))};
+    const auto slot = proto::storage_vm_window_slot(window);
+    return WindowAddress{.segment = slot.segment, .device = slot.device};
 }
 
 auto doorbell_device_id(std::uint16_t function) -> std::string {
@@ -112,9 +110,8 @@ auto doorbell_device_id(std::uint16_t function) -> std::string {
 }
 
 auto doorbell_address(std::uint16_t function) -> WindowAddress {
-    constexpr std::uint32_t per_segment = 31;
-    return WindowAddress{.segment = static_cast<std::uint16_t>(3 + (function / per_segment)),
-                         .device = static_cast<std::uint8_t>(1 + (function % per_segment))};
+    const auto slot = proto::storage_vm_doorbell_slot(function);
+    return WindowAddress{.segment = slot.segment, .device = slot.device};
 }
 
 auto doorbell_file(const fs::path& dir, std::uint8_t number, std::uint16_t function) -> fs::path {

@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // .kiro/specs/storage-vm-nvme/ task 7: the AK bdev in a running SPDK app.
-// SPDK starts once for the whole module, with no hugepages and no PCI
-// (anonymous memory, IOVA as VA), so it runs unprivileged on a CI VM.
+// SPDK starts once for the whole module (tests/spdk_test_app.hpp).
 // I/O goes through SPDK's bdev layer, as an NVMe-oF namespace would send
 // it: the IEEE 1619 vector 10 ciphertext lands in the backend, reads come
 // back decrypted on the reactor, requests past max_transfer_bytes are
@@ -31,6 +30,7 @@
 
 #include "oar/blk/spdk/ak_bdev.hpp"
 #include "oar/blk/volume_engine.hpp"
+#include "spdk_test_app.hpp"
 
 extern "C" {
 #include <spdk/bdev.h>
@@ -139,108 +139,13 @@ private:
     std::shared_ptr<std::atomic<bool>> _gone;
 };
 
-// SPDK on a thread of its own for the whole test module.
-class App {
-public:
-    App() {
-        _thread = std::thread{[this] {
-            spdk_app_opts opts{};
-            spdk_app_opts_init(&opts, sizeof(opts));
-            opts.name = "ak_bdev_test";
-            opts.no_huge = true;
-            opts.mem_size = 1024;  // MiB of anonymous memory: iobuf pools take most
-            opts.no_pci = true;
-            opts.rpc_addr = nullptr;
-            opts.reactor_mask = "0x1";
-            opts.print_level = SPDK_LOG_WARN;
-            // SPDK's default bdev_io pool is sized for a storage server;
-            // a test needs a few hundred, which fit in the memory above.
-            spdk_bdev_opts bopts{};
-            spdk_bdev_get_opts(&bopts, sizeof(bopts));
-            bopts.bdev_io_pool_size = 1024;
-            bopts.bdev_io_cache_size = 64;
-            // As the storage VM runs: no module reads a tenant's volume to
-            // look for partition tables or RAID labels.
-            bopts.bdev_auto_examine = false;
-            static_cast<void>(spdk_bdev_set_opts(&bopts));
-            const int rc = spdk_app_start(&opts, started, this);
-            if (!_ready) {
-                _started.set_value(false);
-            }
-            static_cast<void>(rc);
-            spdk_app_fini();
-        }};
-        _ready_ok = _started.get_future().get();
-    }
-    App(const App&) = delete;
-    auto operator=(const App&) -> App& = delete;
-    App(App&&) = delete;
-    auto operator=(App&&) -> App& = delete;
-    ~App() {
-        if (_ready_ok) {
-            run([] { spdk_app_stop(0); });
-        }
-        _thread.join();
-    }
-
-    [[nodiscard]] auto ok() const -> bool { return _ready_ok; }
-
-    // Runs `f` on the app thread and waits for it.
-    auto run(std::move_only_function<void()> f) -> void {
-        std::promise<void> done;
-        auto fut = done.get_future();
-        call([&f, &done] {
-            f();
-            done.set_value();
-        });
-        fut.wait();
-    }
-
-    // Runs `start(finish)` on the app thread; waits until finish(v) runs
-    // (from any later callback on that thread) and returns v.
-    template<typename T>
-    auto await(std::move_only_function<void(std::move_only_function<void(T)>)> start) -> T {
-        auto p = std::make_shared<std::promise<T>>();
-        auto fut = p->get_future();
-        call([&start, p] { start([p](T v) { p->set_value(std::move(v)); }); });
-        BOOST_REQUIRE(fut.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
-        return fut.get();
-    }
-
-private:
-    static auto started(void* arg) -> void {
-        auto* self = static_cast<App*>(arg);
-        self->_app_thread = spdk_get_thread();
-        self->_ready = true;
-        self->_started.set_value(true);
-    }
-
-    auto call(std::move_only_function<void()> f) -> void {
-        auto* heap = new std::move_only_function<void()>(std::move(f));
-        BOOST_REQUIRE(spdk_thread_send_msg(
-                          _app_thread,
-                          [](void* arg) {
-                              auto* fn = static_cast<std::move_only_function<void()>*>(arg);
-                              (*fn)();
-                              delete fn;
-                          },
-                          heap) == 0);
-    }
-
-    std::thread _thread;
-    std::promise<bool> _started;
-    bool _ready{false};
-    bool _ready_ok{false};
-    spdk_thread* _app_thread{nullptr};
-};
-
-App* g_app = nullptr;
+ak::test::SpdkApp* g_app = nullptr;
 
 struct Global {
-    std::unique_ptr<App> app;
+    std::unique_ptr<ak::test::SpdkApp> app;
     std::unique_ptr<blk::BackendWorker> worker;
     Global() {
-        app = std::make_unique<App>();
+        app = std::make_unique<ak::test::SpdkApp>();
         worker = blk::BackendWorker::create();
         g_app = app.get();
     }

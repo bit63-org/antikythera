@@ -721,6 +721,10 @@ auto run(const helm::HelmConfig& cfg) -> int {
     std::unique_ptr<helm::HttpBootRunner> http_boot;
     // Nor does it answer DHCP or HTTP on the host port (Requirement 3.1:
     // the host is parked).
+    if (cfg.http_boot && card_parks) {
+        std::println(stderr, "{}: http-boot: host parked, not serving on {}", log_name,
+                     *cfg.http_boot);
+    }
     if (cfg.http_boot && images && !card_parks) {
         helm::HttpBootConfig http{};
         http.client_mac = *cfg.http_boot_mac;

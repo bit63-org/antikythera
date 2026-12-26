@@ -117,6 +117,9 @@ class VmCmdlineTest(unittest.TestCase):
         self.assertTrue(user[0].startswith("user,id=oob,"))
         self.assertIn("guestfwd=tcp:10.0.2.100:443-cmd:", user[0])
         self.assertIn("guestfwd=tcp:10.0.2.101:7443-cmd:", user[0])
+        # Both slots refused, the card falls back to the OOB port.
+        oob = self.value_of(self.cmdline("card"), "-device", "netdev=oob")
+        self.assertEqual(oob, ["virtio-net-pci,netdev=oob,mac=52:54:bf:00:ff:00,bootindex=2"])
 
     def test_an_arm64_card_uses_virt_and_tcg(self):
         args = self.cmdline("card", BF2_ARCH="arm64", BF2_CARD_ACCEL="tcg")

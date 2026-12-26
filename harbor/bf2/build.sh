@@ -111,6 +111,9 @@ address oob0 10.0.2.15/24 via 10.0.2.2
 CONF
 
 # The host port's MAC on the host side (vm.sh mac 0 1).
+# The host firmware policy helm checks on every card boot (Requirement
+# 3.2); harbor/bluefield2.sh up gives ak-bmc-sim a BIOS that matches it.
+host_http="NIC.Slot.2-1-1" host_boot="NIC.HttpDevice.1-1"
 cat >"${out}/helm.conf" <<CONF
 server-id 7
 profile bluefield2
@@ -135,6 +138,8 @@ card-status /sys/block/vda/device
 bmc-redfish 10.0.2.100:443
 bmc-pin ${pin}
 bmc-credentials /var/lib/ak/bmc.credentials
+host-firmware-http ${host_http}
+host-firmware-boot ${host_boot}
 CONF
 pack_args=()
 [[ -n "${pack}" ]] && pack_args=(--pack "${pack}")

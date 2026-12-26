@@ -143,7 +143,9 @@ card_args() {
         [[ -f "${run}/bmc.port" ]] && bmc_port="$(cat "${run}/bmc.port")"
         printf '%s\n' -netdev "user,id=oob,guestfwd=tcp:10.0.2.100:443-cmd:${fwd} ${bmc_port},guestfwd=tcp:10.0.2.101:7443-cmd:${fwd} ${BF2_CONTROLLER_PORT:-7443}"
     fi
-    printf '%s\n' -device "virtio-net-pci,netdev=oob,mac=52:54:bf:00:ff:00"
+    # Second in boot order: with both slots refused, the card's UEFI falls
+    # back to HTTP Boot over this port (Requirement 5.4).
+    printf '%s\n' -device "virtio-net-pci,netdev=oob,mac=52:54:bf:00:ff:00,bootindex=2"
     while read -r name; do
         printf '%s\n' -device "pcie-root-port,id=cf${i},chassis=$((64 + i)),slot=$((64 + i))" \
             -netdev "stream,id=${name},server=on,addr.type=unix,addr.path=${run}/${name}.sock" \

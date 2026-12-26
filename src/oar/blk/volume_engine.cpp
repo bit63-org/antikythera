@@ -163,7 +163,8 @@ auto BackendWorker::post(Task task) -> void {
     }
     const std::uint64_t one = 1;
     // EAGAIN only when the counter is near overflow: it is already set.
-    static_cast<void>(::write(_event_fd, &one, sizeof(one)));
+    // A named result: fortify's warn_unused_result ignores a void cast.
+    [[maybe_unused]] const auto wrote = ::write(_event_fd, &one, sizeof(one));
 }
 
 auto BackendWorker::attach(VolumeEngine* engine) -> void {
@@ -214,7 +215,7 @@ auto BackendWorker::run() -> void {
         for (int i = 0; i < n; ++i) {
             if (events.at(static_cast<std::size_t>(i)).data.ptr == nullptr) {
                 std::uint64_t v = 0;
-                static_cast<void>(::read(_event_fd, &v, sizeof(v)));
+                [[maybe_unused]] const auto got = ::read(_event_fd, &v, sizeof(v));
             }
             // A backend's wake fd: its poll() runs at the top of the loop.
         }

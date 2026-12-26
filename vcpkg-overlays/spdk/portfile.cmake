@@ -27,6 +27,7 @@ vcpkg_from_git(
         0003-makefile-do-not-install-the-python-package.patch
         0004-nvmf-write-protect-a-namespace-whose-bdev-takes-no-writes.patch
         0005-nvmf-let-a-subsystem-set-its-firmware-revision.patch
+        0006-iscsi-add-an-api-for-embedding-the-target.patch
         0007-nvmf-vfio-user-serve-a-host-relay-over-vsock.patch
 )
 vcpkg_from_git(

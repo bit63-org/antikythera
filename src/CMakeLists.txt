@@ -739,9 +739,10 @@ if(AK_HAS_VFU_WINDOWS)
     # tests' stand-in drive, and nvme among them) and the blobstore;
     # spdk_event_nvmf the NVMe-oF target as an app subsystem (the
     # storage VM's controllers, and the drive admin test's loopback
-    # drive).
+    # drive); spdk_event_iscsi the iSCSI target (attachments a guest's
+    # firmware boots from, dpu-profiles task 8).
     pkg_check_modules(SPDK_WHOLE QUIET spdk_nvmf spdk_env_dpdk spdk_event spdk_event_bdev
-      spdk_event_nvmf)
+      spdk_event_nvmf spdk_event_iscsi)
     pkg_check_modules(SPDK_SYS QUIET spdk_syslibs)
   endif()
   if(SPDK_WHOLE_FOUND AND SPDK_SYS_FOUND)
@@ -769,7 +770,8 @@ if(AK_HAS_SPDK)
   add_library(ak_oar_blk_spdk oar/blk/spdk/ak_bdev.cpp oar/blk/spdk/drive_admin.cpp
     oar/blk/spdk/lvol_backend.cpp oar/blk/spdk/storage_transport.cpp
     oar/blk/spdk/storage_vm_endpoints.cpp
-    oar/blk/spdk/volume_controller.cpp oar/blk/spdk/attach_keys.cpp)
+    oar/blk/spdk/volume_controller.cpp oar/blk/spdk/attach_keys.cpp
+    oar/blk/spdk/iscsi_target.cpp)
   add_library(ak::oar_blk_spdk ALIAS ak_oar_blk_spdk)
   target_link_libraries(ak_oar_blk_spdk
     PUBLIC ak::oar_blk ak::spdk

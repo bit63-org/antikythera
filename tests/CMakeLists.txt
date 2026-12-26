@@ -518,11 +518,16 @@ if(AK_HAS_SPDK)
   # Task 9: the storage VM's oar-blk role as helm drives it.
   ak_add_test(storage_role_test SOURCES storage_role_test.cpp LIBS ak::oar_blk_spdk_role)
   target_compile_options(storage_role_test PRIVATE -Wno-pedantic)
+  # dpu-profiles task 8: a volume's iSCSI target as a guest's initiator
+  # sees it (the test's own minimal initiator, CHAP over loopback).
+  ak_add_test(iscsi_target_test SOURCES iscsi_target_test.cpp
+              LIBS ak::oar_blk_spdk OpenSSL::Crypto)
+  target_compile_options(iscsi_target_test PRIVATE -Wno-pedantic)
   # Two of these SPDK apps started at once fail to start (spdk_app_start
   # with default options; seen under ctest -j4): never run them side by
   # side.
   set_tests_properties(ak_bdev_test lvol_backend_test drive_admin_test
-                       volume_controller_test storage_role_test
+                       volume_controller_test storage_role_test iscsi_target_test
                        PROPERTIES RESOURCE_LOCK spdk_app)
 endif()
 

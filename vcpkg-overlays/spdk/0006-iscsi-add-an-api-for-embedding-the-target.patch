@@ -1,0 +1,357 @@
+Subject: [PATCH] iscsi: add an API for embedding the target
+
+antikythera's oar-blk serves each volume attachment as its own iSCSI
+target node (dpu-profiles task 8, storage-vm-nvme task 17): one LUN on
+the volume's bdev, one allowed initiator name, CHAP required with a
+per-attachment secret. The iSCSI target can only be configured over
+JSON-RPC; its C functions are internal to lib/iscsi and some need
+g_iscsi's mutex, whose struct is private. An application that drives
+SPDK in-process would otherwise have to talk JSON-RPC to itself, with
+the secrets crossing a socket.
+
+spdk/iscsi_target.h adds four calls that take the steps the RPCs take:
+create and open a portal group, remove one, create a target node with
+its initiator group and CHAP group under one tag (nothing left behind
+on failure), and remove a target node with its groups, wiping the CHAP
+secrets before they are freed (the RPC path frees them unwiped).
+Initiator groups take any address: in antikythera the network rule in
+front of the target (eswitch or oar-net) is the address check. No
+existing behaviour changes.
+
+diff --git a/include/spdk/iscsi_target.h b/include/spdk/iscsi_target.h
+new file mode 100644
+index 0000000..6640b3b
+--- /dev/null
++++ b/include/spdk/iscsi_target.h
+@@ -0,0 +1,97 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Clark Rawlins.
++ *   All rights reserved.
++ */
++
++/** \file
++ * Embedding the iSCSI target: portal groups and single-initiator target
++ * nodes with CHAP, created and destroyed from C, for applications that
++ * configure the target per attachment rather than through JSON-RPC.
++ *
++ * Every function runs on the application thread, as the iSCSI RPCs do,
++ * and only after the iscsi subsystem has started.
++ */
++
++#ifndef SPDK_ISCSI_TARGET_H
++#define SPDK_ISCSI_TARGET_H
++
++#include "spdk/stdinc.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * Create a portal group with one portal and start listening on it.
++ *
++ * \param tag Portal group tag, unique and greater than zero.
++ * \param host Address to listen on.
++ * \param port Port to listen on.
++ *
++ * \return 0 on success, or a negated errno value.
++ */
++int spdk_iscsi_target_add_portal_group(int tag, const char *host, const char *port);
++
++/**
++ * Stop listening and destroy a portal group. Target nodes that map it
++ * lose the mapping.
++ *
++ * \return 0 on success, or -ENOENT if no group has this tag.
++ */
++int spdk_iscsi_target_remove_portal_group(int tag);
++
++struct spdk_iscsi_target_opts {
++	/** Size of this structure */
++	size_t size;
++	/** Target IQN */
++	const char *name;
++	/** Bdev served as LUN 0 */
++	const char *bdev_name;
++	/**
++	 * Tag for this target's initiator group and CHAP group, unique and
++	 * greater than zero; both are created with the target and destroyed
++	 * with it.
++	 */
++	int tag;
++	/** Portal group the target is reachable through */
++	int portal_group_tag;
++	/** The one initiator name allowed to log in */
++	const char *initiator_name;
++	/** CHAP name the initiator presents and the secret it proves */
++	const char *chap_user;
++	const char *chap_secret;
++	/**
++	 * Mutual CHAP: the name and secret the target proves to the
++	 * initiator, or NULL for one-way CHAP.
++	 */
++	const char *mutual_user;
++	const char *mutual_secret;
++	/** Queue depth per connection, 0 for the target's default */
++	int queue_depth;
++};
++
++/**
++ * Create a target node with one LUN that only `initiator_name` may
++ * reach, and only with CHAP. On failure nothing is left behind.
++ *
++ * \return 0 on success, or a negated errno value.
++ */
++int spdk_iscsi_target_add(const struct spdk_iscsi_target_opts *opts);
++
++typedef void (*spdk_iscsi_target_remove_cb)(void *cb_arg, int rc);
++
++/**
++ * Log out the target's sessions and destroy it, its initiator group and
++ * its CHAP group (secrets wiped), then call `cb_fn`.
++ *
++ * \param name Target IQN.
++ * \param tag The tag the target was created with.
++ */
++void spdk_iscsi_target_remove(const char *name, int tag, spdk_iscsi_target_remove_cb cb_fn,
++			      void *cb_arg);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* SPDK_ISCSI_TARGET_H */
+diff --git a/lib/iscsi/Makefile b/lib/iscsi/Makefile
+index dbf3bd3..be453ef 100644
+--- a/lib/iscsi/Makefile
++++ b/lib/iscsi/Makefile
+@@ -13,7 +13,7 @@ CFLAGS += -I$(SPDK_ROOT_DIR)/lib
+ C_SRCS = conn.c \
+ 	 init_grp.c iscsi.c param.c portal_grp.c \
+ 	 tgt_node.c iscsi_subsystem.c \
+-	 iscsi_rpc.c task.c
++	 iscsi_rpc.c task.c embed.c
+ LIBNAME = iscsi
+ LOCAL_SYS_LIBS = -lcrypto
+ 
+diff --git a/lib/iscsi/embed.c b/lib/iscsi/embed.c
+new file mode 100644
+index 0000000..0897aa2
+--- /dev/null
++++ b/lib/iscsi/embed.c
+@@ -0,0 +1,199 @@
++/*   SPDX-License-Identifier: BSD-3-Clause
++ *   Copyright (C) 2026 Clark Rawlins.
++ *   All rights reserved.
++ */
++
++/* spdk/iscsi_target.h: the steps the iSCSI RPCs take, as C calls. */
++
++#include "spdk/iscsi_target.h"
++#include "spdk/log.h"
++#include "spdk/util.h"
++
++#include "iscsi/iscsi.h"
++#include "iscsi/init_grp.h"
++#include "iscsi/portal_grp.h"
++#include "iscsi/tgt_node.h"
++
++int
++spdk_iscsi_target_add_portal_group(int tag, const char *host, const char *port)
++{
++	struct spdk_iscsi_portal_grp *pg;
++	struct spdk_iscsi_portal *portal;
++	int rc;
++
++	if (tag <= 0 || host == NULL || port == NULL) {
++		return -EINVAL;
++	}
++	if (iscsi_portal_grp_find_by_tag(tag) != NULL) {
++		return -EEXIST;
++	}
++	pg = iscsi_portal_grp_create(tag, false);
++	if (pg == NULL) {
++		return -ENOMEM;
++	}
++	portal = iscsi_portal_create(host, port);
++	if (portal == NULL) {
++		iscsi_portal_grp_release(pg);
++		return -EADDRINUSE;
++	}
++	iscsi_portal_grp_add_portal(pg, portal);
++	rc = iscsi_portal_grp_open(pg, false);
++	if (rc != 0) {
++		iscsi_portal_grp_release(pg);
++		return rc < 0 ? rc : -EIO;
++	}
++	rc = iscsi_portal_grp_register(pg);
++	if (rc != 0) {
++		iscsi_portal_grp_release(pg);
++		return rc < 0 ? rc : -EEXIST;
++	}
++	return 0;
++}
++
++int
++spdk_iscsi_target_remove_portal_group(int tag)
++{
++	struct spdk_iscsi_portal_grp *pg;
++
++	pg = iscsi_portal_grp_unregister(tag);
++	if (pg == NULL) {
++		return -ENOENT;
++	}
++	iscsi_tgt_node_delete_map(pg, NULL);
++	iscsi_portal_grp_release(pg);
++	return 0;
++}
++
++static void
++iscsi_target_wipe_auth_group(struct spdk_iscsi_auth_group *group)
++{
++	struct spdk_iscsi_auth_secret *secret;
++
++	/* The names and secrets only: the list links are still needed to free
++	 * the entries. */
++	TAILQ_FOREACH(secret, &group->secret_head, tailq) {
++		spdk_memset_s(secret->user, sizeof(secret->user), 0, sizeof(secret->user));
++		spdk_memset_s(secret->secret, sizeof(secret->secret), 0, sizeof(secret->secret));
++		spdk_memset_s(secret->muser, sizeof(secret->muser), 0, sizeof(secret->muser));
++		spdk_memset_s(secret->msecret, sizeof(secret->msecret), 0, sizeof(secret->msecret));
++	}
++}
++
++static void
++iscsi_target_remove_groups(int tag)
++{
++	struct spdk_iscsi_init_grp *ig;
++	struct spdk_iscsi_auth_group *group;
++
++	ig = iscsi_init_grp_unregister(tag);
++	if (ig != NULL) {
++		iscsi_tgt_node_delete_map(NULL, ig);
++		iscsi_init_grp_destroy(ig);
++	}
++	pthread_mutex_lock(&g_iscsi.mutex);
++	group = iscsi_find_auth_group_by_tag(tag);
++	if (group != NULL) {
++		iscsi_target_wipe_auth_group(group);
++		iscsi_delete_auth_group(group);
++	}
++	pthread_mutex_unlock(&g_iscsi.mutex);
++}
++
++int
++spdk_iscsi_target_add(const struct spdk_iscsi_target_opts *opts)
++{
++	struct spdk_iscsi_auth_group *group = NULL;
++	struct spdk_iscsi_tgt_node *target;
++	char *initiators[1];
++	char *masks[1];
++	const char *bdevs[1];
++	int luns[1] = { 0 };
++	int pg_tags[1];
++	int ig_tags[1];
++	bool mutual;
++	int rc;
++
++	if (opts == NULL || opts->size < sizeof(*opts) || opts->name == NULL ||
++	    opts->bdev_name == NULL || opts->tag <= 0 || opts->portal_group_tag <= 0 ||
++	    opts->initiator_name == NULL || opts->chap_user == NULL || opts->chap_secret == NULL ||
++	    (opts->mutual_user == NULL) != (opts->mutual_secret == NULL)) {
++		return -EINVAL;
++	}
++	if (iscsi_portal_grp_find_by_tag(opts->portal_group_tag) == NULL) {
++		return -ENOENT;
++	}
++	if (iscsi_find_tgt_node(opts->name) != NULL || iscsi_init_grp_find_by_tag(opts->tag) != NULL) {
++		return -EEXIST;
++	}
++	mutual = opts->mutual_user != NULL;
++
++	/* Address checks are the network's job (the eswitch or oar-net rule);
++	 * the initiator group names the one initiator. */
++	initiators[0] = (char *)opts->initiator_name;
++	masks[0] = (char *)"ANY";
++	rc = iscsi_init_grp_create_from_initiator_list(opts->tag, 1, initiators, 1, masks);
++	if (rc != 0) {
++		return rc < 0 ? rc : -EINVAL;
++	}
++
++	pthread_mutex_lock(&g_iscsi.mutex);
++	rc = iscsi_add_auth_group(opts->tag, &group);
++	if (rc == 0) {
++		rc = iscsi_auth_group_add_secret(group, opts->chap_user, opts->chap_secret,
++						 opts->mutual_user, opts->mutual_secret);
++	}
++	pthread_mutex_unlock(&g_iscsi.mutex);
++	if (rc != 0) {
++		iscsi_target_remove_groups(opts->tag);
++		return rc;
++	}
++
++	bdevs[0] = opts->bdev_name;
++	pg_tags[0] = opts->portal_group_tag;
++	ig_tags[0] = opts->tag;
++	target = iscsi_tgt_node_construct(-1, opts->name, NULL, pg_tags, ig_tags, 1, bdevs, luns, 1,
++					  opts->queue_depth > 0 ? opts->queue_depth : (int)g_iscsi.MaxQueueDepth,
++					  false, true, mutual, opts->tag, false, false);
++	if (target == NULL) {
++		iscsi_target_remove_groups(opts->tag);
++		return -EINVAL;
++	}
++	return 0;
++}
++
++struct iscsi_target_remove_ctx {
++	int tag;
++	spdk_iscsi_target_remove_cb cb_fn;
++	void *cb_arg;
++};
++
++static void
++iscsi_target_removed(void *cb_arg, int rc)
++{
++	struct iscsi_target_remove_ctx *ctx = cb_arg;
++
++	iscsi_target_remove_groups(ctx->tag);
++	if (ctx->cb_fn != NULL) {
++		ctx->cb_fn(ctx->cb_arg, rc);
++	}
++	free(ctx);
++}
++
++void
++spdk_iscsi_target_remove(const char *name, int tag, spdk_iscsi_target_remove_cb cb_fn, void *cb_arg)
++{
++	struct iscsi_target_remove_ctx *ctx;
++
++	ctx = calloc(1, sizeof(*ctx));
++	if (ctx == NULL) {
++		iscsi_target_remove_groups(tag);
++		if (cb_fn != NULL) {
++			cb_fn(cb_arg, -ENOMEM);
++		}
++		return;
++	}
++	ctx->tag = tag;
++	ctx->cb_fn = cb_fn;
++	ctx->cb_arg = cb_arg;
++	iscsi_shutdown_tgt_node_by_name(name, iscsi_target_removed, ctx);
++}
+diff --git a/lib/iscsi/spdk_iscsi.map b/lib/iscsi/spdk_iscsi.map
+index b51102f..0395952 100644
+--- a/lib/iscsi/spdk_iscsi.map
++++ b/lib/iscsi/spdk_iscsi.map
+@@ -6,5 +6,11 @@
+ 	spdk_iscsi_fini;
+ 	spdk_iscsi_config_json;
+ 
++	# Embedding the target (spdk/iscsi_target.h)
++	spdk_iscsi_target_add_portal_group;
++	spdk_iscsi_target_remove_portal_group;
++	spdk_iscsi_target_add;
++	spdk_iscsi_target_remove;
++
+ 	local: *;
+ };

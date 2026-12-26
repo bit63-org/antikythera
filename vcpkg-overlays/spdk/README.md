@@ -39,6 +39,12 @@ iSCSI target.
   gains `fr`, the firmware revision Identify Controller and the Firmware
   Slot Information log page report (empty keeps SPDK's version). The
   storage VM reports the oar-blk release (Requirement 2.1).
+- **Patch `0006`:** ours: `spdk/iscsi_target.h`, four calls that create
+  and remove iSCSI portal groups and single-initiator, CHAP-only target
+  nodes from C, taking the steps the iSCSI RPCs take (and wiping CHAP
+  secrets on removal, which the RPC path does not). oar-blk creates one
+  target node per volume attachment in-process; without it the target
+  can only be configured over JSON-RPC.
 - **Patch `0007`:** ours, not upstream: a vfio-user listener can serve
   the host relay over vsock (listen opts `vsock_port`, `doorbells`,
   `dma_windows`, `irq_notify_fd`, `irq_notify_controller`), and

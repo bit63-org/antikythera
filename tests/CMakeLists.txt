@@ -116,6 +116,7 @@ ak_add_test(ethernet_mailbox_test SOURCES ethernet_mailbox_test.cpp LIBS ak::hul
 ak_add_test(ethernet_mailbox_vsock_test SOURCES ethernet_mailbox_test.cpp LIBS ak::hull ak::helm)
 target_compile_definitions(ethernet_mailbox_vsock_test PRIVATE AK_TEST_OVER_VSOCK)
 ak_add_test(vsock_link_test SOURCES vsock_link_test.cpp LIBS ak::hull ak::helm)
+ak_add_test(vsock_binding_test SOURCES vsock_binding_test.cpp LIBS ak::helm)
 ak_add_test(virtio_net_driver_test SOURCES virtio_net_driver_test.cpp
             LIBS ak::hull ak::helm ak::oar_net)
 ak_add_test(vfio_virtio_uplink_test SOURCES vfio_virtio_uplink_test.cpp LIBS ak::oar_net)

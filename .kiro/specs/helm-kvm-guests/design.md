@@ -300,6 +300,13 @@ one `FrameLink`:
 - Sidebands: one vsock port per software board, connected by hull to that
   board's Unix socket, carrying `SocketBinding` packets as harbor does.
   The guest cannot connect to any port hull has not wired.
+- As built (task 5b-2, `helm/vsock_binding.hpp`): helm.conf names the
+  ports, `mailbox-vsock 1024` and `slot N vsock:1025 ...` (no ARGV:
+  hull runs the board). The mailbox link redials whenever hull hangs up,
+  at most once a second, and helm takes the epoch from each hello,
+  since hull numbers promotions and helm boots no hull of its own. A
+  sideband that does not connect (hull has not promoted this guest yet)
+  is a slot not yet up, retried on every check as for any board.
 
 ## Networking
 

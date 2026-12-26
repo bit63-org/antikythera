@@ -19,9 +19,12 @@
 //   tenants' VMMs have already faulted in (tenants on kvm are prefaulted).
 // - Its command line is the board's program, then `--sideband <dir>/
 //   <board>/sideband.sock` and one `--function <dir>/<board>/
-//   function-<n>.sock` per function (vfio_user_socket()), then hull.conf's
-//   `args`. The role's own settings (its underlay address, its uplink)
-//   come with the uplink work (task 8).
+//   function-<n>.sock` per function (vfio_user_socket()); for oar-net,
+//   `--uplink` as resolve_board_uplinks() found it and, when the control
+//   port is a VLAN on the uplink, `--control-vlan <n> --control-function
+//   <dir>/oar-net/control.sock` (task 9); then hull.conf's `args`.
+// - A VFIO uplink's IOMMU group is the board's while it runs (its
+//   /dev/vfio/<group> chowned to the board's UID, back to root after).
 // - The run directory is 0711 and the board's own, so tenants' VMMs can
 //   reach a function socket only once hull has made that socket theirs
 //   (VmmHandle::grant_socket), function by function, as with VFIO groups.
@@ -66,6 +69,7 @@ struct BoardLaunchConfig {
     std::uint32_t pids_max{256};
     std::vector<PathRule> extra_paths;  // e.g. shared libraries of a dynamic build
     int stderr_fd{-1};
+    std::filesystem::path vfio_dir{"/dev/vfio"};  // where uplink groups are given
 };
 
 // The board's program, as configured.
@@ -82,6 +86,16 @@ struct BoardLaunchConfig {
 // Its sideband socket: <dir>/<board>/sideband.sock.
 [[nodiscard]] auto board_sideband(const std::filesystem::path& dir, proto::SoftwareBoard board)
     -> std::filesystem::path;
+// oar-net's control-port function socket: <dir>/oar-net/control.sock.
+[[nodiscard]] auto board_control_socket(const std::filesystem::path& dir) -> std::filesystem::path;
+
+// Fills oar-net's `uplink` and `uplink_group` from sysfs (task 8): a VFIO
+// uplink must be alone in its IOMMU group and is `vfio:BDF` when it is a
+// virtio-net function (vendor 0x1af4), `dpdk:BDF` otherwise; an xdp
+// uplink is the netdev its kernel driver made. Other boards are left.
+[[nodiscard]] auto resolve_board_uplinks(std::vector<BoardRule>& boards,
+                                         const std::filesystem::path& sysfs)
+    -> std::expected<void, std::string>;
 
 // One running board.
 class BoardProcess {

@@ -208,7 +208,7 @@ BOOST_AUTO_TEST_CASE(doorbells_are_made_once_and_kept,
     const StorageVmRule rule{.number = 2, .cpus = {6, 7, 8}, .slot = 4, .functions = 2};
     const auto devices = ak::hull::prepare_doorbells(dir, rule, ::getgid());
     BOOST_TEST_REQUIRE(devices.has_value());
-    BOOST_TEST_REQUIRE(devices->size() == 2U);
+    BOOST_TEST_REQUIRE(devices->size() == 3U);
     const auto& d1 = (*devices)[1];
     BOOST_TEST(d1.id == "ak-db-1");
     BOOST_TEST(d1.file == dir / "sv-2" / "fn-1");
@@ -216,6 +216,18 @@ BOOST_AUTO_TEST_CASE(doorbells_are_made_once_and_kept,
     BOOST_TEST(d1.segment == 3U);
     BOOST_TEST(d1.device == 2U);
     BOOST_TEST(fs::file_size(d1.file) == ak::hull::storage_vm_doorbell_size);
+    // The record table is its own device, past the doorbells.
+    const auto& rec = (*devices)[2];
+    BOOST_TEST(rec.id == "ak-rec");
+    BOOST_TEST(rec.file == dir / "sv-2" / "records");
+    BOOST_TEST(rec.file == ak::hull::record_file(dir, 2));
+    BOOST_TEST(rec.size == ak::proto::storage_vm_record_table_size);
+    BOOST_TEST(rec.segment == 5U);
+    BOOST_TEST(rec.device == 31U);
+    BOOST_TEST(fs::file_size(rec.file) == ak::proto::storage_vm_record_table_size);
+    BOOST_TEST(((fs::status(rec.file).permissions() & fs::perms::mask) ==
+                (fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read |
+                 fs::perms::group_write)));
     BOOST_TEST(((fs::status(d1.file).permissions() & fs::perms::mask) ==
                 (fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read |
                  fs::perms::group_write)));

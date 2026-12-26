@@ -14,6 +14,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <optional>
 #include <span>
@@ -156,6 +157,11 @@ auto StorageVmEndpoints::doorbell_path(std::uint16_t function) const -> fs::path
     return _config.pci_root / pci_device_name(slot.segment, slot.device) / "resource2";
 }
 
+auto StorageVmEndpoints::records_path() const -> fs::path {
+    const auto slot = proto::storage_vm_record_slot;
+    return _config.pci_root / pci_device_name(slot.segment, slot.device) / "resource2";
+}
+
 auto StorageVmEndpoints::window_path(std::uint32_t window) const -> fs::path {
     const auto slot = proto::storage_vm_window_slot(window);
     return _config.pci_root / pci_device_name(slot.segment, slot.device) / "resource2";
@@ -219,13 +225,20 @@ auto StorageVmEndpoints::on_attach(void* vfu_ctx, std::string_view traddr) -> vo
     // windows can go too.
     drop(h);
     h.vfu_ctx = vfu_ctx;
-    const auto page = map_file(doorbell_path(*function), false);
+    // sysfs BAR files can only be mapped, not read.
+    const auto table = map_file(records_path(), false);
     std::expected<std::vector<std::uint32_t>, proto::WindowRecordError> record =
         std::unexpected(proto::WindowRecordError::truncated);
-    if (page.base != nullptr) {
-        record = proto::decode_window_record(
-            std::span{static_cast<const std::byte*>(page.base), page.size});
-        ::munmap(page.base, page.size);
+    if (table.base != nullptr) {
+        const auto offset = proto::storage_vm_record_offset(*function);
+        if (*function < proto::max_storage_vm_functions &&
+            offset + proto::storage_vm_record_stride <= table.size) {
+            std::array<std::byte, proto::storage_vm_record_stride> slot{};
+            std::memcpy(slot.data(), static_cast<const std::byte*>(table.base) + offset,
+                        slot.size());
+            record = proto::decode_window_record(slot);
+        }
+        ::munmap(table.base, table.size);
     }
     if (!record) {
         ++_stats.bad_records;

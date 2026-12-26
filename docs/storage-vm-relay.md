@@ -59,10 +59,13 @@ with `EINVAL`.
   in the file, and every area must fit in it. Any other mmap offer has its
   `MMAP` and `CAPS` flags cleared, since no fd crosses vsock; the tenant
   then reads and writes those regions through messages.
-- Page 0 of the doorbell file is outside every sparse area SPDK offers,
-  so the tenant never maps it. hull keeps the controller's window record
-  there (`proto/storage_vm_layout.hpp`); the storage VM reads it when the
-  relay's stream attaches and adds only those windows to the controller.
+- The tenant's VMM gets the whole doorbell file through `SCM_RIGHTS` and
+  can map or write any of it, so nothing the storage VM trusts lives
+  there. The controller's window record (`proto/storage_vm_layout.hpp`)
+  is in the storage VM's record table, `<doorbell dir>/sv-<n>/records`,
+  its own ivshmem device that only hull and the storage VM's VMM open;
+  the storage VM reads it when the relay's stream attaches and adds only
+  those windows to the controller.
 - `DMA_READ` and `DMA_WRITE` from the storage VM are refused with `EPERM`:
   every DMA goes through a window, and the relay never touches tenant
   memory on the storage VM's behalf.

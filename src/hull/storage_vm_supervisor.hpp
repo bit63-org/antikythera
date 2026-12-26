@@ -125,9 +125,15 @@ using proto::storage_vm_doorbell_size;
 [[nodiscard]] auto doorbell_address(std::uint16_t function) -> WindowAddress;
 [[nodiscard]] auto doorbell_file(const std::filesystem::path& dir, std::uint8_t number,
                                  std::uint16_t function) -> std::filesystem::path;
-// Creates storage VM `rule.number`'s doorbell files, or keeps those that
-// exist (their contents too), and gives them group `gid`: the ivshmem
-// devices for its configuration. The errno on failure.
+// Storage VM n's window record table (proto/storage_vm_layout.hpp):
+// <dir>/sv-<n>/records, root's with the VMM's group, 0660, device
+// "ak-rec". Never given to a tenant.
+[[nodiscard]] auto record_file(const std::filesystem::path& dir, std::uint8_t number)
+    -> std::filesystem::path;
+inline constexpr std::string_view record_device_id = "ak-rec";
+// Creates storage VM `rule.number`'s doorbell files and record table, or
+// keeps those that exist (their contents too), and gives them group
+// `gid`: the ivshmem devices for its configuration. The errno on failure.
 [[nodiscard]] auto prepare_doorbells(const std::filesystem::path& dir, const StorageVmRule& rule,
                                      gid_t gid) -> std::expected<std::vector<IvshmemDevice>, int>;
 

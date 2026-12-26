@@ -47,19 +47,24 @@ private:
 
 }  // namespace
 
-auto write_window_record(int doorbell, std::span<const std::uint32_t> windows) -> bool {
+auto write_window_record(int records, std::uint16_t function,
+                         std::span<const std::uint32_t> windows) -> bool {
     std::vector<std::byte> record = windows.empty()
                                         ? std::vector<std::byte>(proto::window_record_size)
                                         : proto::encode_window_record(windows);
     if (record.empty()) {
         return false;
     }
-    // One write at offset 0. The storage VM reads it only when the relay
+    if (function >= proto::max_storage_vm_functions) {
+        return false;
+    }
+    // One write at the function's slot. The storage VM reads it only when the relay
     // connects, which comes after this; zeroing it on detach comes after
     // the relay has dropped the controller.
     ssize_t n = -1;
     do {
-        n = ::pwrite(doorbell, record.data(), record.size(), 0);
+        n = ::pwrite(records, record.data(), record.size(),
+                     static_cast<off_t>(proto::storage_vm_record_offset(function)));
     } while (n < 0 && errno == EINTR);
     return n == static_cast<ssize_t>(record.size());
 }
@@ -177,6 +182,14 @@ auto StorageAttach::stop(Relay& r) -> void {
     r.notify = Fd{};
 }
 
+auto StorageAttach::records(Relay& r) -> int {
+    if (r.records.get() < 0) {
+        const auto file = record_file(_config.doorbell_dir, r.number);
+        r.records = Fd{::open(file.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
+    }
+    return r.records.get();
+}
+
 auto StorageAttach::add(Relay& r, std::uint16_t function, const Controller& c) -> bool {
     if (!r.host->add_controller(function, socket_path(r.number, function), c.doorbell.get(),
                                 storage_vm_doorbell_size, c.windows)) {
@@ -250,7 +263,8 @@ auto StorageAttach::open(const InventoryEntry& entry, VmId vm_id, std::span<cons
     auto table = relay_window_table(zones, *ids);
     const auto db = doorbell_file(_config.doorbell_dir, r->number, function);
     Fd doorbell{::open(db.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
-    if (!table || doorbell.get() < 0 || !write_window_record(doorbell.get(), *ids)) {
+    const int rec = records(*r);
+    if (!table || doorbell.get() < 0 || rec < 0 || !write_window_record(rec, function, *ids)) {
         undo();
         return std::unexpected(mb::Status::internal_error);
     }
@@ -278,7 +292,7 @@ auto StorageAttach::close(const InventoryEntry& entry, VmId vm_id) -> void {
         static_cast<void>(r->host->remove_controller(entry.ref.function));
     }
     static_cast<void>(::unlink(socket(entry).c_str()));
-    static_cast<void>(write_window_record(it->second.doorbell.get(), {}));
+    static_cast<void>(write_window_record(r->records.get(), entry.ref.function, {}));
     r->controllers.erase(it);
     static_cast<void>(_storage_vms->close_window(r->number, vm_id));
     if (_storage_vms->window_holders(r->number, vm_id) == 0) {

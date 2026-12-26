@@ -404,6 +404,8 @@ constexpr std::string_view arg_control_vlan = "--control-vlan";
 constexpr std::string_view arg_control_function = "--control-function";
 constexpr std::string_view arg_control_mac = "--control-mac";
 constexpr std::string_view arg_control_addr = "--control-addr";
+constexpr std::string_view arg_storage_port = "--storage-port";
+constexpr std::size_t max_storage_ports = 8;  // hull's storage VMs
 constexpr std::string_view arg_role_ca = "--role-ca";
 constexpr std::string_view arg_role_cert = "--role-cert";
 constexpr std::string_view arg_role_key = "--role-key";
@@ -426,7 +428,8 @@ auto role_usage() -> int {
         "       [--serial TEXT [--firmware TEXT]] [--cell-id N]\n"
         "       [--xdp-underlay IFNAME | --uplink IFNAME|vfio:BDF|dpdk:BDF [--uplink-prefix N]\n"
         "        [--uplink-gateway ADDR]\n"
-        "        [--control-vlan N --control-function SOCKET [--control-mac MAC]]]\n"
+        "        [--control-vlan N --control-function SOCKET [--control-mac MAC]]\n"
+        "        [--storage-port VLAN:SOCKET ...]]\n"
         "       [{} ADDR {} FILE {} FILE {} FILE [{} HOST:PORT ...]]\n"
         "       (or --edge CONFIG for the functions)\n"
         "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
@@ -542,6 +545,9 @@ struct RoleOptions {
     std::optional<std::uint16_t> control_vlan;
     std::optional<std::string> control_function;
     std::optional<net::MacAddress> control_mac;
+    // --storage-port: a storage VM's network function on a VLAN of the
+    // uplink (storage-vm-nvme task 5), served like the control port.
+    std::vector<std::pair<std::uint16_t, std::string>> storage_ports;
     ak::helm::oar::RoleIdentity identity;  // --serial, --firmware, --drive-serial
     bool has_identity{false};
     // The bulk channel's identity (task 10): all or none.
@@ -658,6 +664,17 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
             if (!o.control_mac) {
                 return std::nullopt;
             }
+        } else if (arg == arg_storage_port) {
+            const auto colon = value.find(':');
+            if (colon == std::string::npos || colon + 1 == value.size() ||
+                o.storage_ports.size() == max_storage_ports) {
+                return std::nullopt;
+            }
+            auto v = parse_bounded(value.substr(0, colon), net::max_vlan);
+            if (!v || *v == 0) {
+                return std::nullopt;
+            }
+            o.storage_ports.emplace_back(static_cast<std::uint16_t>(*v), value.substr(colon + 1));
         } else if (arg == arg_metadata) {
             if (value.empty() || value.size() >= IFNAMSIZ) {
                 return std::nullopt;
@@ -725,6 +742,19 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
         (o.control_vlan && (!o.uplink || o.edge)) || (o.control_mac && !o.control_vlan)) {
         return std::nullopt;
     }
+    // Storage ports too, each on a VLAN of its own.
+    if (!o.storage_ports.empty() && (!o.uplink || o.edge)) {
+        return std::nullopt;
+    }
+    std::set<std::uint16_t> vlans;
+    if (o.control_vlan) {
+        vlans.insert(*o.control_vlan);
+    }
+    for (const auto& [vlan, _] : o.storage_ports) {
+        if (!vlans.insert(vlan).second) {
+            return std::nullopt;
+        }
+    }
     return o;
 }
 
@@ -761,9 +791,17 @@ public:
     }
 };
 
-// The helm guest's control port (task 9b): a virtio-net function of the
-// role's own, bridged by ControlPort to one VLAN on the uplink. It never
-// joins the VSwitch, so nothing helm programs reaches it.
+// The helm guest's control port (task 9b), and a storage VM's port
+// (storage-vm-nvme task 5): a virtio-net function of the role's own,
+// bridged by ControlPort to one VLAN on the uplink. It never joins the
+// VSwitch, so nothing helm programs reaches it.
+struct VlanPortSpec {
+    std::uint16_t vlan{0};
+    std::string socket;
+    net::MacAddress mac{};
+    std::string label;  // for logs: "control", "storage 1"
+};
+
 struct ControlFunction {
     std::unique_ptr<ak::oar::vfu::VirtioBinding> binding;
     std::unique_ptr<net::ControlPort> port;
@@ -783,23 +821,47 @@ constexpr net::geneve::NicId control_nic_id{0xFFFF'FFFF'FFFF'FFFEULL};
     return mac;
 }
 
-auto open_control_function(const RoleOptions& opts, net::DatagramEndpoint& underlay)
+// The ports the options name: the control port first, then the storage
+// VMs', whose MACs differ from the control port's in their first byte
+// (still locally administered unicast).
+auto vlan_port_specs(const RoleOptions& opts) -> std::vector<VlanPortSpec> {
+    std::vector<VlanPortSpec> out;
+    const auto base = control_mac_for(*opts.vtep);
+    if (opts.control_vlan) {
+        out.push_back({.vlan = *opts.control_vlan,
+                       .socket = *opts.control_function,
+                       .mac = opts.control_mac.value_or(base),
+                       .label = "control"});
+    }
+    for (std::size_t i = 0; i < opts.storage_ports.size(); ++i) {
+        auto mac = base;
+        mac[0] = std::byte{static_cast<std::uint8_t>(0x02U + (4U * (i + 1)))};
+        out.push_back({.vlan = opts.storage_ports[i].first,
+                       .socket = opts.storage_ports[i].second,
+                       .mac = mac,
+                       .label = std::format("storage {}", i + 1)});
+    }
+    return out;
+}
+
+auto open_control_function(const RoleOptions& opts, const VlanPortSpec& spec,
+                           net::DatagramEndpoint& underlay)
     -> std::expected<std::unique_ptr<ControlFunction>, std::string> {
     auto* uplink = dynamic_cast<net::UplinkEndpoint*>(&underlay);
     if (uplink == nullptr) {
-        return std::unexpected("the control port needs --uplink");
+        return std::unexpected("a VLAN port needs --uplink");
     }
     auto c = std::make_unique<ControlFunction>();
-    auto b = ak::oar::vfu::VirtioBinding::create(*opts.control_function,
-                                                 std::format("{}[control]", role_log));
+    auto b = ak::oar::vfu::VirtioBinding::create(spec.socket,
+                                                 std::format("{}[{}]", role_log, spec.label));
     if (!b) {
         return std::unexpected(b.error());
     }
     c->binding = std::move(*b);
-    c->port = std::make_unique<net::ControlPort>(*uplink, *opts.control_vlan);
+    c->port = std::make_unique<net::ControlPort>(*uplink, spec.vlan);
     auto fn = net::VirtioNetFunction::create(
         {.identity = {.nic_id = control_nic_id,
-                      .mac = opts.control_mac.value_or(control_mac_for(*opts.vtep)),
+                      .mac = spec.mac,
                       .mtu = static_cast<std::uint16_t>(*opts.underlay_mtu)}},
         c->binding->memory(), *c->binding, *c->port);
     if (!fn) {
@@ -975,16 +1037,17 @@ auto run_role(const RoleOptions& opts) -> int {
         return EXIT_FAILURE;
     }
     auto udp = std::move(*opened_underlay);
-    std::unique_ptr<ControlFunction> control;
-    if (opts.control_vlan) {
-        auto c = open_control_function(opts, *udp);
+    const auto specs = vlan_port_specs(opts);
+    std::vector<std::unique_ptr<ControlFunction>> vlan_ports;
+    for (const auto& spec : specs) {
+        auto c = open_control_function(opts, spec, *udp);
         if (!c) {
-            std::println(stderr, "{}: control port: {}", role_log, c.error());
+            std::println(stderr, "{}: {} port: {}", role_log, spec.label, c.error());
             return EXIT_FAILURE;
         }
-        control = std::move(*c);
-        std::println(stderr, "{}: control port on VLAN {} at {}", role_log, *opts.control_vlan,
-                     *opts.control_function);
+        vlan_ports.push_back(std::move(*c));
+        std::println(stderr, "{}: {} port on VLAN {} at {}", role_log, spec.label, spec.vlan,
+                     spec.socket);
     }
 
     std::vector<std::unique_ptr<VfuTransport>> transports;
@@ -1077,11 +1140,13 @@ auto run_role(const RoleOptions& opts) -> int {
     auto next_tick = net::VtepClock::now();
     bool more = false;
     for (;;) {
-        // [0] the sideband (or its listener), [1] the underlay, [2] the
-        // control port (or nothing), then one entry per function.
-        constexpr std::size_t fixed = 3;
+        // [0] the sideband (or its listener), [1] the underlay, then one
+        // entry per VLAN port and one per function.
+        const std::size_t fixed = 2 + vlan_ports.size();
         std::vector<pollfd> fds(fixed + transports.size());
-        fds[2] = {.fd = control ? control->binding->poll_fd() : -1, .events = POLLIN, .revents = 0};
+        for (std::size_t i = 0; i < vlan_ports.size(); ++i) {
+            fds[2 + i] = {.fd = vlan_ports[i]->binding->poll_fd(), .events = POLLIN, .revents = 0};
+        }
         fds[0] = {
             .fd = sideband ? sideband->fd() : (*listener)->fd(), .events = POLLIN, .revents = 0};
         fds[1] = {.fd = udp->poll_fd(), .events = POLLIN, .revents = 0};
@@ -1137,25 +1202,27 @@ auto run_role(const RoleOptions& opts) -> int {
         }
 
         bool control_more = false;
-        if (control) {
+        for (std::size_t i = 0; i < vlan_ports.size(); ++i) {
+            auto& control = vlan_ports[i];
+            const auto& label = specs[i].label;
             if (!control->attached) {
-                auto a = control->binding->attach();
-                if (!a) {
-                    std::println(stderr, "{}: control port: {}", role_log, a.error());
+                auto at = control->binding->attach();
+                if (!at) {
+                    std::println(stderr, "{}: {} port: {}", role_log, label, at.error());
                     return EXIT_FAILURE;
                 }
-                control->attached = *a;
-            } else {
-                if ((fds[2].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-                    auto r = control->binding->run();
-                    if (!r) {
-                        std::println(stderr, "{}: control port: {}", role_log, r.error());
-                        return EXIT_FAILURE;
-                    }
-                    control->attached = *r;
-                }
-                control_more = control->attached && control->function->pci().poll();
+                control->attached = *at;
+                continue;
             }
+            if ((fds[2 + i].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                auto ran = control->binding->run();
+                if (!ran) {
+                    std::println(stderr, "{}: {} port: {}", role_log, label, ran.error());
+                    return EXIT_FAILURE;
+                }
+                control->attached = *ran;
+            }
+            control_more = (control->attached && control->function->pci().poll()) || control_more;
         }
 
         for (std::size_t i = 0; i < transports.size(); ++i) {

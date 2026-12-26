@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -97,6 +98,11 @@ auto board_control_socket(const fs::path& dir) -> fs::path {
     return dir / board_name(proto::SoftwareBoard::oar_net) / "control.sock";
 }
 
+auto board_storage_socket(const fs::path& dir, std::uint8_t number) -> fs::path {
+    return dir / board_name(proto::SoftwareBoard::oar_net) /
+           ("storage-" + std::to_string(number) + ".sock");
+}
+
 auto board_argv(const BoardRule& rule, const BoardLaunchConfig& config)
     -> std::vector<std::string> {
     std::vector<std::string> argv{board_program(rule, config).native(), "--sideband",
@@ -115,6 +121,11 @@ auto board_argv(const BoardRule& rule, const BoardLaunchConfig& config)
             argv.push_back(std::to_string(*rule.control_vlan));
             argv.emplace_back("--control-function");
             argv.push_back(board_control_socket(config.dir).native());
+        }
+        for (const auto& s : rule.storage_vlans) {
+            argv.emplace_back("--storage-port");
+            argv.push_back(
+                std::format("{}:{}", s.vlan, board_storage_socket(config.dir, s.number).native()));
         }
     }
     argv.insert(argv.end(), rule.args.begin(), rule.args.end());

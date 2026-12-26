@@ -128,8 +128,12 @@ oar-blk's block layer.
     IOMMU group or the storage VM is refused, by name; an oar-net VLAN
     network function is the socket `<boards>/oar-net/storage-<n>.sock`,
     cold-plugged with vm.add-user-device).
-  - left (5c): oar-net serving storage VLAN functions, storage role
-    certificate, tenant pinned to its
+  - 5c-5 done: oar-net serves each storage VM's VLAN network function
+    like helm's control port (`--storage-port VLAN:SOCKET`, one
+    ControlPort per VLAN, the uplink taps several VLANs); hull fills
+    `BoardRule::storage_vlans` and passes them to the board; two storage
+    VMs on one VLAN are refused.
+  - left (5c): storage role certificate, tenant pinned to its
     own storage VM, hull-init and agent wiring (waits on the helm KVM
     thread's hull-init work)
 

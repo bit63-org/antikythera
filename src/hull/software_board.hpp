@@ -88,6 +88,10 @@ struct BoardLaunchConfig {
     -> std::filesystem::path;
 // oar-net's control-port function socket: <dir>/oar-net/control.sock.
 [[nodiscard]] auto board_control_socket(const std::filesystem::path& dir) -> std::filesystem::path;
+// Storage VM `number`'s network function on oar-net (storage-vm-nvme
+// task 5), served when the VM's network is a VLAN on the uplink.
+[[nodiscard]] auto board_storage_socket(const std::filesystem::path& dir, std::uint8_t number)
+    -> std::filesystem::path;
 
 // Fills oar-net's `uplink` and `uplink_group` from sysfs (task 8): a VFIO
 // uplink must be alone in its IOMMU group and is `vfio:BDF` when it is a

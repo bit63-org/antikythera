@@ -53,7 +53,7 @@ ControlPort::ControlPort(UplinkEndpoint& uplink, std::uint16_t vid) : _uplink{&u
 }
 
 ControlPort::~ControlPort() {
-    _uplink->clear_vlan_tap();
+    _uplink->clear_vlan_tap(_vid);
 }
 
 auto ControlPort::transmit(const TxFrame& frame) -> void {

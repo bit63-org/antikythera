@@ -216,6 +216,26 @@ BOOST_AUTO_TEST_CASE(a_guest_not_ready_drops_and_counts) {
     BOOST_TEST(control->counters().dropped_not_ready == 1U);
 }
 
+// storage-vm-nvme task 5: storage VMs' ports beside helm's, one VLAN each.
+BOOST_AUTO_TEST_CASE(ports_on_other_vlans_get_their_own_frames) {
+    FakeGuest storage;
+    auto second = std::make_unique<net::ControlPort>(*uplink, control_vid + 1);
+    second->attach(storage);
+    port->inbox.push_back(tagged(control_vid, 0x0806));
+    port->inbox.push_back(tagged(control_vid + 1, 0x0800));
+    BOOST_TEST(!pump().has_value());
+    BOOST_TEST(guest.got.size() == 1U);
+    BOOST_TEST_REQUIRE(storage.got.size() == 1U);
+    BOOST_TEST((storage.got[0] == frame(0x0800)));
+    // One going leaves the other's tap.
+    second.reset();
+    port->inbox.push_back(tagged(control_vid + 1, 0x0800));
+    port->inbox.push_back(tagged(control_vid, 0x0800));
+    BOOST_TEST(!pump().has_value());
+    BOOST_TEST(guest.got.size() == 2U);
+    BOOST_TEST(storage.got.size() == 1U);
+}
+
 BOOST_AUTO_TEST_CASE(removing_the_port_stops_the_tap) {
     control.reset();
     port->inbox.push_back(tagged(control_vid, 0x0800));

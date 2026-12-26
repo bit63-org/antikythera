@@ -351,6 +351,19 @@ oar-net reads that one rule from the provisioning file, so it works
 before helm has programmed anything, and helm can neither remove it nor
 give it to a tenant.
 
+- As built (task 9b, `oar/net/control_port.hpp`): hull passes the rule
+  as `--control-vlan N --control-function <board dir>/oar-net/control.sock`
+  (task 9a), only with `--uplink`. `ControlPort` is the function's frame
+  sink: each guest frame gets an 802.1Q tag for that VLAN (priority 0)
+  and goes straight out of the uplink, and `UplinkEndpoint` hands frames
+  tagged with that VLAN to the port before its own neighbor discovery
+  sees them, untagged on the way to the guest. Frames the guest sends
+  already tagged (802.1Q or 802.1ad) are dropped, so it cannot reach
+  another VLAN; the virtio-net function already drops frames from any
+  MAC but its own. The MAC is `--control-mac` or a locally administered
+  one from the VTEP's last five bytes; the MTU is the underlay's. The
+  function never joins the VSwitch: no NIC ID helm programs names it.
+
 ### Alternatives not taken
 
 - **Tenant NICs as SR-IOV VFs.** The PF would need a driver on the host

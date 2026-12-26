@@ -137,6 +137,7 @@
 #include "oar/net/edge/packet_socket_port.hpp"
 #include "oar/net/edge/frame_port.hpp"
 #include "oar/net/uplink_endpoint.hpp"
+#include "oar/net/control_port.hpp"
 #include "oar/net/vfio_pmd_uplink.hpp"
 #include "oar/net/vfio_virtio_uplink.hpp"
 #include "oar/net/xdp_endpoint.hpp"
@@ -399,6 +400,9 @@ constexpr std::string_view arg_xdp_underlay = "--xdp-underlay";
 constexpr std::string_view arg_uplink = "--uplink";
 constexpr std::string_view arg_uplink_prefix = "--uplink-prefix";
 constexpr std::string_view arg_uplink_gateway = "--uplink-gateway";
+constexpr std::string_view arg_control_vlan = "--control-vlan";
+constexpr std::string_view arg_control_function = "--control-function";
+constexpr std::string_view arg_control_mac = "--control-mac";
 constexpr std::string_view arg_control_addr = "--control-addr";
 constexpr std::string_view arg_role_ca = "--role-ca";
 constexpr std::string_view arg_role_cert = "--role-cert";
@@ -421,7 +425,8 @@ auto role_usage() -> int {
         "{} SOCKET [...] [{} P] [{} N] [{} IFINDEX] [{} TUN]\n"
         "       [--serial TEXT [--firmware TEXT]] [--cell-id N]\n"
         "       [--xdp-underlay IFNAME | --uplink IFNAME|vfio:BDF|dpdk:BDF [--uplink-prefix N]\n"
-        "        [--uplink-gateway ADDR]]\n"
+        "        [--uplink-gateway ADDR]\n"
+        "        [--control-vlan N --control-function SOCKET [--control-mac MAC]]]\n"
         "       [{} ADDR {} FILE {} FILE {} FILE [{} HOST:PORT ...]]\n"
         "       (or --edge CONFIG for the functions)\n"
         "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
@@ -531,6 +536,12 @@ struct RoleOptions {
     std::optional<std::string> uplink;
     std::uint64_t uplink_prefix{64};
     std::optional<net::Ipv6Address> uplink_gateway;
+    // --control-vlan: the helm guest's control port on a single-port host,
+    // a function of the role's own bridged to that VLAN on the uplink
+    // (task 9b).
+    std::optional<std::uint16_t> control_vlan;
+    std::optional<std::string> control_function;
+    std::optional<net::MacAddress> control_mac;
     ak::helm::oar::RoleIdentity identity;  // --serial, --firmware, --drive-serial
     bool has_identity{false};
     // The bulk channel's identity (task 10): all or none.
@@ -631,6 +642,22 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
             if (!o.uplink_gateway) {
                 return std::nullopt;
             }
+        } else if (arg == arg_control_vlan) {
+            auto v = parse_bounded(value, net::max_vlan);
+            if (!v || *v == 0) {
+                return std::nullopt;
+            }
+            o.control_vlan = static_cast<std::uint16_t>(*v);
+        } else if (arg == arg_control_function) {
+            if (value.empty()) {
+                return std::nullopt;
+            }
+            o.control_function = value;
+        } else if (arg == arg_control_mac) {
+            o.control_mac = parse_mac(value);
+            if (!o.control_mac) {
+                return std::nullopt;
+            }
         } else if (arg == arg_metadata) {
             if (value.empty() || value.size() >= IFNAMSIZ) {
                 return std::nullopt;
@@ -693,6 +720,11 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
         (!o.uplink && (o.uplink_gateway || o.uplink_prefix != 64))) {
         return std::nullopt;
     }
+    // The control port is a VLAN on the uplink, and needs both halves.
+    if (o.control_vlan.has_value() != o.control_function.has_value() ||
+        (o.control_vlan && (!o.uplink || o.edge)) || (o.control_mac && !o.control_vlan)) {
+        return std::nullopt;
+    }
     return o;
 }
 
@@ -728,6 +760,58 @@ public:
         std::println(stderr, "{}: peer {} {}", role_log, text.data(), net::to_string(state));
     }
 };
+
+// The helm guest's control port (task 9b): a virtio-net function of the
+// role's own, bridged by ControlPort to one VLAN on the uplink. It never
+// joins the VSwitch, so nothing helm programs reaches it.
+struct ControlFunction {
+    std::unique_ptr<ak::oar::vfu::VirtioBinding> binding;
+    std::unique_ptr<net::ControlPort> port;
+    std::unique_ptr<net::VirtioNetFunction> function;
+    bool attached{false};
+};
+
+// Its NIC ID only labels its frames inside oar-net; no tenant NIC has it.
+constexpr net::geneve::NicId control_nic_id{0xFFFF'FFFF'FFFF'FFFEULL};
+
+// A locally administered unicast MAC from the VTEP's last five bytes.
+[[nodiscard]] auto control_mac_for(const net::Ipv6Address& vtep) -> net::MacAddress {
+    net::MacAddress mac{};
+    mac[0] = std::byte{0x02};
+    constexpr std::size_t tail = 5;
+    std::copy_n(vtep.end() - tail, tail, mac.begin() + 1);
+    return mac;
+}
+
+auto open_control_function(const RoleOptions& opts, net::DatagramEndpoint& underlay)
+    -> std::expected<std::unique_ptr<ControlFunction>, std::string> {
+    auto* uplink = dynamic_cast<net::UplinkEndpoint*>(&underlay);
+    if (uplink == nullptr) {
+        return std::unexpected("the control port needs --uplink");
+    }
+    auto c = std::make_unique<ControlFunction>();
+    auto b = ak::oar::vfu::VirtioBinding::create(*opts.control_function,
+                                                 std::format("{}[control]", role_log));
+    if (!b) {
+        return std::unexpected(b.error());
+    }
+    c->binding = std::move(*b);
+    c->port = std::make_unique<net::ControlPort>(*uplink, *opts.control_vlan);
+    auto fn = net::VirtioNetFunction::create(
+        {.identity = {.nic_id = control_nic_id,
+                      .mac = opts.control_mac.value_or(control_mac_for(*opts.vtep)),
+                      .mtu = static_cast<std::uint16_t>(*opts.underlay_mtu)}},
+        c->binding->memory(), *c->binding, *c->port);
+    if (!fn) {
+        return std::unexpected(std::string{net::to_string(fn.error())});
+    }
+    c->function = std::move(*fn);
+    c->port->attach(*c->function);
+    if (auto ok = c->binding->bind(c->function->pci()); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return c;
+}
 
 // The role's underlay (design "Packet I/O"): kernel UDP sockets, or with
 // --xdp-underlay AF_XDP on that netdev, the sockets kept as its fallback
@@ -891,6 +975,17 @@ auto run_role(const RoleOptions& opts) -> int {
         return EXIT_FAILURE;
     }
     auto udp = std::move(*opened_underlay);
+    std::unique_ptr<ControlFunction> control;
+    if (opts.control_vlan) {
+        auto c = open_control_function(opts, *udp);
+        if (!c) {
+            std::println(stderr, "{}: control port: {}", role_log, c.error());
+            return EXIT_FAILURE;
+        }
+        control = std::move(*c);
+        std::println(stderr, "{}: control port on VLAN {} at {}", role_log, *opts.control_vlan,
+                     *opts.control_function);
+    }
 
     std::vector<std::unique_ptr<VfuTransport>> transports;
     std::vector<net::NetTransport*> raw;
@@ -982,10 +1077,11 @@ auto run_role(const RoleOptions& opts) -> int {
     auto next_tick = net::VtepClock::now();
     bool more = false;
     for (;;) {
-        // [0] the sideband (or its listener), [1] the underlay, then one
-        // entry per function.
-        constexpr std::size_t fixed = 2;
+        // [0] the sideband (or its listener), [1] the underlay, [2] the
+        // control port (or nothing), then one entry per function.
+        constexpr std::size_t fixed = 3;
         std::vector<pollfd> fds(fixed + transports.size());
+        fds[2] = {.fd = control ? control->binding->poll_fd() : -1, .events = POLLIN, .revents = 0};
         fds[0] = {
             .fd = sideband ? sideband->fd() : (*listener)->fd(), .events = POLLIN, .revents = 0};
         fds[1] = {.fd = udp->poll_fd(), .events = POLLIN, .revents = 0};
@@ -1040,6 +1136,28 @@ auto run_role(const RoleOptions& opts) -> int {
             underlay_more = (*role)->pump(*udp, datagram, udp_budget, now) == udp_budget;
         }
 
+        bool control_more = false;
+        if (control) {
+            if (!control->attached) {
+                auto a = control->binding->attach();
+                if (!a) {
+                    std::println(stderr, "{}: control port: {}", role_log, a.error());
+                    return EXIT_FAILURE;
+                }
+                control->attached = *a;
+            } else {
+                if ((fds[2].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                    auto r = control->binding->run();
+                    if (!r) {
+                        std::println(stderr, "{}: control port: {}", role_log, r.error());
+                        return EXIT_FAILURE;
+                    }
+                    control->attached = *r;
+                }
+                control_more = control->attached && control->function->pci().poll();
+            }
+        }
+
         for (std::size_t i = 0; i < transports.size(); ++i) {
             VfuTransport& t = *transports[i];
             if (!t.attached) {
@@ -1064,7 +1182,7 @@ auto run_role(const RoleOptions& opts) -> int {
             next_tick = (*role)->tick(now);
         }
         udp->flush();
-        more = (*role)->poll() || underlay_more;
+        more = (*role)->poll() || underlay_more || control_more;
     }
 }
 

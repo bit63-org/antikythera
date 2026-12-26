@@ -770,6 +770,8 @@ if(AK_HAS_SPDK)
     PRIVATE ak::warnings ak::hardening)
   # SPDK's headers are C: flexible array members, zero-length arrays.
   target_compile_options(ak_oar_blk_spdk PRIVATE -Wno-pedantic)
+  # The controllers' firmware revision is the oar-blk release.
+  target_compile_definitions(ak_oar_blk_spdk PRIVATE AK_RELEASE="${PROJECT_VERSION}")
 endif()
 if(NOT AK_HAS_SPDK)
   message(STATUS "SPDK not found (or libvfio-user lacks the storage VM's patches): "

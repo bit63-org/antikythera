@@ -1,0 +1,164 @@
+Subject: [PATCH] nvmf: let a subsystem set its firmware revision
+
+A target that emulates a product's device has to report that product's
+firmware revision (antikythera storage-vm-nvme Requirement 2.1: the
+oar-blk release). Identify Controller FR and the Firmware Slot
+Information log page always carried SPDK's own version, with no way to
+change it.
+
+spdk_nvmf_subsystem_opts gains `fr`, appended so the opts_size
+convention keeps older callers working: empty (the default) keeps SPDK's
+version; otherwise up to 8 printable ASCII characters, checked at
+create. Both places that report the revision use it. Meant for
+upstream.
+
+diff --git a/include/spdk/nvmf.h b/include/spdk/nvmf.h
+index ec65fe5..100fb8c 100644
+--- a/include/spdk/nvmf.h
++++ b/include/spdk/nvmf.h
+@@ -250,8 +250,14 @@ struct spdk_nvmf_subsystem_opts {
+ 	 * SPDK_NVMF_ADMIN_LABEL_MAX_LEN printable ASCII characters.
+ 	 */
+ 	char admin_label[SPDK_NVMF_ADMIN_LABEL_MAX_LEN + 1];
++
++	/* Firmware revision reported in Identify Controller and the Firmware
++	 * Slot Information log page. Printable ASCII, NUL-terminated. An empty
++	 * string means the SPDK version.
++	 */
++	char fr[SPDK_NVME_CTRLR_FR_LEN + 1];
+ } __attribute__((packed));
+-SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_subsystem_opts) == 345,
++SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_subsystem_opts) == 354,
+ 		   "Incorrect size");
+ 
+ void spdk_nvmf_subsystem_opts_init(enum spdk_nvmf_subtype type,
+diff --git a/lib/nvmf/ctrlr.c b/lib/nvmf/ctrlr.c
+index 66cae46..5055d39 100644
+--- a/lib/nvmf/ctrlr.c
++++ b/lib/nvmf/ctrlr.c
+@@ -2496,8 +2496,16 @@ nvmf_copy_log_page_chunk(struct spdk_iov_xfer *ix, const void *data, size_t data
+ 	nvmf_copy_log_page_chunk_ext(ix, data, data_len, &length, &offset);
+ }
+ 
++/* The subsystem's firmware revision if it set one, else SPDK's version. */
++static const char *
++nvmf_ctrlr_fw_version(struct spdk_nvmf_ctrlr *ctrlr)
++{
++	return ctrlr->subsys->opts.fr[0] != '\0' ? ctrlr->subsys->opts.fr : FW_VERSION;
++}
++
+ static int
+-nvmf_get_firmware_slot_log_page(struct iovec *iovs, int iovcnt, uint64_t offset, uint32_t length)
++nvmf_get_firmware_slot_log_page(struct spdk_nvmf_ctrlr *ctrlr, struct iovec *iovs, int iovcnt,
++				uint64_t offset, uint32_t length)
+ {
+ 	struct spdk_nvme_firmware_page page = {};
+ 	size_t page_size = sizeof(page);
+@@ -2513,7 +2521,7 @@ nvmf_get_firmware_slot_log_page(struct iovec *iovs, int iovcnt, uint64_t offset,
+ 
+ 	page.afi.active_slot = 1;
+ 	page.afi.next_reset_slot = 0;
+-	spdk_strcpy_pad(page.revision[0], FW_VERSION, sizeof(page.revision[0]), ' ');
++	spdk_strcpy_pad(page.revision[0], nvmf_ctrlr_fw_version(ctrlr), sizeof(page.revision[0]), ' ');
+ 	nvmf_copy_log_page_chunk(&ix, &page, page_size, length, offset);
+ 
+ 	return 0;
+@@ -3191,7 +3199,7 @@ nvmf_ctrlr_get_log_page(struct spdk_nvmf_request *req)
+ 		/* TODO: actually fill out log page data */
+ 		break;
+ 	case SPDK_NVME_LOG_FIRMWARE_SLOT:
+-		rc = nvmf_get_firmware_slot_log_page(req->iov, req->iovcnt, offset, len);
++		rc = nvmf_get_firmware_slot_log_page(ctrlr, req->iov, req->iovcnt, offset, len);
+ 		break;
+ 	case SPDK_NVME_LOG_ASYMMETRIC_NAMESPACE_ACCESS:
+ 		if (subsystem->opts.ana_reporting) {
+@@ -3419,7 +3427,7 @@ spdk_nvmf_ctrlr_identify_ctrlr(struct spdk_nvmf_ctrlr *ctrlr, struct spdk_nvme_c
+ 	 */
+ 	assert(ctrlr->admin_qpair);
+ 	transport = ctrlr->admin_qpair->transport;
+-	spdk_strcpy_pad(cdata->fr, FW_VERSION, sizeof(cdata->fr), ' ');
++	spdk_strcpy_pad(cdata->fr, nvmf_ctrlr_fw_version(ctrlr), sizeof(cdata->fr), ' ');
+ 	assert((transport->opts.max_io_size % 4096) == 0);
+ 	cdata->mdts = spdk_u32log2(transport->opts.max_io_size / 4096);
+ 	cdata->cntlid = ctrlr->cntlid;
+diff --git a/lib/nvmf/nvmf_rpc.c b/lib/nvmf/nvmf_rpc.c
+index 27412f5..1efbe07 100644
+--- a/lib/nvmf/nvmf_rpc.c
++++ b/lib/nvmf/nvmf_rpc.c
+@@ -275,7 +275,7 @@ SPDK_RPC_REGISTER("nvmf_get_subsystems", rpc_nvmf_get_subsystems, SPDK_RPC_RUNTI
+ 	X(enable_nssr)
+ 
+ /* Bump and audit NVMF_CREATE_SUBSYSTEM_OPTS_FIELDS when this size changes. */
+-SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_subsystem_opts) == 345,
++SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_subsystem_opts) == 354,
+ 		   "opts grew -- update NVMF_CREATE_SUBSYSTEM_OPTS_FIELDS");
+ 
+ static void
+diff --git a/lib/nvmf/subsystem.c b/lib/nvmf/subsystem.c
+index 36a6e62..bee27b0 100644
+--- a/lib/nvmf/subsystem.c
++++ b/lib/nvmf/subsystem.c
+@@ -304,10 +304,31 @@ spdk_nvmf_subsystem_opts_init(enum spdk_nvmf_subtype type, struct spdk_nvmf_subs
+ 	/* 2^12 pages * 4 KiB/page = 16 MiB */
+ 	SET_FIELD(wzsl, 12);
+ 
++	if (FIELD_OK(fr)) {
++		opts->fr[0] = '\0';
++	}
++
+ #undef FIELD_OK
+ #undef SET_FIELD
+ }
+ 
++/* Empty, or up to SPDK_NVME_CTRLR_FR_LEN printable ASCII characters. */
++static bool
++nvmf_subsystem_valid_fr(const char *fr, size_t size)
++{
++	size_t len = strnlen(fr, size);
++
++	if (len == size) {
++		return false;
++	}
++	for (size_t i = 0; i < len; i++) {
++		if (fr[i] < 0x20 || fr[i] > 0x7e) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ static void
+ nvmf_subsystem_opts_copy(struct spdk_nvmf_subsystem_opts *opts,
+ 			 const struct spdk_nvmf_subsystem_opts *user_opts)
+@@ -341,12 +362,16 @@ nvmf_subsystem_opts_copy(struct spdk_nvmf_subsystem_opts *opts,
+ 		memcpy(opts->admin_label, user_opts->admin_label, sizeof(opts->admin_label));
+ 	}
+ 
++	if (FIELD_OK(fr)) {
++		memcpy(opts->fr, user_opts->fr, sizeof(opts->fr));
++	}
++
+ 	opts->opts_size = user_opts->opts_size;
+ 
+ 	/* We should not remove this statement, but need to update the assert statement
+ 	 * if we add a new field, and also add a corresponding field copy.
+ 	 */
+-	SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_subsystem_opts) == 345, "Incorrect size");
++	SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_subsystem_opts) == 354, "Incorrect size");
+ #undef FIELD_OK
+ #undef SET_FIELD
+ }
+@@ -436,6 +461,13 @@ spdk_nvmf_subsystem_create_ext(struct spdk_nvmf_tgt *tgt,
+ 
+ 	memcpy(subsystem->opts.admin_label, admin_label, sizeof(subsystem->opts.admin_label));
+ 
++	if (!nvmf_subsystem_valid_fr(opts.fr, sizeof(opts.fr))) {
++		SPDK_ERRLOG("Subsystem %s: invalid firmware revision\n", nqn);
++		free(subsystem);
++		return NULL;
++	}
++	memcpy(subsystem->opts.fr, opts.fr, sizeof(subsystem->opts.fr));
++
+ 	subsystem->opts.ana_reporting = opts.ana_reporting;
+ 	subsystem->opts.passthrough = opts.passthrough;
+ 	subsystem->opts.enable_nssr = opts.enable_nssr;

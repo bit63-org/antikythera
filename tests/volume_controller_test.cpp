@@ -391,6 +391,9 @@ BOOST_AUTO_TEST_CASE(identify_names_the_volume_and_data_round_trips) {
     const spdk_nvme_ctrlr_data* cd = spdk_nvme_ctrlr_get_data(h.ctrlr);
     BOOST_TEST(field(cd->sn, sizeof(cd->sn)) == "vol0123456789abcdef1");
     BOOST_TEST(field(cd->mn, sizeof(cd->mn)) == std::string{sb::volume_model});
+    // The oar-blk release, not SPDK's version (SPDK patch 0005).
+    BOOST_TEST(field(cd->fr, sizeof(cd->fr)) == std::string{sb::firmware_revision()});
+    BOOST_TEST(sb::firmware_revision() == "0.1.0");
     const spdk_nvme_ns_data* nd = spdk_nvme_ns_get_data(h.ns);
     BOOST_TEST(nd->nsze == blocks);
     BOOST_TEST(spdk_nvme_ns_get_sector_size(h.ns) == bs);

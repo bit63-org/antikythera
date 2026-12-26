@@ -210,8 +210,10 @@ oar-blk's block layer.
     `read_only`; SPDK patch 0004 reports a namespace whose bdev takes no
     writes as write protected and fails writes with Namespace Is Write
     Protected. Tested over NVMe/TCP loopback with SPDK's host driver.
-  - left: firmware revision = oar-blk release (SPDK sets FR from its own
-    version: needs a subsystem option, another patch); queue cap and
+  - 9b done: firmware revision = the oar-blk release (the project
+    version), through SPDK patch 0005 (`spdk_nvmf_subsystem_opts.fr`,
+    used by Identify Controller and the Firmware Slot log page).
+  - left: queue cap and
     shadow doorbells on the vfio-user transport options; virtio-blk
     option; oar-blk sideband over vsock; `prepare_function` interface
     field; attach and detach order with windows (with task 5)

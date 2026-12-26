@@ -17,7 +17,9 @@
 // digits is 21, so the dash goes (`vol0123456789abcdef0`), as EC2's EBS
 // NVMe devices show it and as udev rules written for those expect; the
 // model is
-// `Kythira Block Volume`, fixed per release. The logical block size is
+// `Kythira Block Volume`, fixed per release, and the firmware revision
+// is the oar-blk release (SPDK patch 0005; SPDK would report its own
+// version). The logical block size is
 // the AK bdev's, which is the volume's XTS data unit. A read-only
 // attachment is an AK bdev created read_only: the target then reports
 // the namespace write protected and fails writes with a status (SPDK
@@ -50,6 +52,8 @@ inline constexpr std::string_view volume_nqn_prefix = "nqn.2026-12.org.bit63.kyt
 [[nodiscard]] auto volume_nqn(std::string_view volume_id) -> std::string;
 // The 20-character Identify serial number: the volume ID without its dash.
 [[nodiscard]] auto volume_serial(std::string_view volume_id) -> std::string;
+// Identify Controller FR: this build's release, at most 8 characters.
+[[nodiscard]] auto firmware_revision() noexcept -> std::string_view;
 
 struct ControllerParams {
     std::string volume_id;  // is_volume_id()

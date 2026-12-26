@@ -156,6 +156,10 @@ struct HostBootFailure {
     HostBootError error{HostBootError::no_image};
     BootStateFailure boot_state{};
     BootDiskError boot_disk{BootDiskError::flash};
+    // With no_image: why the assigned image was not there, if one was
+    // (as HostBoot's, for helm's log).
+    std::optional<objstore::FetchError> fetch_error;
+    std::optional<ImageError> image_error;
 };
 
 struct HostBoot {

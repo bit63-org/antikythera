@@ -501,6 +501,11 @@ if(AK_HAS_SPDK)
   ak_add_test(volume_controller_test SOURCES volume_controller_test.cpp
               LIBS ak::oar_blk_spdk)
   target_compile_options(volume_controller_test PRIVATE -Wno-pedantic)
+  # Two of these SPDK apps started at once fail to start (spdk_app_start
+  # with default options; seen under ctest -j4): never run them side by
+  # side.
+  set_tests_properties(ak_bdev_test lvol_backend_test drive_admin_test
+                       volume_controller_test PROPERTIES RESOURCE_LOCK spdk_app)
 endif()
 
 # vpc-security-groups task 10: the SecurityEngine's cost in one VSwitch.

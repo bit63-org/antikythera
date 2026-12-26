@@ -308,6 +308,7 @@ add_library(ak_hull
   hull/storage_attach.cpp
   hull/storage_relay_host.cpp
   hull/tenant_memory.cpp
+  hull/hull_power.cpp
   hull/host_setup.cpp
   hull/packet_port.cpp
   hull/provision_fetch.cpp

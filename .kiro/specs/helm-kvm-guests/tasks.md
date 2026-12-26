@@ -199,6 +199,17 @@ processes.
     for `off` and `cycle`; `hold` on `kvm`; AC recovery delay from
     `power_policy`
   - _Requirements: 9.1-9.5_
+  - Built (11a): `hull/hull_power` (HullPower behind MailboxClient's
+    verified HOST_POWER: server, signature, then the shared sequence
+    floor; `ok` first, tenants and boards stopped at once, the helm
+    group after a 5 s grace, then sync and reboot or power off) with
+    stop methods on VmSupervisor, BoardSupervisor and HelmSupervisor;
+    helm's `relay_host_power` (on, hold, the HOST_POWER relay ahead of
+    queued commands, hull's answer as the outcome, BMC fallback on
+    silence). Left: hull-agent and ak-helm wiring with the rest of the
+    `kvm` wiring (task 5b; ak-helm still refuses `profile kvm`), and the
+    AC recovery delay, which already comes from `power_policy` through
+    the BMC wherever helm has one (bluefield2-control-card task 4)
 
 - [ ] 12. harbor `kvm` mode, scenarios, faults and migration paths
   - topology `profile: kvm`; L1 with control and uplink NICs, a helm disk

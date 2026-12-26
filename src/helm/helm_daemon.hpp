@@ -437,6 +437,18 @@ struct DaemonConfig {
     // Null: hold parks without a restart; cycle and off are refused.
     HostPower* card_power{nullptr};
     std::function<void()> before_host_off;
+    // On `kvm` (helm-kvm-guests Requirement 9, task 11) helm runs in one
+    // of hull's guests and cannot power its own host: `on` is refused
+    // with use_redfish_driver, `hold` needs no tenant VM and only marks
+    // the host held, and `cycle` and `off` go to hull as HOST_POWER, the
+    // controller's own signed frame. hull's answer is the outcome; on
+    // `ok` helm calls before_host_off, because hull stops the helm group
+    // a few seconds later. If hull does not answer within the command
+    // timeout, relay_fallback (the host's BMC, when there is one) does it:
+    // the outcome is reported and before_host_off called first, then a
+    // GracefulShutdown (ForceOff with force) or a reset. Not owned.
+    bool relay_host_power{false};
+    HostPower* relay_fallback{nullptr};
     // The card's own image (bluefield2-control-card task 6): boot_image
     // records of kind card go to card_images (a keeper of kind card) and
     // then card_updater, which writes the inactive eMMC slot; keep_image
@@ -548,6 +560,11 @@ struct DaemonStats {
     std::uint64_t card_host_slots_dropped{0};  // host slots while the card does not serve
     std::uint64_t card_blk_refused{0};         // oar-blk attaches refused for crypto
     std::uint64_t card_power_off_failed{0};
+    // kvm (helm-kvm-guests task 11).
+    std::uint64_t power_relayed{0};            // hull answered ok
+    std::uint64_t power_relay_refused{0};      // hull refused, or nothing to fall back on
+    std::uint64_t power_fallbacks{0};          // hull silent: the BMC was used
+    std::uint64_t power_fallback_failed{0};    // and refused
     std::uint64_t card_images{0};              // written to the inactive slot, re-armed, or running
     std::uint64_t card_images_refused{0};      // refused by the keeper or the updater
     std::uint64_t card_promotions{0};          // keep_image made the running slot the primary
@@ -1056,6 +1073,12 @@ private:
     // host_power off on a card, already answered: before_host_off, then
     // the BMC.
     auto card_power_off(bool force) -> void;
+    // host_power on kvm (Requirement 9.1-9.4), after the signature,
+    // sequence and VM checks; the outcome of a relay comes later, in
+    // on_power_relayed.
+    auto relay_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
+        -> proto::CommandStatus;
+    auto on_power_relayed(const proto::HostPower& order, helm::mailbox::Status status) -> void;
     // A host_firmware_apply record: verified, sequenced, staged, reported.
     auto apply_host_firmware(const proto::HostFirmwareApply& order,
                              std::span<const std::byte> frame) -> proto::CommandStatus;

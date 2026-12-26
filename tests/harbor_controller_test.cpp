@@ -141,6 +141,34 @@ BOOST_AUTO_TEST_CASE(every_command_verifies_under_hull) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(boot_images_verify_under_both_keys) {
+    const auto s = signer_for(vectors::key2_secret);
+    const auto v = verifier();
+    proto::BootImage b{.key_id = 2,
+                       .server_id = 7,
+                       .assignment_version = 4,
+                       .image = {.key_id = 2,
+                                 .image_version = 9,
+                                 .size = 4096,
+                                 .kind = proto::HostImageKind::hull,
+                                 .digest = {},
+                                 .signature = {}},
+                       .signature = {}};
+    b.image.digest.fill(std::byte{0x5a});
+    auto frame = s.boot_image(b);
+    BOOST_REQUIRE(frame.has_value());
+    auto decoded = proto::decode_boot_image(*frame);
+    BOOST_REQUIRE(decoded.has_value());
+    BOOST_TEST(decoded->assignment_version == 4U);
+    BOOST_TEST(decoded->image.image_version == 9U);
+    BOOST_TEST(v.verify(proto::boot_image_signed_bytes(*frame), decoded->signature, 2).has_value());
+    BOOST_TEST(v.verify(proto::host_image_signed_bytes(proto::boot_image_descriptor(*frame)),
+                        decoded->image.signature, 2)
+                   .has_value());
+    BOOST_TEST(
+        !v.verify(proto::boot_image_signed_bytes(*frame), decoded->signature, 1).has_value());
+}
+
 BOOST_AUTO_TEST_CASE(loads_a_pem_key_and_refuses_other_kinds) {
     const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> ed{
         EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"), &EVP_PKEY_free};
@@ -654,6 +682,17 @@ BOOST_AUTO_TEST_CASE(frame_notices_parse) {
     BOOST_TEST(parse_error("frame-notice vpc_stream 5 1").find("want KIND") != std::string::npos);
     BOOST_TEST(parse_error("frame-notice bogus 5 1 f").find("KIND is") != std::string::npos);
     BOOST_TEST(parse_error("frame-notice vpc_stream 5 0 f").find("non-zero") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(boot_images_parse) {
+    auto a = action("boot-image 3 0x20 /tmp/hull.efi");
+    const auto& b = std::get<harbor::SendBootImage>(a);
+    BOOST_TEST(b.assignment_version == 3U);
+    BOOST_TEST(b.image_version == 32U);
+    BOOST_TEST(b.path == "/tmp/hull.efi");
+    BOOST_TEST(parse_error("boot-image 3 1").find("want ASSIGNMENT") != std::string::npos);
+    BOOST_TEST(parse_error("boot-image 0 1 f").find("non-zero") != std::string::npos);
+    BOOST_TEST(parse_error("boot-image 1 0 f").find("non-zero") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(mistakes_are_named) {

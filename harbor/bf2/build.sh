@@ -10,29 +10,38 @@
 #   OUT/pki/              throwaway certificates: a CA, helm's (server 7)
 #                         and the controller's under it, and ak-bmc-sim's
 #                         (IP 10.0.2.100, pinned by helm), plus the BMC
-#                         credentials file the install writes to ak-state
+#                         credentials file the install writes to ak-state,
+#                         and the controller's Ed25519 signing key, which
+#                         helm takes as its controller and image key
 #   OUT/kernel-card/      harbor/kernel/build.sh --variant card --build
 #   OUT/kernel-installer/ the card-installer variant
 #   OUT/image/            card/build-image.sh, signed with OUT/db.key, with
 #                         a helm.conf on the bluefield2 profile (below)
 #   OUT/installer/        card/build-installer.sh; the installer writes
 #                         /dev/vda, which is the card VM's eMMC
+#   OUT/hull/             with --hull: the host's signed hull UKI
+#                         (hull/build-image.sh, with OUT/db.key), on the
+#                         hull-packet kernel (OUT/kernel-hull), for
+#                         `harbor/bluefield2.sh hull-boot`
 #
 # then prints the `harbor/bluefield2.sh prepare` arguments that use them.
 #
 # Usage: harbor/bf2/build.sh --arch x86_64|arm64 --bin-dir DIR --linux-src DIR
-#            --out DIR [--sysroot DIR] [--pack PATH] [-j N]
+#            --out DIR [--sysroot DIR] [--pack PATH] [--hull DIR] [-j N]
 #   --bin-dir  the build tree's src/ for --arch (ak-helm, ak-card-init,
 #              ak-card-install, ak-card-pack)
 #   --sysroot  --arch's libraries and mkfs.fat (default /)
 #   --pack     a native ak-card-pack when --bin-dir is a cross build
+#   --hull     an x86_64 build tree's src/ (hull-init, hull-agent): also
+#              build the host's hull image. The host is x86_64 whatever
+#              --arch the card is
 
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=harbor/lib.sh
 source "${here}/../lib.sh"
 
-arch="" bin_dir="" linux="" out="" sysroot="/" pack="" jobs="$(nproc)"
+arch="" bin_dir="" linux="" out="" sysroot="/" pack="" hull_bin="" jobs="$(nproc)"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --arch) arch="$2"; shift 2 ;;
@@ -41,6 +50,7 @@ while [[ $# -gt 0 ]]; do
         --out) out="$2"; shift 2 ;;
         --sysroot) sysroot="$2"; shift 2 ;;
         --pack) pack="$2"; shift 2 ;;
+        --hull) hull_bin="$2"; shift 2 ;;
         -j) jobs="$2"; shift 2 ;;
         -h | --help) usage_from_header "${BASH_SOURCE[0]}"; exit 0 ;;
         *) die "unknown argument: $1" ;;
@@ -88,6 +98,15 @@ if [[ ! -f "${pki}/ca.pem" ]]; then
     chmod 0600 "${pki}"/*.key "${pki}/bmc.credentials"
 fi
 pin="sha256:$(openssl x509 -in "${pki}/bmc.crt" -outform der | sha256sum | cut -d' ' -f1)"
+# The controller's signing key (ak-test-controller --signing-key), key ID
+# 1. harbor has one key for both roles: helm verifies the controller's
+# records and the images they assign under it.
+if [[ ! -f "${pki}/controller-ed25519.pem" ]]; then
+    openssl genpkey -algorithm ed25519 -out "${pki}/controller-ed25519.pem"
+    chmod 0600 "${pki}/controller-ed25519.pem"
+fi
+signing_pub="$(openssl pkey -in "${pki}/controller-ed25519.pem" -pubout -outform der |
+    tail -c 32 | od -An -tx1 -v | tr -d ' \n')"
 
 # What the image carries beyond the card's own files: the certificates,
 # and the card facts that stand in for the mst device (Requirement 9.4).
@@ -99,6 +118,10 @@ install -m 0600 "${pki}/server-7.key" "${overlay}/etc/ak/"
 printf 'mode dpu\ncrypto yes\nsecure_boot yes\nmodel MBF2H332A-AEEOT\nserial HARBOR-BF2-0\n' \
     >"${overlay}/etc/ak/card.facts"
 printf 'restricted\n' >"${overlay}/etc/ak/card.restriction"
+# The metal boot layer (harbor/bf2/boot_layer.py), at 10.0.2.102:80 through
+# QEMU's user network: where helm fetches the host image it is assigned.
+printf 'endpoint = http://10.0.2.102:80\nbucket = images\nstyle = path\n' \
+    >"${overlay}/etc/ak/boot-layer.conf"
 
 # The card VM's NICs by their MACs (harbor/bf2/vm.sh): the out-of-band
 # port on QEMU's user network, the host port's and the mailbox's
@@ -110,7 +133,11 @@ link 52:54:bf:00:00:01 pf0mb
 address oob0 10.0.2.15/24 via 10.0.2.2
 CONF
 
-# The host port's MAC on the host side (vm.sh mac 0 1).
+# The host port's MAC on the host side (vm.sh mac 0 1). The store is the
+# whole ak-store partition (card/gpt.hpp, 4 GiB): helm's default of 1 MiB
+# cannot hold the host image it is assigned. hull's agent gets 20 minutes
+# to come up, not 2: under TCG the host's firmware alone takes minutes
+# before it reaches the host port.
 # The host firmware policy helm checks on every card boot (Requirement
 # 3.2); harbor/bluefield2.sh up gives ak-bmc-sim a BIOS that matches it.
 host_http="NIC.Slot.2-1-1" host_boot="NIC.HttpDevice.1-1"
@@ -125,6 +152,8 @@ key /etc/ak/server-7.key
 audit-log /var/lib/ak/audit.log
 master-key /var/lib/ak/master.key
 store /dev/disk/by-partlabel/ak-store
+store-size 4294967296
+host-start-timeout-ms 1200000
 store-anchor /var/lib/ak/store.anchor
 power-on-policy skip
 mailbox-link pf0mb
@@ -140,6 +169,9 @@ bmc-pin ${pin}
 bmc-credentials /var/lib/ak/bmc.credentials
 host-firmware-http ${host_http}
 host-firmware-boot ${host_boot}
+controller-keys 1:${signing_pub}
+image-keys 1:${signing_pub}
+boot-layer /etc/ak/boot-layer.conf
 CONF
 pack_args=()
 [[ -n "${pack}" ]] && pack_args=(--pack "${pack}")
@@ -150,6 +182,26 @@ pack_args=()
 "${REPO_DIR}/card/build-installer.sh" --arch "${arch}" --bin-dir "${bin_dir}" --sysroot "${sysroot}" \
     --image-dir "${out}/image" --kernel "${out}/kernel-installer/${image}" --out "${out}/installer" \
     --key "${out}/db.key" --cert "${out}/db.crt" -- --disk /dev/vda
+# --- the host's hull image -------------------------------------------------
+# hull-init asks the card's helm for its provisioning frame over the
+# mailbox (server-id mailbox), which is the host's e1000e (prepare
+# --host-mailbox e1000e) under its kernel driver: a BlueField-2 with no
+# virtio-net emulation, where hull reaches helm over AF_PACKET on the
+# ConnectX port (dpu-profiles Requirement 2, fallback). The guest firmware
+# is a stand-in: no tenant boots here.
+hull_args=()
+if [[ -n "${hull_bin}" ]]; then
+    "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --variant hull-packet --arch x86_64 \
+        --out "${out}/kernel-hull" --build -j "${jobs}"
+    printf 'mailbox 8086:10d3 packet\nserver-id mailbox\n' >"${out}/hull.conf"
+    head -c 4096 /dev/zero >"${out}/guest-firmware"
+    "${REPO_DIR}/hull/build-image.sh" --bin-dir "${hull_bin}" \
+        --kernel "${out}/kernel-hull/arch/x86/boot/bzImage" --hull-conf "${out}/hull.conf" \
+        --guest-firmware "${out}/guest-firmware" --key "${out}/db.key" --cert "${out}/db.crt" \
+        --out "${out}/hull"
+    hull_args=(--host-cert "${out}/db.crt" --host-tpm --host-mailbox e1000e)
+fi
 log "built; prepare with:"
-printf '  harbor/bluefield2.sh prepare --arch %s --image-dir %s --installer %s --cert %s --pki %s\n' \
-    "${arch}" "${out}/image" "${out}/installer/installer.efi" "${out}/db.crt" "${pki}"
+printf '  harbor/bluefield2.sh prepare --arch %s --image-dir %s --installer %s --cert %s --pki %s%s\n' \
+    "${arch}" "${out}/image" "${out}/installer/installer.efi" "${out}/db.crt" "${pki}" \
+    "${hull_args[*]+ ${hull_args[*]}}"

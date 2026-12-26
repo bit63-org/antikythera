@@ -11,14 +11,19 @@
 #   card  QEMU, 8 vCPU and 16 GiB by default, UEFI Secure Boot (OVMF, or
 #         AAVMF for arm64), its eMMC as a virtio disk with the real layout,
 #         the out-of-band port on br-dc (user networking when there is no
-#         br-dc, with ak-bmc-sim at 10.0.2.100:443 and a controller,
-#         BF2_CONTROLLER_PORT on L0 (default 7443), at 10.0.2.101:7443),
+#         br-dc, with ak-bmc-sim at 10.0.2.100:443, a controller at
+#         10.0.2.101:7443 and the boot layer (boot_layer.py) at
+#         10.0.2.102:80: the ports on L0 that bluefield2.sh wrote to the
+#         run directory's bmc.port, controller.port and boot-layer.port;
+#         without controller.port, BF2_CONTROLLER_PORT, default 7443),
 #         and one NIC per host-side function, each standing in for the
 #         function's representor
 #   host  the server's L1: q35 with an emulated IOMMU, OVMF, the host port
 #         first in boot order (helm's UEFI HTTP Boot), the mailbox function
 #         on a root port of its own so hull can bind it to vfio-pci, and the
-#         guest NIC functions
+#         guest NIC functions. Prepared for hull (prepare --host-cert,
+#         --host-tpm, --host-mailbox e1000e): Secure Boot, a TPM 2.0 from
+#         swtpm, and the mailbox as an e1000e under hull's kernel driver
 #
 # Each function is a NIC pair over a unix socket in the run directory: the
 # card's end listens, the host's end connects and reconnects, so either VM
@@ -139,9 +144,13 @@ card_args() {
         # QEMU's user network: the card is 10.0.2.15 (init.conf), and the
         # BMC and controller addresses in its helm.conf are forwarded to
         # L0, one fwd.py per connection.
-        local fwd="python3 -I ${here}/fwd.py" bmc_port=1
+        # A port nothing listens on (1) refuses the card's connection.
+        local fwd="python3 -I ${here}/fwd.py" bmc_port=1 ctrl_port="${BF2_CONTROLLER_PORT:-7443}"
+        local layer_port=1
         [[ -f "${run}/bmc.port" ]] && bmc_port="$(cat "${run}/bmc.port")"
-        printf '%s\n' -netdev "user,id=oob,guestfwd=tcp:10.0.2.100:443-cmd:${fwd} ${bmc_port},guestfwd=tcp:10.0.2.101:7443-cmd:${fwd} ${BF2_CONTROLLER_PORT:-7443}"
+        [[ -f "${run}/controller.port" ]] && ctrl_port="$(cat "${run}/controller.port")"
+        [[ -f "${run}/boot-layer.port" ]] && layer_port="$(cat "${run}/boot-layer.port")"
+        printf '%s\n' -netdev "user,id=oob,guestfwd=tcp:10.0.2.100:443-cmd:${fwd} ${bmc_port},guestfwd=tcp:10.0.2.101:7443-cmd:${fwd} ${ctrl_port},guestfwd=tcp:10.0.2.102:80-cmd:${fwd} ${layer_port}"
     fi
     # Second in boot order: with both slots refused, the card's UEFI falls
     # back to HTTP Boot over this port (Requirement 5.4).
@@ -154,19 +163,52 @@ card_args() {
     done < <(functions)
 }
 
+# The host's TPM: swtpm on a socket in the run directory, started with
+# the host VM and kept across its resets, as a server's TPM is.
+tpm_sock="${run}/host-tpm.sock"
+tpm_pidfile="${run}/host-tpm.pid"
+tpm_running() { [[ -f "${tpm_pidfile}" ]] && kill -0 "$(cat "${tpm_pidfile}")" 2>/dev/null; }
+start_tpm() {
+    tpm_running && return 0
+    mkdir -p "${run}/host-tpm"
+    rm -f "${tpm_sock}"
+    swtpm socket --tpm2 --tpmstate "dir=${run}/host-tpm" --ctrl "type=unixio,path=${tpm_sock}" \
+        --pid "file=${tpm_pidfile}" --log "file=${run}/host-tpm.log" --daemon
+    local _
+    for _ in $(seq 1 50); do [[ -S "${tpm_sock}" ]] && return 0; sleep 0.1; done
+    die "swtpm did not start (see ${run}/host-tpm.log)"
+}
+stop_tpm() {
+    tpm_running && kill "$(cat "${tpm_pidfile}")" 2>/dev/null
+    rm -f "${tpm_pidfile}"
+}
+
 host_args() {
-    local accel="tcg" i=0 name boot reconnect
+    local accel="tcg" i=0 name boot reconnect machine="q35,kernel-irqchip=split" model nic_opts
     [[ "${BF2_HOST_ACCEL}" == kvm ]] && accel="kvm"
     reconnect="$(reconnect_opt)"
     printf '%s\n' "${BF2_HOST_QEMU}"
-    accel_args "${accel}" "q35,kernel-irqchip=split"
+    # Secure Boot needs SMM and the variable store behind it.
+    [[ "${BF2_HOST_SECURE_BOOT:-no}" == yes ]] && machine="${machine},smm=on"
+    accel_args "${accel}" "${machine}"
+    [[ "${BF2_HOST_SECURE_BOOT:-no}" == yes ]] &&
+        printf '%s\n' -global driver=cfi.pflash01,property=secure,value=on
     printf '%s\n' -name "ak-host" -smp "${BF2_HOST_CPUS}" -m "${BF2_HOST_MEM}" \
         -device "intel-iommu,intremap=on,caching-mode=on,device-iotlb=off" \
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=${BF2_HOST_FW_CODE}" \
         -drive "if=pflash,format=raw,unit=1,file=${run}/host-vars.fd" \
         -display none -serial "file:${console}" -no-user-config -nodefaults \
         -qmp "unix:${qmp},server=on,wait=off" -pidfile "${pidfile}"
-    [[ "${accel}" == kvm ]] && printf '%s\n' -cpu host
+    # hull mounts 1 GiB hugetlbfs pages: under TCG, a CPU that has them.
+    if [[ "${accel}" == kvm ]]; then
+        printf '%s\n' -cpu host
+    else
+        printf '%s\n' -cpu max
+    fi
+    if [[ "${BF2_HOST_TPM:-no}" == yes ]]; then
+        printf '%s\n' -chardev "socket,id=chrtpm,path=${tpm_sock}" \
+            -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0
+    fi
     root_ports hp
     if [[ -n "${BF2_HOST_DISK}" ]]; then
         printf '%s\n' -drive "file=${BF2_HOST_DISK},if=none,id=hostdisk" \
@@ -176,11 +218,18 @@ host_args() {
         boot=""
         # The host port is first in boot order: helm's UEFI HTTP Boot.
         [[ "${name}" == hostport ]] && boot=",bootindex=1"
+        model="virtio-net-pci" nic_opts=",disable-legacy=on,iommu_platform=on,ats=off"
+        # The mailbox as a NIC hull's hull-packet kernel drives (its
+        # stand-in for the ConnectX port); no option ROM, so the host's
+        # firmware never tries to boot from it.
+        if [[ "${name}" == mailbox && "${BF2_HOST_MAILBOX:-virtio}" == e1000e ]]; then
+            model="e1000e" nic_opts=",romfile="
+        fi
         # A root port each: every function is alone in its IOMMU group, and
         # the mailbox can go to vfio-pci without the others.
         printf '%s\n' -device "pcie-root-port,id=hf${i},chassis=$((64 + i)),slot=$((64 + i))" \
             -netdev "stream,id=${name},server=off,${reconnect},addr.type=unix,addr.path=${run}/${name}.sock" \
-            -device "virtio-net-pci,netdev=${name},id=${name},bus=hf${i},disable-legacy=on,iommu_platform=on,ats=off,mac=$(mac "${i}" 1)${boot}"
+            -device "${model},netdev=${name},id=${name},bus=hf${i}${nic_opts},mac=$(mac "${i}" 1)${boot}"
         i=$((i + 1))
     done < <(functions)
 }
@@ -197,6 +246,7 @@ case "${action}" in
     cmdline) args ;;
     start)
         running && exit 0
+        [[ "${vm}" == host && "${BF2_HOST_TPM:-no}" == yes ]] && start_tpm
         mapfile -t argv < <(args)
         printf '%q ' "${argv[@]}" >"${run}/${vm}.cmdline"
         "${argv[@]}" -daemonize
@@ -208,6 +258,7 @@ case "${action}" in
         for _ in $(seq 1 50); do running || break; sleep 0.1; done
         running && kill -9 "$(cat "${pidfile}")" 2>/dev/null
         rm -f "${pidfile}"
+        [[ "${vm}" == host ]] && stop_tpm
         log "${vm} VM stopped"
         ;;
     restart)

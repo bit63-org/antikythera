@@ -224,6 +224,30 @@ auto Signer::tunnel_peers(const proto::TunnelPeers& peers) const
     return *frame;
 }
 
+auto Signer::boot_image(const proto::BootImage& assignment) const
+    -> std::optional<std::vector<std::byte>> {
+    auto signed_assignment = assignment;
+    auto descriptor = proto::encode_host_image(signed_assignment.image);
+    if (!descriptor) {
+        return std::nullopt;
+    }
+    const auto image_sig = sign(proto::host_image_signed_bytes(*descriptor));
+    if (!image_sig) {
+        return std::nullopt;
+    }
+    std::ranges::copy(*image_sig, signed_assignment.image.signature.begin());
+    auto frame = proto::encode_boot_image(signed_assignment);
+    if (!frame) {
+        return std::nullopt;
+    }
+    const auto sig = sign(proto::boot_image_signed_bytes(*frame));
+    if (!sig) {
+        return std::nullopt;
+    }
+    proto::set_boot_image_signature(*frame, *sig);
+    return std::move(*frame);
+}
+
 auto Signer::vtep_credential(const proto::VtepCredential& credential) const
     -> std::optional<std::vector<std::byte>> {
     auto frame = proto::encode_vtep_credential(credential);
@@ -1940,6 +1964,24 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
         a.path = std::string{args[3]};
         return std::optional<Action>{std::move(a)};
     }
+    if (verb == "boot-image") {
+        if (args.size() != 3) {
+            return std::unexpected("boot-image: want ASSIGNMENT_VERSION IMAGE_VERSION FILE");
+        }
+        auto assignment = number<std::uint64_t>(args[0], "assignment version");
+        auto image = number<std::uint64_t>(args[1], "image version");
+        if (!assignment || *assignment == 0) {
+            return std::unexpected(assignment ? "boot-image: assignment version must be non-zero"
+                                              : assignment.error());
+        }
+        if (!image || *image == 0) {
+            return std::unexpected(image ? "boot-image: image version must be non-zero"
+                                         : image.error());
+        }
+        return std::optional<Action>{SendBootImage{.assignment_version = *assignment,
+                                                   .image_version = *image,
+                                                   .path = std::string{args[2]}}};
+    }
     if (verb == "credential-revocations") {
         if (args.size() < 2) {
             return std::unexpected(
@@ -2595,6 +2637,35 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                     static_cast<void>(_frame_store->put(std::move(frame)));
                 }
                 return send(proto::RecordType::frame_notice, *payload);
+            } else if constexpr (std::is_same_v<T, SendBootImage>) {
+                std::ifstream in{a.path, std::ios::binary};
+                if (!in) {
+                    return std::unexpected("boot-image: cannot read " + a.path);
+                }
+                std::vector<std::byte> image;
+                for (char c = 0; in.get(c);) {
+                    image.push_back(static_cast<std::byte>(c));
+                }
+                proto::BootImage b{.key_id = _options.key_id,
+                                   .server_id = _options.server_id,
+                                   .assignment_version = a.assignment_version,
+                                   .image = {.key_id = _options.key_id,
+                                             .image_version = a.image_version,
+                                             .size = image.size(),
+                                             .kind = proto::HostImageKind::hull,
+                                             .digest = {},
+                                             .signature = {}},
+                                   .signature = {}};
+                unsigned len = 0;
+                static_cast<void>(
+                    EVP_Digest(image.data(), image.size(),
+                               reinterpret_cast<unsigned char*>(b.image.digest.data()), &len,
+                               EVP_sha256(), nullptr));
+                auto frame = _signer.boot_image(b);
+                if (!frame) {
+                    return std::unexpected("boot-image: could not encode or sign " + a.path);
+                }
+                return send(proto::RecordType::boot_image, *frame);
             } else if constexpr (std::is_same_v<T, ExpectOutcome>) {
                 if (_last_command_seq == 0) {
                     return std::unexpected("expect: no command sent yet");

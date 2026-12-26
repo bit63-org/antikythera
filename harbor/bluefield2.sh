@@ -29,6 +29,11 @@
 #         --warm-reset keep|reset   the card on a host restart (keep)
 #         --host-disk FILE       a disk for the host behind the host port
 #         --oob-bridge NAME|none the card's OOB bridge (br-dc if it exists)
+#         --host-cert CRT        Secure Boot on the host too, with CRT as its
+#                                PK, KEK and db (the hull image's signer)
+#         --host-tpm             a TPM 2.0 in the host (swtpm)
+#         --host-mailbox virtio|e1000e   the host's mailbox function
+#                                (virtio); e1000e for hull's packet mailbox
 #   install       boot the card from the install media: ak-card-install
 #                 partitions the eMMC, writes both slots and the boot
 #                 entries, and powers off; then the BMC credentials file
@@ -51,6 +56,18 @@
 #                 until fixed), cold start by AC loss, and both slots
 #                 refused (OOB fallback, then a reinstall); with
 #                 BF2_BMC_TIME_SCALE scaling ak-bmc-sim's delays
+#   hull-boot --hull-dir DIR --pki DIR --controller BIN
+#                 the host boots hull from the card (dpu-profiles
+#                 Requirement 4, Clark's carrier choice of 2026-12-25): a
+#                 test controller (BIN, ak-test-controller, signing with
+#                 DIR's controller-ed25519.pem) assigns DIR's hull.efi
+#                 (harbor/bf2/build.sh --hull), the boot layer
+#                 (bf2/boot_layer.py) serves it, the card's helm fetches it
+#                 and serves it to the host's UEFI HTTP Boot; under Secure
+#                 Boot the host's PCR 11 must match the build's pcr11, and
+#                 hull-init must measure the provisioning frame it asks
+#                 helm for into PCR 15 before using it. Needs prepare
+#                 --host-cert, --host-tpm and --host-mailbox e1000e
 #   down          power off and stop ak-bmc-sim
 #
 # The scenarios of tasks 11 and 12 drive these commands. What the card's
@@ -112,7 +129,7 @@ qemu_for() {
 cmd_prepare() {
     local image_dir="" installer="" cert="" arch="x86_64" card_cpus=8 card_mem="16G"
     local host_cpus=4 host_mem="8G" guest_nics=2 root_ports=8 warm_reset="keep"
-    local host_disk="" oob="auto" pki=""
+    local host_disk="" oob="auto" pki="" host_cert="" host_tpm="no" host_mailbox="virtio"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --image-dir) image_dir="$2"; shift 2 ;;
@@ -129,6 +146,9 @@ cmd_prepare() {
             --host-disk) host_disk="$2"; shift 2 ;;
             --oob-bridge) oob="$2"; shift 2 ;;
             --pki) pki="$2"; shift 2 ;;
+            --host-cert) host_cert="$2"; shift 2 ;;
+            --host-tpm) host_tpm="yes"; shift ;;
+            --host-mailbox) host_mailbox="$2"; shift 2 ;;
             *) die "prepare: unknown argument: $1" ;;
         esac
     done
@@ -142,6 +162,12 @@ cmd_prepare() {
     [[ "${guest_nics}" =~ ^[0-9]+$ && "${root_ports}" =~ ^[0-9]+$ ]] ||
         die "--guest-nics and --root-ports take a number"
     [[ -z "${host_disk}" || -f "${host_disk}" ]] || die "--host-disk ${host_disk}: no such file"
+    [[ -z "${host_cert}" || -f "${host_cert}" ]] || die "--host-cert ${host_cert}: no such file"
+    [[ "${host_mailbox}" == virtio || "${host_mailbox}" == e1000e ]] ||
+        die "--host-mailbox virtio|e1000e"
+    if [[ "${host_tpm}" == yes ]]; then
+        command -v swtpm >/dev/null || die "swtpm not found (apt install swtpm)"
+    fi
     local tool
     for tool in virt-fw-vars mkfs.fat mcopy openssl python3; do
         command -v "${tool}" >/dev/null || die "${tool} not found (harbor/deps.sh system)"
@@ -168,6 +194,10 @@ cmd_prepare() {
         die "OVMF not found (apt install ovmf)"
     host_vars="${fw_vars}"
     [[ "${arch}" == x86_64 ]] || host_vars="$(first_file /usr/share/OVMF/OVMF_VARS_4M.fd)"
+    if [[ -n "${host_cert}" ]]; then
+        host_code="$(first_file /usr/share/OVMF/OVMF_CODE_4M.secboot.fd /usr/share/edk2/ovmf/OVMF_CODE.secboot.fd)" ||
+            die "OVMF with Secure Boot not found (apt install ovmf)"
+    fi
     local host_accel="tcg"
     [[ -w /dev/kvm ]] && host_accel="kvm"
     if [[ "${oob}" == auto ]]; then
@@ -193,7 +223,14 @@ cmd_prepare() {
     virt-fw-vars --input "${fw_vars}" --output "${run}/card-vars.fd" \
         --set-pk "${key_owner}" "${cert}" --add-kek "${key_owner}" "${cert}" \
         --add-db "${key_owner}" "${cert}" --secure-boot >/dev/null
-    cp "${host_vars}" "${run}/host-vars.fd"
+    if [[ -n "${host_cert}" ]]; then
+        virt-fw-vars --input "${host_vars}" --output "${run}/host-vars.fd" \
+            --set-pk "${key_owner}" "${host_cert}" --add-kek "${key_owner}" "${host_cert}" \
+            --add-db "${key_owner}" "${host_cert}" --secure-boot >/dev/null
+    else
+        cp "${host_vars}" "${run}/host-vars.fd"
+    fi
+    rm -rf "${run}/host-tpm"
     install -m 0600 "${pki}/bmc.key" "${pki}/bmc.credentials" "${run}/"
     install -m 0644 "${pki}/bmc.crt" "${run}/"
     cp "${image_dir}/uki-a.efi" "${run}/uki-a.efi"
@@ -208,6 +245,8 @@ cmd_prepare() {
         printf 'BF2_GUEST_NICS=%q\nBF2_ROOT_PORTS=%q\n' "${guest_nics}" "${root_ports}"
         printf 'BF2_WARM_RESET=%q\nBF2_HOST_DISK=%q\nBF2_OOB_BRIDGE=%q\n' \
             "${warm_reset}" "${host_disk}" "${oob}"
+        printf 'BF2_HOST_SECURE_BOOT=%q\nBF2_HOST_TPM=%q\nBF2_HOST_MAILBOX=%q\n' \
+            "$([[ -n "${host_cert}" ]] && echo yes || echo no)" "${host_tpm}" "${host_mailbox}"
     } >"$(env_file)"
     : >"${run}/nics"
     log "bluefield2 mode prepared in ${run} (card ${arch}, ${accel}; host ${host_accel})"
@@ -562,7 +601,106 @@ cmd_faults() {
     log "faults PASS"
 }
 
+# Stop a helper started by hull-boot, by its pid file $1.
+stop_helper() {
+    [[ -f "$1" ]] && kill "$(cat "$1")" 2>/dev/null
+    rm -f "$1"
+}
+
+cmd_hull_boot() {
+    local hull_dir="" pki="" controller=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --hull-dir) hull_dir="$2"; shift 2 ;;
+            --pki) pki="$2"; shift 2 ;;
+            --controller) controller="$2"; shift 2 ;;
+            *) die "hull-boot: unknown argument: $1" ;;
+        esac
+    done
+    [[ -f "${hull_dir}/hull.efi" && -f "${hull_dir}/pcr11" ]] ||
+        die "--hull-dir: harbor/bf2/build.sh --hull's OUT/hull"
+    [[ -f "${pki}/controller-ed25519.pem" && -f "${pki}/controller.pem" ]] ||
+        die "--pki: harbor/bf2/build.sh's OUT/pki"
+    [[ -x "${controller}" ]] || die "--controller: the build tree's ak-test-controller"
+    load_env
+    [[ "${BF2_HOST_SECURE_BOOT}" == yes && "${BF2_HOST_TPM}" == yes &&
+        "${BF2_HOST_MAILBOX}" == e1000e ]] ||
+        die "hull-boot: prepare with --host-cert, --host-tpm and --host-mailbox e1000e"
+    cmd_install
+
+    # The boot layer, holding the image under the key helm asks for.
+    local digest
+    digest="$(sha256sum "${hull_dir}/hull.efi" | cut -d' ' -f1)"
+    rm -rf "${run}/boot-layer" "${run}/boot-layer.port"
+    mkdir -p "${run}/boot-layer/images/v1/images/${digest}"
+    cp "${hull_dir}/hull.efi" "${run}/boot-layer/images/v1/images/${digest}/data"
+    python3 -I "${bf2}/boot_layer.py" --root "${run}/boot-layer" \
+        --port-file "${run}/boot-layer.port" --log "${run}/boot-layer.log" \
+        >>"${run}/boot-layer.stderr" 2>&1 &
+    printf '%s\n' "$!" >"${run}/boot-layer.pid"
+
+    # The controller: it waits for helm to register, assigns the image,
+    # then waits on a report that never comes (vm_exited: no tenant runs),
+    # only to keep the link up until the scenario stops it.
+    local port
+    port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+    printf '%s\n' "${port}" >"${run}/controller.port"
+    printf 'boot-image 1 1 %s\nwait vm_exited\n' "${hull_dir}/hull.efi" >"${run}/controller.script"
+    "${controller}" --listen "127.0.0.1:${port}" --ca "${pki}/ca.pem" \
+        --cert "${pki}/controller.pem" --key "${pki}/controller.key" \
+        --signing-key "${pki}/controller-ed25519.pem" --key-id 1 --server-id 7 \
+        --client-name server-7 --timeout "${boot_timeout_s}" --script "${run}/controller.script" \
+        >"${run}/controller.log" 2>&1 &
+    printf '%s\n' "$!" >"${run}/controller.pid"
+    local i
+    for i in $(seq 1 100); do
+        [[ -f "${run}/boot-layer.port" ]] && grep -q "listening on" "${run}/controller.log" && break
+        sleep 0.1
+    done
+    grep -q "listening on" "${run}/controller.log" ||
+        die "ak-test-controller did not start (see ${run}/controller.log)"
+    [[ -f "${run}/boot-layer.port" ]] || die "the boot layer did not start (see ${run}/boot-layer.stderr)"
+
+    cmd_up
+    cmd_power on
+    wait_serving
+    wait_console card "boot function: hull ${digest:0:16} \(1\)" 900
+    grep -q "server 7 registered" "${run}/controller.log" ||
+        die "helm filled the boot function without the controller's link"
+    grep -q "GET /images/v1/images/${digest}/data" "${run}/boot-layer.log" ||
+        die "helm did not fetch the image from the boot layer"
+    log "card: helm fetched the assigned hull image and serves it on the host port"
+
+    # The host: Secure Boot ran the signed UKI (systemd's stub measured it
+    # into PCR 11), and hull-init measured helm's answer into PCR 15.
+    wait_console host "hull-init: PCR 11 sha256 " 900
+    local want got
+    want="$(tr -d '[:space:]' <"${hull_dir}/pcr11")"
+    got="$(console_since host | grep -ao 'hull-init: PCR 11 sha256 [0-9a-f]*' | head -1 | awk '{print $5}')"
+    [[ "${got}" == "${want}" ]] || die "host PCR 11 is ${got}, the build predicted ${want}"
+    log "host: booted the signed hull image under Secure Boot, PCR 11 ${got:0:16}"
+    wait_console host "hull-init: provisioning sha256 " 300
+    local line frame pcr15 expect
+    line="$(console_since host | grep -ao 'hull-init: provisioning sha256 [0-9a-f]*, PCR 15 sha256 [0-9a-f]*' | head -1)"
+    frame="$(awk '{print $4}' <<<"${line}" | tr -d ,)"
+    pcr15="$(awk '{print $8}' <<<"${line}")"
+    # PCR 15 starts at zeros, and hull-init's is its only extend.
+    expect="$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(bytes(32) + bytes.fromhex(sys.argv[1])).hexdigest())' "${frame}")"
+    [[ -n "${frame}" && "${pcr15}" == "${expect}" ]] ||
+        die "host PCR 15 is ${pcr15:-unread}, want ${expect} for the frame ${frame:-unread}"
+    wait_console host "hull-init: mailbox [0-9a-f:.]+ \(packet\), [0-9]+ function\(s\), server 7, boot epoch [1-9]" 120
+    log "host: hull-init measured helm's provisioning frame into PCR 15 (${pcr15:0:16}) and started the agent"
+
+    stop_helper "${run}/controller.pid"
+    stop_helper "${run}/boot-layer.pid"
+    rm -f "${run}/controller.port" "${run}/boot-layer.port"
+    cmd_down
+    log "hull-boot PASS"
+}
+
 cmd_down() {
+    stop_helper "${run}/controller.pid"
+    stop_helper "${run}/boot-layer.pid"
     if bmc_pid_running; then
         cmd_power off 2>/dev/null || true
         kill "$(cat "${run}/bmc.pid")" 2>/dev/null || true
@@ -587,6 +725,7 @@ case "${command}" in
     cmdline) "${bf2}/vm.sh" "${run}" "${1:-card}" cmdline ;;
     smoke) cmd_smoke ;;
     faults) cmd_faults ;;
+    hull-boot) cmd_hull_boot "$@" ;;
     down) cmd_down ;;
     *) die "unknown command: ${command} (--help)" ;;
 esac

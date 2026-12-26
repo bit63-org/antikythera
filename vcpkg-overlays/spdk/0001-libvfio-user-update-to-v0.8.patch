@@ -1,0 +1,89 @@
+From ee1fc13ebb08e5834b1443bb1cd094143172ea51 Mon Sep 17 00:00:00 2001
+From: Tomasz Zawadzki <tomasz.zawadzki@nutanix.com>
+Date: Wed, 21 Oct 2026 10:11:31 +0200
+Subject: [PATCH] libvfio-user: update to v0.8
+
+v0.8 keeps DMA regions in a B-tree and lets the caller choose the
+region limit, which vfu_setup_device_dma() now takes. Pass 64, the
+limit earlier versions hard-coded, so a client still cannot register
+an unbounded number of regions.
+
+The other interface changes need no adaptation: SPDK does not use
+vfu_sgl_read/write(), ignores regions without a host mapping, and
+registers the reset callback that FLR now requires.
+
+Change-Id: I37491ed9af828fc161238dacd82e83ea35a09f87
+Signed-off-by: Tomasz Zawadzki <tomasz.zawadzki@nutanix.com>
+Reviewed-on: https://review.spdk.io/c/spdk/spdk/+/29409
+Reviewed-by: Jim Harris <jim.harris@nvidia.com>
+Tested-by: SPDK Automated Test System <spdkbot@gmail.com>
+Reviewed-by: John Levon <levon@movementarian.org>
+Reviewed-by: Jacek Kalwas <jacek.kalwas@nutanix.com>
+---
+ include/spdk/vfu_target.h  | 1 +
+ lib/nvmf/vfio_user.c       | 5 ++++-
+ lib/vfu_tgt/tgt_endpoint.c | 6 +++++-
+ 3 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/include/spdk/vfu_target.h b/include/spdk/vfu_target.h
+index 0e79a2c..62c675f 100644
+--- a/include/spdk/vfu_target.h
++++ b/include/spdk/vfu_target.h
+@@ -217,6 +217,7 @@ struct spdk_vfu_endpoint_ops {
+ 
+ 	/**
+ 	 * PCI device reset callback.
++	 * Required for devices advertising Function Level Reset (FLR) capability.
+ 	 */
+ 	int (*reset_device)(struct spdk_vfu_endpoint *endpoint);
+ 
+diff --git a/lib/nvmf/vfio_user.c b/lib/nvmf/vfio_user.c
+index e82cb53..d1bffc5 100644
+--- a/lib/nvmf/vfio_user.c
++++ b/lib/nvmf/vfio_user.c
+@@ -38,6 +38,7 @@
+ #define NVMF_VFIO_USER_DEFAULT_MAX_QUEUE_DEPTH 256
+ #define NVMF_VFIO_USER_DEFAULT_AQ_DEPTH 32
+ #define NVMF_VFIO_USER_DEFAULT_MAX_IO_SIZE ((NVMF_REQ_MAX_BUFFERS - 1) << SHIFT_4KB)
++#define NVMF_VFIO_USER_MAX_DMA_REGIONS 64
+ 
+ #define NVME_DOORBELLS_OFFSET	0x1000
+ #define NVMF_VFIO_USER_SHADOW_DOORBELLS_BUFFER_COUNT 2
+@@ -3391,7 +3392,9 @@ vfio_user_dev_info_fill(struct nvmf_vfio_user_transport *vu_transport,
+ 		return ret;
+ 	}
+ 
+-	ret = vfu_setup_device_dma(vfu_ctx, memory_region_add_cb, memory_region_remove_cb);
++	/* Bound the number of DMA regions a client can register. */
++	ret = vfu_setup_device_dma(vfu_ctx, NVMF_VFIO_USER_MAX_DMA_REGIONS,
++				   memory_region_add_cb, memory_region_remove_cb);
+ 	if (ret < 0) {
+ 		SPDK_ERRLOG("vfu_ctx %p failed to setup dma callback\n", vfu_ctx);
+ 		return ret;
+diff --git a/lib/vfu_tgt/tgt_endpoint.c b/lib/vfu_tgt/tgt_endpoint.c
+index 6c4c405..806e59d 100644
+--- a/lib/vfu_tgt/tgt_endpoint.c
++++ b/lib/vfu_tgt/tgt_endpoint.c
+@@ -15,6 +15,8 @@
+ 
+ #include "tgt_internal.h"
+ 
++#define VFU_TGT_MAX_DMA_REGIONS 64
++
+ struct tgt_pci_device_ops {
+ 	struct spdk_vfu_endpoint_ops ops;
+ 	TAILQ_ENTRY(tgt_pci_device_ops) link;
+@@ -433,7 +435,9 @@ tgt_endpoint_realize(struct spdk_vfu_endpoint *endpoint)
+ 			      region->nr_sparse_mmaps, region->fd);
+ 	}
+ 
+-	ret = vfu_setup_device_dma(endpoint->vfu_ctx, tgt_memory_region_add_cb,
++	/* Bound the number of DMA regions a client can register. */
++	ret = vfu_setup_device_dma(endpoint->vfu_ctx, VFU_TGT_MAX_DMA_REGIONS,
++				   tgt_memory_region_add_cb,
+ 				   tgt_memory_region_remove_cb);
+ 	if (ret < 0) {
+ 		SPDK_ERRLOG("vfu_ctx %p failed to setup dma callback\n", endpoint->vfu_ctx);
+-- 
+2.43.0
+

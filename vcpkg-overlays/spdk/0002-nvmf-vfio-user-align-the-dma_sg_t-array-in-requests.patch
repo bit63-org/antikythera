@@ -1,0 +1,46 @@
+From f7e69c9d334911ea20cc3777e7e80bcf14fb8fd7 Mon Sep 17 00:00:00 2001
+From: Tomasz Zawadzki <tomasz.zawadzki@nutanix.com>
+Date: Mon, 16 Nov 2026 13:52:20 +0100
+Subject: [PATCH] nvmf/vfio-user: align the dma_sg_t array in requests
+
+struct nvmf_vfio_user_req ends with uint8_t iovcnt followed by the sg[]
+flexible array, so the dma_sg_t entries start at an odd offset, while
+dma_sg_t needs 8-byte alignment. With libvfio-user built with UBSan,
+the first command that maps guest memory aborts the target:
+
+  ../../../libvfio-user/lib/dma.h:227:9: runtime error: member access within misaligned address 0x7f0c56f30649 for type 'dma_sg_t' (aka 'struct dma_sg'), which requires 8 byte alignment
+
+SPDK has built libvfio-user without sanitizers, and x86 does not fault
+on misaligned access, so no test caught it.
+
+Align sg[] to 8 bytes.
+
+Fixes: bc5f3a6f8047 ("nvmf/vfio-user: allocate SQ requests individually")
+Change-Id: If89af9a051ed44b4ac8da0501bf7da9b6dbdfc14
+Signed-off-by: Tomasz Zawadzki <tomasz.zawadzki@nutanix.com>
+Reviewed-on: https://review.spdk.io/c/spdk/spdk/+/29734
+Tested-by: SPDK Automated Test System <spdkbot@gmail.com>
+Reviewed-by: Jacek Kalwas <jacek.kalwas@nutanix.com>
+Reviewed-by: Ben Walker <ben@nvidia.com>
+---
+ lib/nvmf/vfio_user.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/lib/nvmf/vfio_user.c b/lib/nvmf/vfio_user.c
+index d1bffc5..e7db91f 100644
+--- a/lib/nvmf/vfio_user.c
++++ b/lib/nvmf/vfio_user.c
+@@ -123,8 +123,8 @@ struct nvmf_vfio_user_req  {
+ 	struct iovec				iov[NVMF_VFIO_USER_MAX_IOVECS];
+ 	uint8_t					iovcnt;
+ 
+-	/* NVMF_VFIO_USER_MAX_IOVECS worth of dma_sg_t. */
+-	uint8_t					sg[];
++	/* NVMF_VFIO_USER_MAX_IOVECS worth of dma_sg_t, which needs 8-byte alignment. */
++	uint8_t					sg[] __attribute__((aligned(8)));
+ };
+ 
+ #define MAP_R			(0)
+-- 
+2.43.0
+

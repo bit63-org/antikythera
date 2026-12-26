@@ -449,6 +449,12 @@ if(AK_HAS_LIBVFIO_USER)
   endif()
 endif()
 
+# storage-vm-nvme task 3: SPDK links with its vfio-user and TCP transports.
+if(AK_HAS_SPDK)
+  ak_add_test(spdk_link_test SOURCES spdk_link_test.cpp LIBS ak::spdk ak::common)
+  target_compile_options(spdk_link_test PRIVATE -Wno-pedantic)
+endif()
+
 # vpc-security-groups task 10: the SecurityEngine's cost in one VSwitch.
 add_executable(security_bench security_bench.cpp)
 target_link_libraries(security_bench PRIVATE ak::oar_net ak::warnings)

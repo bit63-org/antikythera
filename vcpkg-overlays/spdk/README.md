@@ -1,0 +1,56 @@
+# SPDK overlay port
+
+SPDK is not in the vcpkg registry. This overlay builds **v26.09** (commit
+`0bbb7fe4dccfb31e8d446da8822360704949d1e9`) for the storage VM
+(`.kiro/specs/storage-vm-nvme/`, task 3): the NVMe driver, bdev layer,
+lvol, the NVMe-oF target with its TCP and vfio-user transports, and the
+iSCSI target.
+
+- **Fetch:** `vcpkg_from_git` pinned by commit, for SPDK and for the two
+  submodules it needs, which `vcpkg_from_git` does not fetch: DPDK
+  (`spdk/dpdk`, the commit v26.09 pins) and ISA-L. The pins are the
+  `set(*_REF ...)` lines at the top of `portfile.cmake`.
+- **libvfio-user:** not SPDK's submodule copy. SPDK is configured with
+  `--with-vfio-user=` the libvfio-user overlay port's commit with that
+  port's patches, so the storage VM's emulated controllers get the vsock
+  transport and memory windows, and the host and the storage VM run the
+  same library. SPDK does not install libvfio-user; consumers link it
+  from that port (antikythera's `ak::spdk` does), hence the dependency.
+- **Patch `0001`:** upstream SPDK commit `ee1fc13` ("libvfio-user: update
+  to v0.8"), from SPDK master. v26.09 calls the pre-v0.8 interface;
+  v0.8's `vfu_setup_device_dma()` takes a region limit, which SPDK sets
+  to 64. SPDK master's submodule is exactly the libvfio-user port's
+  commit. Drop it at the next SPDK release.
+- **Patch `0002`:** upstream SPDK commit `f7e69c9`, which aligns the
+  `dma_sg_t` array in vfio-user requests (misaligned under UBSan). Drop
+  it at the next SPDK release.
+- **Patch `0003`:** ours, not upstream's: leaves the `python` directory
+  out of the top-level build. Nothing here uses SPDK's Python RPC
+  client, and its install step runs `uv pip install`, which needs uv on
+  the build host and would put a Python package in the prefix. Keep it
+  across releases.
+- **Options:** `configure-options.cmake`, shared with
+  `.github/scripts/build-spdk.sh`. Everything that needs hardware or
+  libraries the storage VM does not have is off (RDMA, FC, io_uring, Ceph,
+  DAOS, OCF, xNVMe, crypto, FUSE, CUSE, ublk, vhost, virtio), and so are
+  SPDK's apps, examples and tests.
+- **Static only:** the shared DPDK libraries are removed, so linkers take
+  the archives. `spdk_syslibs.pc` names ISA-L by its build-tree path; the
+  portfile rewrites it to `-lisal`.
+- **System packages:** SPDK's build still takes `libaio`, `libnuma`,
+  `libuuid`, `nasm`, `python3-pyelftools` and `python3-tabulate` from
+  the system (the registry has no libaio or libnuma port, and its
+  `libuuid` port is the old standalone 1.0.3 release, which lacks the
+  `uuid_generate_sha1` SPDK calls).
+- **Policies:** one release build, so the mismatched debug/release
+  check is off; `spdk/config.h` and `rte_build_config.h` record build
+  paths as strings nothing reads at run time, so the absolute-path check
+  is off too.
+
+This is third-party content, so per the copyright-header rules the
+portfile carries no antikythera copyright notice.
+
+To bump SPDK, change the three `*_REF` lines together (DPDK and ISA-L to
+the commits the new release's tree pins), set `version-string`, check
+whether patches `0001` and `0002` are upstream, refresh `0003`, and re-run
+`.github/scripts/build-spdk.sh` and `spdk_link_test`.

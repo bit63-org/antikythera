@@ -1,0 +1,19 @@
+Subject: [PATCH] Makefile: do not install the python package
+
+Antikythera links SPDK's libraries into the storage VM's own programs
+and never uses SPDK's Python RPC client. The python directory's install
+step runs `uv pip install`, which needs uv on the build host and would
+write a Python package into the vcpkg prefix, so the directory is left
+out of the build. Local to antikythera; not for upstream.
+
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -28,7 +28,6 @@ DIRS-$(CONFIG_VFIO_USER) += vfiouserbuild
+ DIRS-$(CONFIG_SMA) += proto
+ DIRS-$(CONFIG_XNVME) += xnvmebuild
+ DIRS-$(CONFIG_GOLANG) += go/rpc
+-DIRS-y += python
+ 
+ .PHONY: all clean $(DIRS-y) include/spdk/config.h mk/config.mk \
+ 	cc_version cxx_version ar_version .libs_only_other .ldflags ldflags install \

@@ -221,7 +221,12 @@ the storage target in `oar/net/vswitch.hpp`):
   are translated to a per-NIC alias address, as for the metadata
   service, and written to a TUN that oar-net creates inside oar-blk's
   network namespace (`--storage-target NETNS`); oar-blk listens there
-  and sees which NIC connected from the alias.
+  and sees which NIC connected from the alias. helm sets a NIC's ports
+  with the OarLink request `storage_access` (vendor type 0x28: fn u16,
+  ports u8 with bit 0 iSCSI and bit 1 NVMe/TCP, reserved u8): it keeps
+  each VM's ports and sends them to every NIC of the VM after the NIC's
+  prepare (which leaves the target closed) and again after its net role
+  reconnects. Cleaning a NIC closes its access on the role.
 
 The cost is EC2 parity: a guest sees an iSCSI or NVMe/TCP disk instead of
 an NVMe device, and an operating system image needs those initiators.

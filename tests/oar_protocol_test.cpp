@@ -868,6 +868,39 @@ BOOST_AUTO_TEST_CASE(eject_round_trip_and_rules) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(storage_access_round_trip_and_rules) {
+    auto b = oar::encode_storage_access({.fn = 0x0102, .ports = 0x03});
+    BOOST_REQUIRE(b.has_value());
+    BOOST_TEST((*b == ak::test::bytes_of(0x02, 0x01, 3, 0)));
+    const auto got = oar::decode_storage_access(*b).value();
+    BOOST_TEST((got == oar::StorageAccessRequest{.fn = 0x0102, .ports = 0x03}));
+    BOOST_TEST(got.allows(oar::StoragePort::iscsi));
+    BOOST_TEST(got.allows(oar::StoragePort::nvme_tcp));
+    BOOST_TEST(!oar::decode_storage_access(ak::test::bytes_of(0, 0, 0, 0))
+                    .value()
+                    .allows(oar::StoragePort::iscsi));
+    BOOST_TEST((oar::encode_storage_access({.fn = 1, .ports = 0x04}).error() ==
+                oar::BodyError::unknown_enum));
+    BOOST_TEST(
+        (oar::decode_storage_access(std::span{*b}.first(3)).error() == oar::BodyError::truncated));
+    auto longer = *b;
+    longer.push_back(std::byte{0});
+    BOOST_TEST((oar::decode_storage_access(longer).error() == oar::BodyError::trailing_bytes));
+    auto bad = *b;
+    bad[3] = std::byte{1};
+    BOOST_TEST((oar::decode_storage_access(bad).error() == oar::BodyError::reserved_not_zero));
+    bad = *b;
+    bad[2] = std::byte{0x80};
+    BOOST_TEST((oar::decode_storage_access(bad).error() == oar::BodyError::unknown_enum));
+
+    // Which interfaces need the target.
+    using I = ak::proto::GuestBlockInterface;
+    BOOST_TEST(oar::storage_port_of(I::iscsi) == std::to_underlying(oar::StoragePort::iscsi));
+    BOOST_TEST(oar::storage_port_of(I::nvme_tcp) == std::to_underlying(oar::StoragePort::nvme_tcp));
+    BOOST_TEST(oar::storage_port_of(I::virtio_blk) == 0U);
+    BOOST_TEST(oar::storage_port_of(I::nvme) == 0U);
+}
+
 BOOST_AUTO_TEST_CASE(eject_answer_round_trip_and_rules) {
     for (const auto s :
          {oar::EjectState::none, oar::EjectState::requested, oar::EjectState::released}) {

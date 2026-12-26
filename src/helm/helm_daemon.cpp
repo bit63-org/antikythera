@@ -94,7 +94,11 @@ auto HelmDaemon::SlotPort::prepare_function(const oar::PrepareFunction& request)
         // metadata request (Requirement 12.1).
         _daemon->plug_metadata(*_slot, request.fn, nic->nic_id);
     }
-    return _slot->link->prepare_function(request);
+    auto prepared = _slot->link->prepare_function(request);
+    if (prepared) {
+        _daemon->storage_nic_prepared(*_slot, request);
+    }
+    return prepared;
 }
 
 auto HelmDaemon::SlotPort::clean_function(const oar::CleanFunction& request)
@@ -103,6 +107,8 @@ auto HelmDaemon::SlotPort::clean_function(const oar::CleanFunction& request)
         return disconnected();
     }
     auto cleaned = _slot->link->clean_function(request);
+    // Cleaned or not, the function no longer serves its VM.
+    _daemon->storage_nic_cleaned(_slot->number, request.fn);
     if (cleaned && request.action == CleaningAction::reset_nic_vf) {
         _daemon->unplug_metadata(_slot->number, request.fn);
         // A detached NIC's final group meter waits in the role: read it on
@@ -1887,6 +1893,69 @@ auto HelmDaemon::plug_metadata(SlotState& slot, oar::FunctionNumber fn, std::uin
     send_secrets(slot, nic_id);
 }
 
+auto HelmDaemon::set_storage_ports(VmId vm, std::uint8_t ports) -> void {
+    ports = static_cast<std::uint8_t>(ports & oar::storage_port_mask);
+    if (ports == 0) {
+        _storage_ports.erase(vm);
+    } else {
+        _storage_ports.insert_or_assign(vm, ports);
+    }
+    update_storage_access(vm);
+}
+
+auto HelmDaemon::storage_ports(VmId vm) const -> std::uint8_t {
+    const auto p = _storage_ports.find(vm);
+    return p == _storage_ports.end() ? 0 : p->second;
+}
+
+auto HelmDaemon::storage_nic_prepared(SlotState& slot, const oar::PrepareFunction& request)
+    -> void {
+    if (!std::holds_alternative<oar::NicConfig>(request.config) || !is_net_role(slot)) {
+        return;
+    }
+    // A prepare leaves the NIC's storage target closed on the role.
+    _storage_nics.insert_or_assign(std::pair{slot.number, request.fn},
+                                   StorageNic{.vm = request.vm_id});
+    update_storage_access(request.vm_id);
+}
+
+auto HelmDaemon::storage_nic_cleaned(SlotNumber slot, oar::FunctionNumber fn) -> void {
+    _storage_nics.erase(std::pair{slot, fn});  // its access went with it
+}
+
+auto HelmDaemon::update_storage_access(VmId vm) -> void {
+    const auto ports = storage_ports(vm);
+    for (auto& [key, nic] : _storage_nics) {
+        if (nic.vm != vm || nic.sent == ports) {
+            continue;
+        }
+        const auto slot = _slots.find(key.first);
+        bool sent = false;
+        if (slot != _slots.end() && slot->second->link) {
+            sent =
+                slot->second->link->storage_access({.fn = key.second, .ports = ports}).has_value();
+        }
+        if (sent) {
+            nic.sent = ports;
+        }
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(sent ? _stats.storage_access : _stats.storage_access_refused);
+    }
+}
+
+auto HelmDaemon::replay_storage_access(SlotState& slot) -> void {
+    std::set<VmId> vms;
+    for (auto& [key, nic] : _storage_nics) {
+        if (key.first == slot.number) {
+            nic.sent = 0;  // a restarted role starts with the target closed
+            vms.insert(nic.vm);
+        }
+    }
+    for (const auto vm : vms) {
+        update_storage_access(vm);
+    }
+}
+
 auto HelmDaemon::send_secrets(SlotState& slot, std::uint64_t nic_id) -> void {
     if (_config.standing_set == nullptr || !_config.standing_set->current()) {
         return;
@@ -2810,6 +2879,7 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
     replay_vpc_configs(slot);        // before the router can prepare a NIC here
     replay_security_policies(slot);  // likewise: an enforced NIC must find its rules
     replay_metadata(slot);           // the records of NICs plugged here, in NIC ID order
+    replay_storage_access(slot);     // and their storage target ports
     if (inv->role == oar::Role::net) {
         // Every kept group policy before the router can prepare a NIC here.
         _groups.add_slot(slot.number, slot.port);

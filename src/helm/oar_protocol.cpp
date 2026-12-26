@@ -2641,6 +2641,37 @@ auto check_sanitize_status(const SanitizeStatus& st) -> std::expected<void, Body
 
 }  // namespace
 
+auto encode_storage_access(const StorageAccessRequest& r)
+    -> std::expected<std::vector<std::byte>, BodyError> {
+    if ((r.ports & ~storage_port_mask) != 0) {
+        return std::unexpected(BodyError::unknown_enum);
+    }
+    std::vector<std::byte> out;
+    out.reserve(storage_access_request_size);
+    wire::Writer w{out};
+    w.le16(r.fn);
+    w.u8(r.ports);
+    w.u8(0);
+    return out;
+}
+
+auto decode_storage_access(std::span<const std::byte> body) noexcept
+    -> std::expected<StorageAccessRequest, BodyError> {
+    if (auto ok = check_size(body, storage_access_request_size); !ok) {
+        return std::unexpected(ok.error());
+    }
+    wire::Reader r{body};
+    const auto fn = r.le16().value_or(0);
+    const auto ports = r.u8().value_or(0xFF);
+    if (r.u8().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    if ((ports & ~storage_port_mask) != 0) {
+        return std::unexpected(BodyError::unknown_enum);
+    }
+    return StorageAccessRequest{.fn = fn, .ports = ports};
+}
+
 auto encode_sanitize_request(SanitizeOp op) -> std::vector<std::byte> {
     std::vector<std::byte> out(sanitize_request_size);
     out[0] = static_cast<std::byte>(op);

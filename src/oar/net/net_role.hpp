@@ -570,6 +570,9 @@ public:
         -> std::expected<helm::oar::StreamStatusPage, helm::oar::Status> override;
     auto instance_metadata(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto instance_secrets(const helm::oar::InstanceSecrets& secrets) -> helm::oar::Status override;
+    // set_storage_access() from helm; unsupported without a storage target.
+    auto storage_access(const helm::oar::StorageAccessRequest& request)
+        -> helm::oar::Status override;
     auto group_membership(const helm::oar::MembershipRequest& request)
         -> std::expected<helm::oar::MembershipPage, helm::oar::Status> override;
 

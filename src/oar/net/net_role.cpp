@@ -503,6 +503,15 @@ auto NetRole::set_storage_access(oar::FunctionNumber fn, StorageAccess access) -
     return true;
 }
 
+auto NetRole::storage_access(const oar::StorageAccessRequest& request) -> oar::Status {
+    if (!_st_tap) {
+        return oar::Status::unsupported;
+    }
+    const StorageAccess access{.iscsi = request.allows(oar::StoragePort::iscsi),
+                               .nvme_tcp = request.allows(oar::StoragePort::nvme_tcp)};
+    return set_storage_access(request.fn, access) ? oar::Status::ok : oar::Status::unknown_function;
+}
+
 auto NetRole::start_metadata() -> std::expected<void, std::string> {
     const auto plumbing = *_config.metadata;
     _config.metadata->tun_fd = -1;  // owned below, or closed on failure

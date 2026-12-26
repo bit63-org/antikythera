@@ -89,12 +89,17 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
     storage target intercept, 169.254.169.252 / fd00:ec2::252 on ports
     3260 and 4420, opened per NIC (`StorageAccess`) and NATed into a
     TUN in oar-blk's namespace (`ak-oar-net --storage-target NETNS`),
-    checked by `tests/guest_port_netns.sh`. The storage-vm-nvme
-    network target (its task 17) reuses all three.
-  - Left: an OarLink record for helm to set a NIC's storage access per
-    attachment (with the controller's attach flow); guest firmware
-    with `IScsiDxe` and the iSCSI boot settings from launch
-    parameters (hull/harbor side); SPDK's port on arm64 for the card.
+    checked by `tests/guest_port_netns.sh`. helm sets a NIC's ports
+    with OarLink `storage_access` (vendor type 0x28): a VM's ports
+    (`HelmDaemon::set_storage_ports`) go to each of its NICs on their
+    net roles after every prepare and role reconnect. The
+    storage-vm-nvme network target (its task 17) reuses all of it.
+  - Left: the attachment flow that calls `set_storage_ports` (and hands
+    the target its host NQN or initiator name and secret) from the
+    controller's NVMe/TCP and iSCSI attachments, which have no
+    function to prepare; guest firmware with `IScsiDxe` and the iSCSI
+    boot settings from launch parameters (hull/harbor side, not built
+    here); SPDK's port on arm64 for the card.
 
 - [ ] 9. BlueField-3 checks (paper, before any BlueField-3 is bought)
   - DevEmu for a BAR-only mailbox; fTPM on the chosen card; SNAP-4

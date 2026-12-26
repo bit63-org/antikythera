@@ -229,6 +229,9 @@ public:
     auto replica_config(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
     auto volume_op(std::span<const std::byte> frame) -> std::expected<void, LinkError>;
     auto lease_grant(const oar::LeaseGrant& grant) -> std::expected<void, LinkError>;
+    // The storage target ports a net role's NIC function may reach
+    // (dpu-profiles task 8).
+    auto storage_access(const oar::StorageAccessRequest& request) -> std::expected<void, LinkError>;
     // Takes up to `max` whole reports the hold role queued (encoded
     // proto::Reports, not yet decoded), oldest first; each is acknowledged
     // with the next request. A chunk that does not continue its report is
@@ -525,6 +528,11 @@ public:
         return oar::Status::unsupported;
     }
     virtual auto lease_grant(const oar::LeaseGrant& /*grant*/) -> oar::Status {
+        return oar::Status::unsupported;
+    }
+    // A NIC's storage target ports, which only a network role with a
+    // storage target serves.
+    virtual auto storage_access(const oar::StorageAccessRequest& /*request*/) -> oar::Status {
         return oar::Status::unsupported;
     }
     virtual auto hold_reports(const oar::ReportRequest& /*request*/)

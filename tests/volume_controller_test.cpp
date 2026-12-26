@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -33,6 +34,7 @@
 #include <unistd.h>
 
 #include "oar/blk/spdk/ak_bdev.hpp"
+#include "oar/blk/spdk/storage_transport.hpp"
 #include "oar/blk/spdk/volume_controller.hpp"
 #include "oar/blk/volume_engine.hpp"
 #include "spdk_test_app.hpp"
@@ -41,6 +43,7 @@ extern "C" {
 #include <spdk/env.h>
 #include <spdk/nvme.h>
 #include <spdk/nvme_spec.h>
+#include <spdk/nvmf.h>
 #include <spdk/thread.h>
 }
 
@@ -464,4 +467,45 @@ BOOST_AUTO_TEST_CASE(destroy_takes_the_device_away) {
         Volume::create({.volume_id = v.id, .bdev_name = v.bdev, .listen = listen_on(v.port)});
     BOOST_TEST_REQUIRE(again.has_value());
     v.controller = std::move(*again);
+}
+
+// The storage VM's transport (Requirement 2.4): queue_cap I/O queues
+// plus the admin queue, BAR0 mappable, so SPDK keeps shadow doorbells
+// off; a controller listens on it at a directory.
+BOOST_AUTO_TEST_CASE(vfio_user_transport_caps_queues) {
+    BOOST_TEST_REQUIRE(app().ok());
+    const auto add = [](std::uint16_t cap) {
+        auto r = app().await<sb::TransportAdded>(
+            [cap](std::move_only_function<void(sb::TransportAdded)> finish) {
+                sb::add_vfio_user_transport(cap, std::move(finish));
+            });
+        return std::string{r ? "added" : sb::to_string(r.error().kind)};
+    };
+    BOOST_TEST(add(0) == "bad_queue_cap");
+    BOOST_TEST(add(sb::max_queue_cap + 1) == "bad_queue_cap");
+    BOOST_TEST_REQUIRE(add(sb::default_queue_cap) == "added");
+    BOOST_TEST(add(sb::default_queue_cap) == "exists");
+    std::uint16_t qpairs = 0;
+    app().run([&] {
+        auto* t = spdk_nvmf_tgt_get_transport(spdk_nvmf_get_tgt(nullptr), "VFIOUSER");
+        if (t != nullptr) {
+            qpairs = spdk_nvmf_get_transport_opts(t)->max_qpairs_per_ctrlr;
+        }
+    });
+    BOOST_TEST(qpairs == sb::default_queue_cap + 1);
+
+    // A volume's controller on it: SPDK makes the socket in the directory.
+    Volume v{'5', false};
+    v.destroy();
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("ak-vfu-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    auto c = Volume::create({.volume_id = v.id,
+                             .bdev_name = v.bdev,
+                             .listen = "trtype:VFIOUSER traddr:" + dir.native()});
+    BOOST_TEST_REQUIRE(c.has_value());
+    v.controller = std::move(*c);
+    BOOST_TEST(std::filesystem::exists(dir / "cntrl"));
+    v.destroy();
+    std::filesystem::remove_all(dir);
 }

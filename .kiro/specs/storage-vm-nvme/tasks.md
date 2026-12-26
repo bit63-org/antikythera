@@ -213,8 +213,13 @@ oar-blk's block layer.
   - 9b done: firmware revision = the oar-blk release (the project
     version), through SPDK patch 0005 (`spdk_nvmf_subsystem_opts.fr`,
     used by Identify Controller and the Firmware Slot log page).
-  - left: queue cap and
-    shadow doorbells on the vfio-user transport options; virtio-blk
+  - 9c done: `oar/blk/spdk/storage_transport` adds the vfio-user
+    transport with max_qpairs_per_ctrlr = queue cap (default 8) + 1 and
+    BAR0 mappable. SPDK turns shadow doorbells off with a mappable BAR0,
+    and the doorbell file already spares the guest's exit, so
+    Requirement 2.4 now asks for exit-free doorbells (design
+    "Doorbells").
+  - left: virtio-blk
     option; oar-blk sideband over vsock; `prepare_function` interface
     field; attach and detach order with windows (with task 5)
 

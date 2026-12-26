@@ -125,12 +125,18 @@ the file descriptors, wire eventfds) and nothing else:
 ### Doorbells
 
 SPDK's vfio-user transport already serves BAR0's doorbells as a sparse-
-mmap area and polls them; Linux and Windows drivers also use the NVMe
-Doorbell Buffer Config (shadow doorbells with event indexes), which SPDK
-supports, so most submissions need no doorbell write at all. Here the
-doorbell page is a hull-owned file mapped into the tenant's BAR0 and into
-the storage VM, so a doorbell write is a store to shared memory the
-reactor is already polling. No host process wakes up.
+mmap area and polls them. Here the doorbell page is a hull-owned file
+mapped into the tenant's BAR0 and into the storage VM, so a doorbell
+write is a store to shared memory the reactor is already polling: no VM
+exit, and no host process wakes up.
+
+Shadow doorbells (NVMe Doorbell Buffer Config, with event indexes) exist
+to spare the guest that exit, so SPDK turns them off whenever BAR0 is
+mappable (task 9 found this). Getting them would mean an unmappable
+BAR0, which sends every doorbell the guest still writes through the
+relay as a vfio-user message. The storage VM keeps BAR0 mappable and
+offers no Doorbell Buffer Config; Requirement 2.4's aim, doorbells that
+cost the guest nothing, is met by the mapping instead.
 
 ### Interrupts
 

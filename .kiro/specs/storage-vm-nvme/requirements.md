@@ -130,8 +130,10 @@ the NVMe identify data find the volume ID.
    a model string fixed per release, so a guest can map a device to its
    volume without the hypervisor's help.
 4. The controller SHALL offer at least one I/O queue pair per tenant
-   vCPU up to a configured cap (default 8), MSI-X per queue, and shadow
-   doorbells, so a guest driver rarely writes a doorbell register.
+   vCPU up to a configured cap (default 8), MSI-X per queue, and
+   doorbells that cost the guest no VM exit: BAR0's doorbells mapped to
+   memory the storage VM polls (SPDK then offers no shadow doorbells;
+   design "Doorbells").
 5. A volume's logical block size SHALL be its XTS data unit (512 B or
    4 KiB), fixed at creation, as for virtio-blk today.
 6. virtio-blk SHALL remain available from the same storage VM (SPDK's

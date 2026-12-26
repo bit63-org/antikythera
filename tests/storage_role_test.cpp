@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "oar/blk/spdk/ak_bdev.hpp"
 #include "oar/blk/spdk/storage_role.hpp"
 #include "oar/blk/volume_engine.hpp"
+#include "proto/storage_vm_layout.hpp"
 #include "spdk_test_app.hpp"
 
 namespace blk = ak::oar::blk;
@@ -97,12 +99,13 @@ struct Role {
     std::vector<std::byte> wrapped = std::vector<std::byte>(95, std::byte{0x5A});
     std::array<std::byte, ak::helm::volume_key_size> key{};
 
-    Role() {
+    explicit Role(sb::StorageVmEndpoints* endpoints = nullptr) {
         std::vector<Store> stores;
         stores.push_back(init("DriveA"));
         stores.push_back(init("DriveB"));
-        role = sb::StorageRole::create({.functions = functions, .function_dir = dir},
-                                       std::move(stores), *g->worker, runner());
+        role = sb::StorageRole::create(
+            {.functions = functions, .function_dir = dir, .endpoints = endpoints},
+            std::move(stores), *g->worker, runner());
         BOOST_REQUIRE(role);
         for (std::size_t i = 0; i < key.size(); ++i) {
             key[i] = static_cast<std::byte>(i + 1);
@@ -226,4 +229,34 @@ BOOST_AUTO_TEST_CASE(refusals) {
     BOOST_TEST((r.role->delete_volume({.volume_id = vol_b}) == Status::ok));
     BOOST_TEST(!std::filesystem::exists(r.socket(0)));
     BOOST_TEST((r.deliver(0, vol_b) == Status::busy));
+}
+
+// In the storage VM the listeners come from StorageVmEndpoints: the
+// doorbell page as BAR0's memory, and the function's windows released
+// with the controller.
+BOOST_AUTO_TEST_CASE(endpoints_place_the_listeners) {
+    BOOST_TEST_REQUIRE(g->app->ok());
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("ak-storage-role-sv-" + std::to_string(::getpid()));
+    auto e = sb::StorageVmEndpoints::create(
+        {.pci_root = root / "pci", .notify_fd = -1, .vsock = false, .socket_dir = root});
+    BOOST_TEST_REQUIRE(e != nullptr);
+    for (std::uint16_t f = 0; f < functions; ++f) {
+        std::filesystem::create_directories(root / ("fn-" + std::to_string(f)));
+        std::filesystem::create_directories(e->doorbell_path(f).parent_path());
+        std::ofstream{e->doorbell_path(f)}.close();
+        std::filesystem::resize_file(e->doorbell_path(f), ak::proto::storage_vm_doorbell_size);
+    }
+    {
+        Role r{e.get()};
+        BOOST_TEST((r.create(vol_a) == Status::ok));
+        BOOST_TEST((r.prepare(2, vol_a) == Status::ok));
+        BOOST_TEST(std::filesystem::exists(root / "fn-2" / "cntrl"));
+        BOOST_TEST(!std::filesystem::exists(root / "fn-2" / "bar0"));
+        BOOST_TEST((r.clean(2) == Status::ok));
+        BOOST_TEST(!std::filesystem::exists(root / "fn-2" / "cntrl"));
+        BOOST_TEST((r.role->delete_volume({.volume_id = vol_a}) == Status::ok));
+    }
+    e.reset();
+    std::filesystem::remove_all(root);
 }

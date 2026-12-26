@@ -42,6 +42,8 @@ on:
       - "tests/storage_role_test.cpp"
       - "src/oar/blk/drive_health*"
       - "tests/spdk_test_app.hpp"
+      - "tests/vfio_user_client.hpp"
+      - "src/proto/storage_vm_layout.hpp"
       - ".github/workflows/vfio-user.yml"
   push:
     branches: [main]
@@ -66,6 +68,8 @@ on:
       - "tests/storage_role_test.cpp"
       - "src/oar/blk/drive_health*"
       - "tests/spdk_test_app.hpp"
+      - "tests/vfio_user_client.hpp"
+      - "src/proto/storage_vm_layout.hpp"
       - ".github/workflows/vfio-user.yml"
   workflow_dispatch:
 

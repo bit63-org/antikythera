@@ -23,12 +23,12 @@
 //                     function still has it)
 //
 // Functions. The storage VM's `functions` blk functions are numbered from
-// 0; function f's controller listens at listen_for(f), an SPDK transport
-// ID (the vfio-user transport's directory for that function, which the
-// relay reaches). A function has a controller only while it is prepared:
-// unlike a virtio-blk board there is no placeholder, because the tenant's
-// VMM only sees the function once helm has prepared it (hull attaches the
-// relay socket after prepare: design "helm integration").
+// 0; function f's controller listens on its vsock port with its doorbell
+// page and windows (StorageVmEndpoints), or, without endpoints, in the
+// vfio-user transport's directory for that function. A function has a controller only while it is
+// prepared: unlike a virtio-blk board there is no placeholder, because the tenant's VMM only sees
+// the function once helm has prepared it (hull attaches the relay socket after prepare: design
+// "helm integration").
 //
 // Interfaces. Only `nvme` is served. A prepare that names `virtio_blk`,
 // or none (which means virtio-blk), is unsupported here until the
@@ -52,6 +52,7 @@
 #include "helm/oar_link.hpp"
 #include "oar/blk/spdk/ak_bdev.hpp"
 #include "oar/blk/spdk/lvol_backend.hpp"
+#include "oar/blk/spdk/storage_vm_endpoints.hpp"
 #include "oar/blk/spdk/volume_controller.hpp"
 #include "oar/blk/volume_engine.hpp"
 
@@ -74,6 +75,9 @@ struct StorageRoleConfig {
     std::uint16_t functions{0};  // 1 to max_storage_functions
     // Function f's listener: "trtype:VFIOUSER traddr:<function_dir>/fn-<f>".
     std::filesystem::path function_dir;
+    // In the storage VM: listeners on vsock with the doorbell pages and
+    // windows (function_dir is then unused). Outlives the role.
+    StorageVmEndpoints* endpoints{nullptr};
 };
 
 inline constexpr std::uint16_t max_storage_functions = 64;  // hull.conf's storage-vm functions

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -36,9 +37,12 @@
 #include "oar/blk/spdk/ak_bdev.hpp"
 #include "oar/blk/spdk/attach_keys.hpp"
 #include "oar/blk/spdk/storage_transport.hpp"
+#include "oar/blk/spdk/storage_vm_endpoints.hpp"
 #include "oar/blk/spdk/volume_controller.hpp"
 #include "oar/blk/volume_engine.hpp"
+#include "proto/storage_vm_layout.hpp"
 #include "spdk_test_app.hpp"
+#include "vfio_user_client.hpp"
 
 extern "C" {
 #include <spdk/env.h>
@@ -682,4 +686,139 @@ BOOST_AUTO_TEST_CASE(vfio_user_transport_caps_queues) {
     BOOST_TEST(std::filesystem::exists(dir / "cntrl"));
     v.destroy();
     std::filesystem::remove_all(dir);
+}
+
+// The storage VM's controllers (task 9): the listener's BAR0 memory is
+// the function's doorbell page, and a client attaching gets exactly the
+// windows the page's record names. Over a unix socket here, as sandboxes
+// have no vsock loopback; the vsock port is the only difference.
+BOOST_AUTO_TEST_CASE(storage_vm_controllers_map_only_their_windows) {
+    BOOST_TEST_REQUIRE(app().ok());
+    const auto root =
+        std::filesystem::temp_directory_path() / ("ak-sv-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(root);
+    const auto file = [](const std::filesystem::path& p, std::size_t size) {
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream{p}.close();
+        std::filesystem::resize_file(p, size);
+    };
+    auto e = sb::StorageVmEndpoints::create(
+        {.pci_root = root / "pci", .notify_fd = -1, .vsock = false, .socket_dir = root / "sock"});
+    BOOST_TEST_REQUIRE(e != nullptr);
+    BOOST_TEST(sb::StorageVmEndpoints::create({}) == nullptr);  // one at a time
+    BOOST_TEST(e->doorbell_path(1) == root / "pci" / "0003:00:02.0" / "resource2");
+    BOOST_TEST(e->window_path(32) == root / "pci" / "0002:00:01.0" / "resource2");
+    constexpr std::size_t window_size = std::size_t{4} << 20U;
+    file(e->doorbell_path(1), ak::proto::storage_vm_doorbell_size);
+    file(e->window_path(1), window_size);
+    file(e->window_path(2), window_size);
+    file(e->window_path(3), window_size);
+    std::filesystem::create_directories(root / "sock" / "fn-1");
+    // Function 1's tenant has windows 1 and 3.
+    {
+        const std::vector<std::uint32_t> windows{1, 3};
+        const auto record = ak::proto::encode_window_record(windows);
+        std::ofstream db{e->doorbell_path(1), std::ios::binary | std::ios::in | std::ios::out};
+        db.write(reinterpret_cast<const char*>(record.data()),
+                 static_cast<std::streamsize>(record.size()));
+    }
+
+    const auto l = e->listen(1);
+    BOOST_TEST(l.trid == "trtype:VFIOUSER traddr:" + (root / "sock" / "fn-1").native());
+    BOOST_TEST(l.options.find("\"dma_windows\":true") != std::string::npos);
+    BOOST_TEST(l.options.find("vsock_port") == std::string::npos);
+    Volume v{'6', false};
+    v.destroy();
+    auto c = Volume::create(
+        {.volume_id = v.id, .bdev_name = v.bdev, .listen = l.trid, .listen_options = l.options});
+    BOOST_TEST_REQUIRE(c.has_value());
+    v.controller = std::move(*c);
+    // SPDK used the doorbell page, not a file of its own.
+    BOOST_TEST(!std::filesystem::exists(root / "sock" / "fn-1" / "bar0"));
+    BOOST_TEST(std::filesystem::exists(root / "sock" / "fn-1" / "cntrl"));
+
+    namespace vfu = ak::test::vfu;
+    {
+        auto client = vfu::Client::unix((root / "sock" / "fn-1" / "cntrl").native());
+        client->send_version();
+        BOOST_TEST_REQUIRE(!client->recv().is_error);
+        BOOST_TEST((e->windows_of(1) == std::vector<std::uint32_t>{1, 3}));
+        BOOST_TEST(e->stats().windows_mapped == 2U);
+        // Window 3, its first 2 MiB: in the record, so it maps.
+        client->send(
+            VFIO_USER_DMA_MAP,
+            vfu::dma_map_body({.addr = 0x40000000, .size = 2U << 20U, .offset = 0, .window = 3}));
+        BOOST_TEST(!client->recv().is_error);
+        // Window 2 exists, but it is another tenant's.
+        client->send(
+            VFIO_USER_DMA_MAP,
+            vfu::dma_map_body({.addr = 0x80000000, .size = 2U << 20U, .offset = 0, .window = 2}));
+        const auto r = client->recv();
+        BOOST_TEST(r.is_error);
+        // An fd-backed map is refused in window mode.
+        client->send(VFIO_USER_DMA_MAP, vfu::dma_map_body({.addr = 0xC0000000,
+                                                           .size = 0x1000,
+                                                           .offset = 0,
+                                                           .flags = VFIO_USER_F_DMA_REGION_READ,
+                                                           .window = std::nullopt}));
+        BOOST_TEST(client->recv().is_error);
+    }
+    BOOST_TEST(e->stats().attaches == 1U);
+    BOOST_TEST(e->stats().bad_records == 0U);
+    v.destroy();
+    e->release(1);
+    BOOST_TEST(e->windows_of(1).empty());
+    BOOST_TEST(e->stats().windows_mapped == 0U);
+    e.reset();
+    std::filesystem::remove_all(root);
+}
+
+// The same controller on its vsock port, as in the storage VM: replies
+// carry no fds, and BAR0's region info still offers the doorbells for
+// mmap (the relay swaps in hull's doorbell file). Needs vsock loopback.
+BOOST_AUTO_TEST_CASE(storage_vm_controllers_listen_on_vsock) {
+    BOOST_TEST_REQUIRE(app().ok());
+    if (!ak::test::vfu::want_vsock()) {
+        return;
+    }
+    const auto root =
+        std::filesystem::temp_directory_path() / ("ak-svv-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(root);
+    auto e = sb::StorageVmEndpoints::create({.pci_root = root, .notify_fd = -1});
+    BOOST_TEST_REQUIRE(e != nullptr);
+    constexpr std::uint16_t fn = 7;
+    std::filesystem::create_directories(e->doorbell_path(fn).parent_path());
+    std::ofstream{e->doorbell_path(fn)}.close();
+    std::filesystem::resize_file(e->doorbell_path(fn), ak::proto::storage_vm_doorbell_size);
+    const auto l = e->listen(fn);
+    BOOST_TEST(l.trid == "trtype:VFIOUSER traddr:fn-7");
+    BOOST_TEST(l.options.find("\"vsock_port\":4103") != std::string::npos);
+
+    Volume v{'7', false};
+    v.destroy();
+    auto c = Volume::create(
+        {.volume_id = v.id, .bdev_name = v.bdev, .listen = l.trid, .listen_options = l.options});
+    BOOST_TEST_REQUIRE(c.has_value());
+    v.controller = std::move(*c);
+    {
+        auto client = ak::test::vfu::Client::vsock(ak::proto::storage_vm_controller_port(fn));
+        BOOST_TEST_REQUIRE(client != nullptr);
+        client->send_version();
+        BOOST_TEST_REQUIRE(!client->recv().is_error);
+        vfio_region_info ri{};
+        ri.argsz = sizeof(ri);
+        ri.index = VFU_PCI_DEV_BAR0_REGION_IDX;
+        client->send(VFIO_USER_DEVICE_GET_REGION_INFO, std::as_bytes(std::span{&ri, 1}));
+        const auto r = client->recv();
+        BOOST_TEST(!r.is_error);
+        BOOST_TEST(r.fds == 0U);
+    }
+    // No record in the page: the client got no windows.
+    BOOST_TEST(e->stats().attaches == 1U);
+    BOOST_TEST(e->stats().bad_records == 1U);
+    BOOST_TEST(e->windows_of(fn).empty());
+    v.destroy();
+    e->release(fn);
+    e.reset();
+    std::filesystem::remove_all(root);
 }

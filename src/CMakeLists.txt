@@ -766,6 +766,7 @@ endif()
 if(AK_HAS_SPDK)
   add_library(ak_oar_blk_spdk oar/blk/spdk/ak_bdev.cpp oar/blk/spdk/drive_admin.cpp
     oar/blk/spdk/lvol_backend.cpp oar/blk/spdk/storage_transport.cpp
+    oar/blk/spdk/storage_vm_endpoints.cpp
     oar/blk/spdk/volume_controller.cpp oar/blk/spdk/attach_keys.cpp)
   add_library(ak::oar_blk_spdk ALIAS ak_oar_blk_spdk)
   target_link_libraries(ak_oar_blk_spdk

@@ -1,0 +1,130 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// Where the storage VM's NVMe controllers listen, and the windows each may
+// map (.kiro/specs/storage-vm-nvme/ task 9, design "Windows and the
+// relay"; proto/storage_vm_layout.hpp has what hull and the storage VM
+// share).
+//
+// Function f's controller listens on vsock port
+// storage_vm_controller_port(f), where hull connects for the relay. Its
+// BAR0 memory is function f's doorbell page, the ivshmem device hull
+// cold-plugs at storage_vm_doorbell_slot(f): the tenant's doorbell writes
+// land there and SPDK polls them. Its interrupts go out as notify records
+// on the storage VM's one notify connection (SPDK patch 0007 and
+// libvfio-user patch 0005). Its DMA maps must name memory windows.
+//
+// StorageVmEndpoints adds the windows. Each time a client attaches to
+// function f's controller (SPDK's attach callback, before any message),
+// it reads the window record from page 0 of f's doorbell page, drops the
+// windows the context had and adds those named, each mapped once through
+// its ivshmem device's sysfs `resource2` and shared by the controllers of
+// one tenant. A record that is zero or bad leaves the context with no
+// windows, so every DMA map fails: a controller never resolves another
+// tenant's RAM. release(f), when the function is cleaned, drops its
+// windows; a window no controller holds is unmapped, since hull unplugs it
+// after the tenant's last controller.
+//
+// Threads: listen() from any thread. The attach callback runs on SPDK's
+// accept thread, release() on the role's: a mutex guards the table.
+
+#include <sys/types.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "oar/blk/spdk/volume_controller.hpp"
+
+namespace ak::oar::blk::spdk {
+
+struct StorageVmEndpointsConfig {
+    // Where PCI devices appear: /sys/bus/pci/devices in the storage VM.
+    // Device <segment>:00:<device>.0's memory is `<pci_root>/<bdf>/resource2`.
+    std::filesystem::path pci_root{"/sys/bus/pci/devices"};
+    // The storage VM's notify connection to the host (storage_vm_host_cid,
+    // storage_vm_notify_port); -1 leaves interrupts as eventfds, for tests.
+    int notify_fd{-1};
+    // Listen on vsock. Off for tests, which listen on
+    // "<socket_dir>/fn-<f>/cntrl" instead (sandboxes have no vsock
+    // loopback), with the same doorbell page and windows.
+    bool vsock{true};
+    std::filesystem::path socket_dir{};
+};
+
+// "SSSS:00:DD.0", the sysfs name of a storage VM slot.
+[[nodiscard]] auto pci_device_name(std::uint16_t segment, std::uint8_t device) -> std::string;
+
+class StorageVmEndpoints {
+public:
+    // Installs the process-wide attach callback: one instance at a time.
+    // Null if another is installed.
+    [[nodiscard]] static auto create(StorageVmEndpointsConfig config)
+        -> std::unique_ptr<StorageVmEndpoints>;
+
+    StorageVmEndpoints(const StorageVmEndpoints&) = delete;
+    auto operator=(const StorageVmEndpoints&) -> StorageVmEndpoints& = delete;
+    StorageVmEndpoints(StorageVmEndpoints&&) = delete;
+    auto operator=(StorageVmEndpoints&&) -> StorageVmEndpoints& = delete;
+    // Clears the callback and unmaps everything. Destroy every controller
+    // first.
+    ~StorageVmEndpoints();
+
+    // The transport ID and listen options for function f's controller.
+    struct Listen {
+        std::string trid;
+        std::string options;  // ControllerParams::listen_options
+    };
+    [[nodiscard]] auto listen(std::uint16_t function) const -> Listen;
+
+    [[nodiscard]] auto doorbell_path(std::uint16_t function) const -> std::filesystem::path;
+    [[nodiscard]] auto window_path(std::uint32_t window) const -> std::filesystem::path;
+
+    // Drops the windows function f's context holds (the function was
+    // cleaned and its controller destroyed).
+    auto release(std::uint16_t function) -> void;
+
+    struct Stats {
+        std::uint64_t attaches{0};      // clients that attached
+        std::uint64_t bad_records{0};   // attaches whose record was zero or bad
+        std::uint64_t map_failures{0};  // windows that would not map or add
+        std::size_t windows_mapped{0};  // windows mapped now
+    };
+    [[nodiscard]] auto stats() const -> Stats;
+    // The windows function f's context holds now.
+    [[nodiscard]] auto windows_of(std::uint16_t function) const -> std::vector<std::uint32_t>;
+
+    // SPDK's attach callback.
+    auto on_attach(void* vfu_ctx, std::string_view traddr) -> void;
+
+private:
+    explicit StorageVmEndpoints(StorageVmEndpointsConfig config);
+
+    struct Mapping {
+        void* base{nullptr};
+        std::size_t size{0};
+        std::size_t holders{0};
+    };
+    struct Holder {
+        void* vfu_ctx{nullptr};
+        std::vector<std::uint32_t> windows;
+    };
+
+    auto drop(Holder& h) -> void;  // with _lock held
+    auto map(std::uint32_t window) -> Mapping*;
+
+    StorageVmEndpointsConfig _config;
+    mutable std::mutex _lock;
+    std::map<std::uint32_t, Mapping> _mapped;    // by window ID
+    std::map<std::uint16_t, Holder> _functions;  // by function
+    Stats _stats;
+};
+
+}  // namespace ak::oar::blk::spdk

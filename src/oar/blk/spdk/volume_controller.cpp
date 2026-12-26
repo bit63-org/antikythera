@@ -9,9 +9,12 @@
 #include <cstring>
 #include <format>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 extern "C" {
+#include <spdk/json.h>
 #include <spdk/nvme.h>
 #include <spdk/nvmf.h>
 }
@@ -177,6 +180,21 @@ auto check_host(const ControllerParams& p, const spdk_nvme_transport_id& trid)
     return {};
 }
 
+// `text` parsed in place as one JSON object, or nothing.
+auto parse_json_object(std::string& text) -> std::vector<spdk_json_val> {
+    void* end = nullptr;
+    const ssize_t n = spdk_json_parse(text.data(), text.size(), nullptr, 0, &end, 0);
+    if (n <= 0) {
+        return {};
+    }
+    std::vector<spdk_json_val> values(static_cast<std::size_t>(n));
+    if (spdk_json_parse(text.data(), text.size(), values.data(), values.size(), &end, 0) != n ||
+        values.front().type != SPDK_JSON_VAL_OBJECT_BEGIN) {
+        return {};
+    }
+    return values;
+}
+
 }  // namespace
 
 // Keys first (named by volume, so one controller per volume means one
@@ -268,6 +286,18 @@ auto VolumeController::create(const ControllerParams& params,
 
     spdk_nvmf_listen_opts lopts{};
     spdk_nvmf_listen_opts_init(&lopts, sizeof(lopts));
+    // SPDK decodes the options inside the listen call, so they need to
+    // live only until it returns.
+    std::string json = params.listen_options;
+    std::vector<spdk_json_val> values;
+    if (!json.empty()) {
+        values = parse_json_object(json);
+        if (values.empty()) {
+            Impl::fail(std::move(c), {.kind = Kind::bad_listen});
+            return;
+        }
+        lopts.transport_specific = values.data();
+    }
     if (const int rc = spdk_nvmf_tgt_listen_ext(impl.target, &impl.trid, &lopts); rc != 0) {
         Impl::fail(std::move(c), {.kind = Kind::listen_failed, .rc = rc});
         return;

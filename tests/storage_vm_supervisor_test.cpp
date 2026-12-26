@@ -137,6 +137,69 @@ BOOST_AUTO_TEST_CASE(numbers, *boost::unit_test::timeout(unit_timeout_seconds)) 
     BOOST_TEST(a.hugepages == 3U);
 }
 
+namespace {
+
+// PCI functions under bus/pci/devices with their IOMMU groups, as sysfs
+// lays them out.
+auto add_function(const fs::path& sysfs, const std::string& bdf, std::uint32_t group) -> void {
+    const auto dir = sysfs / "devices/pci0000:00" / bdf;
+    fs::create_directories(dir);
+    fs::create_directories(sysfs / "bus/pci/devices");
+    fs::create_symlink(dir, sysfs / "bus/pci/devices" / bdf);
+    const auto gdir = sysfs / "kernel/iommu_groups" / std::to_string(group);
+    fs::create_directories(gdir / "devices");
+    fs::create_symlink(dir, gdir / "devices" / bdf);
+    fs::create_symlink(gdir, dir / "iommu_group");
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(plans_check_every_pci_function_is_alone,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto sysfs = fs::temp_directory_path() / ("storage_vm_sys_" + std::to_string(::getpid()));
+    fs::remove_all(sysfs);
+    add_function(sysfs, "0000:05:00.0", 40);
+    add_function(sysfs, "0000:06:00.0", 41);
+    add_function(sysfs, "0000:07:00.0", 42);
+    add_function(sysfs, "0000:07:00.1", 42);  // shares 42
+    ak::hull::KvmConfig config;
+    config.storage_vms.push_back(
+        {.number = 1,
+         .cpus = {6, 7, 8},
+         .slot = 10,
+         .functions = 4,
+         .drives = {"0000:05:00.0"},
+         .net = {.kind = ak::hull::StorageNetKind::pci, .bdf = "0000:06:00.0", .vlan = 0}});
+    config.storage_vms.push_back(
+        {.number = 2,
+         .cpus = {9, 10, 11},
+         .slot = 11,
+         .functions = 4,
+         .drives = {},
+         .net = {.kind = ak::hull::StorageNetKind::oar_net_vlan, .bdf = {}, .vlan = 40}});
+    const auto plans = ak::hull::storage_vm_plans(config, sysfs, "/run/hull/boards");
+    BOOST_TEST_REQUIRE(plans.has_value(), plans.error());
+    BOOST_TEST_REQUIRE(plans->size() == 2U);
+    const auto& one = (*plans)[0].functions;
+    BOOST_TEST_REQUIRE(one.size() == 2U);
+    BOOST_TEST(
+        (one[0] ==
+         HelmFunction{.device_id = "ak-sv1-drive-0", .bdf = "0000:05:00.0", .iommu_group = 40}));
+    BOOST_TEST((one[1] ==
+                HelmFunction{.device_id = "ak-sv1-net", .bdf = "0000:06:00.0", .iommu_group = 41}));
+    // oar-net's VLAN function is its socket.
+    const auto& two = (*plans)[1].functions;
+    BOOST_TEST_REQUIRE(two.size() == 1U);
+    BOOST_TEST(two[0].device_id == "ak-sv2-net");
+    BOOST_TEST(two[0].socket == fs::path{"/run/hull/boards/oar-net/storage-2.sock"});
+    // A drive that shares its group is refused, by name.
+    config.storage_vms[0].drives.emplace_back("0000:07:00.0");
+    const auto bad = ak::hull::storage_vm_plans(config, sysfs, "/run/hull/boards");
+    BOOST_TEST_REQUIRE(!bad.has_value());
+    BOOST_TEST(bad.error().starts_with("ak-sv1-drive-1 0000:07:00.0"), bad.error());
+    fs::remove_all(sysfs);
+}
+
 BOOST_AUTO_TEST_CASE(doorbells_are_made_once_and_kept,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     const auto dir = fs::temp_directory_path() / ("storage_vm_db_" + std::to_string(::getpid()));

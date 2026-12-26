@@ -211,7 +211,7 @@ oar-blk's block layer.
     report, Sanitize for decommission, and the QEMU NVMe drive test
     (needs a VM: with task 13's harbor mode)
 
-- [ ] 9. NVMe controller per volume and helm wiring
+- [x] 9. NVMe controller per volume and helm wiring
   - one NVMe-oF subsystem and namespace per volume with the identify data
     of the design (volume ID serial, model, block size, write protect
     for read-only); queue cap; shadow doorbells; virtio-blk option;
@@ -234,8 +234,6 @@ oar-blk's block layer.
     and the doorbell file already spares the guest's exit, so
     Requirement 2.4 now asks for exit-free doorbells (design
     "Doorbells").
-  - left: hull-agent polling StorageAttach on a short timer while
-    functions are releasing (with task 5's StorageVmHost)
   - 9d done: `ATTACH_VOLUME` names the guest interface (optional
     `interface u8 | rsvd [3]`, 24 bytes; 1 virtio_blk or 2 nvme), and
     helm passes it to `prepare_function` for local and network volumes.
@@ -291,7 +289,8 @@ oar-blk's block layer.
     tenant's windows out only when the storage VM has let go (or is
     down); until then the function is releasing and refuses a new
     attach. Unplugging an ivshmem device the storage VM still maps would
-    revoke the mapping under SPDK.
+    revoke the mapping under SPDK. hull-agent's StorageVmHost steps every
+    100 ms while anything is releasing (the cleared word wakes no fd).
 
 - [ ] 10. Network and image back ends in the storage VM
   - storage network function (oar-net infrastructure NIC by default,

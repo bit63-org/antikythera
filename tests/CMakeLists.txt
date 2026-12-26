@@ -517,6 +517,11 @@ if(AK_HAS_SPDK)
   ak_add_test(volume_controller_test SOURCES volume_controller_test.cpp
               LIBS ak::oar_blk_spdk)
   target_compile_options(volume_controller_test PRIVATE -Wno-pedantic)
+  # Task 9: the virtio-blk option as a guest driver sees it over vfio-user
+  # (a UNIX socket in place of vsock, with the doorbell page and windows).
+  ak_add_test(virtio_controller_test SOURCES virtio_controller_test.cpp
+              LIBS ak::oar_blk_spdk)
+  target_compile_options(virtio_controller_test PRIVATE -Wno-pedantic)
   # Task 9: the storage VM's oar-blk role as helm drives it.
   ak_add_test(storage_role_test SOURCES storage_role_test.cpp LIBS ak::oar_blk_spdk_role)
   target_compile_options(storage_role_test PRIVATE -Wno-pedantic)
@@ -533,8 +538,8 @@ if(AK_HAS_SPDK)
   # with default options; seen under ctest -j4): never run them side by
   # side.
   set_tests_properties(ak_bdev_test lvol_backend_test drive_admin_test
-                       volume_controller_test storage_role_test iscsi_target_test
-                       storage_vm_service_test
+                       volume_controller_test virtio_controller_test storage_role_test
+                       iscsi_target_test storage_vm_service_test
                        PROPERTIES RESOURCE_LOCK spdk_app)
 endif()
 

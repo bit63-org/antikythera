@@ -171,21 +171,25 @@ auto StorageRole::close(std::uint16_t fn, std::move_only_function<void()> done) 
     // engine wipes the key and destroys the backend on the worker), then
     // wait for that close to reach the store, so the volume can be opened
     // or erased at once.
-    VolumeController::destroy(
-        std::move(f.controller),
-        [this, fn, name = std::move(f.bdev), volume = f.volume, d = std::move(done)]() mutable {
-            if (_config.endpoints != nullptr) {
-                _config.endpoints->release(fn);
-            }
-            AkBdev::destroy(name, [this, volume, d2 = std::move(d)](int) mutable {
-                when(
-                    [this, volume] {
-                        auto* s = store_of(volume);
-                        return s == nullptr || !s->is_open(volume);
-                    },
-                    std::move(d2));
-            });
+    auto after = [this, fn, name = std::move(f.bdev), volume = f.volume,
+                  d = std::move(done)]() mutable {
+        if (_config.endpoints != nullptr) {
+            _config.endpoints->release(fn);
+        }
+        AkBdev::destroy(name, [this, volume, d2 = std::move(d)](int) mutable {
+            when(
+                [this, volume] {
+                    auto* s = store_of(volume);
+                    return s == nullptr || !s->is_open(volume);
+                },
+                std::move(d2));
         });
+    };
+    if (f.virtio) {
+        VirtioController::destroy(std::move(f.virtio), std::move(after));
+    } else {
+        VolumeController::destroy(std::move(f.controller), std::move(after));
+    }
 }
 
 auto StorageRole::function_inventory() -> std::expected<oar::Inventory, oar::Status> {
@@ -204,15 +208,22 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
     if (request.type != helm::FunctionType::blk_fn || cfg == nullptr) {
         return Status::wrong_type;
     }
-    // NVMe only (see the header); network volumes are task 11's.
-    if (cfg->interface != proto::GuestBlockInterface::nvme || cfg->network()) {
+    // NVMe, or virtio-blk with endpoints (see the header); network
+    // volumes are task 11's.
+    const auto interface = cfg->guest_interface();
+    const bool virtio = interface == proto::GuestBlockInterface::virtio_blk;
+    if ((interface != proto::GuestBlockInterface::nvme && !virtio) || cfg->network() ||
+        (virtio && _config.endpoints == nullptr)) {
         return Status::unsupported;
     }
     const auto fn = request.fn;
     const auto vm = request.vm_id;
     const auto volume = cfg->volume_id;
     StorageVmEndpoints::Listen listen;
-    if (_config.endpoints != nullptr) {
+    VirtioParams virtio_params;
+    if (virtio) {
+        virtio_params = _config.endpoints->virtio_listen(fn);
+    } else if (_config.endpoints != nullptr) {
         listen = _config.endpoints->listen(fn);
     } else {
         listen.trid = "trtype:VFIOUSER traddr:" + function_listener(_config, fn).native();
@@ -227,7 +238,8 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
             finish(Status::failed);
             return;
         }
-        store->open(volume, [this, fn, vm, volume, listen = std::move(listen),
+        store->open(volume, [this, fn, vm, volume, virtio, listen = std::move(listen),
+                             virtio_params = std::move(virtio_params),
                              finish = std::move(finish)](auto opened) mutable {
             if (!opened) {
                 finish(opened.error().kind == LvolFailure::Kind::busy ? Status::busy
@@ -250,6 +262,23 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
                 finish(Status::failed);
                 return;
             }
+            if (virtio) {
+                virtio_params.bdev_name = name;
+                auto v = VirtioController::create(virtio_params);
+                if (!v) {
+                    AkBdev::destroy(name,
+                                    [f = std::move(finish)](int) mutable { f(Status::failed); });
+                    return;
+                }
+                _functions.emplace(fn, Function{.vm = vm,
+                                                .volume = volume,
+                                                .bdev = name,
+                                                .ak = *ak,
+                                                .controller = nullptr,
+                                                .virtio = std::move(*v)});
+                finish(Status::ok);
+                return;
+            }
             VolumeController::create(
                 {.volume_id = volume_id_text(volume),
                  .bdev_name = name,
@@ -266,7 +295,8 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
                                                     .volume = volume,
                                                     .bdev = name,
                                                     .ak = ak,
-                                                    .controller = std::move(*c)});
+                                                    .controller = std::move(*c),
+                                                    .virtio = nullptr});
                     finish(Status::ok);
                 });
         });

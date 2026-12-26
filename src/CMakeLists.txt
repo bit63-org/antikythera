@@ -743,9 +743,11 @@ if(AK_HAS_VFU_WINDOWS)
     # spdk_event_nvmf the NVMe-oF target as an app subsystem (the
     # storage VM's controllers, and the drive admin test's loopback
     # drive); spdk_event_iscsi the iSCSI target (attachments a guest's
-    # firmware boots from, dpu-profiles task 8).
+    # firmware boots from, dpu-profiles task 8); spdk_vfu_device and
+    # spdk_event_vfu_tgt virtio-blk over vfio-user (the storage VM's
+    # virtio-blk option) and vfu_tgt as a subsystem.
     pkg_check_modules(SPDK_WHOLE QUIET spdk_nvmf spdk_env_dpdk spdk_event spdk_event_bdev
-      spdk_event_nvmf spdk_event_iscsi)
+      spdk_event_nvmf spdk_event_iscsi spdk_vfu_device spdk_event_vfu_tgt)
     pkg_check_modules(SPDK_SYS QUIET spdk_syslibs)
   endif()
   if(SPDK_WHOLE_FOUND AND SPDK_SYS_FOUND)
@@ -757,7 +759,19 @@ if(AK_HAS_VFU_WINDOWS)
     list(REMOVE_ITEM _ak_spdk_sys -lvfio-user)
     add_library(ak_spdk INTERFACE)
     add_library(ak::spdk ALIAS ak_spdk)
+    # spdk/vfu_target.h includes <vfio-user/libvfio-user.h>: the directory
+    # above libvfio-user's own include directory.
+    set(_ak_vfu_dirs)
+    foreach(_d IN LISTS LIBVFIO_USER_INCLUDE_DIRS LIBVFIO_USER_INCLUDE_DIR)
+      get_filename_component(_p "${_d}" DIRECTORY)
+      list(APPEND _ak_vfu_dirs "${_p}")
+    endforeach()
+    find_path(AK_VFU_PARENT_INCLUDE_DIR vfio-user/libvfio-user.h HINTS ${_ak_vfu_dirs})
+    unset(_ak_vfu_dirs)
     target_include_directories(ak_spdk SYSTEM INTERFACE ${SPDK_WHOLE_INCLUDE_DIRS})
+    if(AK_VFU_PARENT_INCLUDE_DIR)
+      target_include_directories(ak_spdk SYSTEM INTERFACE ${AK_VFU_PARENT_INCLUDE_DIR})
+    endif()
     target_link_libraries(ak_spdk INTERFACE
       "-Wl,--whole-archive" ${SPDK_WHOLE_LDFLAGS} "-Wl,--no-whole-archive"
       ak_libvfio_user ${_ak_spdk_sys})
@@ -773,8 +787,8 @@ if(AK_HAS_SPDK)
   add_library(ak_oar_blk_spdk oar/blk/spdk/ak_bdev.cpp oar/blk/spdk/drive_admin.cpp
     oar/blk/spdk/lvol_backend.cpp oar/blk/spdk/storage_transport.cpp
     oar/blk/spdk/storage_vm_endpoints.cpp
-    oar/blk/spdk/volume_controller.cpp oar/blk/spdk/attach_keys.cpp
-    oar/blk/spdk/iscsi_target.cpp)
+    oar/blk/spdk/virtio_controller.cpp oar/blk/spdk/volume_controller.cpp
+    oar/blk/spdk/attach_keys.cpp oar/blk/spdk/iscsi_target.cpp)
   add_library(ak::oar_blk_spdk ALIAS ak_oar_blk_spdk)
   target_link_libraries(ak_oar_blk_spdk
     PUBLIC ak::oar_blk ak::spdk

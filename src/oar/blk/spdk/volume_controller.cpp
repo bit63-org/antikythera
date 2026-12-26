@@ -45,6 +45,12 @@ auto volume_nqn(std::string_view volume_id) -> std::string {
     return nqn;
 }
 
+auto firmware_revision() noexcept -> std::string_view {
+    constexpr std::string_view release = AK_RELEASE;
+    static_assert(!release.empty() && release.size() <= SPDK_NVME_CTRLR_FR_LEN);
+    return release;
+}
+
 auto volume_serial(std::string_view volume_id) -> std::string {
     std::string sn{"vol"};
     sn += volume_id.substr(volume_id_prefix.size());
@@ -161,6 +167,8 @@ auto VolumeController::create(const ControllerParams& params,
     static_assert(3 + volume_id_hex == SPDK_NVME_CTRLR_SN_LEN);
     std::memcpy(opts.sn, sn.data(), sn.size());
     std::memcpy(opts.mn, volume_model.data(), volume_model.size());
+    const auto fr = firmware_revision();
+    std::memcpy(opts.fr, fr.data(), fr.size());
     impl.subsystem =
         spdk_nvmf_subsystem_create_ext(impl.target, nqn.c_str(), SPDK_NVMF_SUBTYPE_NVME, &opts);
     if (impl.subsystem == nullptr) {

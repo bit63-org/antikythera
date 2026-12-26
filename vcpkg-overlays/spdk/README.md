@@ -35,6 +35,10 @@ iSCSI target.
   Management and Copy fail with Namespace is Write Protected before
   reaching the bdev. The storage VM's read-only attachments are AK bdevs
   without writes (storage-vm-nvme Requirement 2.7).
+- **Patch `0005`:** ours, meant for upstream: `spdk_nvmf_subsystem_opts`
+  gains `fr`, the firmware revision Identify Controller and the Firmware
+  Slot Information log page report (empty keeps SPDK's version). The
+  storage VM reports the oar-blk release (Requirement 2.1).
 - **Options:** `configure-options.cmake`, shared with
   `.github/scripts/build-spdk.sh`. Everything that needs hardware or
   libraries the storage VM does not have is off (RDMA, FC, io_uring, Ceph,
@@ -58,5 +62,5 @@ portfile carries no antikythera copyright notice.
 
 To bump SPDK, change the three `*_REF` lines together (DPDK and ISA-L to
 the commits the new release's tree pins), set `version-string`, check
-whether patches `0001`, `0002` and `0004` are upstream, refresh `0003`, and re-run
+whether patches `0001`, `0002`, `0004` and `0005` are upstream, refresh `0003`, and re-run
 `.github/scripts/build-spdk.sh` and `spdk_link_test`.

@@ -19,6 +19,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include "oar/vfu/libvfio_user.hpp"
@@ -28,6 +29,8 @@ extern "C" {
 #include <spdk/nvme.h>
 #include <spdk/nvmf_vfio_user.h>
 }
+
+#include "oar/blk/spdk/spdk_vfu.hpp"
 
 namespace ak::oar::blk::spdk {
 
@@ -39,6 +42,10 @@ std::atomic<StorageVmEndpoints*> g_installed{nullptr};
 
 extern "C" void on_attach_trampoline(void* vfu_ctx, const spdk_nvme_transport_id* trid, void* arg) {
     static_cast<StorageVmEndpoints*>(arg)->on_attach(vfu_ctx, trid->traddr);
+}
+
+extern "C" void on_vfu_attach_trampoline(vfu_ctx_t* vfu_ctx, const char* name, void* arg) {
+    static_cast<StorageVmEndpoints*>(arg)->on_attach(vfu_ctx, name);
 }
 
 // "fn-<f>" as the last path component of a listener's traddr.
@@ -130,6 +137,14 @@ auto StorageVmEndpoints::create(StorageVmEndpointsConfig config)
         return nullptr;
     }
     spdk_nvmf_vfio_user_set_attach_fn(&on_attach_trampoline, e.get());
+    spdk_vfu_set_attach_fn(&on_vfu_attach_trampoline, e.get());
+    if (!e->_config.vsock) {
+        // vfu_tgt's UNIX sockets are "<basename><name>".
+        const auto dir = e->_config.socket_dir / "virtio";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        static_cast<void>(spdk_vfu_set_socket_path((dir.native() + "/").c_str()));
+    }
     return e;
 }
 
@@ -142,6 +157,7 @@ StorageVmEndpoints::~StorageVmEndpoints() {
     StorageVmEndpoints* self = this;
     if (g_installed.compare_exchange_strong(self, nullptr)) {
         spdk_nvmf_vfio_user_set_attach_fn(nullptr, nullptr);
+        spdk_vfu_set_attach_fn(nullptr, nullptr);
     }
     const std::scoped_lock lock{_lock};
     for (auto& [_, h] : _functions) {
@@ -185,6 +201,21 @@ auto StorageVmEndpoints::listen(std::uint16_t function) const -> Listen {
     }
     l.options = options + "}";
     return l;
+}
+
+auto StorageVmEndpoints::virtio_listen(std::uint16_t function) const -> VirtioParams {
+    VirtioParams p;
+    p.name = "fn-" + std::to_string(function);
+    p.bar4_file = doorbell_path(function).native();
+    p.dma_windows = true;
+    if (_config.vsock) {
+        p.vsock_port = proto::storage_vm_controller_port(function);
+    }
+    if (_config.notify_fd >= 0) {
+        p.notify_fd = _config.notify_fd;
+        p.notify_controller = function;  // the relay names the controller by its function
+    }
+    return p;
 }
 
 auto StorageVmEndpoints::map(std::uint32_t window) -> Mapping* {

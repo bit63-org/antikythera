@@ -28,6 +28,11 @@
 // windows; a window no controller holds is unmapped, since hull unplugs it
 // after the tenant's last controller.
 //
+// A virtio-blk function (virtio_controller.hpp) is served the same way:
+// virtio_listen(f) gives its endpoint's name, vsock port, BAR4 file (the
+// same doorbell page) and notify fd, and vfu_tgt's attach callback (SPDK
+// patch 0008) adds its windows as nvmf's does.
+//
 // Threads: listen() from any thread. The attach callback runs on SPDK's
 // accept thread, release() on the role's: a mutex guards the table.
 
@@ -42,6 +47,7 @@
 #include <string>
 #include <vector>
 
+#include "oar/blk/spdk/virtio_controller.hpp"
 #include "oar/blk/spdk/volume_controller.hpp"
 
 namespace ak::oar::blk::spdk {
@@ -55,7 +61,8 @@ struct StorageVmEndpointsConfig {
     int notify_fd{-1};
     // Listen on vsock. Off for tests, which listen on
     // "<socket_dir>/fn-<f>/cntrl" instead (sandboxes have no vsock
-    // loopback), with the same doorbell page and windows.
+    // loopback), with the same doorbell page and windows; a virtio-blk
+    // endpoint on "<socket_dir>/virtio/fn-<f>".
     bool vsock{true};
     std::filesystem::path socket_dir{};
 };
@@ -84,6 +91,8 @@ public:
         std::string options;  // ControllerParams::listen_options
     };
     [[nodiscard]] auto listen(std::uint16_t function) const -> Listen;
+    // The same for function f's virtio-blk endpoint.
+    [[nodiscard]] auto virtio_listen(std::uint16_t function) const -> VirtioParams;
 
     [[nodiscard]] auto doorbell_path(std::uint16_t function) const -> std::filesystem::path;
     [[nodiscard]] auto window_path(std::uint32_t window) const -> std::filesystem::path;
@@ -103,7 +112,8 @@ public:
     // The windows function f's context holds now.
     [[nodiscard]] auto windows_of(std::uint16_t function) const -> std::vector<std::uint32_t>;
 
-    // SPDK's attach callback.
+    // SPDK's attach callbacks: nvmf's gives the listener's traddr,
+    // vfu_tgt's the endpoint's name; both end in "fn-<f>".
     auto on_attach(void* vfu_ctx, std::string_view traddr) -> void;
 
 private:

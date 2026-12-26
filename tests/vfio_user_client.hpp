@@ -19,10 +19,12 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <linux/vm_sockets.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -38,6 +40,8 @@ struct Reply {
     bool is_error{false};
     std::vector<std::byte> body;
     std::size_t fds{0};
+    // Each fd's file (device and inode), taken before it is closed.
+    std::vector<std::pair<dev_t, ino_t>> files;
 };
 
 class Client {
@@ -125,6 +129,10 @@ public:
                 for (std::size_t i = 0; i < n; ++i) {
                     int fd = -1;
                     std::memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
+                    struct stat st{};
+                    if (::fstat(fd, &st) == 0) {
+                        r.files.emplace_back(st.st_dev, st.st_ino);
+                    }
                     ::close(fd);
                 }
                 r.fds += n;

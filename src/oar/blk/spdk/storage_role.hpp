@@ -30,10 +30,12 @@
 // the function once helm has prepared it (hull attaches the relay socket after prepare: design
 // "helm integration").
 //
-// Interfaces. Only `nvme` is served. A prepare that names `virtio_blk`,
-// or none (which means virtio-blk), is unsupported here until the
-// virtio-blk option lands. Image and network volumes are unsupported too:
-// tasks 10 and 11 bring their back ends into the storage VM.
+// Interfaces. `nvme` is an NVMe controller (volume_controller.hpp);
+// `virtio_blk`, or none named (which means virtio-blk), is SPDK's
+// virtio-blk over vfio-user (virtio_controller.hpp), served only with
+// endpoints, since its listener is the storage VM's like the controller's.
+// Image and network volumes are unsupported: tasks 10 and 11 bring their
+// back ends into the storage VM.
 //
 // Threads. The handler's calls come from the sideband's thread; every
 // SPDK step runs on the SPDK app thread through `run`, which blocks the
@@ -53,6 +55,7 @@
 #include "oar/blk/spdk/ak_bdev.hpp"
 #include "oar/blk/spdk/lvol_backend.hpp"
 #include "oar/blk/spdk/storage_vm_endpoints.hpp"
+#include "oar/blk/spdk/virtio_controller.hpp"
 #include "oar/blk/spdk/volume_controller.hpp"
 #include "oar/blk/volume_engine.hpp"
 
@@ -122,7 +125,8 @@ private:
         helm::VolumeId volume{0};
         std::string bdev;  // the AK bdev's name
         AkBdev* ak{nullptr};
-        std::unique_ptr<VolumeController> controller;
+        std::unique_ptr<VolumeController> controller;  // nvme
+        std::unique_ptr<VirtioController> virtio;      // virtio_blk
     };
 
     StorageRole(StorageRoleConfig config, std::vector<std::unique_ptr<VolumeStore>> stores,

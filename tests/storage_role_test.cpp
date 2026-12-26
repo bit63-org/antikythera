@@ -208,7 +208,7 @@ BOOST_AUTO_TEST_CASE(refusals) {
     BOOST_TEST((r.create(vol_b) == Status::ok));
     BOOST_TEST((r.prepare(functions, vol_b) == Status::unknown_function));
     BOOST_TEST((r.prepare(0, vol_b, other_vm) == Status::failed));  // another VM's volume
-    // virtio-blk, named or not, is not served here yet.
+    // virtio-blk, named or not, needs the storage VM's endpoints.
     BOOST_TEST((r.prepare(0, vol_b, owner, ak::proto::GuestBlockInterface::virtio_blk) ==
                 Status::unsupported));
     BOOST_TEST((r.prepare(0, vol_b, owner, std::nullopt) == Status::unsupported));
@@ -232,8 +232,8 @@ BOOST_AUTO_TEST_CASE(refusals) {
 }
 
 // In the storage VM the listeners come from StorageVmEndpoints: the
-// doorbell page as BAR0's memory, and the function's windows released
-// with the controller.
+// doorbell page as BAR0's (NVMe) or BAR4's (virtio-blk) memory, and the
+// function's windows released with the controller.
 BOOST_AUTO_TEST_CASE(endpoints_place_the_listeners) {
     BOOST_TEST_REQUIRE(g->app->ok());
     const auto root = std::filesystem::temp_directory_path() /
@@ -255,6 +255,15 @@ BOOST_AUTO_TEST_CASE(endpoints_place_the_listeners) {
         BOOST_TEST(!std::filesystem::exists(root / "fn-2" / "bar0"));
         BOOST_TEST((r.clean(2) == Status::ok));
         BOOST_TEST(!std::filesystem::exists(root / "fn-2" / "cntrl"));
+        // virtio-blk: SPDK's endpoint, its socket under virtio/, and BAR4's
+        // memory the doorbell page (no file of SPDK's).
+        BOOST_TEST(
+            (r.prepare(3, vol_a, owner, ak::proto::GuestBlockInterface::virtio_blk) == Status::ok));
+        BOOST_TEST(std::filesystem::exists(root / "virtio" / "fn-3"));
+        BOOST_TEST(!std::filesystem::exists(root / "virtio" / "fn-3_bar4"));
+        BOOST_TEST((r.deliver(3, vol_a) == Status::ok));
+        BOOST_TEST((r.clean(3) == Status::ok));
+        BOOST_TEST(!std::filesystem::exists(root / "virtio" / "fn-3"));
         BOOST_TEST((r.role->delete_volume({.volume_id = vol_a}) == Status::ok));
     }
     e.reset();

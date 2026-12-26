@@ -234,7 +234,7 @@ oar-blk's block layer.
     and the doorbell file already spares the guest's exit, so
     Requirement 2.4 now asks for exit-free doorbells (design
     "Doorbells").
-  - left: virtio-blk option; attach and detach order with windows (with
+  - left: attach and detach order with windows (with
     task 5)
   - 9d done: `ATTACH_VOLUME` names the guest interface (optional
     `interface u8 | rsvd [3]`, 24 bytes; 1 virtio_blk or 2 nvme), and
@@ -269,6 +269,21 @@ oar-blk's block layer.
     the host (CID 2, port 2049) is dialled before any controller and
     redialled at the same descriptor number when it drops. SIGTERM
     cleans every function and unloads the stores before SPDK stops.
+  - 9h done: the virtio-blk option. SPDK patch 0008 gives SPDK's
+    virtio-blk over vfio-user endpoint the same relay options as 0007
+    (`vsock_port`, `bar4_file` = the function's doorbell page,
+    `dma_windows`, notify), an attach callback, a delete with a
+    completion, a public create call and `VIRTIO_BLK_F_RO` for a bdev
+    without writes; it also fixes two faults a tenant could cause (an
+    over-long BAR4 common-config access overflowing a 4-byte value, and
+    a ring poll on a freed device after a hang-up).
+    `oar/blk/spdk/virtio_controller` creates and destroys an endpoint per
+    attachment; StorageRole prepares `virtio_blk` functions with it. The
+    relay hands out the doorbell file for BAR4's notification area as it
+    does for NVMe's BAR0 (the first of the two offered). Tested by a
+    virtio driver in the test over vfio-user. Left for task 11: the
+    relay's away answers are NVMe's, so a storage VM restart is not yet
+    transparent to a virtio-blk guest.
 
 - [ ] 10. Network and image back ends in the storage VM
   - storage network function (oar-net infrastructure NIC by default,

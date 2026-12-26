@@ -220,6 +220,14 @@ bdev per volume; the controller picks one per attachment:
 | `nvme_tcp` | NVMe/TCP initiator | no | no (no EDK2 driver) |
 | `iscsi` | iSCSI initiator | no | yes (`IScsiDxe`) |
 
+- **virtio-blk.** SPDK's virtio-blk over vfio-user endpoint (`vfu_tgt`,
+  `vfu_device`) with the relay's options (SPDK patch 0008). BAR4 holds
+  virtio-pci's common configuration, ISR, device configuration and, at
+  `0x3000`, the notification area; the notification area is the
+  function's doorbell page, mapped into the guest so a notify costs no
+  exit, and SPDK polls the rings rather than reading it. The relay hands
+  the doorbell file out for BAR4 as it does for an NVMe controller's
+  BAR0.
 - **Targets.** SPDK's own NVMe-oF TCP transport and iSCSI target, with a
   namespace or LUN on the volume's AK bdev. They come with SPDK, so the
   storage VM adds no target code of ours. `dpu-profiles` task 8 builds

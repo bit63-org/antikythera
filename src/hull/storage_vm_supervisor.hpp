@@ -1,0 +1,262 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// hull's storage VM supervisor (.kiro/specs/storage-vm-nvme/ task 5,
+// Requirements 1.2, 1.4, 4.1, 4.2, 7, 8.1, 8.2; design "Windows and the
+// relay", "Failure, restart and update"). On `kvm` with `storage-vm`
+// lines, hull runs each storage VM itself, as it runs the helm group:
+//
+// - The image. A storage VM boots only from a storage VM image whose
+//   signed HostImage descriptor (kind storage_vm) verifies under the
+//   image keys compiled into hull, and whose bytes match it
+//   (verify_storage_vm_image, the helm guest check with the other kind).
+// - The VM. A VMM from the existing jailed launcher, its vCPUs pinned one
+//   to one onto the storage-vm line's CPUs, its memory 1 GiB pages faulted
+//   in at creation, and a vsock device for the relay and the oar-blk
+//   sideband (CID storage_vm_cid; ports below). Its VMM ID is
+//   storage_vm_vm_id(n), inside the range tenants are refused. Before
+//   boot it is given its drives and its network function when that is a
+//   PCI function, all cold-plugged (task 2's rule: drives before
+//   windows, so their BARs are placed first).
+// - Windows. A tenant with one of its volumes attached has its RAM file
+//   added as a memory window (Cloud Hypervisor's ivshmem device, patch
+//   0001) before its first controller, and removed after its last:
+//   open_window() and close_window() count controllers per tenant. A
+//   window is a power-of-two size (task 2: one memory zone each).
+// - Restart. A storage VM whose VMM exits is reaped (its drives' groups
+//   back with root) and started again after `retry`; it comes back
+//   `recovering` with its windows re-added once it has booted, and helm
+//   re-prepares its functions and keys. hull reports the exit as a host
+//   fault; the agent does that from take_events().
+//
+// What this does not do yet (task 5b's rest): the tenant-side RAM file
+// and its sharing between the two VMMs' jails, the relay process per
+// storage VM, and hull-init wiring.
+//
+// Single-threaded, like HelmSupervisor: the agent's loop calls poll()
+// whenever a storage VM's pidfd is readable or its retry timer fires.
+
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <variant>
+#include <vector>
+
+#include "hull/ch_config.hpp"
+#include "hull/helm_supervisor.hpp"
+#include "hull/kvm_config.hpp"
+#include "hull/resource_allocator.hpp"
+#include "hull/vmm_launcher.hpp"
+#include "proto/host_image.hpp"
+#include "proto/report.hpp"
+
+namespace ak::hull {
+
+// --- The image ------------------------------------------------------------------
+
+[[nodiscard]] auto verify_storage_vm_image(std::span<const std::byte> descriptor,
+                                           std::span<const std::byte> image,
+                                           const SignatureVerifier& image_keys)
+    -> std::expected<proto::HostImage, HelmImageError>;
+
+[[nodiscard]] auto load_storage_vm_image(const std::filesystem::path& image,
+                                         const SignatureVerifier& image_keys)
+    -> std::expected<proto::HostImage, HelmImageError>;
+
+// --- Numbers ----------------------------------------------------------------------
+
+// Storage VM n's VMM: in the helm range (is_helm_guest_vm_id), past the
+// helm guests' 1 to 3.
+[[nodiscard]] constexpr auto storage_vm_vm_id(std::uint8_t number) noexcept -> VmId {
+    return helm_guest_vm_id_base | (0x10U + number);
+}
+
+inline constexpr std::uint32_t storage_vm_cid = 3;
+// The vsock ports the storage VM listens on: the relay's control
+// channel, the relay's notify channel, and the oar-blk sideband helm
+// reaches through hull.
+inline constexpr std::uint32_t storage_vm_relay_port = 2048;
+inline constexpr std::uint32_t storage_vm_notify_port = 2049;
+inline constexpr std::uint32_t storage_vm_sideband_port = 2050;
+
+// The VMM device ID of tenant `tenant`'s window: "ak-win-<16 hex>".
+[[nodiscard]] auto window_device_id(VmId tenant) -> std::string;
+
+// --- The VM -----------------------------------------------------------------------
+
+// One running storage VM. Destroying it kills and reaps its VMM.
+class StorageVm {
+public:
+    StorageVm() = default;
+    StorageVm(const StorageVm&) = delete;
+    auto operator=(const StorageVm&) -> StorageVm& = delete;
+    StorageVm(StorageVm&&) = delete;
+    auto operator=(StorageVm&&) -> StorageVm& = delete;
+    virtual ~StorageVm() = default;
+
+    [[nodiscard]] virtual auto pidfd() const noexcept -> int = 0;
+    [[nodiscard]] virtual auto booted() -> bool = 0;
+    // Hot-adds `file` (`size` bytes) as window `id`; removes it.
+    [[nodiscard]] virtual auto add_window(const std::string& id, const std::filesystem::path& file,
+                                          std::uint64_t size) -> bool = 0;
+    [[nodiscard]] virtual auto remove_window(const std::string& id) -> bool = 0;
+    [[nodiscard]] virtual auto vsock_socket() const -> std::filesystem::path = 0;
+    // Gives every cold-plugged function's group back to root. Only after
+    // the VMM is reaped.
+    virtual auto revoke_all() -> void = 0;
+    virtual auto kill() -> void = 0;
+    [[nodiscard]] virtual auto wait() -> std::expected<int, int> = 0;
+};
+
+class StorageVmLauncher {
+public:
+    StorageVmLauncher() = default;
+    StorageVmLauncher(const StorageVmLauncher&) = delete;
+    auto operator=(const StorageVmLauncher&) -> StorageVmLauncher& = delete;
+    StorageVmLauncher(StorageVmLauncher&&) = delete;
+    auto operator=(StorageVmLauncher&&) -> StorageVmLauncher& = delete;
+    virtual ~StorageVmLauncher() = default;
+
+    // A booting storage VM with `functions` (its drives, then its network
+    // function if that is PCI) cold-plugged.
+    [[nodiscard]] virtual auto launch(const StorageVmRule& rule,
+                                      std::span<const HelmFunction> functions)
+        -> std::expected<std::unique_ptr<StorageVm>, LaunchFailure> = 0;
+};
+
+// What storage VM `rule` is given: its CPUs and memory in 1 GiB pages.
+[[nodiscard]] auto storage_vm_allocation(const StorageVmRule& rule) -> Allocation;
+
+// The real launcher, as JailedHelmGuestLauncher: `payload` boots the
+// verified storage VM image as a kernel.
+class JailedStorageVmLauncher final : public StorageVmLauncher {
+public:
+    JailedStorageVmLauncher(VmmLauncher& vmm, std::map<std::uint8_t, BootPayload> payloads,
+                            std::filesystem::path run_dir)
+        : _vmm{&vmm}, _payloads{std::move(payloads)}, _run_dir{std::move(run_dir)} {}
+
+    [[nodiscard]] auto launch(const StorageVmRule& rule, std::span<const HelmFunction> functions)
+        -> std::expected<std::unique_ptr<StorageVm>, LaunchFailure> override;
+
+private:
+    VmmLauncher* _vmm;
+    std::map<std::uint8_t, BootPayload> _payloads;  // by storage VM number
+    std::filesystem::path _run_dir;
+};
+
+// --- The supervisor ---------------------------------------------------------------
+
+struct StorageVmPlan {
+    StorageVmRule rule;
+    std::vector<HelmFunction> functions;  // drives, then a PCI network function
+};
+
+struct StorageVmSupervisorConfig {
+    std::vector<StorageVmPlan> vms;
+    std::chrono::milliseconds retry{std::chrono::seconds{1}};
+};
+
+// What the agent acts on.
+struct StorageVmUp {
+    std::uint8_t number{0};
+    bool restarted{false};  // false the first time this boot
+    std::filesystem::path vsock_socket;
+};
+struct StorageVmLost {
+    std::uint8_t number{0};
+};
+using StorageVmEvent = std::variant<StorageVmUp, StorageVmLost>;
+
+struct StorageVmStats {
+    std::uint64_t launched{0};
+    std::uint64_t launch_failures{0};
+    std::uint64_t exits{0};
+    std::uint64_t window_failures{0};
+};
+
+enum class WindowError : std::uint8_t {
+    unknown_storage_vm,
+    bad_size,  // not a power of two, or zero
+    mismatch,  // the tenant's window is open with another file or size
+    not_open,  // close_window with no controller open
+    vmm,       // the VMM refused the window
+};
+
+class StorageVmSupervisor {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    StorageVmSupervisor(StorageVmSupervisorConfig config, StorageVmLauncher& launcher);
+
+    // Reaps exited VMs, notes booted ones (re-adding their windows),
+    // starts VMs that are down once their retry time has come. Whether
+    // anything changed.
+    auto poll() -> bool;
+
+    // A controller of `tenant`'s is about to be attached on storage VM
+    // `number`: the tenant's RAM `file` (`size` bytes) must be a window
+    // there. The first open adds it; later ones count. While the VM is
+    // down the window is kept and added once it is back.
+    [[nodiscard]] auto open_window(std::uint8_t number, VmId tenant,
+                                   const std::filesystem::path& file, std::uint64_t size)
+        -> std::expected<void, WindowError>;
+    // A controller of `tenant`'s is gone; the last close removes the window.
+    [[nodiscard]] auto close_window(std::uint8_t number, VmId tenant)
+        -> std::expected<void, WindowError>;
+    // How many of `tenant`'s controllers hold its window on `number`.
+    [[nodiscard]] auto window_holders(std::uint8_t number, VmId tenant) const -> std::uint32_t;
+
+    // running (up), recovering (up again after an exit, until
+    // note_recovered), or nullopt while down or unknown.
+    [[nodiscard]] auto state(std::uint8_t number) const -> std::optional<proto::StorageVmState>;
+    // helm has re-prepared what the storage VM serves after a restart.
+    auto note_recovered(std::uint8_t number) -> void;
+
+    [[nodiscard]] auto exit_fds() const -> std::vector<int>;
+    [[nodiscard]] auto retry_deadline() const -> std::optional<Clock::time_point>;
+    [[nodiscard]] auto take_events() -> std::vector<StorageVmEvent>;
+    [[nodiscard]] auto stats() const noexcept -> const StorageVmStats& { return _stats; }
+
+    auto set_clock(std::function<Clock::time_point()> now) -> void { _now = std::move(now); }
+
+private:
+    struct Window {
+        std::filesystem::path file;
+        std::uint64_t size{0};
+        std::uint32_t holders{0};
+        bool added{false};  // in the running VM
+    };
+    struct Vm {
+        StorageVmPlan plan;
+        std::unique_ptr<StorageVm> vm;
+        bool booted{false};
+        bool ever_up{false};
+        bool recovering{false};
+        std::optional<Clock::time_point> retry_at;  // when down
+        std::map<VmId, Window> windows;
+    };
+
+    auto find(std::uint8_t number) -> Vm*;
+    [[nodiscard]] auto find(std::uint8_t number) const -> const Vm*;
+    auto reap(Vm& v) -> void;
+    auto add_windows(Vm& v) -> void;
+
+    std::vector<Vm> _vms;
+    StorageVmLauncher* _launcher;
+    std::chrono::milliseconds _retry;
+    std::deque<StorageVmEvent> _events;
+    StorageVmStats _stats;
+    std::function<Clock::time_point()> _now{[] { return Clock::now(); }};
+};
+
+}  // namespace ak::hull

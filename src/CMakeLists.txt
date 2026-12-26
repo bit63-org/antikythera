@@ -252,6 +252,7 @@ add_library(ak_hull
   hull/cpu_topology.cpp
   hull/device_inventory.cpp
   hull/helm_supervisor.cpp
+  hull/storage_vm_supervisor.cpp
   hull/host_setup.cpp
   hull/packet_port.cpp
   hull/provision_fetch.cpp

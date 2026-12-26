@@ -91,12 +91,19 @@ oar-blk's block layer.
     `kvm_reserved_cpus`, pages in `kvm_storage_vm_hugepages`; inventory
     kind `vfio-user storage-vm <n>`, which the supervisor refuses to
     attach until 5b.
-  - left (5b): start the storage VM (image check, pinned vCPUs, locked
-    pages, VFIO drives, vsock, IOMMU group check of each drive),
-    file-backed tenant RAM, window add and remove around controllers,
-    attach through the relay, capacity report, storage role certificate,
-    tenant pinned to its own storage VM, hull-init wiring (waits on the
-    helm KVM thread's hull-init work)
+  - 5b done: `hull/storage_vm_supervisor` (storage_vm image check, VMM
+    ID storage_vm_vm_id(n) in the range tenants are refused, pinned
+    vCPUs, prefaulted 1 GiB pages, vsock CID 3 with relay/notify/sideband
+    ports 2048-2050, drives and a PCI network function cold-plugged
+    before boot; windows counted per tenant, added once the VM is up,
+    re-added after a restart, which comes back `recovering`);
+    `VmmApi::add_ivshmem` (vm.add-ivshmem of CH patch 0001).
+  - left (5c): the tenant's RAM as a file shared by the tenant's and the
+    storage VM's jails, the relay process per storage VM and attach of
+    `vfio-user storage-vm` functions through it, IOMMU group check of
+    each drive at boot, storage role certificate, tenant pinned to its
+    own storage VM, hull-init and agent wiring (waits on the helm KVM
+    thread's hull-init work)
 
 - [ ] 6. Storage VM image
   - minimal kernel (virtio, vsock, no NVMe driver), agent that maps

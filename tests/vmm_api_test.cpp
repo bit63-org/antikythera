@@ -432,6 +432,26 @@ BOOST_AUTO_TEST_CASE(client_talks_to_a_vmm, *boost::unit_test::timeout(unit_time
     }
 }
 
+// storage-vm-nvme task 5: a memory window, as patch 0001's
+// vm.add-ivshmem takes it (IvshmemConfig: path, size in bytes, id).
+BOOST_AUTO_TEST_CASE(client_adds_a_window, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto path = socket_path("win");
+    {
+        OneShotServer server{path, 1, [](const std::string&) -> std::string {
+                                 return "HTTP/1.1 204 No Content\r\n\r\n";
+                             }};
+        ChApiClient client{path, std::chrono::seconds{5}};
+        BOOST_TEST(
+            client.add_ivshmem("ak-win-0000000000000010", "/run/hull/mem/16/ram", 1ULL << 32U)
+                .has_value());
+        const auto requests = server.requests();
+        BOOST_TEST_REQUIRE(requests.size() == 1U);
+        BOOST_TEST(requests[0].starts_with("PUT /api/v1/vm.add-ivshmem HTTP/1.1\r\n"));
+        BOOST_TEST(requests[0].ends_with(
+            R"({"path":"/run/hull/mem/16/ram","size":4294967296,"id":"ak-win-0000000000000010"})"));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(client_reports_refusals_and_garbage,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     const auto path = socket_path("bad");

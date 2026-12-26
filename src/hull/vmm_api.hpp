@@ -90,6 +90,15 @@ public:
     [[nodiscard]] virtual auto add_user_device(std::string_view id,
                                                const std::filesystem::path& socket) -> Result = 0;
     [[nodiscard]] virtual auto remove_device(std::string_view id) -> Result = 0;
+    // A shared-memory device over `file` (`size` bytes), for a storage
+    // VM's memory window (storage-vm-nvme task 5): vm.add-ivshmem, which
+    // only hull's patched Cloud Hypervisor has (patch 0001). Removed with
+    // remove_device. A VMM without it refuses.
+    [[nodiscard]] virtual auto add_ivshmem(std::string_view /*id*/,
+                                           const std::filesystem::path& /*file*/,
+                                           std::uint64_t /*size*/) -> Result {
+        return std::unexpected(VmmApiFailure{.error = VmmApiError::refused, .http_status = 404});
+    }
     [[nodiscard]] virtual auto info() -> std::expected<VmmInfo, VmmApiFailure> = 0;
     [[nodiscard]] virtual auto shutdown_vmm() -> Result = 0;
 };
@@ -146,6 +155,8 @@ public:
     [[nodiscard]] auto add_user_device(std::string_view id, const std::filesystem::path& socket)
         -> Result override;
     [[nodiscard]] auto remove_device(std::string_view id) -> Result override;
+    [[nodiscard]] auto add_ivshmem(std::string_view id, const std::filesystem::path& file,
+                                   std::uint64_t size) -> Result override;
     [[nodiscard]] auto info() -> std::expected<VmmInfo, VmmApiFailure> override;
     [[nodiscard]] auto shutdown_vmm() -> Result override;
     // vmm.ping: the VMM's API is up (a VM need not exist yet).

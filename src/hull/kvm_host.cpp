@@ -3,7 +3,11 @@
 
 #include "hull/kvm_host.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
 #include <variant>
@@ -48,6 +52,12 @@ KvmHost::~KvmHost() {
     _tenants->set_start_gate({});
 }
 
+auto KvmHost::note(const std::string& line) const -> void {
+    if (_config.log) {
+        _config.log(line);
+    }
+}
+
 auto KvmHost::drop_guest() -> void {
     _relays.clear();
     _client.reset();
@@ -58,27 +68,42 @@ auto KvmHost::drop_guest() -> void {
     _sideband_listeners.clear();
 }
 
+namespace {
+
+// A socket the guest's VMM connects to. The agent makes it as root, so
+// its mode is opened up for the VMM's UID: the VM's run directory
+// (0770, the agent's and the VM's group) is what keeps others out.
+auto listen_for_guest(const fs::path& path) -> std::unique_ptr<helm::VsockListener> {
+    auto listener = helm::VsockListener::listen(path);
+    if (!listener || ::chmod(path.c_str(), 0666) != 0) {
+        return nullptr;
+    }
+    return std::move(*listener);
+}
+
+}  // namespace
+
 auto KvmHost::on_promoted(std::uint32_t epoch, const fs::path& vsock) -> void {
     drop_guest();
     ++_stats.promotions;
     _epoch = epoch;
-    auto mailbox = helm::VsockListener::listen(port_socket(vsock, helm_mailbox_vsock_port));
+    auto mailbox = listen_for_guest(port_socket(vsock, helm_mailbox_vsock_port));
     if (!mailbox) {
         // The guest can never reach helm's mailbox: without heartbeats the
         // supervisor fences it and tries the next.
         ++_stats.listen_failures;
+        note("helm mailbox: cannot listen on vsock port " +
+             std::to_string(helm_mailbox_vsock_port));
         return;
     }
-    _mailbox_listener = std::move(*mailbox);
+    _mailbox_listener = std::move(mailbox);
     for (std::size_t i = 0; i < _config.board_sidebands.size(); ++i) {
-        auto listener = helm::VsockListener::listen(
+        auto listener = listen_for_guest(
             port_socket(vsock, helm_sideband_vsock_port + static_cast<std::uint32_t>(i)));
         if (!listener) {
             ++_stats.listen_failures;
-            _sideband_listeners.emplace_back();
-            continue;
         }
-        _sideband_listeners.push_back(std::move(*listener));
+        _sideband_listeners.push_back(std::move(listener));
     }
 }
 
@@ -106,6 +131,8 @@ auto KvmHost::accept_mailbox() -> void {
             _link.reset();
             continue;
         }
+        note("helm mailbox: connected (connection " + std::to_string(_stats.mailbox_connections) +
+             ")");
         (void)_client->send_event(mb::HostFault{
             .code = mb::FaultCode::agent_restarted, .slot = mb::no_slot, .detail = 0});
     }
@@ -153,6 +180,31 @@ auto KvmHost::service_mailbox() -> void {
     }
 }
 
+auto KvmHost::note_launches() -> void {
+    const auto& stats = _helm->stats();
+    if (stats.launched != _launches_noted) {
+        _launches_noted = stats.launched;
+        _failure_noted.clear();
+        note("helm guest VMM started (launch " + std::to_string(stats.launched) + ")");
+    }
+    if (stats.launch_failures == _failures_noted) {
+        return;
+    }
+    _failures_noted = stats.launch_failures;
+    const auto& f = _helm->last_launch_failure();
+    std::string why = f ? std::string{to_string(f->error)} : std::string{"unknown"};
+    if (f && !f->detail.empty()) {
+        why += " (" + f->detail + ")";
+    }
+    if (f && f->sys_errno != 0) {
+        why += ": " + std::string{std::strerror(f->sys_errno)};
+    }
+    if (why != _failure_noted) {
+        _failure_noted = why;
+        note("helm guest launch failed: " + why + ", retrying");
+    }
+}
+
 auto KvmHost::send_events() -> void {
     for (const auto& e : _tenants->take_events()) {
         if (_client) {
@@ -165,11 +217,19 @@ auto KvmHost::step() -> void {
     // 1. The group: exits, boots, promotions, replacements.
     _helm->poll();
     (void)_helm->check_heartbeats();
+    note_launches();
     for (const auto& e : _helm->take_events()) {
         if (const auto* p = std::get_if<HelmPromoted>(&e)) {
+            note("helm guest " + std::to_string(p->guest) + " active, mailbox epoch " +
+                 std::to_string(p->epoch));
             on_promoted(p->epoch, p->vsock_socket);
-        } else if (std::get<HelmFenced>(e).was_active) {
-            drop_guest();  // nothing of the fenced guest's stays joined
+        } else {
+            const auto& f = std::get<HelmFenced>(e);
+            note("helm guest " + std::to_string(f.guest) + " fenced" +
+                 (f.was_active ? " (was active)" : ""));
+            if (f.was_active) {
+                drop_guest();  // nothing of the fenced guest's stays joined
+            }
         }
     }
     _helm->pump_tpm();

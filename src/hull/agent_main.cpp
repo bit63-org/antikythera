@@ -375,7 +375,12 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     if (opt.cell_id) {
         cell_keys.emplace(verifier);
     }
-    KvmHost host{{.server_id = opt.server_id, .board_sidebands = std::move(sidebands)},
+    KvmHost host{{.server_id = opt.server_id,
+                  .board_sidebands = std::move(sidebands),
+                  .log =
+                      [](const std::string& line) {
+                          std::fprintf(stderr, "hull-agent: %s\n", line.c_str());
+                      }},
                  helm,
                  tenants,
                  handler,

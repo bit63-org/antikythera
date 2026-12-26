@@ -44,6 +44,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "hull/ch_config.hpp"
@@ -123,6 +124,13 @@ public:
     [[nodiscard]] virtual auto launch(const Allocation& allocation)
         -> std::expected<std::unique_ptr<VmmHandle>, LaunchFailure> = 0;
 };
+
+// Removes a run directory a jailed process owned, with what it holds. The
+// agent keeps CAP_CHOWN and CAP_FOWNER but not CAP_DAC_OVERRIDE, so a
+// directory of another UID (0700 for a VMM, 0711 for a board) cannot be
+// listed or emptied until it is root's again: each directory is taken
+// back before it is read. A missing directory is not an error.
+[[nodiscard]] auto remove_jailed_dir(const std::filesystem::path& dir) -> std::error_code;
 
 // The paths every production VMM may use besides its binary, payload and
 // run directory.

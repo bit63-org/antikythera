@@ -106,6 +106,20 @@ auto main(int argc, char** argv) -> int {
         std::cout << "errno=" << errno << "\n";
         return 0;
     }
+    if (cmd == "inherited") {
+        // What fd 3 carries, and whether anything above it leaked in.
+        std::array<char, 64> buf{};
+        const auto n = ::read(3, buf.data(), buf.size() - 1);
+        int open_above = 0;
+        for (int fd = 4; fd < 64; ++fd) {
+            open_above += ::fcntl(fd, F_GETFD) >= 0 ? 1 : 0;
+        }
+        std::cout << "fd3="
+                  << (n > 0 ? std::string_view{buf.data(), static_cast<std::size_t>(n)}
+                            : std::string_view{"-"})
+                  << " above=" << open_above << "\n";
+        return 0;
+    }
     if (cmd == "cgroup") {
         std::ifstream in{"/proc/self/cgroup"};
         std::string line;

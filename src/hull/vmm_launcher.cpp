@@ -6,11 +6,15 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <csignal>
+#include <cstring>
+#include <filesystem>
 #include <set>
 #include <system_error>
 #include <thread>
@@ -51,8 +55,7 @@ public:
             (void)_cgroup->remove();
             _cgroup.reset();
         }
-        std::error_code ec;
-        std::filesystem::remove_all(_dir, ec);
+        (void)remove_jailed_dir(_dir);
         _uids->release(_vm);
     }
 
@@ -138,7 +141,63 @@ auto exited(int pidfd) -> bool {
     return ::poll(&p, 1, 0) > 0;
 }
 
+// Makes `dir` and every directory under it root's and searchable by root.
+auto reclaim(const std::filesystem::path& dir) -> std::error_code {
+    if (::lchown(dir.c_str(), 0, 0) != 0 || ::chmod(dir.c_str(), 0700) != 0) {
+        return {errno, std::generic_category()};
+    }
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator{dir, ec}) {
+        if (entry.is_directory(ec) && !entry.is_symlink(ec)) {
+            if (auto r = reclaim(entry.path())) {
+                return r;
+            }
+        }
+    }
+    return ec;
+}
+
+// The VMM's API socket, listening: the agent's own, so the agent can
+// connect to it. Cloud Hypervisor makes the one it binds itself 0600 and
+// its own, which an agent without CAP_DAC_OVERRIDE could not open; it
+// takes this one as fd 3 instead (ch_argv). -1 and errno on failure.
+auto listen_api_socket(const std::filesystem::path& path) -> int {
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (path.native().size() >= sizeof(addr.sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    std::memcpy(addr.sun_path, path.c_str(), path.native().size() + 1);
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(fd, 16) != 0) {
+        const int err = errno;
+        ::close(fd);
+        errno = err;
+        return -1;
+    }
+    return fd;
+}
+
 }  // namespace
+
+auto remove_jailed_dir(const std::filesystem::path& dir) -> std::error_code {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(dir, ec))) {
+        // Nothing there, or not a directory: remove() handles both.
+        std::filesystem::remove(dir, ec);
+        return ec;
+    }
+    if (auto r = reclaim(dir)) {
+        return r;
+    }
+    std::filesystem::remove_all(dir, ec);
+    return ec;
+}
 
 auto to_string(LaunchError e) noexcept -> const char* {
     switch (e) {
@@ -185,9 +244,15 @@ auto JailedVmmLauncher::launch(const Allocation& allocation)
 
     // A directory left by a VM of the same ID from before an agent restart
     // holds nothing anyone needs.
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    if (::mkdir(dir.c_str(), 0700) != 0 || ::chown(dir.c_str(), ids->uid, ids->gid) != 0) {
+    //
+    // The agent's, with the VM's group: the agent has no CAP_DAC_OVERRIDE,
+    // so it could not even enter a directory the VMM owned to reach the
+    // API socket or the sockets it listens on for the VM (the TPM proxy, a
+    // helm guest's vsock ports). The VMM makes its own sockets here too
+    // (the vsock device's), and 0770 keeps every other VMM out.
+    (void)remove_jailed_dir(dir);
+    if (::mkdir(dir.c_str(), 0770) != 0 || ::chown(dir.c_str(), ::geteuid(), ids->gid) != 0 ||
+        ::chmod(dir.c_str(), 0770) != 0) {
         return std::unexpected(LaunchFailure{
             .error = LaunchError::run_dir, .detail = dir.native(), .sys_errno = errno});
     }
@@ -204,10 +269,27 @@ auto JailedVmmLauncher::launch(const Allocation& allocation)
         vmm->_cgroup.emplace(std::move(*cg));
     }
 
+    const int api_socket = listen_api_socket(dir / "api.sock");
+    if (api_socket < 0) {
+        return std::unexpected(
+            LaunchFailure{.error = LaunchError::run_dir, .detail = "api.sock", .sys_errno = errno});
+    }
+    // The VMM holds its own copy from the spawn on.
+    struct CloseAtReturn {
+        int fd;
+        explicit CloseAtReturn(int f) noexcept : fd{f} {}
+        CloseAtReturn(const CloseAtReturn&) = delete;
+        auto operator=(const CloseAtReturn&) -> CloseAtReturn& = delete;
+        CloseAtReturn(CloseAtReturn&&) = delete;
+        auto operator=(CloseAtReturn&&) -> CloseAtReturn& = delete;
+        ~CloseAtReturn() { ::close(fd); }
+    } const close_api{api_socket};
+
     JailSpec spec;
     spec.ids = *ids;
     spec.executable = _config.cloud_hypervisor;
-    spec.argv = ch_argv(_config.cloud_hypervisor, dir / "api.sock");
+    spec.argv = ch_argv(_config.cloud_hypervisor);
+    spec.inherit_fds = {api_socket};  // fd 3: ch_api_socket_fd
     spec.working_dir = dir;
     spec.paths = _config.paths;
     spec.paths.push_back({.path = _config.cloud_hypervisor, .access = PathAccess::read_exec});

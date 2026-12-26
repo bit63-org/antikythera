@@ -293,9 +293,9 @@ BOOST_AUTO_TEST_CASE(vm_config_pins_vcpus_and_uses_huge_pages,
 }
 
 BOOST_AUTO_TEST_CASE(argv_and_device_ids, *boost::unit_test::timeout(unit_timeout_seconds)) {
-    BOOST_TEST((ak::hull::ch_argv("/usr/bin/cloud-hypervisor", "/run/hull/vm-1/api.sock") ==
-                std::vector<std::string>{"/usr/bin/cloud-hypervisor", "--api-socket",
-                                         "path=/run/hull/vm-1/api.sock", "--seccomp", "true"}));
+    BOOST_TEST((ak::hull::ch_argv("/usr/bin/cloud-hypervisor") ==
+                std::vector<std::string>{"/usr/bin/cloud-hypervisor", "--api-socket", "fd=3",
+                                         "--seccomp", "true"}));
     using ak::helm::mailbox::DeviceType;
     BOOST_TEST(ak::hull::device_id({.slot = 3, .type = DeviceType::nic_vf, .function = 17}) ==
                "ak-s3-nic-f17");

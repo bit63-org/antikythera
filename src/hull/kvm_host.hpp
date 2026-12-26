@@ -71,6 +71,11 @@ struct KvmHostConfig {
     // reached on vsock port helm_sideband_vsock_port + i.
     std::vector<std::filesystem::path> board_sidebands;
     std::chrono::milliseconds resend{EthernetTransport::default_resend};
+    // One line per change in the helm group and its mailbox (a guest
+    // promoted or fenced, the mailbox listening and connected), for
+    // hull-agent's console: harbor's kvm mode and an operator read the
+    // group's state there (task 12). Empty: nothing is logged.
+    std::function<void(const std::string&)> log;
 };
 
 struct KvmHostStats {
@@ -122,10 +127,12 @@ public:
 private:
     auto on_promoted(std::uint32_t epoch, const std::filesystem::path& vsock) -> void;
     auto drop_guest() -> void;
+    auto note(const std::string& line) const -> void;
     auto accept_mailbox() -> void;
     auto accept_sidebands() -> void;
     auto service_mailbox() -> void;
     auto send_events() -> void;
+    auto note_launches() -> void;
 
     KvmHostConfig _config;
     HelmSupervisor* _helm;
@@ -148,6 +155,11 @@ private:
     std::unique_ptr<MailboxClient> _client;
     std::vector<std::unique_ptr<SidebandRelay>> _relays;
     std::optional<Clock::time_point> _heard;  // the transport's last heartbeat
+    // What the log has said of the group's launches, so a seat retrying
+    // every second logs each new kind of failure once.
+    std::uint64_t _launches_noted{0};
+    std::uint64_t _failures_noted{0};
+    std::string _failure_noted;
     KvmHostStats _stats;
 };
 

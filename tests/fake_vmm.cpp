@@ -3,8 +3,8 @@
 
 // A stand-in for cloud-hypervisor, for vmm_launcher_test
 // (.kiro/specs/hull-host-agent/ task 8). It takes the command line
-// JailedVmmLauncher gives the real VMM (--api-socket path=<p> --seccomp
-// true), listens on that socket and answers the API calls the agent makes
+// JailedVmmLauncher gives the real VMM (--api-socket fd=3 --seccomp
+// true), accepts on that listening socket and answers the API calls the agent makes
 // the way Cloud Hypervisor does, keeping just enough state to make vm.info
 // truthful:
 //
@@ -19,11 +19,10 @@
 //   PUT vm.power-button    204, then exit 0 (the guest "powers off")
 //   PUT fake.crash         no reply, exit 3
 //
-// It runs inside the real jail, so it also proves the jail lets a VMM bind
+// It runs inside the real jail, so it also proves the jail hands the VMM
 // its API socket and nothing more is needed for that.
 
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -121,29 +120,17 @@ auto info_json(const State& s) -> std::string {
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
-    std::string socket_path;
+    int lfd = -1;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string_view{argv[i]} == "--api-socket") {
             const std::string_view v{argv[i + 1]};
-            if (v.starts_with("path=")) {
-                socket_path = std::string{v.substr(5)};
+            if (v.starts_with("fd=")) {
+                lfd = std::atoi(std::string{v.substr(3)}.c_str());
             }
         }
     }
-    if (socket_path.empty()) {
-        std::fputs("fake_vmm: --api-socket path=<p> required\n", stderr);
-        return 2;
-    }
-    const int lfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (lfd < 0 || socket_path.size() >= sizeof(addr.sun_path)) {
-        return 2;
-    }
-    std::memcpy(addr.sun_path, socket_path.c_str(), socket_path.size() + 1);
-    if (::bind(lfd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::listen(lfd, 8) != 0) {
-        std::perror("fake_vmm: bind");
+    if (lfd < 0) {
+        std::fputs("fake_vmm: --api-socket fd=<n> required\n", stderr);
         return 2;
     }
 
@@ -211,7 +198,6 @@ auto main(int argc, char** argv) -> int {
         }
         ::close(fd);
         if (exit_after >= 0) {
-            ::unlink(socket_path.c_str());
             return exit_after;
         }
     }

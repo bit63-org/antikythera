@@ -130,6 +130,15 @@ auto mount_all() -> void {
     mount_or_die("proc", "/proc", "proc", secure, "hidepid=2");
     mount_or_die("sysfs", "/sys", "sysfs", secure, nullptr);
     mount_or_die("devtmpfs", "/dev", "devtmpfs", MS_NOSUID | MS_NOEXEC, "mode=0755");
+    // devtmpfs makes /dev/kvm root's and 0600, and with no udev here
+    // nothing widens it: every VMM runs as a UID of its own, so none could
+    // open it. 0666, as udev's default rule has it: a KVM file descriptor
+    // reaches only the VMs made through it, and the jail decides which
+    // processes may open the node at all. Absent without KVM (a test VM
+    // on TCG): the agent's launches fail and say so.
+    if (::chmod("/dev/kvm", 0666) != 0 && errno != ENOENT) {
+        std::printf("hull-init: chmod /dev/kvm: %s\n", std::strerror(errno));
+    }
     mount_or_die("tmpfs", "/run", "tmpfs", secure, "mode=0755");
     mount_or_die("hugetlbfs", "/dev/hugepages", "hugetlbfs", secure, "pagesize=1G,mode=0700");
     // Tenants' RAM as files a storage VM's VMM maps too (hull/tenant_memory.hpp):
@@ -183,6 +192,15 @@ auto parse_args(int argc, char** argv) -> Options {
                 die("--provision-timeout-ms takes a positive number");
             }
             o.provision_timeout = std::chrono::milliseconds{ms};
+        } else if (a == "--firmware") {
+            // The agent's tenant firmware. Its own option, not after a
+            // second "--": the kernel stops handing init its arguments at
+            // a "--" of their own, so a UKI command line cannot reach the
+            // agent that way.
+            o.agent_args.emplace_back("--firmware");
+            o.agent_args.push_back(value());
+        } else if (a == "--vmm-stderr") {
+            o.agent_args.emplace_back("--vmm-stderr");
         } else if (a == "--") {
             for (++i; i < argc; ++i) {
                 o.agent_args.emplace_back(argv[i]);

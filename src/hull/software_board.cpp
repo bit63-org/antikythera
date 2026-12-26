@@ -50,8 +50,7 @@ public:
         if (!_group_node.empty() && ::chown(_group_node.c_str(), 0, 0) != 0) {
             _group_node.clear();
         }
-        std::error_code ec;
-        fs::remove_all(_dir, ec);
+        (void)remove_jailed_dir(_dir);
         _uids->release(_id);
     }
 
@@ -201,8 +200,7 @@ auto JailedBoardLauncher::launch(const BoardRule& rule)
 
     // A board's sockets from before a restart are gone with it. 0711: a
     // tenant's VMM may pass through to the one socket hull made its own.
-    std::error_code ec;
-    fs::remove_all(dir, ec);
+    (void)remove_jailed_dir(dir);
     if (::mkdir(dir.c_str(), 0711) != 0 || ::chown(dir.c_str(), ids->uid, ids->gid) != 0 ||
         ::chmod(dir.c_str(), 0711) != 0) {
         return std::unexpected(LaunchFailure{

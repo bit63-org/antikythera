@@ -63,12 +63,14 @@ build also works against system packages. See
   Real boards use Linux `pci-epf` instead.
 - **Version**: v0.8, commit `37491ed9af828fc161238dacd82e83ea35a09f87`,
   from the overlay port in `vcpkg-overlays/libvfio-user/` (it is not in
-  the vcpkg registry), with four local patches (each described in the
+  the vcpkg registry), with five local patches (each described in the
   port's `README.md`): DMA range unmaps behave as in VFIO type1, which
   QEMU's intel-iommu needs; the ACS extended capability; and, for the
-  storage VM (storage-vm-nvme task 3), a vsock transport and memory window
-  DMA. A library without the last two still builds the device servers;
-  CMake reports `AK_HAS_VFU_WINDOWS` off and skips `vfu_storage_test`.
+  storage VM (storage-vm-nvme tasks 3 and 4), a vsock transport, memory
+  window DMA, and interrupts as notify records. A library without the
+  last three still builds the device servers; CMake reports
+  `AK_HAS_VFU_WINDOWS` (or `AK_HAS_VFU_NOTIFY`) off and skips
+  `vfu_storage_test` (or its notify cases).
   CI builds it the same way, without vcpkg, in `.github/workflows/vfio-user.yml`
   (`.github/scripts/build-libvfio-user.sh`). Pulls in `json-c`, plus `cmocka`, which upstream's
   meson build requires unconditionally.

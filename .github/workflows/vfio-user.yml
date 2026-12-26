@@ -97,6 +97,7 @@ jobs:
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user"
           grep -q '^AK_HAS_VFU_WINDOWS:INTERNAL=1' build/CMakeCache.txt
           grep -q '^AK_HAS_SPDK:INTERNAL=ON' build/CMakeCache.txt
+          grep -q '^AK_HAS_VFU_NOTIFY:INTERNAL=1' build/CMakeCache.txt
           cmake --build build --parallel "$(nproc)" --target \
             ak-testdev ak-helm ak-oar-net ak-oar-blk mailbox_vfu_probe vfu_storage_test \
             spdk_link_test

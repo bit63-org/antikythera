@@ -75,9 +75,14 @@ the relay put in the rewritten `DEVICE_SET_IRQS`. The relay writes the
 tenant's irqfd for each record. A frame that breaks these rules closes the
 notify connection.
 
-The storage VM's libvfio-user does not yet take slots in place of
-eventfds, or write these frames: that is an overlay patch (0005) in task
-4b, which also tests the two halves together.
+The storage VM's half is libvfio-user overlay patch 0005. A context
+given `vfu_setup_irq_notify(ctx, fd, controller)` reads the slots out of
+a `DEVICE_SET_IRQS` that has `DATA_EVENTFD` and no fds (exactly one u32
+per vector; anything else is `EINVAL` and changes nothing), and raising
+such a vector writes a one-record frame to `fd`. Contexts can share one
+notify connection: a process-wide lock keeps frames whole. Without the
+call libvfio-user behaves as upstream, where that message disables the
+vectors. Each interrupt is its own frame for now.
 
 ## While the storage VM is away
 

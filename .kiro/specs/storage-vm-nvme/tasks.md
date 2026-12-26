@@ -33,7 +33,7 @@ oar-blk's block layer.
     loopback pair
   - _Requirements: 12.3, 4.3_
 
-- [ ] 4. The relay
+- [x] 4. The relay
   - libvfio-user pass-through server per controller; message rewriting
     (DMA map fd to window and offset, IRQ fds to notify slots, doorbell
     sparse-mmap from hull's doorbell file); window identity by
@@ -54,9 +54,14 @@ oar-blk's block layer.
     `storage_relay_process_test` over real sockets, fuzz target
     `fuzz_relay_control`. hull starting it and doing the hybrid-vsock
     connects is task 5.
-  - 4c left: libvfio-user overlay patch 0005 for the storage VM's side of
-    the notify protocol (slots in `DEVICE_SET_IRQS` over vsock, notify
-    frames instead of eventfd writes), tested against the relay
+  - 4c done: libvfio-user overlay patch 0005 (`vfu_setup_irq_notify()`:
+    slots in `DEVICE_SET_IRQS` data, notify frames instead of eventfd
+    writes), CMake `AK_HAS_VFU_NOTIFY`; `vfu_storage_test` feeds the
+    relay session's rewritten `DEVICE_SET_IRQS` to libvfio-user and
+    checks that each raised vector's frame names the tenant's eventfd.
+    SPDK opening the notify connection and calling
+    `vfu_setup_irq_notify()` per controller is task 9. One frame per
+    interrupt; batching is left to harbor's latency numbers (task 12).
 
 - [ ] 5. hull: storage VM, windows and inventory
   - `hull.conf` directives (`storage-vm`, `storage-vm-drive`,

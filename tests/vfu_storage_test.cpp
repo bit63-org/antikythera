@@ -44,6 +44,15 @@
 
 #include "oar/vfu/libvfio_user.hpp"
 
+#ifdef AK_HAS_VFU_NOTIFY
+#include <sys/eventfd.h>
+
+#include "hull/storage_relay/notify.hpp"
+#include "hull/storage_relay/relay_session.hpp"
+#include "hull/storage_relay/vfio_user_wire.hpp"
+#include "hull/storage_relay/window_table.hpp"
+#endif
+
 namespace {
 
 // One vfio-user reply: the header's error (0 on success), the body and
@@ -267,7 +276,8 @@ struct Server {
     int bar_fd{-1};
     Seen seen;
 
-    Server(vfu_trans_t trans, std::string where) : path(std::move(where)) {
+    // msix: MSI-X vectors to set up before realize (0 for none).
+    Server(vfu_trans_t trans, std::string where, std::uint32_t msix = 0) : path(std::move(where)) {
         g_seen = &seen;
         ctx = vfu_create_ctx(trans, path.c_str(), LIBVFIO_USER_FLAG_ATTACH_NB, nullptr,
                              VFU_DEV_TYPE_PCI);
@@ -282,6 +292,9 @@ struct Server {
                                        areas.size(), bar_fd, 0) == 0);
         BOOST_REQUIRE(vfu_setup_device_dma(ctx, 64, on_register, on_unregister) == 0);
         BOOST_REQUIRE(vfu_setup_dma_windows(ctx) == 0);
+        if (msix != 0) {
+            BOOST_REQUIRE(vfu_setup_device_nr_irqs(ctx, VFU_DEV_MSIX_IRQ, msix) == 0);
+        }
         BOOST_REQUIRE(vfu_realize_ctx(ctx) == 0);
     }
     Server(const Server&) = delete;
@@ -594,3 +607,227 @@ BOOST_AUTO_TEST_CASE(region_info_over_unix_still_has_its_fd) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+#ifdef AK_HAS_VFU_NOTIFY
+// Patch 0005: the relay keeps the tenant's irqfds and sends notify slots in
+// their place; the storage VM's libvfio-user writes a slot back as a notify
+// frame when it raises the vector.
+BOOST_AUTO_TEST_SUITE(notify)
+
+namespace sr = ak::hull::storage_relay;
+
+namespace {
+
+constexpr std::uint32_t controller = 3;
+
+// A relay session through VERSION, as the relay process holds one.
+auto connected_session() -> sr::RelaySession {
+    auto windows = sr::WindowTable::make(
+                       {sr::Window{.file = {.dev = 1, .ino = 2}, .size = 0x10000, .window = 7}})
+                       .value();
+    sr::RelaySession s{sr::SessionConfig{.controller = controller,
+                                         .windows = std::move(windows),
+                                         .doorbell_fd = -1,
+                                         .doorbell_size = 0x1000}};
+    BOOST_REQUIRE(s.storage_up().to_storage.empty());
+    vfio_user_version v{};
+    v.major = LIB_VFIO_USER_MAJOR;
+    v.minor = LIB_VFIO_USER_MINOR;
+    const auto vb = std::as_bytes(std::span{&v, 1});
+    const std::vector<std::byte> version(vb.begin(), vb.end());
+    auto out = s.from_tenant(
+        sr::build_message(sr::Header{.msg_id = 1,
+                                     .cmd = static_cast<std::uint16_t>(sr::Command::version),
+                                     .flags = sr::flag_type_command},
+                          version),
+        {});
+    BOOST_REQUIRE(out.to_storage.size() == 1U);
+    out = s.from_storage(
+        sr::build_message(sr::Header{.msg_id = 1,
+                                     .cmd = static_cast<std::uint16_t>(sr::Command::version),
+                                     .flags = sr::flag_type_reply},
+                          version));
+    BOOST_REQUIRE(out.to_tenant.size() == 1U);
+    return s;
+}
+
+// A tenant's SET_IRQS for MSI-X vectors [start, start + fds.size()) with
+// one eventfd each, as the relay rewrites it for the storage VM: the body.
+auto relayed_set_irqs(sr::RelaySession& s, std::uint32_t start, std::span<const int> efds)
+    -> std::vector<std::byte> {
+    vfio_irq_set set{};
+    set.argsz = sizeof(set);
+    set.flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER;
+    set.index = VFIO_PCI_MSIX_IRQ_INDEX;
+    set.start = start;
+    set.count = static_cast<std::uint32_t>(efds.size());
+    const auto sb = std::as_bytes(std::span{&set, 1});
+    std::vector<sr::ReceivedFd> fds;
+    for (int fd : efds) {
+        fds.push_back(sr::ReceivedFd{.fd = sr::Fd{fd}});
+    }
+    auto out = s.from_tenant(
+        sr::build_message(
+            sr::Header{.msg_id = 2,
+                       .cmd = static_cast<std::uint16_t>(sr::Command::device_set_irqs),
+                       .flags = sr::flag_type_command},
+            std::vector<std::byte>(sb.begin(), sb.end())),
+        std::move(fds));
+    BOOST_REQUIRE(out.faults.empty());
+    BOOST_REQUIRE(out.to_storage.size() == 1U);
+    const auto body = std::span{out.to_storage[0]}.subspan(sr::header_size);
+    return {body.begin(), body.end()};
+}
+
+// A stream pair: [0] is libvfio-user's notify fd, [1] the relay's end.
+struct NotifyPair {
+    std::array<int, 2> fds{-1, -1};
+    NotifyPair() {
+        BOOST_REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.data()) == 0);
+        timeval tv{.tv_sec = 5, .tv_usec = 0};
+        ::setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+    NotifyPair(const NotifyPair&) = delete;
+    auto operator=(const NotifyPair&) -> NotifyPair& = delete;
+    NotifyPair(NotifyPair&&) = delete;
+    auto operator=(NotifyPair&&) -> NotifyPair& = delete;
+    ~NotifyPair() {
+        ::close(fds[0]);
+        ::close(fds[1]);
+    }
+
+    // Reads frames until `want` records have come.
+    auto records(std::size_t want) -> std::vector<sr::NotifyRecord> {
+        sr::NotifyReader reader;
+        std::vector<sr::NotifyRecord> got;
+        std::array<std::byte, 64> buf{};
+        while (got.size() < want) {
+            const auto n = ::read(fds[1], buf.data(), buf.size());
+            BOOST_REQUIRE_MESSAGE(n > 0, "no notify frame");
+            auto r = reader.feed(std::span{buf}.first(static_cast<std::size_t>(n)));
+            BOOST_REQUIRE(r.has_value());
+            got.insert(got.end(), r->begin(), r->end());
+        }
+        return got;
+    }
+
+    [[nodiscard]] auto pending() const -> bool {
+        std::array<std::byte, 1> b{};
+        return ::recv(fds[1], b.data(), b.size(), MSG_DONTWAIT | MSG_PEEK) > 0;
+    }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(relayed_vectors_raise_their_slots) {
+    Server server(VFU_TRANS_SOCK, unique_path(), 4);
+    NotifyPair notify;
+    BOOST_REQUIRE(vfu_setup_irq_notify(server.ctx, notify.fds[0], controller) == 0);
+    auto client = Client::unix(server.path);
+    server.attach(*client);
+
+    auto session = connected_session();
+    const std::array<int, 2> efds{::eventfd(0, EFD_CLOEXEC), ::eventfd(0, EFD_CLOEXEC)};
+    const auto body = relayed_set_irqs(session, 1, efds);
+    BOOST_TEST(!server.request(*client, VFIO_USER_DEVICE_SET_IRQS, body).is_error);
+
+    BOOST_TEST(vfu_irq_trigger(server.ctx, 2) == 0);
+    BOOST_TEST(vfu_irq_trigger(server.ctx, 1) == 0);
+    const auto got = notify.records(2);
+    const auto slot2 = sr::notify_slot(VFIO_PCI_MSIX_IRQ_INDEX, 2);
+    const auto slot1 = sr::notify_slot(VFIO_PCI_MSIX_IRQ_INDEX, 1);
+    BOOST_TEST((got[0] == sr::NotifyRecord{.controller = controller, .slot = slot2}));
+    BOOST_TEST((got[1] == sr::NotifyRecord{.controller = controller, .slot = slot1}));
+    // The relay's session resolves each slot to the tenant's own eventfd.
+    BOOST_TEST(session.irq_fd(slot2) == efds[1]);
+    BOOST_TEST(session.irq_fd(slot1) == efds[0]);
+
+    // A vector the relay never set has no slot.
+    errno = 0;
+    BOOST_TEST(vfu_irq_trigger(server.ctx, 0) == -1);
+    BOOST_TEST(errno == ENOENT);
+
+    // The client's DATA_BOOL trigger goes the same way.
+    vfio_irq_set set{};
+    set.argsz = sizeof(set) + 1;
+    set.flags = VFIO_IRQ_SET_DATA_BOOL | VFIO_IRQ_SET_ACTION_TRIGGER;
+    set.index = VFIO_PCI_MSIX_IRQ_INDEX;
+    set.start = 1;
+    set.count = 1;
+    std::vector<std::byte> trigger(sizeof(set) + 1);
+    std::memcpy(trigger.data(), &set, sizeof(set));
+    trigger.back() = std::byte{1};
+    BOOST_TEST(!server.request(*client, VFIO_USER_DEVICE_SET_IRQS, trigger).is_error);
+    BOOST_TEST((notify.records(1)[0] == sr::NotifyRecord{.controller = controller, .slot = slot1}));
+
+    // Disabling the index clears the slots.
+    set.argsz = sizeof(set);
+    set.flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER;
+    set.start = 0;
+    set.count = 0;
+    BOOST_TEST(
+        !server.request(*client, VFIO_USER_DEVICE_SET_IRQS, std::as_bytes(std::span{&set, 1}))
+             .is_error);
+    BOOST_TEST(vfu_irq_trigger(server.ctx, 1) == -1);
+    BOOST_TEST(!notify.pending());
+}
+
+BOOST_AUTO_TEST_CASE(slot_data_outside_the_rules_is_refused) {
+    Server server(VFU_TRANS_SOCK, unique_path(), 4);
+    NotifyPair notify;
+    BOOST_REQUIRE(vfu_setup_irq_notify(server.ctx, notify.fds[0], controller) == 0);
+    auto client = Client::unix(server.path);
+    server.attach(*client);
+
+    auto set_irqs = [](std::uint32_t argsz_extra, std::uint32_t count,
+                       std::initializer_list<std::uint32_t> slots) {
+        vfio_irq_set set{};
+        set.flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER;
+        set.index = VFIO_PCI_MSIX_IRQ_INDEX;
+        set.start = 0;
+        set.count = count;
+        std::vector<std::byte> out(sizeof(set) + 4 * slots.size());
+        set.argsz = static_cast<std::uint32_t>(out.size()) + argsz_extra;
+        std::memcpy(out.data(), &set, sizeof(set));
+        std::size_t at = sizeof(set);
+        for (auto v : slots) {
+            std::memcpy(out.data() + at, &v, 4);
+            at += 4;
+        }
+        return out;
+    };
+    // Fewer slots than vectors, a stray byte of argsz, and the reserved
+    // slot value: each refused, and no vector is left half set.
+    for (const auto& body : {set_irqs(0, 2, {0x20000}), set_irqs(4, 1, {0x20000}),
+                             set_irqs(0, 2, {0x20000, 0xFFFFFFFFU})}) {
+        const auto r = server.request(*client, VFIO_USER_DEVICE_SET_IRQS, body);
+        BOOST_TEST(r.is_error);
+        BOOST_TEST(r.error == static_cast<std::uint32_t>(EINVAL));
+    }
+    BOOST_TEST(vfu_irq_trigger(server.ctx, 0) == -1);
+    BOOST_TEST(!notify.pending());
+}
+
+BOOST_AUTO_TEST_CASE(without_notify_fdless_eventfds_disable) {
+    // Upstream's behaviour stays when notify is off: DATA_EVENTFD with no
+    // fds is a disable, and its data is not read as slots.
+    Server server(VFU_TRANS_SOCK, unique_path(), 4);
+    auto client = Client::unix(server.path);
+    server.attach(*client);
+    vfio_irq_set set{};
+    set.argsz = sizeof(set) + 4;
+    set.flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER;
+    set.index = VFIO_PCI_MSIX_IRQ_INDEX;
+    set.count = 1;
+    std::vector<std::byte> body(sizeof(set) + 4);
+    std::memcpy(body.data(), &set, sizeof(set));
+    const std::uint32_t slot = 0x20000;
+    std::memcpy(body.data() + sizeof(set), &slot, 4);
+    static_cast<void>(server.request(*client, VFIO_USER_DEVICE_SET_IRQS, body));
+    errno = 0;
+    BOOST_TEST(vfu_irq_trigger(server.ctx, 0) == -1);
+    BOOST_TEST(errno == ENOENT);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+#endif

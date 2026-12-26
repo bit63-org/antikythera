@@ -42,8 +42,15 @@ upstream at tag `v0.8` (commit `37491ed9af828fc161238dacd82e83ea35a09f87`).
   `struct vfio_user_dma_map_window`) and lie inside it, with no fd; the
   region points into the window's existing mapping, so nothing is
   `mmap`ed. The relay rewrites tenants' DMA maps into this form.
-  `vfu_setup_device_dma()` and SPDK need nothing else. antikythera's
-  `tests/vfu_storage_test.cpp` covers both patches.
+  `vfu_setup_device_dma()` and SPDK need nothing else.
+- **Patch `0005`:** interrupts as notify records. With
+  `vfu_setup_irq_notify(ctx, fd, controller)`, a `DEVICE_SET_IRQS`
+  with `DATA_EVENTFD` and no fds carries one u32 notify slot per vector
+  (the relay keeps the tenant's eventfds), and triggering such a vector
+  writes `{u16 1, u16 0, u32 controller, u32 slot}` to `fd` for the
+  relay to turn into an irqfd write. Without the call nothing changes.
+  antikythera's `tests/vfu_storage_test.cpp` covers patches 0003-0005,
+  0005 end to end with the relay's session.
 
 This is third-party content, so per the copyright-header rules the portfile
 carries no antikythera copyright notice.

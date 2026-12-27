@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -658,7 +659,13 @@ BOOST_AUTO_TEST_CASE(every_class_against_a_real_tpm,
         return;
     }
     Swtpm tpm{*binary};
+    // swtpm binds its socket before it listens, so a connect made as soon
+    // as the path appears can be refused; try again for a moment.
     auto backend = ak::hull::open_tpm_backend(tpm.server);
+    for (int i = 0; i < 200 && !backend && backend.error() == ECONNREFUSED; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        backend = ak::hull::open_tpm_backend(tpm.server);
+    }
     BOOST_TEST_REQUIRE(backend.has_value());
     auto ctrl_fds = pair();
     auto data_fds = pair();

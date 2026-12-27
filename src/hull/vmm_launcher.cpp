@@ -302,6 +302,7 @@ auto JailedVmmLauncher::launch(const Allocation& allocation)
     }
     spec.paths.insert(spec.paths.end(), _config.extra_paths.begin(), _config.extra_paths.end());
     spec.cgroup_fd = vmm->_cgroup ? vmm->_cgroup->fd() : -1;
+    spec.stdout_fd = _config.stdout_fd;
     spec.stderr_fd = _config.stderr_fd;
     if (_config.set_memlock) {
         spec.memlock_bytes = allocation.memory_bytes() + _config.memlock_margin;

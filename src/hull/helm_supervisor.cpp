@@ -254,7 +254,8 @@ auto JailedHelmGuestLauncher::launch(std::uint8_t guest, const HelmSeat& seat)
     const auto dir = _run_dir / ("vm-" + std::to_string(allocation.vm_id));
     auto socket = dir / "vsock";
     VmExtras extras{.vsock = VsockDevice{.cid = helm_guest_cid, .socket = socket},
-                    .prefault = true};
+                    .prefault = true,
+                    .serial_tty = _serial_tty};
     // The TPM proxy listens before the VM is created: the VMM connects to
     // it while it builds the device.
     std::unique_ptr<TpmProxy> tpm;

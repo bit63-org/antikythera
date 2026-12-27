@@ -352,8 +352,12 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
         .firmware = {}, .kernel = kvm.helm.image, .cmdline = {}, .initramfs = {}};
     VmmLaunchConfig helm_launch = tenant_launch;
     helm_launch.payload = helm_payload;
+    // --vmm-stderr (a debug image): each helm guest's serial console too,
+    // so the host's console shows the guest boot and helm's own lines.
+    helm_launch.stdout_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
     JailedVmmLauncher helm_vmms{helm_launch, uids};
-    JailedHelmGuestLauncher guests{helm_vmms, helm_payload, opt.run_dir, helm_tpm(kvm)};
+    JailedHelmGuestLauncher guests{helm_vmms, helm_payload, opt.run_dir, helm_tpm(kvm),
+                                   opt.vmm_stderr};
     auto functions = helm_functions(kvm, opt.sysfs, opt.boards.dir);
     if (!functions) {
         die(functions.error());

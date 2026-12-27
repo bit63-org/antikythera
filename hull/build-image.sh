@@ -38,7 +38,8 @@
 #                      passed to the agent as --firmware
 #   --cloud-hypervisor default harbor/.prefix's (harbor/deps.sh ch)
 #   --unsigned         for tests only: Secure Boot refuses the image
-#   --vmm-stderr       the VMMs' errors on the console (harbor's kvm mode)
+#   --vmm-stderr       the VMMs' errors, and each helm guest's serial, on
+#                      the console (harbor's kvm mode)
 #
 # Output in --out: hull.efi (the image), initramfs.cpio.zst, cmdline,
 # pcr11 and SHA256SUMS. Same inputs and SOURCE_DATE_EPOCH give the same

@@ -11,7 +11,11 @@
 #   2. a third window is hot-added with ch-remote add-ivshmem;
 #   3. a size that is not a power of two and a duplicate id are refused;
 #   4. a window is removed (ch-remote remove-device), the guest sees it go,
-#      and the same id is added again in its place.
+#      and the same id is added again in its place;
+#   5. the notify device given at boot (--notify, task 12) shows its BAR,
+#      a store to a slot wired with ch-remote notify-set signals the
+#      eventfd passed with it, an unwired slot and an unwired-again slot
+#      signal nothing, and an out-of-range slot or unknown id is refused.
 #
 #   hull/cloud-hypervisor/window-check.sh [--bin DIR] [--kernel BZIMAGE]
 #                                          [--work DIR]
@@ -212,6 +216,7 @@ ivshmem_ids() {
     --serial "file=${console}" --console off \
     --ivshmem "path=${work}/w0,size=2M,id=win0" \
     --ivshmem "path=${work}/w1,size=4M,id=win1" \
+    --notify "slots=8,id=ntf" \
     >"${work}/cloud-hypervisor.log" 2>&1 &
 ch_pid=$!
 
@@ -288,6 +293,76 @@ if "${bin}/ch-remote" --api-socket "${api}" add-ivshmem "path=${work}/w0,size=2M
 else
     fail "win0: add-ivshmem after removal failed: $(cat "${work}/readd-win0.log")"
 fi
+
+# --- 5. Notify slots -------------------------------------------------------
+if notify_line="$(wait_line 0 "NOTIFY " 1)"; then
+    size="${notify_line##*size=}"
+    [[ "${size}" -eq 4096 ]] && pass "notify: the guest sees the device, BAR0 ${size} bytes" ||
+        fail "notify: BAR0 is ${size} bytes, want 4096 (8 slots, at least a page)"
+else
+    fail "notify: the guest did not find the notify device"
+fi
+# One eventfd, kept across the steps; the guest is asked to ring through
+# win1's offset-16 word. Prints PASS/FAIL lines of its own.
+notify_result="$(python3 -I - "${bin}/ch-remote" "${api}" "${work}/w1" "${console}" \
+    "${step_timeout_s}" 2>&1 <<'PY'
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+ch_remote, api, window, console, step = sys.argv[1:6]
+step = float(step)
+efd = os.eventfd(0, os.EFD_NONBLOCK)
+
+
+def notify_set(spec, fd=None):
+    args = [ch_remote, "--api-socket", api, "notify-set", spec + (f",fd={fd}" if fd is not None else "")]
+    return subprocess.run(args, pass_fds=[fd] if fd is not None else [], capture_output=True).returncode == 0
+
+
+def ring(slot):
+    seen = open(console, "rb").read().count(f"GUEST: RANG {slot}".encode())
+    with open(window, "r+b") as f:
+        f.seek(16)
+        f.write(struct.pack("<Q", slot + 1))
+    deadline = time.monotonic() + step
+    while time.monotonic() < deadline:
+        if open(console, "rb").read().count(f"GUEST: RANG {slot}".encode()) > seen:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def fired(wait):
+    if not select.select([efd], [], [], wait)[0]:
+        return False
+    os.eventfd_read(efd)
+    return True
+
+
+def check(ok, what):
+    print(("PASS  " if ok else "FAIL  ") + what)
+
+
+check(notify_set("id=ntf,slot=3", efd), "notify: slot 3 wired to an eventfd")
+check(ring(3) and fired(step), "notify: a store to slot 3 signals its eventfd")
+check(ring(5) and not fired(1), "notify: a store to unwired slot 5 signals nothing")
+check(notify_set("id=ntf,slot=3"), "notify: slot 3 unwired")
+check(ring(3) and not fired(1), "notify: slot 3 signals nothing once unwired")
+check(not notify_set("id=ntf,slot=8", efd), "notify: slot 8 of 8 is refused")
+check(not notify_set("id=nope,slot=0", efd), "notify: an unknown id is refused")
+PY
+)" || true
+while read -r line; do
+    case "${line}" in
+        PASS*) pass "${line#PASS  }" ;;
+        FAIL*) fail "${line#FAIL  }" ;;
+        *) [[ -n "${line}" ]] && fail "notify check: ${line}" ;;
+    esac
+done <<<"${notify_result}"
 
 kill -0 "${ch_pid}" 2>/dev/null && pass "Cloud Hypervisor is still running" ||
     fail "Cloud Hypervisor exited: $(tail -n 5 "${work}/cloud-hypervisor.log")"

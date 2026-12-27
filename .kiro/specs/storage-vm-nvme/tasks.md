@@ -361,6 +361,16 @@ oar-blk's block layer.
     `irqfd`; relay leaves the interrupt path; same guest-visible device;
     latency compared with phase 1 in harbor
   - _Requirements: 4.5, 3.6_
+  - Done (12a): Cloud Hypervisor patch 0003, the notify device
+    (`--notify slots=<n>`, `vm.notify-set` with an eventfd over
+    `SCM_RIGHTS`, `ch-remote notify-set`), new pins in harbor/lib.sh,
+    and window-check.sh step 5 (a wired slot signals its eventfd, an
+    unwired one does not, refusals) under KVM in CI. Left (12b): hull
+    adds the device to each storage VM and wires each controller's
+    vectors to the tenant's irqfds (the relay hands them over), the
+    storage VM's SPDK stores to the slot instead of sending a notify
+    frame, fallback to phase 1 when the device is absent; the harbor
+    latency comparison runs on reliant (Clark's).
 
 - [ ] 13. harbor `storage-vm` mode
   - topology flag; QEMU NVMe drives in L1 with their own IOMMU groups

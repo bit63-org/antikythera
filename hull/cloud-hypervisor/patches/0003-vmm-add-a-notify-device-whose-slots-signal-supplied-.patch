@@ -1,0 +1,1203 @@
+From d5085b3648f511727a2ada2ba468dd90637fb9c0 Mon Sep 17 00:00:00 2001
+From: Clark Rawlins <clark@bit63.org>
+Date: Sun, 27 Dec 2026 12:55:09 +0000
+Subject: [PATCH 3/3] vmm: add a notify device whose slots signal supplied
+ eventfds
+
+A storage VM that serves other guests' block devices raises their
+interrupts. Without help each one goes through a user-space process on
+the host, which reads a message from the storage VM and writes the
+guest's irqfd. This lets the storage VM do it with a store, in the
+kernel:
+
+- --notify slots=<n>[,id=..,pci_segment=..,pci_device_id=..] adds a PCI
+  function whose BAR (64-bit, non-prefetchable, a power of two of at
+  least a page) is n 4-byte slots with no memory behind them.
+- vm.notify-set {id, slot} with an eventfd passed over the API socket
+  (SCM_RIGHTS) registers KVM_IOEVENTFD on the slot's address, any
+  length and no data match, with that eventfd; a request without an fd
+  unwires the slot. The previous eventfd is unregistered and closed.
+  ch-remote notify-set id=..,slot=..[,fd=..] sends one this process
+  holds.
+- A store to a wired slot is taken by KVM and signals the eventfd. When
+  that eventfd is another VM's irqfd, the store injects an MSI into
+  that VM with no user-space process waking up: the doorbell
+  ivshmem-doorbell offers, without its server.
+- Unwired slots read as zero and ignore writes. A BAR move re-registers
+  every wired slot at the new address; freeing the BARs unwires them.
+- The device is cold-plugged only and lives behind the ivshmem feature,
+  next to the shared-memory device it pairs with. The PCI IDs (Red Hat
+  0x1af4, device 0x1120) are placeholders until upstream picks one.
+
+Signed-off-by: Clark Rawlins <clark@bit63.org>
+---
+ cloud-hypervisor/src/bin/ch-remote.rs |  50 ++++
+ cloud-hypervisor/src/main.rs          |  13 +-
+ devices/src/lib.rs                    |   4 +
+ devices/src/notify.rs                 | 332 ++++++++++++++++++++++++++
+ fuzz/fuzz_targets/http_api.rs         |   6 +
+ vmm/src/api/http/http_endpoint.rs     |  30 ++-
+ vmm/src/api/http/mod.rs               |   9 +-
+ vmm/src/api/mod.rs                    |  51 +++-
+ vmm/src/config.rs                     |  71 ++++++
+ vmm/src/device_manager.rs             | 110 ++++++++-
+ vmm/src/lib.rs                        |  17 +-
+ vmm/src/vm.rs                         |  13 +-
+ vmm/src/vm_config.rs                  |  24 ++
+ 13 files changed, 716 insertions(+), 14 deletions(-)
+ create mode 100644 devices/src/notify.rs
+
+diff --git a/cloud-hypervisor/src/bin/ch-remote.rs b/cloud-hypervisor/src/bin/ch-remote.rs
+index edcf221..2fcf8d2 100644
+--- a/cloud-hypervisor/src/bin/ch-remote.rs
++++ b/cloud-hypervisor/src/bin/ch-remote.rs
+@@ -65,6 +65,9 @@ enum Error {
+     #[cfg(feature = "ivshmem")]
+     #[error("Error parsing ivshmem syntax")]
+     AddIvshmemConfig(#[source] config::Error),
++    #[cfg(feature = "ivshmem")]
++    #[error("Error parsing notify-set syntax: {0}")]
++    NotifySetConfig(String),
+     #[cfg(all(feature = "ivshmem", feature = "dbus_api"))]
+     #[error("{0} is not offered over D-Bus")]
+     NotOverDbus(&'static str),
+@@ -499,6 +502,18 @@ fn rest_api_do_command(matches: &ArgMatches, socket: &mut UnixStream) -> ApiResu
+             simple_api_command(socket, "PUT", "add-ivshmem", Some(&ivshmem_config))
+                 .map_err(Error::HttpApiClient)
+         }
++        #[cfg(feature = "ivshmem")]
++        Some("notify-set") => {
++            let (notify_config, fds) = notify_set_config(
++                matches
++                    .subcommand_matches("notify-set")
++                    .unwrap()
++                    .get_one::<String>("notify_config")
++                    .unwrap(),
++            )?;
++            simple_api_command_with_fds(socket, "PUT", "notify-set", Some(&notify_config), &fds)
++                .map_err(Error::HttpApiClient)
++        }
+         Some("add-vdpa") => {
+             let vdpa_config = add_vdpa_config(
+                 matches
+@@ -730,6 +745,8 @@ fn dbus_api_do_command(matches: &ArgMatches, proxy: &DBusApi1ProxyBlocking<'_>)
+         }
+         #[cfg(feature = "ivshmem")]
+         Some("add-ivshmem") => Err(Error::NotOverDbus("add-ivshmem")),
++        #[cfg(feature = "ivshmem")]
++        Some("notify-set") => Err(Error::NotOverDbus("notify-set")),
+         Some("add-vdpa") => {
+             let vdpa_config = add_vdpa_config(
+                 matches
+@@ -910,6 +927,31 @@ fn add_ivshmem_config(config: &str) -> Result<String, Error> {
+     Ok(ivshmem_config)
+ }
+ 
++// "id=<device_id>,slot=<n>[,fd=<fd>]": fd is an eventfd this process
++// holds, sent with the request; without it the slot is unwired.
++#[cfg(feature = "ivshmem")]
++fn notify_set_config(config: &str) -> Result<(String, Vec<i32>), Error> {
++    let mut parser = option_parser::OptionParser::new();
++    parser.add("id").add("slot").add("fd");
++    parser
++        .parse(config)
++        .map_err(|e| Error::NotifySetConfig(e.to_string()))?;
++    let id = parser
++        .get("id")
++        .ok_or_else(|| Error::NotifySetConfig("id missing".to_owned()))?;
++    let slot = parser
++        .convert::<u32>("slot")
++        .map_err(|e| Error::NotifySetConfig(e.to_string()))?
++        .ok_or_else(|| Error::NotifySetConfig("slot missing".to_owned()))?;
++    let fds = parser
++        .convert::<i32>("fd")
++        .map_err(|e| Error::NotifySetConfig(e.to_string()))?
++        .map(|fd| vec![fd])
++        .unwrap_or_default();
++    let notify_config = vmm::vm_config::NotifySetConfig { id, slot, fd: None };
++    Ok((serde_json::to_string(&notify_config).unwrap(), fds))
++}
++
+ fn remove_device_config(id: &str) -> String {
+     let remove_device_data = api::VmRemoveDeviceData { id: id.to_owned() };
+ 
+@@ -1116,6 +1158,14 @@ fn get_cli_commands_sorted() -> Box<[Command]> {
+                     .index(1)
+                     .help(IvshmemConfig::SYNTAX),
+             ),
++        #[cfg(feature = "ivshmem")]
++        Command::new("notify-set")
++            .about("Wire a notify device's slot to an eventfd this process holds, or unwire it")
++            .arg(
++                Arg::new("notify_config")
++                    .index(1)
++                    .help("id=<device_id>,slot=<n>[,fd=<eventfd>]"),
++            ),
+         Command::new("add-user-device")
+             .about("Add userspace device")
+             .arg(
+diff --git a/cloud-hypervisor/src/main.rs b/cloud-hypervisor/src/main.rs
+index fd3d9ef..5d1a484 100644
+--- a/cloud-hypervisor/src/main.rs
++++ b/cloud-hypervisor/src/main.rs
+@@ -36,14 +36,14 @@
+ use vmm::vm_config;
+ #[cfg(feature = "fw_cfg")]
+ use vmm::vm_config::FwCfgConfig;
+-#[cfg(feature = "ivshmem")]
+-use vmm::vm_config::IvshmemConfig;
+ use vmm::vm_config::{
+     BalloonConfig, ConsoleConfig, DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig,
+     LandlockConfig, NetConfig, NumaConfig, PciSegmentConfig, PlatformConfig, PmemConfig,
+     RateLimiterGroupConfig, RngConfig, RtcConfig, SerialConfig, TpmConfig, UserDeviceConfig,
+     VdpaConfig, VmConfig, VsockConfig,
+ };
++#[cfg(feature = "ivshmem")]
++use vmm::vm_config::{IvshmemConfig, NotifyConfig};
+ use vmm_sys_util::eventfd::EventFd;
+ use vmm_sys_util::signal::block_signal;
+ 
+@@ -371,6 +371,13 @@ fn get_cli_options_sorted(
+             .num_args(1..)
+             .action(ArgAction::Append)
+             .group("vm-config"),
++        #[cfg(feature = "ivshmem")]
++        Arg::new("notify")
++            .long("notify")
++            .help(NotifyConfig::SYNTAX)
++            .num_args(1..)
++            .action(ArgAction::Append)
++            .group("vm-config"),
+         Arg::new("kernel")
+             .long("kernel")
+             .help(
+@@ -1191,6 +1198,8 @@ fn test_valid_vm_config_default() {
+             landlock_rules: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
++            #[cfg(feature = "ivshmem")]
++            notify: None,
+         };
+ 
+         assert_eq!(expected_vm_config, result_vm_config);
+diff --git a/devices/src/lib.rs b/devices/src/lib.rs
+index ff4789f..1a7f4e1 100644
+--- a/devices/src/lib.rs
++++ b/devices/src/lib.rs
+@@ -23,6 +23,8 @@
+ #[cfg(feature = "ivshmem")]
+ pub mod ivshmem;
+ pub mod legacy;
++#[cfg(feature = "ivshmem")]
++pub mod notify;
+ #[cfg(feature = "pvmemcontrol")]
+ pub mod pvmemcontrol;
+ pub mod pvpanic;
+@@ -39,6 +41,8 @@
+ pub use self::acpi::{VMGENID_SIZE, VmGenIdDevice, VmGenIdError};
+ #[cfg(feature = "ivshmem")]
+ pub use self::ivshmem::IvshmemDevice;
++#[cfg(feature = "ivshmem")]
++pub use self::notify::NotifyDevice;
+ pub use self::pvpanic::{PVPANIC_DEVICE_MMIO_SIZE, PvPanicDevice};
+ 
+ bitflags! {
+diff --git a/devices/src/notify.rs b/devices/src/notify.rs
+new file mode 100644
+index 0000000..de248a8
+--- /dev/null
++++ b/devices/src/notify.rs
+@@ -0,0 +1,332 @@
++// Copyright (c) 2026 Clark Rawlins
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! Notify device: a PCI function whose BAR is a row of 4-byte slots, each
++//! of which can be wired to an eventfd supplied over the API. A store to a
++//! wired slot is caught by KVM (`KVM_IOEVENTFD`, any length, no data
++//! match) and signals the eventfd without leaving the kernel. When that
++//! eventfd is another VM's `irqfd`, a store in this guest injects an
++//! interrupt into the other one with no user-space process waking up: a
++//! guest-to-guest doorbell, as ivshmem-doorbell gives without its server.
++//!
++//! Slots with no eventfd read as zero and ignore writes. The BAR holds no
++//! memory.
++
++use std::any::Any;
++use std::sync::{Arc, Barrier};
++use std::{io, result};
++
++use anyhow::anyhow;
++use hypervisor::IoEventAddress;
++use log::{debug, error};
++use pci::{
++    BarReprogrammingParams, PCI_CONFIGURATION_ID, PciBarConfiguration, PciBarPrefetchable,
++    PciBarRegionType, PciBdf, PciClassCode, PciConfiguration, PciDevice, PciDeviceError,
++    PciHeaderType, PciSubclass,
++};
++use thiserror::Error;
++use vm_allocator::{AddressAllocator, SystemAllocator};
++use vm_device::{BusDevice, Resource};
++use vm_memory::{Address, GuestAddress};
++use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
++use vmm_sys_util::eventfd::EventFd;
++
++const NOTIFY_BAR_IDX: usize = 0;
++
++// Red Hat's virtio vendor ID, as ivshmem; the device ID is unassigned there
++// and is a placeholder until upstream picks one.
++const NOTIFY_VENDOR_ID: u16 = 0x1af4;
++const NOTIFY_DEVICE_ID: u16 = 0x1120;
++
++pub const NOTIFY_SLOT_SIZE: u64 = 4;
++/// At most this many slots: 1 MiB of BAR.
++pub const NOTIFY_MAX_SLOTS: u32 = 1 << 18;
++
++#[derive(Debug, Error)]
++pub enum NotifyError {
++    #[error("Failed to retrieve PciConfigurationState: {0}")]
++    RetrievePciConfigurationState(#[source] anyhow::Error),
++    #[error("Slot {0} is out of range")]
++    SlotOutOfRange(u32),
++    #[error("The notify BAR is not placed yet")]
++    NoBar,
++    #[error("Failed to register the slot's ioeventfd: {0}")]
++    RegisterIoEvent(#[source] anyhow::Error),
++    #[error("Failed to unregister the slot's ioeventfd: {0}")]
++    UnregisterIoEvent(#[source] anyhow::Error),
++}
++
++#[derive(Copy, Clone)]
++pub enum NotifySubclass {
++    Other = 0x80,
++}
++
++impl PciSubclass for NotifySubclass {
++    fn get_register_value(&self) -> u8 {
++        *self as u8
++    }
++}
++
++/// The BAR's size for `slots` slots: a power of two, at least a page.
++pub fn notify_bar_size(slots: u32) -> u64 {
++    (u64::from(slots) * NOTIFY_SLOT_SIZE)
++        .next_power_of_two()
++        .max(0x1000)
++}
++
++pub struct NotifyDevice {
++    id: String,
++    bdf: PciBdf,
++    configuration: PciConfiguration,
++    bar: Option<PciBarConfiguration>,
++    vm: Arc<dyn hypervisor::Vm>,
++    slots: Vec<Option<EventFd>>,
++}
++
++impl NotifyDevice {
++    pub fn new(
++        id: String,
++        bdf: PciBdf,
++        slots: u32,
++        vm: Arc<dyn hypervisor::Vm>,
++        snapshot: Option<&Snapshot>,
++    ) -> Result<Self, NotifyError> {
++        let pci_configuration_state = vm_migration::state_from_id(snapshot, PCI_CONFIGURATION_ID)
++            .map_err(|e| {
++            NotifyError::RetrievePciConfigurationState(anyhow!(
++                "Failed to get PciConfigurationState from Snapshot: {e}",
++            ))
++        })?;
++        let configuration = PciConfiguration::new(
++            NOTIFY_VENDOR_ID,
++            NOTIFY_DEVICE_ID,
++            0x1,
++            PciClassCode::BaseSystemPeripheral,
++            &NotifySubclass::Other,
++            None,
++            PciHeaderType::Device,
++            0,
++            0,
++            None,
++            pci_configuration_state,
++        );
++        Ok(NotifyDevice {
++            id,
++            bdf,
++            configuration,
++            bar: None,
++            vm,
++            slots: (0..slots).map(|_| None).collect(),
++        })
++    }
++
++    fn slot_address(base: u64, slot: usize) -> IoEventAddress {
++        IoEventAddress::Mmio(base + slot as u64 * NOTIFY_SLOT_SIZE)
++    }
++
++    fn register(&self, base: u64, slot: usize, fd: &EventFd) -> Result<(), NotifyError> {
++        self.vm
++            .register_ioevent(fd, &Self::slot_address(base, slot), None)
++            .map_err(|e| NotifyError::RegisterIoEvent(e.into()))
++    }
++
++    fn unregister(&self, base: u64, slot: usize, fd: &EventFd) -> Result<(), NotifyError> {
++        self.vm
++            .unregister_ioevent(fd, &Self::slot_address(base, slot))
++            .map_err(|e| NotifyError::UnregisterIoEvent(e.into()))
++    }
++
++    /// Wires `slot` to `fd`, or unwires it (None). The previous eventfd,
++    /// if any, is unregistered and closed.
++    pub fn set_slot(&mut self, slot: u32, fd: Option<EventFd>) -> Result<(), NotifyError> {
++        let index = slot as usize;
++        if index >= self.slots.len() {
++            return Err(NotifyError::SlotOutOfRange(slot));
++        }
++        let base = self.bar.as_ref().ok_or(NotifyError::NoBar)?.addr();
++        if let Some(old) = self.slots[index].take() {
++            self.unregister(base, index, &old)?;
++        }
++        if let Some(new) = fd {
++            self.register(base, index, &new)?;
++            self.slots[index] = Some(new);
++        }
++        Ok(())
++    }
++
++    /// Unwires every slot (before the device goes).
++    pub fn clear_slots(&mut self) {
++        let Some(base) = self.bar.as_ref().map(PciBarConfiguration::addr) else {
++            return;
++        };
++        for index in 0..self.slots.len() {
++            if let Some(old) = self.slots[index].take()
++                && let Err(e) = self.unregister(base, index, &old)
++            {
++                error!("notify {}: slot {index}: {e}", self.id);
++            }
++        }
++    }
++
++    pub fn slot_count(&self) -> u32 {
++        self.slots.len() as u32
++    }
++}
++
++impl Drop for NotifyDevice {
++    fn drop(&mut self) {
++        self.clear_slots();
++    }
++}
++
++impl BusDevice for NotifyDevice {
++    fn read(&mut self, base: u64, offset: u64, data: &mut [u8]) {
++        self.read_bar(base, offset, data);
++    }
++
++    fn write(&mut self, base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
++        self.write_bar(base, offset, data)
++    }
++}
++
++impl PciDevice for NotifyDevice {
++    fn allocate_bars(
++        &mut self,
++        _allocator: &mut SystemAllocator,
++        _mmio32_allocator: &mut AddressAllocator,
++        mmio64_allocator: &mut AddressAllocator,
++        resources: Option<Vec<Resource>>,
++    ) -> result::Result<Vec<PciBarConfiguration>, PciDeviceError> {
++        let mut bar_addr = None;
++        let restoring = resources.is_some();
++        if let Some(resources) = resources {
++            for resource in resources {
++                match resource {
++                    Resource::PciBar { index, base, .. } if index == NOTIFY_BAR_IDX => {
++                        bar_addr = Some(GuestAddress(base));
++                    }
++                    _ => error!("Unexpected resource {resource:?}"),
++                }
++            }
++            if bar_addr.is_none() {
++                return Err(PciDeviceError::MissingResource);
++            }
++        }
++
++        let size = notify_bar_size(self.slot_count());
++        let addr = mmio64_allocator
++            .allocate(bar_addr, size, Some(size))
++            .ok_or(PciDeviceError::IoAllocationFailed(size))?;
++        debug!("notify {} BAR at 0x{:x}", self.id, addr.0);
++        let bar = PciBarConfiguration::default()
++            .set_index(NOTIFY_BAR_IDX)
++            .set_address(addr.raw_value())
++            .set_size(size)
++            .set_region_type(PciBarRegionType::Memory64BitRegion)
++            .set_prefetchable(PciBarPrefetchable::NotPrefetchable);
++        if !restoring {
++            self.configuration
++                .add_pci_bar(&bar)
++                .map_err(|e| PciDeviceError::IoRegistrationFailed(addr.raw_value(), e))?;
++        }
++        self.bar = Some(bar);
++        Ok(vec![bar])
++    }
++
++    fn free_bars(
++        &mut self,
++        _allocator: &mut SystemAllocator,
++        _mmio32_allocator: &mut AddressAllocator,
++        mmio64_allocator: &mut AddressAllocator,
++    ) -> result::Result<(), PciDeviceError> {
++        self.clear_slots();
++        if let Some(bar) = self.bar.take() {
++            mmio64_allocator.free(GuestAddress(bar.addr()), bar.size());
++        }
++        Ok(())
++    }
++
++    fn write_config_register(
++        &mut self,
++        reg_idx: usize,
++        offset: u64,
++        data: &[u8],
++    ) -> (Vec<BarReprogrammingParams>, Option<Arc<Barrier>>) {
++        (
++            self.configuration
++                .write_config_register(reg_idx, offset, data),
++            None,
++        )
++    }
++
++    fn read_config_register(&mut self, reg_idx: usize) -> u32 {
++        self.configuration.read_reg(reg_idx)
++    }
++
++    fn read_bar(&mut self, _base: u64, _offset: u64, data: &mut [u8]) {
++        data.fill(0);
++    }
++
++    // A store to a wired slot never gets here: KVM takes it.
++    fn write_bar(&mut self, _base: u64, _offset: u64, _data: &[u8]) -> Option<Arc<Barrier>> {
++        None
++    }
++
++    fn move_bar(&mut self, bar_idx: usize, new_base: u64) -> io::Result<()> {
++        if bar_idx != NOTIFY_BAR_IDX {
++            return Ok(());
++        }
++        let Some(old_base) = self.bar.as_ref().map(PciBarConfiguration::addr) else {
++            return Ok(());
++        };
++        for (index, slot) in self.slots.iter().enumerate() {
++            if let Some(fd) = slot {
++                self.unregister(old_base, index, fd)
++                    .map_err(io::Error::other)?;
++                self.register(new_base, index, fd)
++                    .map_err(io::Error::other)?;
++            }
++        }
++        if let Some(bar) = self.bar.as_mut() {
++            *bar = bar.set_address(new_base);
++        }
++        Ok(())
++    }
++
++    fn restore_bar_addr(&mut self, params: &BarReprogrammingParams) {
++        self.configuration.restore_bar_addr(params);
++    }
++
++    fn as_any_mut(&mut self) -> &mut dyn Any {
++        self
++    }
++
++    fn id(&self) -> Option<String> {
++        Some(self.id.clone())
++    }
++
++    fn bdf(&self) -> PciBdf {
++        self.bdf
++    }
++}
++
++impl Pausable for NotifyDevice {}
++
++impl Snapshottable for NotifyDevice {
++    fn id(&self) -> String {
++        self.id.clone()
++    }
++
++    // Only the PCI configuration: the eventfds belong to other processes'
++    // VMs and are wired again after a restore.
++    fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
++        let mut snapshot = Snapshot::default();
++        snapshot.add_snapshot(self.configuration.id(), self.configuration.snapshot()?);
++        Ok(snapshot)
++    }
++}
++
++impl Transportable for NotifyDevice {}
++
++impl Migratable for NotifyDevice {}
+diff --git a/fuzz/fuzz_targets/http_api.rs b/fuzz/fuzz_targets/http_api.rs
+index c11993d..7dda2d3 100644
+--- a/fuzz/fuzz_targets/http_api.rs
++++ b/fuzz/fuzz_targets/http_api.rs
+@@ -215,6 +215,8 @@ fn vm_info(&self) -> Result<VmInfoResponse, VmError> {
+                 landlock_rules: None,
+                 #[cfg(feature = "ivshmem")]
+                 ivshmem: None,
++                #[cfg(feature = "ivshmem")]
++                notify: None,
+             }),
+             state: VmState::Running,
+             memory_actual_size: 0,
+@@ -268,6 +270,10 @@ fn vm_add_ivshmem(&mut self, _: IvshmemConfig) -> Result<Option<Vec<u8>>, VmErro
+         Ok(None)
+     }
+ 
++    fn vm_notify_set(&mut self, _: NotifySetConfig) -> Result<(), VmError> {
++        Ok(())
++    }
++
+     fn vm_remove_device(&mut self, _: String) -> Result<(), VmError> {
+         Ok(())
+     }
+diff --git a/vmm/src/api/http/http_endpoint.rs b/vmm/src/api/http/http_endpoint.rs
+index f91ad05..0789317 100644
+--- a/vmm/src/api/http/http_endpoint.rs
++++ b/vmm/src/api/http/http_endpoint.rs
+@@ -44,8 +44,6 @@
+ use vmm_sys_util::eventfd::EventFd;
+ 
+ use crate::api;
+-#[cfg(feature = "ivshmem")]
+-use crate::api::VmAddIvshmem;
+ #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
+ use crate::api::VmCoredump;
+ use crate::api::http::http_endpoint::fds_helper::{attach_fds_to_cfg, attach_fds_to_cfgs};
+@@ -57,6 +55,8 @@
+     VmReceiveMigration, VmReceiveMigrationData, VmRemoveDevice, VmResize, VmResizeDisk,
+     VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown, VmSnapshot,
+ };
++#[cfg(feature = "ivshmem")]
++use crate::api::{VmAddIvshmem, VmNotifySet};
+ use crate::config::RestoreConfig;
+ use crate::cpu::Error as CpuError;
+ use crate::vm::Error as VmError;
+@@ -546,6 +546,32 @@ fn handle_request(
+ 
+ impl GetHandler for VmAddNet {}
+ 
++// The slot's eventfd, if any, comes with the request.
++#[cfg(feature = "ivshmem")]
++impl PutHandler for VmNotifySet {
++    fn handle_request(
++        &'static self,
++        api_notifier: EventFd,
++        api_sender: Sender<ApiRequest>,
++        body: &Option<Body>,
++        files: Vec<File>,
++    ) -> result::Result<Option<Body>, HttpError> {
++        let Some(body) = body else {
++            return Err(HttpError::BadRequest);
++        };
++        if files.len() > 1 {
++            return Err(HttpError::BadRequest);
++        }
++        let mut notify_cfg: crate::vm_config::NotifySetConfig = serde_json::from_slice(body.raw())?;
++        notify_cfg.fd = files.into_iter().next().map(IntoRawFd::into_raw_fd);
++        self.send(api_notifier, api_sender, notify_cfg)
++            .map_err(HttpError::ApiError)
++    }
++}
++
++#[cfg(feature = "ivshmem")]
++impl GetHandler for VmNotifySet {}
++
+ impl PutHandler for VmResize {
+     fn handle_request(
+         &'static self,
+diff --git a/vmm/src/api/http/mod.rs b/vmm/src/api/http/mod.rs
+index 1476398..d2f8026 100644
+--- a/vmm/src/api/http/mod.rs
++++ b/vmm/src/api/http/mod.rs
+@@ -26,8 +26,6 @@
+ use self::http_endpoint::{
+     VmActionHandler, VmBalloonStats, VmCreate, VmInfo, VmmPing, VmmShutdown,
+ };
+-#[cfg(feature = "ivshmem")]
+-use crate::api::VmAddIvshmem;
+ #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
+ use crate::api::VmCoredump;
+ use crate::api::{
+@@ -37,6 +35,8 @@
+     VmResize, VmResizeDisk, VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown,
+     VmSnapshot,
+ };
++#[cfg(feature = "ivshmem")]
++use crate::api::{VmAddIvshmem, VmNotifySet};
+ use crate::config::ValidationError;
+ use crate::device_manager::DeviceManagerError;
+ use crate::landlock::Landlock;
+@@ -245,6 +245,11 @@ macro_rules! endpoint {
+         endpoint!("/vm.add-ivshmem"),
+         Box::new(VmActionHandler::new(&VmAddIvshmem)),
+     );
++    #[cfg(feature = "ivshmem")]
++    r.routes.insert(
++        endpoint!("/vm.notify-set"),
++        Box::new(VmActionHandler::new(&VmNotifySet)),
++    );
+     r.routes.insert(
+         endpoint!("/vm.add-disk"),
+         Box::new(VmActionHandler::new(&AddDisk)),
+diff --git a/vmm/src/api/mod.rs b/vmm/src/api/mod.rs
+index 844262a..b4ef942 100644
+--- a/vmm/src/api/mod.rs
++++ b/vmm/src/api/mod.rs
+@@ -62,12 +62,12 @@
+     MAX_MIGRATION_CONNECTIONS, TcpAddressParseError, tcp_address_to_server_name,
+ };
+ use crate::vm::{Error as VmError, VmState};
+-#[cfg(feature = "ivshmem")]
+-use crate::vm_config::IvshmemConfig;
+ use crate::vm_config::{
+     DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig, NetConfig, PmemConfig,
+     UserDeviceConfig, VdpaConfig, VmConfig, VsockConfig,
+ };
++#[cfg(feature = "ivshmem")]
++use crate::vm_config::{IvshmemConfig, NotifySetConfig};
+ 
+ /// API errors are sent back from the VMM API server through the ApiResponse.
+ #[derive(Error, Debug)]
+@@ -165,6 +165,11 @@ pub enum ApiError {
+     #[error("The ivshmem device could not be added to the VM")]
+     VmAddIvshmem(#[source] VmError),
+ 
++    /// The notify slot could not be wired.
++    #[cfg(feature = "ivshmem")]
++    #[error("The notify slot could not be wired")]
++    VmNotifySet(#[source] VmError),
++
+     /// The device could not be removed from the VM.
+     #[error("The device could not be removed from the VM")]
+     VmRemoveDevice(#[source] VmError),
+@@ -941,6 +946,9 @@ fn vm_add_user_device(
+     #[cfg(feature = "ivshmem")]
+     fn vm_add_ivshmem(&mut self, ivshmem_cfg: IvshmemConfig) -> Result<Option<Vec<u8>>, VmError>;
+ 
++    #[cfg(feature = "ivshmem")]
++    fn vm_notify_set(&mut self, notify_cfg: NotifySetConfig) -> Result<(), VmError>;
++
+     fn vm_remove_device(&mut self, id: String) -> Result<(), VmError>;
+ 
+     fn vm_add_disk(&mut self, disk_cfg: DiskConfig) -> Result<Option<Vec<u8>>, VmError>;
+@@ -1375,6 +1383,45 @@ fn send(
+     }
+ }
+ 
++#[cfg(feature = "ivshmem")]
++pub struct VmNotifySet;
++
++#[cfg(feature = "ivshmem")]
++impl ApiAction for VmNotifySet {
++    type RequestBody = NotifySetConfig;
++    type ResponseBody = Option<Body>;
++
++    fn request(
++        &self,
++        config: Self::RequestBody,
++        response_sender: Sender<ApiResponse>,
++    ) -> ApiRequest {
++        Box::new(move |vmm| {
++            info!("API request event: VmNotifySet {config:?}");
++
++            let response = vmm
++                .vm_notify_set(config)
++                .map_err(ApiError::VmNotifySet)
++                .map(|_| ApiResponsePayload::Empty);
++
++            response_sender
++                .send(response)
++                .map_err(VmmError::ApiResponseSend)?;
++
++            Ok(false)
++        })
++    }
++
++    fn send(
++        &self,
++        api_evt: EventFd,
++        api_sender: Sender<ApiRequest>,
++        data: Self::RequestBody,
++    ) -> ApiResult<Self::ResponseBody> {
++        get_response_body(self, api_evt, api_sender, data)
++    }
++}
++
+ #[cfg(feature = "ivshmem")]
+ pub struct VmAddIvshmem;
+ 
+diff --git a/vmm/src/config.rs b/vmm/src/config.rs
+index 0391f32..df5fd40 100644
+--- a/vmm/src/config.rs
++++ b/vmm/src/config.rs
+@@ -182,6 +182,12 @@ pub enum Error {
+     /// Missing path for ivsmem device
+     #[error("Error parsing --ivshmem: path missing")]
+     ParseIvshmemPathMissing,
++    #[cfg(feature = "ivshmem")]
++    #[error("Error parsing --notify")]
++    ParseNotify(#[source] OptionParserError),
++    #[cfg(feature = "ivshmem")]
++    #[error("Error parsing --notify: slots missing")]
++    ParseNotifySlotsMissing,
+     /// Error parsing Landlock rules
+     #[error("Error parsing --landlock-rules")]
+     ParseLandlockRules(#[source] OptionParserError),
+@@ -451,6 +457,10 @@ pub enum ValidationError {
+     /// Invalid Ivshmem backend file path
+     #[error("Invalid ivshmem backend file path")]
+     InvalidIvshmemPath,
++    #[cfg(feature = "ivshmem")]
++    /// Invalid number of notify slots
++    #[error("Invalid number of notify slots: {0}")]
++    InvalidNotifySlots(u32),
+     #[error("Payload configuration is not bootable")]
+     PayloadError(#[from] PayloadConfigError),
+     #[error("Mask provided without an IP")]
+@@ -560,6 +570,8 @@ pub struct VmParams<'a> {
+     pub fw_cfg_config: Option<&'a str>,
+     #[cfg(feature = "ivshmem")]
+     pub ivshmem: Option<Vec<&'a str>>,
++    #[cfg(feature = "ivshmem")]
++    pub notify: Option<Vec<&'a str>>,
+ }
+ 
+ impl<'a> VmParams<'a> {
+@@ -638,6 +650,10 @@ pub fn from_arg_matches(args: &'a ArgMatches) -> Self {
+         let ivshmem: Option<Vec<&str>> = args
+             .get_many::<String>("ivshmem")
+             .map(|x| x.map(|y| y as &str).collect());
++        #[cfg(feature = "ivshmem")]
++        let notify: Option<Vec<&str>> = args
++            .get_many::<String>("notify")
++            .map(|x| x.map(|y| y as &str).collect());
+         VmParams {
+             cpus,
+             memory,
+@@ -683,6 +699,8 @@ pub fn from_arg_matches(args: &'a ArgMatches) -> Self {
+             fw_cfg_config,
+             #[cfg(feature = "ivshmem")]
+             ivshmem,
++            #[cfg(feature = "ivshmem")]
++            notify,
+         }
+     }
+ }
+@@ -3332,6 +3350,36 @@ pub fn validate(&self, vm_config: &VmConfig) -> ValidationResult<()> {
+     }
+ }
+ 
++#[cfg(feature = "ivshmem")]
++impl NotifyConfig {
++    pub const SYNTAX: &'static str = "Notify device: a BAR of 4-byte doorbells, each wired at \
++    run time (vm.notify-set) to an eventfd that a store to it signals: \
++    \"slots=<count>,id=<device_id>,pci_segment=<segment_id>,pci_device_id=<pci_slot>\"";
++    pub fn parse(notify: &str) -> Result<Self> {
++        let mut parser = OptionParser::new();
++        parser.add("slots");
++        parser.add_all(PciDeviceCommonConfig::OPTIONS);
++        parser.parse(notify).map_err(Error::ParseNotify)?;
++        let slots = parser
++            .convert::<u32>("slots")
++            .map_err(Error::ParseNotify)?
++            .ok_or(Error::ParseNotifySlotsMissing)?;
++        let pci_common = PciDeviceCommonConfig::parse(notify)?;
++        Ok(NotifyConfig { pci_common, slots })
++    }
++
++    pub fn validate(&self, vm_config: &VmConfig) -> ValidationResult<()> {
++        if self.pci_common.iommu.attached() {
++            return Err(ValidationError::IommuNotSupported);
++        }
++        self.pci_common.validate(vm_config, true)?;
++        if self.slots == 0 || self.slots > devices::notify::NOTIFY_MAX_SLOTS {
++            return Err(ValidationError::InvalidNotifySlots(self.slots));
++        }
++        Ok(())
++    }
++}
++
+ impl VmConfig {
+     fn validate_identifier(
+         id_list: &mut BTreeSet<String>,
+@@ -3876,6 +3924,13 @@ pub fn validate(&mut self) -> ValidationResult<BTreeSet<String>> {
+                 Self::validate_identifier(&mut id_list, &ivshmem_config.pci_common.id)?;
+             }
+         }
++        #[cfg(feature = "ivshmem")]
++        if let Some(notify_list) = &self.notify {
++            for notify_config in notify_list {
++                notify_config.validate(self)?;
++                Self::validate_identifier(&mut id_list, &notify_config.pci_common.id)?;
++            }
++        }
+ 
+         Ok(id_list)
+     }
+@@ -4083,6 +4138,12 @@ pub fn parse(vm_params: VmParams) -> Result<Self> {
+             }
+             ivshmem = Some(ivshmem_config_list);
+         }
++        #[cfg(feature = "ivshmem")]
++        let notify = vm_params
++            .notify
++            .as_ref()
++            .map(|list| list.iter().map(|item| NotifyConfig::parse(item)).collect())
++            .transpose()?;
+ 
+         let mut config = VmConfig {
+             cpus: CpusConfig::parse(vm_params.cpus)?,
+@@ -4121,6 +4182,8 @@ pub fn parse(vm_params: VmParams) -> Result<Self> {
+             landlock_rules,
+             #[cfg(feature = "ivshmem")]
+             ivshmem,
++            #[cfg(feature = "ivshmem")]
++            notify,
+         };
+         config.validate().map_err(Error::Validation)?;
+         Ok(config)
+@@ -4266,6 +4329,8 @@ fn clone(&self) -> Self {
+             landlock_rules: self.landlock_rules.clone(),
+             #[cfg(feature = "ivshmem")]
+             ivshmem: self.ivshmem.clone(),
++            #[cfg(feature = "ivshmem")]
++            notify: self.notify.clone(),
+             ..*self
+         }
+     }
+@@ -5796,6 +5861,8 @@ fn test_restore_config_validation() {
+             landlock_rules: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
++            #[cfg(feature = "ivshmem")]
++            notify: None,
+         };
+ 
+         let valid_config = RestoreConfig {
+@@ -6010,6 +6077,8 @@ fn test_restore_config_vfio_fds_validation() {
+             landlock_rules: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
++            #[cfg(feature = "ivshmem")]
++            notify: None,
+         };
+ 
+         let valid_config = RestoreConfig {
+@@ -6207,6 +6276,8 @@ fn test_config_validation() {
+             landlock_rules: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
++            #[cfg(feature = "ivshmem")]
++            notify: None,
+         };
+ 
+         valid_config.validate().unwrap();
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index d3932da..e5264ac 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -157,14 +157,14 @@
+ #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
+ use crate::sev::SevSnpSharedPageTracker;
+ use crate::util::flatten_error_chain_to_string;
+-#[cfg(feature = "ivshmem")]
+-use crate::vm_config::IvshmemConfig;
+ use crate::vm_config::{
+     ConsoleOutputMode, DEFAULT_IOMMU_ADDRESS_WIDTH_BITS, DEFAULT_PCI_SEGMENT_APERTURE_WEIGHT,
+     DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig, IommuType, NetConfig,
+     PciDeviceCommonConfig, PmemConfig, UserDeviceConfig, VdpaConfig, VhostMode, VmConfig,
+     VsockConfig,
+ };
++#[cfg(feature = "ivshmem")]
++use crate::vm_config::{IvshmemConfig, NotifyConfig, NotifySetConfig};
+ use crate::{DEVICE_MANAGER_SNAPSHOT_ID, GuestRegionMmap, PciDeviceInfo, device_node};
+ 
+ #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+@@ -192,6 +192,8 @@
+ const PVPANIC_DEVICE_NAME: &str = "__pvpanic";
+ #[cfg(feature = "ivshmem")]
+ const IVSHMEM_DEVICE_NAME_PREFIX: &str = "_ivshmem";
++#[cfg(feature = "ivshmem")]
++const NOTIFY_DEVICE_NAME_PREFIX: &str = "_notify";
+ 
+ // Devices that the user may name and for which we generate
+ // identifiers if the user doesn't give one
+@@ -656,6 +658,21 @@ pub enum DeviceManagerError {
+     #[error("Cannot create a ivshmem device: {0}")]
+     IvshmemCreate(IvshmemError),
+ 
++    #[cfg(feature = "ivshmem")]
++    /// Cannot create a notify device
++    #[error("Cannot create a notify device: {0}")]
++    NotifyCreate(devices::notify::NotifyError),
++
++    #[cfg(feature = "ivshmem")]
++    /// No notify device by that id
++    #[error("No notify device {0}")]
++    UnknownNotifyDevice(String),
++
++    #[cfg(feature = "ivshmem")]
++    /// Cannot wire a notify slot
++    #[error("Cannot wire a notify slot: {0}")]
++    NotifySet(devices::notify::NotifyError),
++
+     /// Cannot create a RateLimiterGroup
+     #[error("Cannot create a RateLimiterGroup")]
+     RateLimiterGroupCreate(#[source] group::Error),
+@@ -1135,6 +1152,10 @@ pub struct DeviceManager {
+     #[cfg(feature = "ivshmem")]
+     // ivshmem devices
+     ivshmem_devices: Vec<Arc<Mutex<devices::IvshmemDevice>>>,
++
++    #[cfg(feature = "ivshmem")]
++    // notify devices, by id
++    notify_devices: Vec<(String, Arc<Mutex<devices::NotifyDevice>>)>,
+ }
+ 
+ // Claims the part of [base, end) that falls inside the allocator.
+@@ -1463,6 +1484,8 @@ pub fn new(
+             fw_cfg: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem_devices: Vec::new(),
++            #[cfg(feature = "ivshmem")]
++            notify_devices: Vec::new(),
+             _acpi_cpu_hotplug_controller: acpi_cpu_hotplug_controller,
+         };
+ 
+@@ -1595,6 +1618,14 @@ pub fn create_devices(
+             }
+             // Update the list of devices with the identifiers they were given.
+             self.config.lock().unwrap().ivshmem = ivshmem;
++
++            let mut notify = self.config.lock().unwrap().notify.take();
++            if let Some(notify_list) = &mut notify {
++                for notify_cfg in notify_list.iter_mut() {
++                    self.add_notify_device(notify_cfg, snapshot)?;
++                }
++            }
++            self.config.lock().unwrap().notify = notify;
+         }
+ 
+         Ok(())
+@@ -5186,6 +5217,81 @@ fn add_ivshmem_device(
+         Ok((pci_device_bdf, id))
+     }
+ 
++    // Cold-plugged only: its slots are wired once the VM runs.
++    #[cfg(feature = "ivshmem")]
++    fn add_notify_device(
++        &mut self,
++        notify_cfg: &mut NotifyConfig,
++        snapshot: Option<&Snapshot>,
++    ) -> DeviceManagerResult<()> {
++        let id = if let Some(id) = &notify_cfg.pci_common.id {
++            id.clone()
++        } else {
++            let id = self.next_device_name(NOTIFY_DEVICE_NAME_PREFIX)?;
++            notify_cfg.pci_common.id = Some(id.clone());
++            id
++        };
++        info!("Creating notify device {id}");
++
++        let (pci_segment_id, pci_device_bdf, resources) = self.pci_resources(
++            &id,
++            notify_cfg.pci_common.pci_segment,
++            notify_cfg.pci_common.pci_device_id,
++        )?;
++        let snapshot = snapshot_from_id(snapshot, id.as_str());
++        let notify_device = Arc::new(Mutex::new(
++            devices::NotifyDevice::new(
++                id.clone(),
++                pci_device_bdf,
++                notify_cfg.slots,
++                Arc::clone(&self.address_manager.vm),
++                snapshot,
++            )
++            .map_err(DeviceManagerError::NotifyCreate)?,
++        ));
++        let (bars, new_resources) = self.allocate_pci_bars(
++            Arc::clone(&notify_device) as Arc<Mutex<dyn PciDevice>>,
++            pci_segment_id,
++            resources,
++        )?;
++
++        let mut node = device_node!(id, notify_device);
++        node.resources = new_resources;
++        node.pci_bdf = Some(pci_device_bdf);
++        node.pci_device_handle = None;
++        self.device_tree.lock().unwrap().insert(id.clone(), node);
++
++        self.commit_pci_device(
++            Arc::clone(&notify_device) as Arc<dyn BusDeviceSync>,
++            Arc::clone(&notify_device) as Arc<Mutex<dyn PciDevice>>,
++            pci_segment_id,
++            pci_device_bdf,
++            bars,
++        )?;
++
++        self.notify_devices.push((id, notify_device));
++        Ok(())
++    }
++
++    /// Wires (or, with no fd, unwires) one slot of a notify device.
++    #[cfg(feature = "ivshmem")]
++    pub fn notify_set(&mut self, notify_cfg: NotifySetConfig) -> DeviceManagerResult<()> {
++        // SAFETY: the fd came over the API socket and is owned by this
++        // request; EventFd takes it, so it is closed exactly once.
++        let fd = notify_cfg.fd.map(|fd| unsafe { EventFd::from_raw_fd(fd) });
++        let device = self
++            .notify_devices
++            .iter()
++            .find(|(id, _)| *id == notify_cfg.id)
++            .map(|(_, d)| Arc::clone(d))
++            .ok_or_else(|| DeviceManagerError::UnknownNotifyDevice(notify_cfg.id.clone()))?;
++        device
++            .lock()
++            .unwrap()
++            .set_slot(notify_cfg.slot, fd)
++            .map_err(DeviceManagerError::NotifySet)
++    }
++
+     #[cfg(feature = "ivshmem")]
+     pub fn add_ivshmem(
+         &mut self,
+diff --git a/vmm/src/lib.rs b/vmm/src/lib.rs
+index d016a8f..3f39a6e 100644
+--- a/vmm/src/lib.rs
++++ b/vmm/src/lib.rs
+@@ -71,12 +71,12 @@
+ use crate::seccomp_filters::{Thread, get_seccomp_filter};
+ use crate::util::flatten_error_chain_to_string;
+ use crate::vm::{Error as VmError, Vm, VmState};
+-#[cfg(feature = "ivshmem")]
+-use crate::vm_config::IvshmemConfig;
+ use crate::vm_config::{
+     DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig, NetConfig, PmemConfig,
+     UserDeviceConfig, VdpaConfig, VmConfig, VsockConfig,
+ };
++#[cfg(feature = "ivshmem")]
++use crate::vm_config::{IvshmemConfig, NotifySetConfig};
+ 
+ mod acpi;
+ pub mod api;
+@@ -3113,6 +3113,17 @@ fn vm_add_ivshmem(
+         }
+     }
+ 
++    #[cfg(feature = "ivshmem")]
++    fn vm_notify_set(&mut self, notify_cfg: NotifySetConfig) -> result::Result<(), VmError> {
++        match self.vm {
++            VmOwnership::Owned(ref mut vm) => vm.notify_set(notify_cfg).inspect_err(|e| {
++                error!("Error when wiring a notify slot: {e:?}");
++            }),
++            VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
++            VmOwnership::None => Err(VmError::VmNotRunning),
++        }
++    }
++
+     fn vm_remove_device(&mut self, id: String) -> result::Result<(), VmError> {
+         match self.vm {
+             VmOwnership::Owned(ref mut vm) => {
+@@ -3793,6 +3804,8 @@ fn create_dummy_vm_config() -> Box<VmConfig> {
+             landlock_rules: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
++            #[cfg(feature = "ivshmem")]
++            notify: None,
+         })
+     }
+ 
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index 5444c11..e76e5e3 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -112,12 +112,12 @@
+ use crate::sev::MeasuredBootInfo;
+ #[cfg(feature = "fw_cfg")]
+ use crate::vm_config::FwCfgConfig;
+-#[cfg(feature = "ivshmem")]
+-use crate::vm_config::IvshmemConfig;
+ use crate::vm_config::{
+     DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig, HotplugMethod, NetConfig,
+     NumaConfig, PayloadConfig, PmemConfig, UserDeviceConfig, VdpaConfig, VmConfig, VsockConfig,
+ };
++#[cfg(feature = "ivshmem")]
++use crate::vm_config::{IvshmemConfig, NotifySetConfig};
+ use crate::{
+     CPU_MANAGER_SNAPSHOT_ID, DEVICE_MANAGER_SNAPSHOT_ID, GuestMemoryMmap,
+     MEMORY_MANAGER_SNAPSHOT_ID, MemoryZoneUpdateError, PciDeviceInfo, acpi, cpu,
+@@ -2280,6 +2280,15 @@ pub fn add_ivshmem(&mut self, mut ivshmem_cfg: IvshmemConfig) -> Result<PciDevic
+         Ok(pci_device_info)
+     }
+ 
++    #[cfg(feature = "ivshmem")]
++    pub fn notify_set(&mut self, notify_cfg: NotifySetConfig) -> Result<()> {
++        self.device_manager
++            .lock()
++            .unwrap()
++            .notify_set(notify_cfg)
++            .map_err(Error::DeviceManager)
++    }
++
+     pub fn remove_device(&mut self, id: &str) -> Result<()> {
+         self.device_manager
+             .lock()
+diff --git a/vmm/src/vm_config.rs b/vmm/src/vm_config.rs
+index 3d79853..3a78cbc 100644
+--- a/vmm/src/vm_config.rs
++++ b/vmm/src/vm_config.rs
+@@ -956,6 +956,27 @@ pub struct IvshmemConfig {
+     pub size: usize,
+ }
+ 
++/// A notify device: `slots` 4-byte doorbells, each wired at run time to
++/// an eventfd (vm.notify-set).
++#[cfg(feature = "ivshmem")]
++#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
++pub struct NotifyConfig {
++    #[serde(flatten)]
++    pub pci_common: PciDeviceCommonConfig,
++    pub slots: u32,
++}
++
++/// The body of vm.notify-set. The eventfd comes with the request
++/// (SCM_RIGHTS); a request without one unwires the slot.
++#[cfg(feature = "ivshmem")]
++#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
++pub struct NotifySetConfig {
++    pub id: String,
++    pub slot: u32,
++    #[serde(skip)]
++    pub fd: Option<i32>,
++}
++
+ #[cfg(feature = "ivshmem")]
+ impl Default for IvshmemConfig {
+     fn default() -> Self {
+@@ -1286,6 +1307,9 @@ pub struct VmConfig {
+     pub landlock_rules: Option<Box<[LandlockConfig]>>,
+     #[cfg(feature = "ivshmem")]
+     pub ivshmem: Option<Vec<IvshmemConfig>>,
++    #[cfg(feature = "ivshmem")]
++    #[serde(default)]
++    pub notify: Option<Vec<NotifyConfig>>,
+ }
+ 
+ impl VmConfig {
+-- 
+2.43.0
+

@@ -205,6 +205,17 @@ queues config writes. It never reads a queue entry or a data buffer.
   re-routes the live attachment on its backend worker and grows the AK
   bdev, which the NVMe-oF target reports to the guest as a namespace
   attribute change.
+- **Image volumes** are local volumes whose header names an image in
+  object storage. As built, the image half of harbor's BlkRole
+  (`oar/blk/image_volumes`: the manifest fetched and checked against the
+  name, the chunk cache, the K_img rules) is shared too; the overlay is
+  the volume's own thin data area, reached through its `LvolBackend`,
+  discarded with the attachment's key and again when the next attachment
+  opens it, so a guest's writes never leave the drive and never outlive
+  the attachment. The overlay's I/O is synchronous on the backend worker
+  and goes through the reactor, so an image volume's engine runs on a
+  worker of its own and the role never waits for a worker from the
+  reactor; a native async overlay is part of the later native lvol path.
 - **"Both"** means local and network volumes side by side on one server,
   each its own controller. A write-through local read cache in front of
   khold, and running a khold node in the storage VM on the same drives

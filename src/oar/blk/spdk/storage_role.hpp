@@ -47,13 +47,30 @@
 // and grows it (AkBdev::grow: the guest gets a namespace attribute
 // changed event); hold_reports takes each attachment's initiator faults
 // first, so helm relays them on its next read. Without verify_config the
-// role takes no network volumes. Image volumes are task 10's next part.
+// role takes no network volumes.
+//
+// Image volumes (task 10, Requirement 5.4): create_volume with an image
+// store writes a header naming the image on the drive with the most free
+// space, as for a local volume; prepare_function opens the image from the
+// configured stores (image_volumes.hpp, shared with BlkRole) and puts the
+// AK bdev over a LazyImageBackend whose overlay is the volume's own data
+// area (backend_overlay_storage over its LvolBackend). deliver_key loads
+// the attachment's key into both the engine and the backend (with K_img
+// for an encrypted image); drop_key and clean_function drop both, which
+// discards the overlay. The overlay's I/O is synchronous on the engine's
+// worker and runs on the SPDK app thread, so an image volume's engine has
+// a worker of its own (one per function, kept for the role's life), the
+// manifest fetch and the overlay's first discard happen on the sideband
+// thread, and the key steps for every function wait for the worker from
+// the sideband thread, never from the app thread.
 //
 // Threads. The handler's calls come from the sideband's thread; every
 // SPDK step runs on the SPDK app thread through `run`, which blocks the
 // caller until the step calls its `done`. The role's state is touched
 // only inside those steps, so the app thread serialises it. Key delivery
-// and drops go to the AK bdev's engine, which takes them from any thread.
+// and drops go to the AK bdev's engine, which takes them from any thread:
+// the role makes them on the sideband thread, which also serialises the
+// handler's calls, so a function cannot be closed under them.
 
 #include <cstdint>
 #include <expected>
@@ -68,6 +85,8 @@
 
 #include "helm/oar_link.hpp"
 #include "helm/role_enrollment.hpp"
+#include "oar/blk/image_volumes.hpp"
+#include "oar/blk/lazy_image_backend.hpp"
 #include "oar/blk/network_configs.hpp"
 #include "oar/blk/spdk/ak_bdev.hpp"
 #include "oar/blk/spdk/lvol_backend.hpp"
@@ -106,6 +125,10 @@ struct StorageRoleConfig {
     std::optional<tls::Config> storage_tls;
     InitiatorConfig initiator;             // attachment_id is set per attachment
     KholdInitiatorConfig khold_initiator;  // likewise, for khold volumes
+    // Image volumes: the stores and chunk cache (no cache: none). The
+    // overlay always goes on the volume, so overlay limits are the
+    // sources' and no directory is used.
+    ImageSources images{};
 };
 
 inline constexpr std::uint16_t max_storage_functions = 64;  // hull.conf's storage-vm functions
@@ -174,6 +197,13 @@ private:
         KholdVolumeBackend* khold{nullptr};
         std::uint64_t attachment_id{0};
         std::uint32_t generation{0};
+        // An image volume's backend (the engine's, on its own worker).
+        LazyImageBackend* image{nullptr};
+    };
+    // What a key step needs of a prepared function.
+    struct Keyed {
+        AkBdev* ak{nullptr};
+        LazyImageBackend* image{nullptr};
     };
     // Where a prepared function's controller listens.
     struct Exposure {
@@ -190,11 +220,22 @@ private:
     [[nodiscard]] auto store_of(helm::VolumeId volume) -> VolumeStore*;
     [[nodiscard]] auto attached(helm::VolumeId volume) const -> bool;
     [[nodiscard]] auto function_of(helm::VolumeId volume) -> Function*;
-    // On the app thread: registers the AK bdev for `f` over `backend`,
-    // brings up its controller and keeps the function, then `finish`.
+    // On the app thread: registers the AK bdev for `f` over `backend` (its
+    // engine on `worker`), brings up its controller and keeps the
+    // function, then `finish`.
     auto expose(std::uint16_t fn, Function f, const AkBdevParams& params,
-                std::unique_ptr<BlockBackend> backend, Exposure where,
+                std::unique_ptr<BlockBackend> backend, Exposure where, BackendWorker& worker,
                 std::move_only_function<void(helm::oar::Status)> finish) -> void;
+    // On the sideband thread: the image volume `m`, opened for `fn` as
+    // `volume` (its overlay), behind an AK bdev.
+    auto prepare_image(std::uint16_t fn, helm::VmId vm, const VolumeMetadata& m,
+                       std::unique_ptr<LvolBackend> volume, Exposure where) -> helm::oar::Status;
+    // The prepared function `fn` with `volume`, or nothing.
+    [[nodiscard]] auto keyed(std::uint16_t fn, helm::VolumeId volume) -> std::optional<Keyed>;
+    // Drops an image volume's keys and overlay on `fn`, if it has one.
+    auto drop_image_keys(std::uint16_t fn) -> void;
+    // Function `fn`'s own worker for an image volume, made on first use.
+    [[nodiscard]] auto image_worker(std::uint16_t fn) -> BackendWorker*;
     auto prepare_network(std::uint16_t fn, const helm::oar::PrepareFunction& request,
                          const helm::oar::BlkConfig& cfg, Exposure where) -> helm::oar::Status;
     // On the app thread: the live attachment of `volume` follows a new
@@ -210,6 +251,9 @@ private:
     NetworkConfigs _network;                       // app thread
     FaultReports _reports;                         // app thread
     helm::RoleEnrollment* _enrollment{nullptr};    // sideband thread
+    // Image volumes' workers by function (sideband thread); they outlive
+    // every engine, since the destructor closes the functions first.
+    std::map<std::uint16_t, std::unique_ptr<BackendWorker>> _image_workers;
 };
 
 }  // namespace ak::oar::blk::spdk

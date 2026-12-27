@@ -254,11 +254,19 @@ BOOST_AUTO_TEST_CASE(the_store_keeps_its_rules) {
     // Not a valid header.
     auto bad = metadata(0, 8 * mib);
     BOOST_TEST((kind(create(*store, bad)) == sb::LvolFailure::Kind::bad_metadata));
-    // Image volumes are headers only, served by LazyImageBackend.
+    // An image volume's header names its image, and its data area is the
+    // overlay of whoever opens it (LazyImageBackend over this backend).
     auto image = metadata(8, 8 * mib);
     image.image = blk::ImageSource{.store_id = 1};
     image.image->name.fill(std::byte{1});
-    BOOST_TEST((kind(create(*store, image)) == sb::LvolFailure::Kind::image_volume));
+    auto iv = create(*store, image);
+    BOOST_REQUIRE(iv.has_value());
+    BOOST_TEST(((*iv)->metadata().image.has_value()));
+    iv = {};
+    auto reopened = open(*store, 8);
+    BOOST_REQUIRE(reopened.has_value());
+    BOOST_TEST(((*reopened)->metadata().image->store_id == 1U));
+    reopened = {};
     BOOST_TEST((kind(open(*store, 9)) == sb::LvolFailure::Kind::not_found));
     // More than the drive holds is fine: thin.
     b = create(*store, metadata(10, 1024 * mib));

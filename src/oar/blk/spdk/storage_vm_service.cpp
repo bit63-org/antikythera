@@ -113,7 +113,8 @@ auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) ->
                                     .verify_config = s->_config.verify_config,
                                     .storage_tls = std::move(storage_tls),
                                     .initiator = {},
-                                    .khold_initiator = {}},
+                                    .khold_initiator = {},
+                                    .images = s->_config.images},
                                    std::move(stores), *s->_worker, run);
     if (!s->_role) {
         return std::unexpected(std::string{"storage role"});

@@ -485,8 +485,13 @@ cmd_smoke() {
         wait_console "hull-agent: storage VM 1 up"
         log "ok: storage VM 1 booted under Cloud Hypervisor"
         wait_console "ak-storage-vm: drive .* is nvme0n1"
+        wait_console "ak-storage-vm: storage VM 1, slot 4, 2 function\\(s\\), 1 drive\\(s\\)"
         wait_console "ak-storage-vm: storage network on .* 10.0.3.15/24"
-        wait_console "ak-storage-vm: .*function\\(s\\), 1 drive\\(s\\), .*serving"
+        # The drive is blank: SPDK opens it, and oar-blk leaves it
+        # unassigned (never formatted) until the controller assigns it,
+        # so the serving line counts no drives.
+        wait_console "ak-storage-vm: drive nvme0n1 .*no volume store, unassigned"
+        wait_console "ak-storage-vm: .*function\\(s\\), 0 drive\\(s\\), .*serving"
         log "ok: oar-blk serves in it, with L1's NVMe drive under SPDK"
         wait_console "hull-agent: storage VM 1 heartbeat"
         log "ok: its heartbeat reaches hull"

@@ -446,6 +446,22 @@ oar-blk's block layer.
     server with contents checked; fuzzing of the NVMe command path in
     harbor; scheduled nested job
   - _Requirements: 12.2, 13.1-13.4, 11.5_
+  - 13a built: `harbor/kvm.sh build --storage-vm` adds storage VM 1 to
+    the kvm topology. L1 gets a QEMU NVMe drive (00:05.0) and a second
+    NIC (00:06.0) on the root bus, each alone in its IOMMU group;
+    hull.conf passes both to the storage VM; the storage VM image is
+    built, signed with the run's image key and installed in both slots;
+    the hull image carries `ak-storage-relay`. `smoke` then also waits
+    for the image check, "storage VM 1 up", SPDK taking the drive, the
+    storage network's address, "serving" and the first heartbeat
+    (hull-agent now logs storage VM up, lost, recovered and heartbeat,
+    and a debug image puts the storage VM's console on L1's).
+    Workflow `harbor kvm` has a `kvm storage VM smoke` job, gated on
+    `AK_HARBOR_RUNNER` like the helm one. Not run here (no nested KVM in
+    the sandbox); running it is task 14. Left: a tenant attached through
+    the relay with I/O checked, SMART and sanitize on the L1 drive,
+    khold containers, the Requirement 13.2-13.3 fault scenarios, guest
+    moves, NVMe command fuzzing in harbor and the scheduled job.
 
 - [ ] 14. harbor `storage-vm` run on reliant (needs Clark's typed go)
   - the task 13 scenarios on reliant's nested KVM with a Linux and a

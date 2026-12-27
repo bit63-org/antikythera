@@ -393,6 +393,8 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     std::map<std::uint8_t, BootPayload> storage_payloads;
     VmmLaunchConfig storage_launch = tenant_launch;
     storage_launch.payload = {};
+    // A debug build's storage VM console, as the helm guests'.
+    storage_launch.stdout_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
     for (const auto& rule : kvm.storage_vms) {
         if (const auto img = load_storage_vm_image(rule.image, *image_verifier); !img) {
             die(rule.image.string() + ": " + to_string(img.error()));
@@ -401,8 +403,8 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
         storage_launch.extra_paths.push_back({.path = rule.image, .access = PathAccess::read_only});
     }
     JailedVmmLauncher storage_vmms{storage_launch, uids};
-    JailedStorageVmLauncher storage_launcher{storage_vmms, std::move(storage_payloads),
-                                             opt.run_dir};
+    JailedStorageVmLauncher storage_launcher{storage_vmms, std::move(storage_payloads), opt.run_dir,
+                                             default_doorbell_dir, opt.vmm_stderr};
     std::vector<std::uint8_t> storage_numbers;
     for (const auto& rule : kvm.storage_vms) {
         storage_numbers.push_back(rule.number);
@@ -412,7 +414,13 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
                                        opt.vmm_stderr ? STDERR_FILENO : -1};
     StorageAttach storage_attach{
         {.run_dir = opt.run_dir / "storage"}, storage_vms, relay_launcher, storage_numbers};
-    StorageVmHost storage_host{{.numbers = storage_numbers}, storage_vms, storage_attach};
+    StorageVmHost storage_host{{.numbers = storage_numbers,
+                                .log =
+                                    [](const std::string& line) {
+                                        std::fprintf(stderr, "hull-agent: %s\n", line.c_str());
+                                    }},
+                               storage_vms,
+                               storage_attach};
     if (!storage_numbers.empty()) {
         tenants.set_storage_functions(&storage_attach);
     }

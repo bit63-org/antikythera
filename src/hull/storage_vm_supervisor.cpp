@@ -100,6 +100,18 @@ auto load_storage_vm_image(const fs::path& image, const SignatureVerifier& image
     return load_host_image(proto::HostImageKind::storage_vm, image, image_keys);
 }
 
+auto to_string(StorageVmLostReason r) noexcept -> const char* {
+    switch (r) {
+        case StorageVmLostReason::exited:
+            return "exited";
+        case StorageVmLostReason::fenced:
+            return "fenced";
+        case StorageVmLostReason::planned:
+            return "planned restart";
+    }
+    return "unknown";
+}
+
 auto storage_vm_payload(const StorageVmRule& rule, std::optional<std::uint64_t> server_id)
     -> BootPayload {
     return BootPayload{.firmware = {},
@@ -298,7 +310,8 @@ auto JailedStorageVmLauncher::launch(const StorageVmRule& rule,
                           .notify = NotifyDevice{.id = std::string{proto::storage_vm_notify_id},
                                                  .slots = proto::storage_vm_notify_slots,
                                                  .segment = proto::storage_vm_notify_device.segment,
-                                                 .device = proto::storage_vm_notify_device.device}};
+                                                 .device = proto::storage_vm_notify_device.device},
+                          .serial_tty = _serial_tty};
     auto& api = (*vmm)->api();
     if (!api.create(vm_config_json(allocation, payload->second, extras))) {
         return exited("vm.create");

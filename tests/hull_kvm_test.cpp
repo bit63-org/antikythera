@@ -964,6 +964,32 @@ BOOST_AUTO_TEST_CASE(the_harbor_example_parses, *boost::unit_test::timeout(unit_
     BOOST_TEST((ak::hull::parse_inventory(text).value() == inv));
 }
 
+// harbor/kvm.sh build --storage-vm's hull.conf (storage-vm-nvme task 13),
+// as it writes it: kept here so a parser change cannot break the L1 smoke
+// unnoticed.
+BOOST_AUTO_TEST_CASE(harbors_storage_vm_conf_parses,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto k = kvm_of(R"(server-id cmdline
+profile kvm
+helm-guest cpus 1 memory 1024
+helm-control-port pci 0000:00:03.0
+helm-disk pci 0000:00:04.0
+storage-vm 1 cpus 2,3,4 memory 2048 slot 4 functions 2
+storage-vm-drive 1 pci 0000:00:05.0
+storage-vm-net 1 pci 0000:00:06.0 address 10.0.3.15/24 gateway 10.0.3.2
+)");
+    BOOST_TEST_REQUIRE(k.storage_vms.size() == 1U);
+    const auto& v = k.storage_vms[0];
+    BOOST_TEST(v.cpus == (std::vector<CpuId>{2, 3, 4}), boost::test_tools::per_element());
+    BOOST_TEST(v.memory_mib == 2048U);
+    BOOST_TEST(v.drives == (std::vector<std::string>{"0000:00:05.0"}),
+               boost::test_tools::per_element());
+    BOOST_TEST((v.net.kind == ak::hull::StorageNetKind::pci));
+    BOOST_TEST(v.net.bdf == "0000:00:06.0");
+    // 2 GiB of 1 GiB pages, which kvm.sh adds to the helm guest's.
+    BOOST_TEST(ak::hull::kvm_storage_vm_hugepages(k) == 2U);
+}
+
 BOOST_AUTO_TEST_CASE(several_storage_vms, *boost::unit_test::timeout(unit_timeout_seconds)) {
     const auto k =
         kvm_of(with_storage("storage-vm 2 cpus 9-11 memory 3000 slot 10 functions 1 "

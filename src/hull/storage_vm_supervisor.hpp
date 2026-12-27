@@ -214,11 +214,13 @@ class JailedStorageVmLauncher final : public StorageVmLauncher {
 public:
     JailedStorageVmLauncher(VmmLauncher& vmm, std::map<std::uint8_t, BootPayload> payloads,
                             std::filesystem::path run_dir,
-                            std::filesystem::path doorbell_dir = default_doorbell_dir)
+                            std::filesystem::path doorbell_dir = default_doorbell_dir,
+                            bool serial_tty = false)
         : _vmm{&vmm},
           _payloads{std::move(payloads)},
           _run_dir{std::move(run_dir)},
-          _doorbell_dir{std::move(doorbell_dir)} {}
+          _doorbell_dir{std::move(doorbell_dir)},
+          _serial_tty{serial_tty} {}
 
     [[nodiscard]] auto launch(const StorageVmRule& rule, std::span<const HelmFunction> functions)
         -> std::expected<std::unique_ptr<StorageVm>, LaunchFailure> override;
@@ -228,6 +230,9 @@ private:
     std::map<std::uint8_t, BootPayload> _payloads;  // by storage VM number
     std::filesystem::path _run_dir;
     std::filesystem::path _doorbell_dir;
+    // The storage VM's console on its VMM's stdout (a debug build's
+    // hull-agent --vmm-stderr, as for helm guests). Off everywhere else.
+    bool _serial_tty{false};
 };
 
 // --- The supervisor ---------------------------------------------------------------
@@ -275,6 +280,7 @@ enum class StorageVmLostReason : std::uint8_t {
     fenced = 2,   // it missed its heartbeats: hull killed it
     planned = 3,  // restart(): an update, or an operator's restart
 };
+[[nodiscard]] auto to_string(StorageVmLostReason r) noexcept -> const char*;
 struct StorageVmLost {
     std::uint8_t number{0};
     std::uint8_t slot{0};  // its hull.conf slot, which helm's faults name

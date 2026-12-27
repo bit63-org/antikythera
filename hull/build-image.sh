@@ -6,7 +6,8 @@
 # task 10): one signed Unified Kernel Image holding the strict kernel, the
 # initramfs that is the host's whole read-only root, and the command line.
 #
-#   1. stage the root: hull-init as /init, hull-agent, Cloud Hypervisor
+#   1. stage the root: hull-init as /init, hull-agent (and, when
+#      hull.conf has storage-vm lines, ak-storage-relay), Cloud Hypervisor
 #      (checked against the pinned v54.0 digest), the tenant guest
 #      firmware, the allow-list as /etc/hull/hull.conf and the shared
 #      libraries the binaries need. No shell, no sshd, no package
@@ -30,7 +31,8 @@
 #            (--key KEY --cert CERT | --unsigned)
 #            [--cloud-hypervisor FILE] [--cmdline-extra TEXT]
 #            [--console DEV] [--stub EFI_STUB] [--sysroot DIR] [--vmm-stderr]
-#   --bin-dir          the build tree's src/ (hull-init, hull-agent)
+#   --bin-dir          the build tree's src/ (hull-init, hull-agent;
+#                      ak-storage-relay for a hull.conf with storage VMs)
 #   --kernel           harbor/kernel/build.sh --variant hull --build's
 #                      arch/x86/boot/bzImage (or hull-packet's)
 #   --hull-conf        the allow-list (src/hull/host_setup.hpp)
@@ -137,6 +139,13 @@ for b in hull-init hull-agent; do
 done
 install_bin "${bin_dir}/hull-init" /init
 install_bin "${bin_dir}/hull-agent" /usr/bin/hull-agent
+# Storage VMs (storage-vm-nvme task 5): hull-agent starts one relay per
+# storage VM from its default --storage-relay path.
+if grep -Eq '^[[:space:]]*storage-vm[[:space:]]' "${hull_conf}"; then
+    [[ -f "${bin_dir}/ak-storage-relay" ]] ||
+        die "${hull_conf} has storage VMs: ${bin_dir}/ak-storage-relay not built"
+    install_bin "${bin_dir}/ak-storage-relay" /usr/sbin/ak-storage-relay
+fi
 
 ch_sum="$(sha256sum "${cloud_hypervisor}" | cut -d' ' -f1)"
 [[ "${ch_sum}" == "${CH_BIN_SHA256}" ]] ||

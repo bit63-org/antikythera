@@ -14,6 +14,7 @@
 #include <utility>
 
 #include <net/if.h>
+#include <net/if_arp.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -182,6 +183,27 @@ auto VirtnetControl::set_mac(const MacAddress& mac) -> std::expected<void, std::
 }
 
 auto LinkAddressControl::set_mac(const MacAddress& mac) -> std::expected<void, std::string> {
+    if (_netns.empty()) {
+        // In this namespace, by ioctl: harbor's card VM has no `ip`.
+        if (_interface.empty() || _interface.size() >= IFNAMSIZ) {
+            return std::unexpected("bad interface name " + _interface);
+        }
+        const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            return std::unexpected(std::string{"socket: "} + std::strerror(errno));
+        }
+        ifreq req{};
+        std::memcpy(req.ifr_name, _interface.data(), _interface.size());
+        req.ifr_hwaddr.sa_family = ARPHRD_ETHER;
+        std::memcpy(req.ifr_hwaddr.sa_data, mac.data(), mac.size());
+        const int r = ::ioctl(fd, SIOCSIFHWADDR, &req);
+        const int err = errno;
+        ::close(fd);
+        if (r != 0) {
+            return std::unexpected("set " + _interface + " address: " + std::strerror(err));
+        }
+        return {};
+    }
     std::vector<std::string> argv{"ip"};
     if (!_netns.empty()) {
         argv.insert(argv.end(), {"-n", _netns});

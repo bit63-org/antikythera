@@ -351,12 +351,13 @@ BOOST_AUTO_TEST_CASE(harbors_veth_takes_its_mac_on_the_guests_end) {
     ScriptedRunner runner;
     runner.strict = false;
     net::LinkAddressControl ns{"g1", "guest0", runner};
-    net::LinkAddressControl here{"", "guest0", runner};
+    // In this namespace it is an ioctl, not a tool: an interface that is
+    // not there fails without running anything.
+    net::LinkAddressControl here{"", "ak-no-such0", runner};
     BOOST_TEST(ns.set_mac(mac_of(nic_a)).has_value());
-    BOOST_TEST(here.set_mac(mac_of(nic_a)).has_value());
-    BOOST_REQUIRE(runner.calls.size() == 2U);
+    BOOST_TEST(!here.set_mac(mac_of(nic_a)).has_value());
+    BOOST_REQUIRE(runner.calls.size() == 1U);
     BOOST_TEST(runner.calls[0] == "ip -n g1 link set dev guest0 address 02:00:00:00:00:11");
-    BOOST_TEST(runner.calls[1] == "ip link set dev guest0 address 02:00:00:00:00:11");
 }
 
 BOOST_AUTO_TEST_CASE(a_guest_port_bounds_what_it_delivers) {

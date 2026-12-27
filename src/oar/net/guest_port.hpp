@@ -135,8 +135,8 @@ private:
 
 class LinkAddressControl final : public GuestFunctionControl {
 public:
-    // The guest's end `interface`, in network namespace `netns` (empty:
-    // this one).
+    // The guest's end `interface`, in network namespace `netns` (`ip -n`),
+    // or, with `netns` empty, in this one (SIOCSIFHWADDR, no tool).
     LinkAddressControl(std::string netns, std::string interface, helm::CommandRunner& runner)
         : _netns{std::move(netns)}, _interface{std::move(interface)}, _runner{&runner} {}
 

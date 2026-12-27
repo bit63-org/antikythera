@@ -16,6 +16,7 @@
 #include <system_error>
 
 #include "helm/card_slots.hpp"
+#include "helm/helm_disk.hpp"
 
 namespace ak::card {
 
@@ -116,9 +117,15 @@ auto find_partition(const std::vector<BlockPartition>& parts, std::string_view n
 
 auto mount_state(const std::vector<BlockPartition>& parts, const std::filesystem::path& target,
                  const std::filesystem::path& dev) -> std::optional<std::string> {
-    const auto device = find_partition(parts, helm::card_state_label, dev);
+    // A card's disk names it ak-state; a kvm host's helm disk, which the
+    // helm guest sees, ak-helm-state (helm/helm_disk.hpp).
+    auto device = find_partition(parts, helm::card_state_label, dev);
     if (!device) {
-        return std::string{helm::card_state_label} + " is not on exactly one device";
+        device = find_partition(parts, helm::helm_state_label, dev);
+    }
+    if (!device) {
+        return std::string{helm::card_state_label} + " (or " + std::string{helm::helm_state_label} +
+               ") is not on exactly one device";
     }
     std::error_code ec;
     std::filesystem::create_directories(target, ec);

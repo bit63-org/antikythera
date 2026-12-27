@@ -44,7 +44,8 @@ struct BlockPartition {
                                   const std::filesystem::path& dev = "/dev")
     -> std::optional<std::filesystem::path>;
 
-// Mounts ak-state (ext4, nosuid, nodev, noexec) at TARGET and makes the
+// Mounts ak-state (ext4, nosuid, nodev, noexec), or a helm guest's
+// ak-helm-state when there is no ak-state, at TARGET and makes the
 // mount point's root 0700 root:root. nullopt on success, else why not.
 [[nodiscard]] auto mount_state(const std::vector<BlockPartition>& parts,
                                const std::filesystem::path& target = "/var/lib/ak",

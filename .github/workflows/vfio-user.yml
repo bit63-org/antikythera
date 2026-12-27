@@ -10,7 +10,8 @@
 # Then builds SPDK as its overlay port does, against that libvfio-user,
 # and checks it links with its vfio-user and TCP transports, and runs the
 # AK bdev and local volumes (storage-vm-nvme tasks 7 and 8) in an SPDK
-# app without hugepages.
+# app without hugepages. Last, builds the storage VM image and boots it
+# under QEMU (task 6).
 #
 # On a GitHub-hosted VM so it can load vsock_loopback (an ARC runner pod
 # cannot), and only when vfio-user code changes. A workflow of its own so
@@ -48,6 +49,15 @@ on:
       - "tests/vfio_user_client.hpp"
       - "src/proto/storage_vm_layout.hpp"
       - ".github/workflows/vfio-user.yml"
+      - "src/proto/storage_vm_boot.hpp"
+      - "src/oar/blk/storage_vm_drives*"
+      - "src/card/init*"
+      - "hull/build-storage-vm.sh"
+      - "hull/storage-vm-*"
+      - "hull/mkcpio.py"
+      - "harbor/kernel/storage-vm.config"
+      - "harbor/kernel/build.sh"
+      - "harbor/kernel/check-config.py"
   push:
     branches: [main]
     paths:
@@ -77,6 +87,15 @@ on:
       - "tests/vfio_user_client.hpp"
       - "src/proto/storage_vm_layout.hpp"
       - ".github/workflows/vfio-user.yml"
+      - "src/proto/storage_vm_boot.hpp"
+      - "src/oar/blk/storage_vm_drives*"
+      - "src/card/init*"
+      - "hull/build-storage-vm.sh"
+      - "hull/storage-vm-*"
+      - "hull/mkcpio.py"
+      - "harbor/kernel/storage-vm.config"
+      - "harbor/kernel/build.sh"
+      - "harbor/kernel/check-config.py"
   workflow_dispatch:
 
 permissions:
@@ -93,8 +112,9 @@ jobs:
   vfio-user:
     name: vfio-user
     runs-on: ubuntu-24.04
-    # The toolchain install alone has taken 17 minutes on a slow mirror.
-    timeout-minutes: 45
+    # The toolchain install alone has taken 17 minutes on a slow mirror;
+    # the storage VM's kernel adds about ten.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
 
@@ -105,7 +125,11 @@ jobs:
             g++-14 cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config \
             meson libjson-c-dev libcmocka-dev python3 \
             libaio-dev uuid-dev libnuma-dev nasm python3-pyelftools python3-tabulate \
-            autoconf automake libtool
+            autoconf automake libtool \
+            linux-source-6.8.0 flex bison bc libelf-dev bzip2 build-essential qemu-system-x86
+          mkdir -p "$RUNNER_TEMP/linux"
+          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+            -C "$RUNNER_TEMP/linux" --strip-components=1
           # vsock loopback (CID 1) for the vsock transport's tests.
           sudo modprobe vsock_loopback
 
@@ -132,9 +156,19 @@ jobs:
             ak-testdev ak-helm ak-oar-net ak-oar-blk mailbox_vfu_probe vfu_storage_test \
             spdk_link_test ak_bdev_test lvol_backend_test drive_admin_test volume_controller_test \
             virtio_controller_test storage_role_test iscsi_target_test storage_vm_service_test \
-            ak-storage-vm
+            ak-storage-vm ak-card-init ak-image-pack
 
       - name: Test
         env:
           AK_REQUIRE_VSOCK_LOOPBACK: "1"
         run: ctest --test-dir build --output-on-failure -R '^(mailbox_vfu_smoke|vfu_storage_test|spdk_link_test|ak_bdev_test|lvol_backend_test|drive_admin_test|volume_controller_test|virtio_controller_test|storage_role_test|iscsi_target_test|storage_vm_service_test)$'
+
+      # The storage VM image (storage-vm-nvme task 6): the storage-vm
+      # kernel with ak-card-init and ak-storage-vm built in, booted under
+      # QEMU with an emulated NVMe drive, which SPDK's own driver attaches
+      # inside it.
+      - name: Build and boot the storage VM image
+        run: |
+          hull/build-storage-vm.sh --bin-dir build/src --linux "$RUNNER_TEMP/linux" \
+            --out "$RUNNER_TEMP/storage-vm" -j "$(nproc)"
+          hull/storage-vm-smoke.sh --image-dir "$RUNNER_TEMP/storage-vm" --timeout 600

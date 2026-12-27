@@ -20,7 +20,7 @@ The card variant (.kiro/specs/bluefield2-control-card/ task 5) has its own
 required and forbidden lists, for arm64 (the BlueField-2) and x86_64
 (harbor's native card VM).
 
-Usage: check-config.py --config .config --variant hull|hull-packet|l1-debug|card|card-installer|host-installer|helm-guest
+Usage: check-config.py --config .config --variant hull|hull-packet|l1-debug|card|card-installer|host-installer|helm-guest|storage-vm
                        [--arch x86_64|arm64] FRAGMENT...
 Exits 0 when every check passes, 1 otherwise, listing every problem.
 """
@@ -188,6 +188,52 @@ REQUIRED_HELM_GUEST = [
     "CONFIG_BLK_DEV_NVME",
 ]
 
+# The storage VM (storage-vm-nvme task 6): its own x86_64 fragment, not
+# the card's. Cloud Hypervisor's PVH entry and PCI segments, vsock to
+# hull, the storage network, vfio-pci in no-IOMMU mode for SPDK's NVMe
+# driver and hugetlbfs for SPDK's memory, and no NVMe or other block
+# driver, so nothing in the kernel can take a drive from SPDK
+# (Requirement 1.2).
+REQUIRED_STORAGE_VM = [
+    "CONFIG_PVH",
+    "CONFIG_X86_X2APIC",
+    "CONFIG_ACPI",
+    "CONFIG_PCI_MSI",
+    "CONFIG_PCI_MMCONFIG",
+    "CONFIG_SERIAL_8250_CONSOLE",
+    "CONFIG_VIRTIO_PCI",
+    "CONFIG_VSOCKETS",
+    "CONFIG_VIRTIO_VSOCKETS",
+    "CONFIG_INET",
+    "CONFIG_VIRTIO_NET",
+    "CONFIG_VFIO",
+    "CONFIG_VFIO_PCI",
+    "CONFIG_VFIO_NOIOMMU",
+    "CONFIG_HUGETLBFS",
+    "CONFIG_PROC_PAGE_MONITOR",
+    "CONFIG_BLK_DEV_INITRD",
+    "CONFIG_CGROUPS",
+    "CONFIG_CPUSETS",
+    "CONFIG_MEMCG",
+    "CONFIG_UNIX",
+    "CONFIG_TTY",
+]
+FORBIDDEN_STORAGE_VM = [
+    "CONFIG_BLK_DEV_NVME",
+    "CONFIG_BLK_DEV_SD",
+    "CONFIG_VIRTIO_BLK",
+    "CONFIG_ATA",
+    "CONFIG_NVME_CORE",
+    "CONFIG_MODULES",
+    "CONFIG_KEXEC",
+    "CONFIG_KEXEC_FILE",
+    "CONFIG_MAGIC_SYSRQ",
+    "CONFIG_BINFMT_SCRIPT",
+    "CONFIG_USB_SUPPORT",
+    "CONFIG_SOUND",
+    "CONFIG_DRM",
+]
+
 # The AF_PACKET mailbox (dpu-profiles task 3): what hull-packet adds to
 # hull, every one of them required, and what it must still leave out.
 HULL_PACKET_ALLOWED = ["CONFIG_INET", "CONFIG_NETDEVICES", "CONFIG_ETHERNET"]
@@ -195,7 +241,7 @@ REQUIRED_HULL_PACKET = ["CONFIG_INET", "CONFIG_PACKET", "CONFIG_MLX5_CORE", "CON
 FORBIDDEN_HULL_PACKET = ["CONFIG_IPV6", "CONFIG_NETFILTER", "CONFIG_BRIDGE", "CONFIG_TUN"]
 
 VARIANTS = ("hull", "hull-packet", "l1-debug", "card", "card-installer", "host-installer",
-            "helm-guest")
+            "helm-guest", "storage-vm")
 
 
 def parse(lines):
@@ -217,10 +263,34 @@ def is_enabled(config, name):
     return config.get(name, "n") in ("y", "m")
 
 
+def fragment_problems(config, fragments):
+    wanted = {}
+    for fragment in fragments:
+        wanted.update(fragment)
+    return [f"{name}: fragment sets {want}, resolved to {config.get(name, 'n')}"
+            for name, want in sorted(wanted.items()) if config.get(name, "n") != want]
+
+
+def check_storage_vm(config, fragments, arch):
+    if arch != "x86_64":
+        raise ValueError(f"unknown arch for storage-vm: {arch}")
+    problems = fragment_problems(config, fragments)
+    for name in REQUIRED_STORAGE_VM:
+        if config.get(name) != "y":
+            problems.append(f"{name}: required built in (storage-vm), "
+                            f"resolved to {config.get(name, 'n')}")
+    for name in FORBIDDEN_STORAGE_VM:
+        if is_enabled(config, name):
+            problems.append(f"{name}: forbidden in the storage VM, resolved to {config[name]}")
+    return problems
+
+
 def check(config, fragments, variant, arch):
     """Return a list of problems; empty means the .config passes."""
     if variant not in VARIANTS:
         raise ValueError(f"unknown variant: {variant}")
+    if variant == "storage-vm":
+        return check_storage_vm(config, fragments, arch)
     card = variant in ("card", "card-installer", "host-installer", "helm-guest")
     installer = variant in ("card-installer", "host-installer", "helm-guest")
     arches = REQUIRED_CARD_ARCH if card else REQUIRED_ARCH

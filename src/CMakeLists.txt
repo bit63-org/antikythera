@@ -486,6 +486,7 @@ add_library(ak_oar_blk
   oar/blk/file_backend.cpp
   oar/blk/key_slot.cpp
   oar/blk/request_parser.cpp
+  oar/blk/storage_vm_drives.cpp
   oar/blk/virtio_blk_function.cpp
   oar/blk/volume_copier.cpp
   oar/blk/volume_engine.cpp

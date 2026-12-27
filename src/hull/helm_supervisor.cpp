@@ -148,7 +148,7 @@ auto match_helm_guest_image(std::span<const std::byte> descriptor, std::span<con
     return match_host_image(proto::HostImageKind::helm_guest, descriptor, image);
 }
 
-auto inspect_helm_guest_image(const fs::path& image)
+auto inspect_host_image(proto::HostImageKind kind, const fs::path& image)
     -> std::expected<proto::HostImage, HelmImageError> {
     auto descriptor_path = image;
     descriptor_path += helm_guest_descriptor_suffix;
@@ -157,7 +157,12 @@ auto inspect_helm_guest_image(const fs::path& image)
     if (!descriptor || !bytes) {
         return std::unexpected(HelmImageError::unreadable);
     }
-    return match_helm_guest_image(*descriptor, *bytes);
+    return match_host_image(kind, *descriptor, *bytes);
+}
+
+auto inspect_helm_guest_image(const fs::path& image)
+    -> std::expected<proto::HostImage, HelmImageError> {
+    return inspect_host_image(proto::HostImageKind::helm_guest, image);
 }
 
 auto verify_host_image(proto::HostImageKind kind, std::span<const std::byte> descriptor,

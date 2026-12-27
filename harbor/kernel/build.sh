@@ -7,7 +7,7 @@
 # then checks the resolved .config with check-config.py.
 #
 # Usage: harbor/kernel/build.sh --src LINUX_TREE [--out DIR]
-#            [--variant hull|hull-packet|l1-debug|card|card-installer|host-installer|helm-guest]
+#            [--variant hull|hull-packet|l1-debug|card|card-installer|host-installer|helm-guest|storage-vm]
 #            [--arch x86_64|arm64] [--initramfs CPIO] [--build]
 #            [-j N]
 #   --src      a Linux source tree (kernel.org tarball or Ubuntu's
@@ -28,8 +28,11 @@
 #              installer; helm-kvm-guests task 10c) or helm-guest
 #              (x86_64 only: card-installer plus the PVH entry, vsock and
 #              the CRB TPM, for a kvm host's helm guest; task 12)
+#              or storage-vm (x86_64 only: a fragment of its own, for
+#              the storage VM image; storage-vm-nvme task 6)
 #   --initramfs  build this cpio into the kernel (CONFIG_INITRAMFS_SOURCE):
-#              the helm guest image is one file, the vmlinux
+#              the helm guest and storage VM images are one file each,
+#              the vmlinux
 #   --build    also build the kernel image (bzImage on x86_64, Image on
 #              arm64)
 #
@@ -81,6 +84,10 @@ case "${variant}" in
         [[ "${variant}" != card ]] && fragments+=("${kernel_dir}/card-installer.config")
         [[ "${variant}" == host-installer ]] && fragments+=("${kernel_dir}/host-installer.config")
         [[ "${variant}" == helm-guest ]] && fragments+=("${kernel_dir}/helm-guest.config")
+        ;;
+    storage-vm)
+        [[ "${arch}" == x86_64 ]] || die "storage-vm is x86_64 only"
+        fragments=("${kernel_dir}/storage-vm.config")
         ;;
     *) die "unknown variant: ${variant}" ;;
 esac

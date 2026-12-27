@@ -104,6 +104,27 @@ BOOST_AUTO_TEST_CASE(only_a_signed_storage_vm_image_verifies,
     BOOST_TEST(error_of(t) == HelmImageError::wrong_digest);
 }
 
+BOOST_AUTO_TEST_CASE(the_image_boots_with_its_command_line,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    ak::hull::StorageVmRule rule;
+    rule.number = 2;
+    rule.slot = 9;
+    rule.functions = 16;
+    rule.memory_mib = 4096;
+    rule.image = "/.extra/sysext/storage-vm.raw";
+    const auto p = ak::hull::storage_vm_payload(rule);
+    BOOST_TEST(p.firmware.empty());
+    BOOST_TEST(p.kernel == rule.image);
+    BOOST_TEST(p.initramfs.empty());
+    BOOST_TEST(p.cmdline == "ak.storage_vm=2 ak.slot=9 ak.functions=16 hugepages=1024");
+    // What the storage VM reads back from it.
+    const auto boot = proto::parse_storage_vm_cmdline("console=ttyS0 " + p.cmdline);
+    BOOST_REQUIRE(boot.has_value());
+    BOOST_TEST(boot->number == 2);
+    BOOST_TEST(boot->slot == 9);
+    BOOST_TEST(boot->functions == 16);
+}
+
 BOOST_AUTO_TEST_CASE(numbers, *boost::unit_test::timeout(unit_timeout_seconds)) {
     // Tenants cannot name a storage VM's VMM, and it is no helm guest's.
     for (std::uint8_t n = 1; n <= ak::hull::max_storage_vms; ++n) {

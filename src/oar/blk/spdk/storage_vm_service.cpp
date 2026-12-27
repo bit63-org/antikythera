@@ -70,6 +70,18 @@ auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) ->
         }
         stores.push_back(std::move(*r));
     }
+    std::vector<std::string> unassigned;
+    // Drives the storage VM found itself (ak-storage-vm --boot): a store is
+    // loaded, anything else is left alone for the controller to assign.
+    for (const auto& drive : config.found_drives) {
+        auto r = await<StoreResult>(
+            run, [&drive](auto finish) { VolumeStore::load(drive, std::move(finish)); });
+        if (!r) {
+            unassigned.push_back(std::format("{} ({})", drive, r.error()));
+            continue;
+        }
+        stores.push_back(std::move(*r));
+    }
     for (const auto& drive : config.format_drives) {
         auto r = await<StoreResult>(run, [&drive](auto finish) {
             VolumeStore::init(drive, default_cluster_bytes, std::move(finish));
@@ -83,6 +95,7 @@ auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) ->
 
     std::unique_ptr<StorageVmService> s{new StorageVmService()};
     s->_config = std::move(config);
+    s->_unassigned = std::move(unassigned);
     s->_worker = BackendWorker::create();
     s->_endpoints = StorageVmEndpoints::create(s->_config.endpoints);
     if (!s->_worker || !s->_endpoints) {

@@ -27,12 +27,29 @@
 // whenever it drops, so the controllers' notify fd stays valid.
 // --no-notify leaves interrupts as eventfds (tests only).
 //
+//   ak-storage-vm --boot [--cmdline FILE] [--pci-root DIR]
+//
+// is how the storage VM image runs it (hull/storage-vm-init.conf; task 6):
+// everything above comes from the image and from hull's part of the
+// kernel command line (--cmdline, default /proc/cmdline; proto/
+// storage_vm_boot.hpp): the number of functions and the queue cap from
+// it, the sideband addresses from its slot, the reactor on vCPU 1 (vCPU 0
+// is the kernel's and this program's control thread, vCPU 2 the backend
+// worker's; design "CPU and memory"). Before SPDK starts it mounts
+// hugetlbfs on /dev/hugepages, hands every NVMe drive hull gave it to
+// vfio-pci (oar/blk/storage_vm_drives.hpp) and writes SPDK's
+// configuration attaching them to /run/ak-storage-vm/spdk.json, and
+// points OpenSSL at the image's configuration. A drive
+// with a volume store is loaded; one without is left unassigned, never
+// formatted.
+//
 // SIGINT or SIGTERM: every function is cleaned (controllers stopped, keys
 // wiped), the stores are unloaded, then SPDK stops.
 
 #include <fcntl.h>
 #include <linux/vm_sockets.h>
 #include <poll.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -44,7 +61,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <expected>
 #include <filesystem>
+#include <format>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <print>
 #include <string>
@@ -53,6 +74,8 @@
 #include <vector>
 
 #include "oar/blk/spdk/storage_vm_service.hpp"
+#include "oar/blk/storage_vm_drives.hpp"
+#include "proto/storage_vm_boot.hpp"
 #include "proto/storage_vm_layout.hpp"
 
 extern "C" {
@@ -73,6 +96,8 @@ constexpr std::uint64_t max_bus_addr = 0x7F;
 constexpr std::uint64_t max_eid = 0xFE;
 
 struct Options {
+    bool boot{false};
+    std::string cmdline{"/proc/cmdline"};
     std::uint16_t functions{0};
     std::uint16_t queues{sb::default_queue_cap};
     std::string spdk_config;
@@ -82,16 +107,26 @@ struct Options {
     bool notify{true};
     std::vector<std::string> drives;
     std::vector<std::string> format_drives;
+    std::vector<std::string> found_drives;
     std::optional<std::uint64_t> addr, helm_addr, eid, helm_eid;
 };
+
+constexpr std::string_view boot_reactor_mask = "0x2";  // vCPU 1
+constexpr const char* hugepage_dir = "/dev/hugepages";
+constexpr std::string_view boot_run_dir = "/run/ak-storage-vm";
+constexpr std::string_view drivers_probe = "/sys/bus/pci/drivers_probe";
+// The image's (hull/storage-vm-openssl.cnf): SPDK's environment will not
+// start without a configuration file, and the image has no /usr/lib/ssl.
+constexpr const char* boot_openssl_conf = "/etc/ak-storage-vm/openssl.cnf";
 
 auto usage() -> int {
     std::println(stderr,
                  "usage: {} --functions N --spdk-config FILE --addr A --helm-addr A --eid E "
                  "--helm-eid E\n"
                  "       [--drive BDEV ...] [--format-drive BDEV ...] [--queues N] [--cpus MASK]\n"
-                 "       [--pci-root DIR] [--sideband-unix PATH] [--no-notify]",
-                 log_name);
+                 "       [--pci-root DIR] [--sideband-unix PATH] [--no-notify]\n"
+                 "   or: {} --boot [--cmdline FILE] [--pci-root DIR]",
+                 log_name, log_name);
     return exit_usage;
 }
 
@@ -115,6 +150,10 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             o.notify = false;
             continue;
         }
+        if (arg == "--boot") {
+            o.boot = true;
+            continue;
+        }
         if (i + 1 >= args.size()) {
             return std::nullopt;
         }
@@ -135,6 +174,8 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             o.spdk_config = value;
         } else if (arg == "--cpus") {
             o.cpus = value;
+        } else if (arg == "--cmdline") {
+            o.cmdline = value;
         } else if (arg == "--pci-root") {
             o.pci_root = value;
         } else if (arg == "--sideband-unix") {
@@ -155,11 +196,84 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             return std::nullopt;
         }
     }
+    if (o.boot) {
+        // Everything else comes from the image and hull's command line.
+        const bool only_boot_options = o.functions == 0 && o.spdk_config.empty() && !o.addr &&
+                                       !o.helm_addr && !o.eid && !o.helm_eid && o.drives.empty() &&
+                                       o.format_drives.empty() && o.sideband_unix.empty() &&
+                                       o.notify;
+        return only_boot_options ? std::optional{o} : std::nullopt;
+    }
     if (o.functions == 0 || o.spdk_config.empty() || !o.addr || !o.helm_addr || !o.eid ||
         !o.helm_eid) {
         return std::nullopt;
     }
     return o;
+}
+
+auto slurp(const std::string& path) -> std::optional<std::string> {
+    std::ifstream in{path};
+    if (!in) {
+        return std::nullopt;
+    }
+    return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+}
+
+// --boot: the storage VM's own set-up, before SPDK starts. What failed.
+auto boot(Options& o) -> std::expected<void, std::string> {
+    const auto line = slurp(o.cmdline);
+    if (!line) {
+        return std::unexpected(o.cmdline + ": unreadable");
+    }
+    const auto b = proto::parse_storage_vm_cmdline(*line);
+    if (!b) {
+        return std::unexpected(o.cmdline + ": " + b.error());
+    }
+    o.functions = b->functions;
+    o.queues = b->queues.value_or(sb::default_queue_cap);
+    const auto a = proto::storage_vm_sideband_address(b->slot);
+    o.addr = a.addr;
+    o.helm_addr = a.helm_addr;
+    o.eid = a.eid;
+    o.helm_eid = a.helm_eid;
+    o.cpus = boot_reactor_mask;
+    if (::setenv("OPENSSL_CONF", boot_openssl_conf, 1) != 0) {
+        return std::unexpected(std::string{"setenv OPENSSL_CONF"});
+    }
+
+    // SPDK's memory: the pages hull's hugepages= reserved.
+    std::error_code ec;
+    std::filesystem::create_directories(hugepage_dir, ec);
+    if (::mount("hugetlbfs", hugepage_dir, "hugetlbfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                "pagesize=2M") != 0 &&
+        errno != EBUSY) {
+        return std::unexpected(std::format("mount {}: {}", hugepage_dir, std::strerror(errno)));
+    }
+
+    // The drives, each to vfio-pci; one that cannot be taken is left out.
+    std::vector<std::string> taken;
+    for (const auto& bdf : ak::oar::blk::find_nvme_drives(o.pci_root)) {
+        if (auto ok = ak::oar::blk::bind_to_vfio(o.pci_root, std::string{drivers_probe}, bdf);
+            !ok) {
+            std::println(stderr, "{}: drive {}", log_name, ok.error());
+            continue;
+        }
+        std::println(stderr, "{}: drive {} is {}", log_name, bdf,
+                     ak::oar::blk::drive_bdev(taken.size()));
+        o.found_drives.push_back(ak::oar::blk::drive_bdev(taken.size()));
+        taken.push_back(bdf);
+    }
+    std::filesystem::create_directories(std::string{boot_run_dir}, ec);
+    o.spdk_config = std::string{boot_run_dir} + "/spdk.json";
+    std::ofstream out{o.spdk_config, std::ios::trunc};
+    out << ak::oar::blk::spdk_drive_config(taken);
+    out.flush();
+    if (!out) {
+        return std::unexpected(o.spdk_config + ": cannot write");
+    }
+    std::println(stderr, "{}: storage VM {}, slot {}, {} function(s), {} drive(s)", log_name,
+                 b->number, b->slot, o.functions, taken.size());
+    return {};
 }
 
 // A connected stream to the host's notify port, or -1.
@@ -237,6 +351,8 @@ auto control(Context& ctx, spdk_thread* app) -> void {
     int notify = -1;
     if (o.notify) {
         // hull listens once it has the storage VM up; until then, retry.
+        std::println(stderr, "{}: dialling hull's notify port {}", log_name,
+                     proto::storage_vm_notify_port);
         while (!ctx.stop.load() && (notify = dial_notify()) < 0) {
             std::this_thread::sleep_for(std::chrono::seconds{1});
         }
@@ -247,6 +363,7 @@ auto control(Context& ctx, spdk_thread* app) -> void {
              .queue_cap = o.queues,
              .drives = o.drives,
              .format_drives = o.format_drives,
+             .found_drives = o.found_drives,
              .endpoints =
                  {.pci_root = o.pci_root, .notify_fd = notify, .vsock = true, .socket_dir = {}},
              .link = {.address = {.local_addr = static_cast<std::uint8_t>(*o.addr),
@@ -257,6 +374,11 @@ auto control(Context& ctx, spdk_thread* app) -> void {
                       .timeout = {}}},
             app);
         const int listener = service ? listen_sideband(o.sideband_unix) : -1;
+        if (service) {
+            for (const auto& d : (*service)->unassigned_drives()) {
+                std::println(stderr, "{}: drive {}: no volume store, unassigned", log_name, d);
+            }
+        }
         if (!service) {
             std::println(stderr, "{}: {}", log_name, service.error());
             ctx.exit_code = EXIT_FAILURE;
@@ -289,6 +411,11 @@ auto control(Context& ctx, spdk_thread* app) -> void {
 auto started(void* arg) -> void {
     auto* ctx = static_cast<Context*>(arg);
     spdk_thread* app = spdk_get_thread();
+    // What SPDK's configuration attached: the drives, as SPDK sees them.
+    for (spdk_bdev* b = spdk_bdev_first(); b != nullptr; b = spdk_bdev_next(b)) {
+        std::println(stderr, "{}: bdev {}: {} blocks of {} bytes", log_name, spdk_bdev_get_name(b),
+                     spdk_bdev_get_num_blocks(b), spdk_bdev_get_block_size(b));
+    }
     ctx->control = std::thread{[ctx, app] { control(*ctx, app); }};
 }
 
@@ -307,6 +434,12 @@ auto main(int argc, char** argv) -> int {
     }
     // A notify write to a host that hung up must not kill the process.
     static_cast<void>(std::signal(SIGPIPE, SIG_IGN));
+    if (opts->boot) {
+        if (auto ok = boot(*opts); !ok) {
+            std::println(stderr, "{}: {}", log_name, ok.error());
+            return EXIT_FAILURE;
+        }
+    }
     Context ctx;
     ctx.opts = std::move(*opts);
     g_ctx = &ctx;
@@ -318,6 +451,9 @@ auto main(int argc, char** argv) -> int {
     sopts.reactor_mask = ctx.opts.cpus.c_str();
     sopts.rpc_addr = nullptr;
     sopts.shutdown_cb = shutdown;
+    // No trace buffer: it is a POSIX shared memory object, and the storage
+    // VM image has no /dev/shm (nor anything that would read it).
+    sopts.num_entries = 0;
     // No bdev module reads a tenant's volume looking for partition tables
     // or RAID labels.
     spdk_bdev_opts bopts{};

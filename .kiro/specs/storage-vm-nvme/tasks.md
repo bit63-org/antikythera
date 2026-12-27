@@ -158,6 +158,27 @@ oar-blk's block layer.
     reproducibly; delivered in the helm disk boot slot and by
     `boot_image` kind `storage_vm`; measured and verified by hull-init
   - _Requirements: 1.2, 1.3, 5.6_
+  - 6a done: the image (design "The storage VM image").
+    `harbor/kernel/storage-vm.config` (own fragment, no NVMe or block
+    driver; check-config's storage-vm lists), `hull/build-storage-vm.sh`
+    (ak-card-init, `hull/storage-vm-init.conf`, ak-storage-vm; image =
+    vmlinux, descriptor kind storage-vm), `hull/storage-vm-smoke.sh`
+    (QEMU TCG with an emulated NVMe drive: boots, takes the drive with
+    vfio-pci no-IOMMU, SPDK attaches it as nvme0n1, dials hull; in
+    vfio-user.yml). hull boots a storage VM with `ak.storage_vm`,
+    `ak.slot`, `ak.functions` and `hugepages` on its command line
+    (`proto/storage_vm_boot.hpp`, `storage_vm_payload`); hull.conf's
+    storage-vm slot is now 0 to 111 (the sideband address 0x10 + slot).
+    `ak-storage-vm --boot` takes everything from it and loads stores on
+    the drives it finds (`StorageVmServiceConfig::found_drives`: a blank
+    drive is left unassigned). SPDK builds for x86-64-v2 (port-version
+    6): a native build on an AVX-512 host died with SIGILL in DPDK on
+    other CPUs. Default image `/.extra/sysext/storage-vm.raw`; hull-init
+    matches every storage VM's image against its descriptor at boot.
+  - 6b left: the helm disk slot carrying the storage VM image beside the
+    hull UKI and helm guest image (written, booted and kept together),
+    `boot_image` kind `storage_vm`, the installer's payload; formatting
+    a blank drive once the controller assigns it (no carrier yet).
 
 - [x] 7. AK bdev
   - SPDK bdev module over oar-blk's `BlockBackend` chain with a worker

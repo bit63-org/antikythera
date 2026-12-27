@@ -78,6 +78,7 @@ ak_add_test(virtio_blk_async_test    SOURCES virtio_blk_async_test.cpp    LIBS a
 # storage-vm-nvme task 7: the volume engine behind the AK bdev.
 ak_add_test(volume_engine_test       SOURCES volume_engine_test.cpp       LIBS ak::oar_blk)
 ak_add_test(drive_health_test        SOURCES drive_health_test.cpp        LIBS ak::oar_blk)
+ak_add_test(storage_vm_drives_test   SOURCES storage_vm_drives_test.cpp   LIBS ak::oar_blk)
 ak_add_test(file_backend_test        SOURCES file_backend_test.cpp        LIBS ak::oar_blk)
 ak_add_test(net_role_test            SOURCES net_role_test.cpp            LIBS ak::oar_net_role ak::hull OpenSSL::Crypto)
 ak_add_test(guest_port_test          SOURCES guest_port_test.cpp          LIBS ak::oar_net_role ak::hull OpenSSL::Crypto)
@@ -181,6 +182,7 @@ ak_add_test(proto_envelope_test   SOURCES proto_envelope_test.cpp   LIBS ak::pro
 ak_add_test(proto_map_update_test SOURCES proto_map_update_test.cpp LIBS ak::proto)
 ak_add_test(proto_ec2_id_test     SOURCES proto_ec2_id_test.cpp     LIBS ak::proto)
 ak_add_test(proto_storage_vm_layout_test SOURCES proto_storage_vm_layout_test.cpp LIBS ak::proto)
+ak_add_test(proto_storage_vm_boot_test SOURCES proto_storage_vm_boot_test.cpp LIBS ak::proto)
 ak_add_test(proto_report_test     SOURCES proto_report_test.cpp     LIBS ak::proto ak::helm)
 ak_add_test(proto_link_test       SOURCES proto_link_test.cpp       LIBS ak::proto)
 ak_add_test(proto_volume_test     SOURCES proto_volume_test.cpp     LIBS ak::proto)

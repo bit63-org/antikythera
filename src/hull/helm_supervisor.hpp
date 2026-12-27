@@ -106,6 +106,8 @@ enum class HelmImageError : std::uint8_t {
 
 // Reads `image` and its descriptor beside it (as load_helm_guest_image
 // below) and matches them, without the signature.
+[[nodiscard]] auto inspect_host_image(proto::HostImageKind kind, const std::filesystem::path& image)
+    -> std::expected<proto::HostImage, HelmImageError>;
 [[nodiscard]] auto inspect_helm_guest_image(const std::filesystem::path& image)
     -> std::expected<proto::HostImage, HelmImageError>;
 

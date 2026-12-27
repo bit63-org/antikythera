@@ -279,6 +279,20 @@ auto main(int argc, char** argv) -> int {
             "hull-init: helm guest image version %llu, %llu bytes, matches its descriptor\n",
             static_cast<unsigned long long>(image->image_version),
             static_cast<unsigned long long>(image->size));
+        // The slot's storage VM image, measured with it (storage-vm-nvme
+        // task 6); hull-agent checks its signature before a storage VM
+        // boots from it.
+        for (const auto& rule : config->kvm->storage_vms) {
+            const auto sv = inspect_host_image(ak::proto::HostImageKind::storage_vm, rule.image);
+            if (!sv) {
+                die(rule.image.string() + ": " + to_string(sv.error()));
+            }
+            std::printf(
+                "hull-init: storage VM %u image version %llu, %llu bytes, matches its "
+                "descriptor\n",
+                unsigned{rule.number}, static_cast<unsigned long long>(sv->image_version),
+                static_cast<unsigned long long>(sv->size));
+        }
         if (const auto pcr = read_pcr_sha256(opt.sysfs, helm_guest_pcr)) {
             std::printf("hull-init: PCR %u sha256 %s\n", unsigned{helm_guest_pcr}, pcr->c_str());
         }

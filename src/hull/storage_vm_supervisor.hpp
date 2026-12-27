@@ -65,6 +65,7 @@
 #include "hull/vmm_launcher.hpp"
 #include "proto/host_image.hpp"
 #include "proto/report.hpp"
+#include "proto/storage_vm_boot.hpp"
 #include "proto/storage_vm_layout.hpp"
 
 namespace ak::hull {
@@ -79,6 +80,12 @@ namespace ak::hull {
 [[nodiscard]] auto load_storage_vm_image(const std::filesystem::path& image,
                                          const SignatureVerifier& image_keys)
     -> std::expected<proto::HostImage, HelmImageError>;
+
+// How storage VM `rule` boots from its verified image: the image as the
+// kernel and, on its command line, what the image cannot know
+// (proto/storage_vm_boot.hpp: its number, slot and functions, and 2 MiB
+// pages for half its memory).
+[[nodiscard]] auto storage_vm_payload(const StorageVmRule& rule) -> BootPayload;
 
 // --- Numbers ----------------------------------------------------------------------
 

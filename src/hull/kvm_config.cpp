@@ -8,6 +8,7 @@
 #include <set>
 
 #include "hull/host_setup.hpp"
+#include "proto/storage_vm_boot.hpp"
 
 namespace ak::hull {
 
@@ -399,9 +400,10 @@ auto KvmConfigParser::storage_vm(std::span<const std::string_view> w) -> Result 
             rule.memory_mib = *m;
             have_memory = true;
         } else if (key == "slot" && !have_slot) {
-            const auto slot = decimal<unsigned>(value, 0xFE);
+            // Its sideband addresses are 0x10 + slot (proto/storage_vm_boot.hpp).
+            const auto slot = decimal<unsigned>(value, proto::max_storage_vm_slot);
             if (!slot) {
-                return bad("bad storage-vm slot");
+                return bad("storage-vm slot is 0 to 111");
             }
             rule.slot = static_cast<std::uint8_t>(*slot);
             have_slot = true;

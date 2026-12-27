@@ -104,6 +104,9 @@ build also works against system packages. See
   write-protects a namespace whose bdev takes no writes (read-only
   attachments). It builds against the libvfio-user
   port's commit and patches, not its own submodule copy. Static.
+  Built for `-march=x86-64-v2` (SPDK's and DPDK's default is `native`):
+  the storage VM image is one file for every server of a release, and a
+  native build on a host with AVX-512 dies with SIGILL elsewhere.
 - **Prerequisites**: `nasm`, `python3-pyelftools`, `python3-tabulate`,
   `libaio-dev`, `libnuma-dev`, `uuid-dev`, `autoconf`, `automake`,
   `libtool`, plus what libvfio-user needs. libuuid comes from the
@@ -226,6 +229,11 @@ build also works against system packages. See
 - A kvm host's helm guest image (`hull/build-helm-guest.sh`,
   `hull/helm-guest-smoke.sh`, helm-kvm-guests task 12) needs the
   helm-guest kernel variant and the same QEMU; nothing new.
+- The storage VM image (`hull/build-storage-vm.sh`,
+  `hull/storage-vm-smoke.sh`, storage-vm-nvme task 6) needs the
+  storage-vm kernel variant, a build tree with SPDK (`ak-storage-vm`;
+  see "SPDK") and the same QEMU, whose emulated NVMe drive SPDK's own
+  driver takes in the smoke; nothing new.
 
 ### NVIDIA virtio-net controller — vendored into the card image
 - **Status**: not yet vendored. `card/vendor.manifest` lists vendored

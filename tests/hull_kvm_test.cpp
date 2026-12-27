@@ -497,6 +497,10 @@ BOOST_AUTO_TEST_CASE(load_reads_the_image_and_its_descriptor,
     // Matched without the keys (hull-init's boot report, task 10c), and
     // caught when the image is not the descriptor's.
     BOOST_TEST(ak::hull::inspect_helm_guest_image(img).has_value());
+    // A helm guest's descriptor is no storage VM's (hull-init checks each
+    // storage VM image with its own kind).
+    BOOST_TEST((ak::hull::inspect_host_image(ak::proto::HostImageKind::storage_vm, img).error() ==
+                HelmImageError::wrong_kind));
     auto other = s.image;
     other.back() ^= std::byte{1};
     write(img, other);
@@ -1004,7 +1008,8 @@ BOOST_AUTO_TEST_CASE(storage_vm_lines_are_strict,
     BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 0") == "storage-vm functions is 1 to 64");
     BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 65") ==
                "storage-vm functions is 1 to 64");
-    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 255 functions 2") == "bad storage-vm slot");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 255 functions 2") == "storage-vm slot is 0 to 111");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 112 functions 2") == "storage-vm slot is 0 to 111");
     BOOST_TEST(vm("storage-vm 1 cpus 6-8 memory 0 slot 9 functions 2") == "bad storage-vm memory");
     BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 2 image rel.img") ==
                "storage-vm image is not an absolute normal path");

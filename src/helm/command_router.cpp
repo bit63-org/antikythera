@@ -278,7 +278,11 @@ auto CommandRouter::replay_attachments(std::uint8_t slot) -> void {
             _reports->report(proto::HostFaultReport{
                 .code = proto::FaultCode::device_lost, .slot = slot, .detail = volume});
         };
-        if (port == nullptr || is_image_volume(volume)) {
+        const bool virtio_on_storage_vm =
+            _storage_vm_slots.contains(slot) &&
+            oar::BlkConfig{.interface = guest_interface(a)}.guest_interface() ==
+                proto::GuestBlockInterface::virtio_blk;
+        if (port == nullptr || is_image_volume(volume) || virtio_on_storage_vm) {
             lost();
             continue;
         }
@@ -2023,9 +2027,15 @@ auto CommandRouter::on_event(const mailbox::Body& body) -> void {
     } else if (const auto* f = std::get_if<mailbox::HostFault>(&body)) {
         _reports->report(proto::HostFaultReport{
             .code = static_cast<proto::FaultCode>(f->code), .slot = f->slot, .detail = f->detail});
-        if (f->code == mailbox::FaultCode::device_lost && port_for(f->slot) != nullptr &&
-            _config.on_role_lost) {
-            _config.on_role_lost(f->slot);
+        if (f->code == mailbox::FaultCode::device_lost && port_for(f->slot) != nullptr) {
+            // A storage VM's loss carries its reason in the high word; a
+            // software board's is a bare wait status.
+            if ((f->detail >> 32U) != 0) {
+                _storage_vm_slots.insert(f->slot);
+            }
+            if (_config.on_role_lost) {
+                _config.on_role_lost(f->slot);
+            }
         }
         if (f->code == mailbox::FaultCode::agent_restarted) {
             ++_stats.agent_restarts;

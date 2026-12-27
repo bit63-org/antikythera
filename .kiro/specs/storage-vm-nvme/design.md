@@ -437,11 +437,48 @@ with the old storage VM, so helm reports it device_lost (detail = the
 volume ID) for the controller to detach rather than give the guest an
 overlay it cannot read.
 
-An image update is the same, started on purpose. SPDK's vfio-user
-transport also supports vfio-user live migration of controller state; a
-later task can save each controller's state from the old storage VM and
-restore it into the new one, so a planned update shows the guest no
-reset at all.
+An image update is the same, started on purpose.
+
+As built (task 11c): a virtio-blk volume on a storage VM is not
+replayed. The relay keeps the guest's device, but Linux's virtio-blk has
+no recovery for a device that lost its ring state (it ignores
+`DEVICE_NEEDS_RESET`), so helm reports the volume device_lost for the
+controller to detach. Ring resume is a follow-up in tasks.md.
+
+### Carrying controller state (paper check, task 11c)
+
+Requirement 7.5 allows a later task to carry each controller's state
+across a planned update, so the guest sees no reset. Checked against
+the pinned versions:
+
+- **SPDK v26.09 has no vfio-user migration.** Its changelog records the
+  old code's removal: it targeted libvfio-user's v1 interface, never
+  worked, and SPDK plans to add v2-style support later. Nothing in
+  `lib/nvmf/vfio_user.c` saves or restores a controller.
+- **libvfio-user (our pin) has the v2 interface**: `DEVICE_FEATURE` for
+  the state machine (running, stop, stop-copy, resuming) and
+  `MIG_DATA_READ` / `MIG_DATA_WRITE` for the data, behind
+  `vfu_setup_device_migration_callbacks`.
+- **Cloud Hypervisor is not involved.** Its `VfioUserPciDevice`
+  snapshots only its own PCI state, and the tenant's VMM does not move.
+  The relay is the migration driver instead: it moves the old storage VM
+  to stop-copy, reads each controller's state, starts the new storage VM
+  in resuming, writes the state, and moves it to running, holding the
+  tenant's messages meanwhile as it already does while replaying.
+- **What the state is**: the shadowed registers the relay already
+  keeps, plus each queue pair's base, size, head, tail and phase, the
+  shadow doorbell addresses, outstanding AERs and the namespace list.
+  The DMA maps and interrupts are replayed as today. The queues are in
+  tenant memory, so commands the old storage VM had fetched but not
+  completed must be drained before stop-copy (stop accepting doorbells,
+  wait for completions), or their state carried too.
+- **Only for planned updates.** A crash leaves no state to read, so
+  crash recovery stays the reset path above.
+
+Verdict: feasible, but it needs an SPDK patch adding v2 migration to the
+nvmf vfio-user transport (most of the work) and a migration step in the
+relay. Neither is needed for Requirement 7.1-7.4. It is left until
+upstream SPDK re-adds support or a planned-update trigger exists.
 
 ## CPU and memory
 

@@ -414,7 +414,12 @@ Task 8 built this in `card/init.conf`, `ak-card-init` and
   so a role over its limit is killed whole and init restarts only it.
   The data-role services join `init.conf` with their card modes
   (dpu-profiles guest NIC and volume tasks) and the vendored controller
-  (task 13); their cgroups and limits are already there.
+  (task 13); their cgroups and limits are already there. helm does not
+  launch them: a helm.conf `slot` with a socket and no ARGV (bluefield2
+  only) is a board init runs, link-ready while a socket listens on that
+  path (`/proc/net/unix`; a dead role's socket file stays behind), and a
+  new listening socket reads as one drop, so a role init restarted
+  between two checks is recovered and its new sideband opened.
 - Restarts: init rewrites `/run/ak-card/roles` (`role NAME CGROUP
   RESTARTS`, renamed into place) whenever it starts a service; helm
   maps the service names helm, oar-net, oar-blk, virtio-net and system

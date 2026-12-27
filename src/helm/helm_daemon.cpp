@@ -3026,6 +3026,9 @@ auto HelmDaemon::on_slot_recovered(SlotNumber slot) -> void {
     if (attach(*state)) {
         _router.slot_power_cycled(slot);
     }
+    if (_config.on_slot_change) {
+        _config.on_slot_change(slot, true);
+    }
 }
 
 auto HelmDaemon::on_slot_faulted(SlotNumber slot) -> void {
@@ -3035,6 +3038,9 @@ auto HelmDaemon::on_slot_faulted(SlotNumber slot) -> void {
     }
     detach(*state);
     state->pending = false;  // powered off: nothing to retry until it recovers
+    if (_config.on_slot_change) {
+        _config.on_slot_change(slot, false);
+    }
     report(
         proto::HostFaultReport{.code = proto::FaultCode::device_lost, .slot = slot, .detail = 0});
 }

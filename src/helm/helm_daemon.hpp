@@ -392,6 +392,9 @@ struct DaemonConfig {
     std::function<void(const std::expected<HostBoot, HostBootFailure>&)> on_host_boot;
     // Called on the loop thread after a scheduled boot (schedule_boot).
     std::function<void(const BootResult&)> on_boot;
+    // Called on the loop thread when the sequencer recovers or faults a
+    // slot after boot (`recovered` false: faulted), for helm's log.
+    std::function<void(SlotNumber, bool recovered)> on_slot_change;
     // The boot cache's state (cold-start Requirement 8.2), read on the loop
     // thread at construction and before every publish; boot_cache() hands
     // the newest to other threads. Empty: no boot_cache reports.

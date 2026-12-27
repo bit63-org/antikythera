@@ -468,6 +468,10 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // host_power records (server-provisioning Requirement 3) under the
     // same controller keys.
     daemon_config.controller_keys = verifier.get();
+    daemon_config.on_slot_change = [](helm::SlotNumber slot, bool recovered) {
+        std::println(stderr, "{}: slot {}: {}", log_name, unsigned{slot},
+                     recovered ? "recovered, its sideband reopened" : "faulted");
+    };
     if (verifier && cfg.cell_id) {
         daemon_config.on_cell_key = [v = verifier.get()](std::span<const std::byte> frame) {
             v->install_cell_key(frame);

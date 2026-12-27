@@ -71,7 +71,6 @@
 #include <vector>
 
 #include "hull/jail.hpp"
-#include "hull/storage_relay/relay_jail.hpp"
 #include "hull/storage_relay_host.hpp"
 #include "hull/storage_vm_supervisor.hpp"
 #include "hull/vm_supervisor.hpp"
@@ -134,7 +133,7 @@ public:
         : _uids{&uids},
           _executable{std::move(executable)},
           _stderr_fd{stderr_fd},
-          _library_paths{storage_relay::shared_library_paths()} {}
+          _library_paths{shared_library_paths()} {}
     [[nodiscard]] auto launch(std::uint8_t number, const std::filesystem::path& control_socket)
         -> std::expected<std::unique_ptr<RelayProcess>, int> override;
 

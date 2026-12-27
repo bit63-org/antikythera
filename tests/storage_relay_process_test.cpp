@@ -478,10 +478,10 @@ BOOST_AUTO_TEST_CASE(library_paths_that_exist, *boost::unit_test::timeout(unit_t
     fs::create_directories(root / "lib64");
     std::ofstream{root / "lib64" / "ld-linux-x86-64.so.2"} << "";
     fs::create_directories(root / "lib" / "x86_64-linux-gnu");
-    const auto paths = sr::shared_library_paths(root);
+    const auto paths = ak::hull::shared_library_paths(root);
     BOOST_TEST_REQUIRE(paths.size() == 2U);
     BOOST_TEST((paths[0] == "/lib64/ld-linux-x86-64.so.2"));
     BOOST_TEST((paths[1] == "/lib/x86_64-linux-gnu"));
-    BOOST_TEST(sr::shared_library_paths(root / "missing").empty());
+    BOOST_TEST(ak::hull::shared_library_paths(root / "missing").empty());
     fs::remove_all(root);
 }

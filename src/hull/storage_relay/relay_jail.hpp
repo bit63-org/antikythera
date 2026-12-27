@@ -31,11 +31,4 @@ struct RelayJail {
 
 [[nodiscard]] auto relay_jail_spec(const RelayJail& jail) -> JailSpec;
 
-// The ELF interpreter and the library directories under `root` a dynamic
-// build loads from (where card/lib.sh's copy_libs installs them), those
-// that exist, as absolute paths. Landlock refuses a rule for a missing
-// path, so only these.
-[[nodiscard]] auto shared_library_paths(const std::filesystem::path& root = "/")
-    -> std::vector<std::filesystem::path>;
-
 }  // namespace ak::hull::storage_relay

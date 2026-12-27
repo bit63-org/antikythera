@@ -132,8 +132,10 @@ public:
 
 class JailedBoardLauncher final : public BoardLauncher {
 public:
+    // The jail also opens the host's shared library paths: the boards are
+    // dynamic builds.
     JailedBoardLauncher(BoardLaunchConfig config, UidPool& uids)
-        : _config{std::move(config)}, _uids{&uids} {}
+        : _config{std::move(config)}, _uids{&uids}, _library_paths{shared_library_paths()} {}
 
     [[nodiscard]] auto launch(const BoardRule& rule)
         -> std::expected<std::unique_ptr<BoardProcess>, LaunchFailure> override;
@@ -141,6 +143,7 @@ public:
 private:
     BoardLaunchConfig _config;
     UidPool* _uids;
+    std::vector<std::filesystem::path> _library_paths;
 };
 
 // A board exited and was started again (or is waiting to be).

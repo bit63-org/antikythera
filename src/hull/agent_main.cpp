@@ -412,8 +412,14 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     StorageVmSupervisor storage_vms{{.vms = std::move(*storage_plans)}, storage_launcher};
     JailedRelayLauncher relay_launcher{uids, opt.storage_relay,
                                        opt.vmm_stderr ? STDERR_FILENO : -1};
-    StorageAttach storage_attach{
-        {.run_dir = opt.run_dir / "storage"}, storage_vms, relay_launcher, storage_numbers};
+    StorageAttach storage_attach{{.run_dir = opt.run_dir / "storage",
+                                  .log =
+                                      [](const std::string& line) {
+                                          std::fprintf(stderr, "hull-agent: %s\n", line.c_str());
+                                      }},
+                                 storage_vms,
+                                 relay_launcher,
+                                 storage_numbers};
     StorageVmHost storage_host{{.numbers = storage_numbers,
                                 .log =
                                     [](const std::string& line) {

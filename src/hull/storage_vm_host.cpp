@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <variant>
@@ -162,6 +163,23 @@ auto StorageVmHost::take_faults() -> std::vector<helm::mailbox::HostFault> {
 auto StorageVmHost::step() -> void {
     read_heartbeats();
     (void)_vms->poll();
+    // Every launch is logged: a VM whose launch keeps failing prints
+    // nothing of its own, and its retries would otherwise be silent.
+    for (const auto& l : _vms->take_launches()) {
+        const auto n = std::to_string(l.number);
+        if (!l.failure) {
+            say("storage VM " + n + " VMM started");
+            continue;
+        }
+        std::string why = to_string(l.failure->error);
+        if (!l.failure->detail.empty()) {
+            why += ": " + l.failure->detail;
+        }
+        if (l.failure->sys_errno != 0) {
+            why += std::string{" ("} + std::strerror(l.failure->sys_errno) + ")";
+        }
+        say("storage VM " + n + " launch failed: " + why);
+    }
     for (const auto& e : _vms->take_events()) {
         if (const auto* up = std::get_if<StorageVmUp>(&e)) {
             if (!claim_vsock_socket(up->vsock_socket)) {

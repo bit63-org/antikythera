@@ -357,6 +357,14 @@ public:
     // without an fd waking it.
     [[nodiscard]] auto retry_deadline() const -> std::optional<Clock::time_point>;
     [[nodiscard]] auto take_events() -> std::vector<StorageVmEvent>;
+    // Each launch since the last call, in order: the VM's number and,
+    // when it failed, why. Only for the agent's log; a failed launch is
+    // retried on its own.
+    struct LaunchAttempt {
+        std::uint8_t number{0};
+        std::optional<LaunchFailure> failure;
+    };
+    [[nodiscard]] auto take_launches() -> std::vector<LaunchAttempt>;
     [[nodiscard]] auto stats() const noexcept -> const StorageVmStats& { return _stats; }
 
     auto set_clock(std::function<Clock::time_point()> now) -> void { _now = std::move(now); }
@@ -401,6 +409,7 @@ private:
     std::uint32_t _heartbeat_misses;
     std::chrono::milliseconds _heartbeat_grace;
     std::deque<StorageVmEvent> _events;
+    std::vector<LaunchAttempt> _launches;
     StorageVmStats _stats;
     std::function<Clock::time_point()> _now{[] { return Clock::now(); }};
 };

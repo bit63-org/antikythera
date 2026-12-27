@@ -518,9 +518,11 @@ auto StorageVmSupervisor::poll() -> bool {
         ++_stats.launched;
         if (!vm) {
             ++_stats.launch_failures;
+            _launches.push_back({.number = v.plan.rule.number, .failure = vm.error()});
             v.retry_at = now + _retry;
             continue;
         }
+        _launches.push_back({.number = v.plan.rule.number, .failure = std::nullopt});
         v.vm = std::move(*vm);
         v.retry_at.reset();
         changed = true;
@@ -688,6 +690,10 @@ auto StorageVmSupervisor::retry_deadline() const -> std::optional<Clock::time_po
         }
     }
     return soonest;
+}
+
+auto StorageVmSupervisor::take_launches() -> std::vector<LaunchAttempt> {
+    return std::exchange(_launches, {});
 }
 
 auto StorageVmSupervisor::take_events() -> std::vector<StorageVmEvent> {

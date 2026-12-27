@@ -589,6 +589,7 @@ BOOST_AUTO_TEST_CASE(an_exit_is_reaped_and_restarted_with_its_windows,
     BOOST_TEST(std::get<StorageVmLost>(events[0]).number == 1);
     BOOST_TEST(h.supervisor.stats().exits == 1U);
     // Not before the retry time.
+    static_cast<void>(h.supervisor.take_launches());
     const auto launches = h.launcher.launches.size();
     static_cast<void>(h.supervisor.poll());
     BOOST_TEST(h.launcher.launches.size() == launches);
@@ -601,6 +602,12 @@ BOOST_AUTO_TEST_CASE(an_exit_is_reaped_and_restarted_with_its_windows,
     BOOST_TEST(h.supervisor.stats().launch_failures == 1U);
     h.now += std::chrono::seconds{1};
     BOOST_TEST(h.supervisor.poll());
+    // Both launches are reported for the log, the failed one with why.
+    const auto attempts = h.supervisor.take_launches();
+    BOOST_TEST_REQUIRE(attempts.size() == 2U);
+    BOOST_TEST(attempts[0].number == 1);
+    BOOST_TEST(attempts[0].failure.has_value());
+    BOOST_TEST(!attempts[1].failure.has_value());
     BOOST_TEST(!h.supervisor.retry_deadline().has_value());
     h.boot(1);
     // Back, recovering, with the tenant's window there again.

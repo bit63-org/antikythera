@@ -234,11 +234,12 @@ struct HelmTpm {
 class JailedHelmGuestLauncher final : public HelmGuestLauncher {
 public:
     JailedHelmGuestLauncher(VmmLauncher& vmm, BootPayload payload, std::filesystem::path run_dir,
-                            std::optional<HelmTpm> tpm = std::nullopt)
+                            std::optional<HelmTpm> tpm = std::nullopt, bool serial_tty = false)
         : _vmm{&vmm},
           _payload{std::move(payload)},
           _run_dir{std::move(run_dir)},
-          _tpm{std::move(tpm)} {}
+          _tpm{std::move(tpm)},
+          _serial_tty{serial_tty} {}
 
     [[nodiscard]] auto launch(std::uint8_t guest, const HelmSeat& seat)
         -> std::expected<std::unique_ptr<HelmGuestVm>, LaunchFailure> override;
@@ -248,6 +249,7 @@ private:
     BootPayload _payload;
     std::filesystem::path _run_dir;
     std::optional<HelmTpm> _tpm;
+    bool _serial_tty;  // the guest's serial on the VMM's stdout (debug)
 };
 
 // What a seat's guest is given: its allocation, in the form the jailed

@@ -65,7 +65,8 @@ auto vm_config_json(const Allocation& allocation, const BootPayload& payload,
             j += ",\"initramfs\":" + json::quote(payload.initramfs.native());
         }
     }
-    j += "},\"serial\":{\"mode\":\"Off\"},\"console\":{\"mode\":\"Off\"}";
+    j += extras.serial_tty ? "},\"serial\":{\"mode\":\"Tty\"}" : "},\"serial\":{\"mode\":\"Off\"}";
+    j += ",\"console\":{\"mode\":\"Off\"}";
     if (!extras.ivshmem.empty()) {
         j += ",\"ivshmem\":[";
         for (std::size_t i = 0; i < extras.ivshmem.size(); ++i) {

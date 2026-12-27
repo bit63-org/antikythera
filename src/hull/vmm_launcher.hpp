@@ -155,6 +155,7 @@ struct VmmLaunchConfig {
     std::chrono::milliseconds start_timeout{std::chrono::seconds{10}};
     std::chrono::milliseconds api_timeout{std::chrono::seconds{10}};
     int stderr_fd{-1};  // the VMM's stderr; -1: /dev/null
+    int stdout_fd{-1};  // the VMM's stdout (a guest serial in Tty mode); -1: /dev/null
 };
 
 class JailedVmmLauncher final : public VmmLauncher {

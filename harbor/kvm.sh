@@ -367,11 +367,24 @@ cmd_down() {
     log "L1 stopped"
 }
 
+# On a failed smoke, the end of L1's console goes to stdout: hull's
+# lines, Cloud Hypervisor's stderr and the helm guest's own serial
+# console (the debug image's --vmm-stderr), so a CI log shows why
+# without the artifact.
+smoke_exit() {
+    local rc=$?
+    if ((rc != 0)) && [[ -f "${run}/console.log" ]]; then
+        log "L1 console, last 300 lines:"
+        tr -d '\r' <"${run}/console.log" | grep -av "Could not get VFIO IRQ info" | tail -n 300
+    fi
+    cmd_down
+}
+
 cmd_smoke() {
     load_env
     [[ "${KVM_ACCEL}" == kvm ]] ||
         die "smoke needs /dev/kvm with nested virtualization: L1's hull runs Cloud Hypervisor"
-    trap cmd_down EXIT
+    trap smoke_exit EXIT
     cmd_install
     cmd_up
     local pcr11

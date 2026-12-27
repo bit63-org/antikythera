@@ -292,6 +292,21 @@ BOOST_AUTO_TEST_CASE(vm_config_pins_vcpus_and_uses_huge_pages,
     BOOST_TEST(payload->find("firmware") == nullptr);
 }
 
+BOOST_AUTO_TEST_CASE(a_debug_guest_serial_goes_to_the_vmm_tty,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const ak::hull::Allocation a{.vm_id = 7, .vcpus = 1, .cpus = {4}, .hugepages = 1};
+    const ak::hull::BootPayload p{
+        .firmware = {}, .kernel = "/boot/vmlinux", .cmdline = {}, .initramfs = {}};
+    const auto serial_mode = [&](bool tty) {
+        const auto doc = json::parse(ak::hull::vm_config_json(a, p, {.serial_tty = tty}));
+        BOOST_TEST_REQUIRE(doc.has_value());
+        BOOST_TEST(*doc->find("console")->find("mode")->as_string() == "Off");
+        return std::string{*doc->find("serial")->find("mode")->as_string()};
+    };
+    BOOST_TEST(serial_mode(false) == "Off");
+    BOOST_TEST(serial_mode(true) == "Tty");
+}
+
 BOOST_AUTO_TEST_CASE(argv_and_device_ids, *boost::unit_test::timeout(unit_timeout_seconds)) {
     BOOST_TEST((ak::hull::ch_argv("/usr/bin/cloud-hypervisor") ==
                 std::vector<std::string>{"/usr/bin/cloud-hypervisor", "--api-socket", "fd=3",

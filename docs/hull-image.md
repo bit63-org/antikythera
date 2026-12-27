@@ -43,7 +43,7 @@ gives what follows its `--` to hull-init, which passes `--firmware` on
 to the agent; the kernel stops at a second `--`, so nothing after one
 would reach hull-init). `--vmm-stderr`, for test images, adds the agent
 option of that name the same way, so the VMMs' errors reach the
-console. `--cmdline-extra` adds what depends on the machine:
+console, and on a kvm host each helm guest's serial console too. `--cmdline-extra` adds what depends on the machine:
 the 1 GiB page count, the isolated guest cores and, for a host whose
 `hull.conf` says `server-id cmdline`, `hull.server_id=`. Under Secure
 Boot the stub ignores any command line from the boot loader, so this is

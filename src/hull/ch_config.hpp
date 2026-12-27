@@ -98,6 +98,10 @@ struct VmExtras {
     std::uint16_t pci_segments{1};
     // ivshmem devices in the configuration, so they exist at boot.
     std::vector<IvshmemDevice> ivshmem{};
+    // The guest's serial port on the VMM's stdout (Cloud Hypervisor's Tty
+    // mode) instead of off: a debug build's helm guest console
+    // (hull-agent --vmm-stderr). Off everywhere else.
+    bool serial_tty{false};
     friend auto operator==(const VmExtras&, const VmExtras&) -> bool = default;
 };
 

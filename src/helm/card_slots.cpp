@@ -323,7 +323,8 @@ auto EmmcSlotStorage::write_root(proto::CardSlot slot, std::span<const std::byte
 }
 
 auto write_esp_files(const std::filesystem::path& esp_device, const std::filesystem::path& esp_dir,
-                     bool mount_esp, std::span<const EspFile> files)
+                     bool mount_esp, std::span<const EspFile> files,
+                     std::span<const std::filesystem::path> remove)
     -> std::expected<void, SlotWriteError> {
     if (mount_esp) {
         std::error_code ec;
@@ -334,7 +335,21 @@ auto write_esp_files(const std::filesystem::path& esp_device, const std::filesys
         }
     }
     bool ok = true;
-    for (const auto& file : files) {
+    for (const auto& name : remove) {
+        const auto target = esp_dir / name;
+        std::error_code ec;
+        if (!std::filesystem::remove(target, ec) && ec) {
+            ok = false;
+            break;
+        }
+        const Fd dir{::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+        // A directory that is not there held nothing to remove.
+        if (dir.get() >= 0 && ::fsync(dir.get()) != 0) {
+            ok = false;
+            break;
+        }
+    }
+    for (const auto& file : ok ? files : std::span<const EspFile>{}) {
         const auto target = esp_dir / file.path;
         const auto tmp = std::filesystem::path{target.string() + ".new"};
         {

@@ -191,7 +191,7 @@ BOOST_AUTO_TEST_CASE(storage_target_is_beside_the_metadata_address) {
     BOOST_TEST(vs::storage_target_iscsi_port == 3260);
 }
 
-BOOST_AUTO_TEST_CASE(storage_vm_images_wait_for_the_helm_disk) {
+BOOST_AUTO_TEST_CASE(storage_vm_images_are_assigned_like_helm_guest_images) {
     proto::HostImage h{.key_id = 1,
                        .image_version = 2,
                        .size = 64ULL << 20,
@@ -201,11 +201,14 @@ BOOST_AUTO_TEST_CASE(storage_vm_images_wait_for_the_helm_disk) {
     auto b = proto::encode_host_image(h);
     BOOST_REQUIRE(b.has_value());
     BOOST_TEST((proto::decode_host_image(*b).value().kind == proto::HostImageKind::storage_vm));
-    // Task 6 delivers storage VM images in the helm disk's boot slot; until
-    // then helm cannot be assigned one.
+    // Task 6: helm takes storage VM images by boot_image and writes them
+    // to the helm disk's boot slot.
     const proto::BootImage assignment{
         .key_id = 1, .server_id = server, .assignment_version = 1, .image = h, .signature = {}};
-    BOOST_TEST((proto::encode_boot_image(assignment).error() == DecodeError::unknown_value));
+    const auto frame = proto::encode_boot_image(assignment);
+    BOOST_REQUIRE(frame.has_value());
+    BOOST_TEST(
+        (proto::decode_boot_image(*frame).value().image.kind == proto::HostImageKind::storage_vm));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

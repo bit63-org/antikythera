@@ -139,7 +139,7 @@ auto descriptor(std::span<const std::byte> img, proto::HostImageKind kind, std::
 }
 
 struct Written {
-    Bytes uki, guest, guest_descriptor;
+    Bytes uki, guest, guest_descriptor, storage_vm, storage_vm_descriptor;
 };
 
 class FakeStorage final : public helm::HelmDiskStorage {
@@ -152,7 +152,10 @@ public:
         slots[slot] = {
             .uki = {pair.uki.begin(), pair.uki.end()},
             .guest = {pair.guest.begin(), pair.guest.end()},
-            .guest_descriptor = {pair.guest_descriptor.begin(), pair.guest_descriptor.end()}};
+            .guest_descriptor = {pair.guest_descriptor.begin(), pair.guest_descriptor.end()},
+            .storage_vm = {pair.storage_vm.begin(), pair.storage_vm.end()},
+            .storage_vm_descriptor = {pair.storage_vm_descriptor.begin(),
+                                      pair.storage_vm_descriptor.end()}};
         return {};
     }
     std::map<DiskSlot, Written> slots;
@@ -230,11 +233,17 @@ struct Fixture {
     }
 
     auto offer(std::span<const std::byte> uki, std::span<const std::byte> guest,
-               std::uint64_t version = 1) -> DiskUpdateResult {
+               std::uint64_t version = 1, std::span<const std::byte> storage_vm = {})
+        -> DiskUpdateResult {
         layer[digest_of(uki)].assign(uki.begin(), uki.end());
         layer[digest_of(guest)].assign(guest.begin(), guest.end());
+        Bytes sv;
+        if (!storage_vm.empty()) {
+            layer[digest_of(storage_vm)].assign(storage_vm.begin(), storage_vm.end());
+            sv = descriptor(storage_vm, proto::HostImageKind::storage_vm, version);
+        }
         return updater->apply(descriptor(uki, proto::HostImageKind::hull, version),
-                              descriptor(guest, proto::HostImageKind::helm_guest, version), {});
+                              descriptor(guest, proto::HostImageKind::helm_guest, version), sv, {});
     }
 
     FakeEfi efi;
@@ -298,6 +307,26 @@ BOOST_AUTO_TEST_CASE(a_slot_is_the_uki_with_its_extra_files) {
     BOOST_TEST(!fs::exists(s.dir / "EFI/ak/hull-b.efi.new"));
     BOOST_TEST(!fs::exists(s.dir / "EFI/ak/hull-a.efi"));
     BOOST_TEST(helm::helm_slot_extra_dir(DiskSlot::a) == fs::path{"EFI/ak/hull-a.efi.extra.d"});
+    // storage-vm-nvme task 6: with a storage VM image it is in the slot
+    // too; a later write without one takes the old one out.
+    const Bytes sv(150, std::byte{'S'});
+    const Bytes sv_desc(100, std::byte{'E'});
+    BOOST_TEST_REQUIRE(storage
+                           .write_slot(DiskSlot::b, {.uki = uki,
+                                                     .guest = guest,
+                                                     .guest_descriptor = desc,
+                                                     .storage_vm = sv,
+                                                     .storage_vm_descriptor = sv_desc})
+                           .has_value());
+    BOOST_TEST(slurp(s.dir / "EFI/ak/hull-b.efi.extra.d/storage-vm.raw") == std::string(150, 'S'));
+    BOOST_TEST(slurp(s.dir / "EFI/ak/hull-b.efi.extra.d/storage-vm.raw.akhi.raw") ==
+               std::string(100, 'E'));
+    BOOST_TEST_REQUIRE(
+        storage.write_slot(DiskSlot::b, {.uki = uki, .guest = guest, .guest_descriptor = desc})
+            .has_value());
+    BOOST_TEST(!fs::exists(s.dir / "EFI/ak/hull-b.efi.extra.d/storage-vm.raw"));
+    BOOST_TEST(!fs::exists(s.dir / "EFI/ak/hull-b.efi.extra.d/storage-vm.raw.akhi.raw"));
+    BOOST_TEST(fs::exists(s.dir / "EFI/ak/hull-b.efi.extra.d/helm-guest.raw"));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -379,18 +408,24 @@ BOOST_AUTO_TEST_CASE(bad_inputs_never_reach_a_slot) {
     const auto guest = image('G', 1);
     // Kinds swapped.
     BOOST_TEST((updater->apply(descriptor(guest, proto::HostImageKind::helm_guest, 1),
-                               descriptor(uki, proto::HostImageKind::hull, 1),
+                               descriptor(uki, proto::HostImageKind::hull, 1), {},
                                {}) == DiskUpdateResult::bad_image));
     // Not in the boot layer.
     BOOST_TEST((updater->apply(descriptor(uki, proto::HostImageKind::hull, 1),
-                               descriptor(guest, proto::HostImageKind::helm_guest, 1),
+                               descriptor(guest, proto::HostImageKind::helm_guest, 1), {},
                                {}) == DiskUpdateResult::fetch_failed));
     // Bytes that are not the descriptor's.
     layer[digest_of(uki)] = image('U', 7);
     layer[digest_of(guest)] = guest;
     BOOST_TEST((updater->apply(descriptor(uki, proto::HostImageKind::hull, 1),
-                               descriptor(guest, proto::HostImageKind::helm_guest, 1),
+                               descriptor(guest, proto::HostImageKind::helm_guest, 1), {},
                                {}) == DiskUpdateResult::digest_mismatch));
+    // A storage VM descriptor that is another kind's.
+    layer[digest_of(uki)] = uki;
+    BOOST_TEST((updater->apply(descriptor(uki, proto::HostImageKind::hull, 1),
+                               descriptor(guest, proto::HostImageKind::helm_guest, 1),
+                               descriptor(guest, proto::HostImageKind::helm_guest, 1),
+                               {}) == DiskUpdateResult::bad_image));
     BOOST_TEST(storage.slots.empty());
     BOOST_TEST(efi.vars.count("BootNext") == 0U);
 }
@@ -405,6 +440,48 @@ BOOST_AUTO_TEST_CASE(a_failed_write_leaves_the_slot_unknown_and_unarmed) {
     // Forgotten across a power cycle too: one descriptor alone is no pair.
     reopen();
     BOOST_TEST(!updater->slot_images(DiskSlot::b).hull.has_value());
+}
+
+// storage-vm-nvme task 6: the storage VM image is a third member of the
+// slot's set, written, recorded and kept with the pair.
+BOOST_AUTO_TEST_CASE(a_storage_vm_image_goes_with_the_pair) {
+    const auto uki = image('U', 1);
+    const auto guest = image('G', 1);
+    const auto sv = image('S', 1);
+    BOOST_TEST_REQUIRE((offer(uki, guest) == DiskUpdateResult::written));
+    BOOST_TEST(storage.slots.at(DiskSlot::b).storage_vm.empty());
+    // The same pair with a storage VM image is another set: B again.
+    BOOST_TEST((offer(uki, guest, 1, sv) == DiskUpdateResult::written));
+    BOOST_TEST((storage.slots.at(DiskSlot::b).storage_vm == sv));
+    BOOST_TEST((storage.slots.at(DiskSlot::b).storage_vm_descriptor ==
+                descriptor(sv, proto::HostImageKind::storage_vm, 1)));
+    BOOST_TEST((offer(uki, guest, 1, sv) == DiskUpdateResult::rearmed));
+    power_cycle();
+    // Known across the power cycle from the store, all three.
+    const auto& b = updater->slot_images(DiskSlot::b);
+    BOOST_TEST_REQUIRE(b.storage_vm.has_value());
+    BOOST_TEST((b.storage_vm->digest == digest_of(sv)));
+    BOOST_TEST((offer(uki, guest, 1, sv) == DiskUpdateResult::current));
+    // Dropping it is a change too, but not while B is on trial.
+    BOOST_TEST((offer(uki, guest) == DiskUpdateResult::on_trial));
+    // Promotion needs keep_image for each of the three.
+    BOOST_TEST(updater->keep(digest_of(uki), now).value());
+    BOOST_TEST(updater->keep(digest_of(guest), now).value());
+    auto st = updater->status().value();
+    BOOST_TEST(st.trial);
+    BOOST_TEST(!st.storage_vm_kept);
+    BOOST_TEST(order(efi.vars.at("BootOrder")) == (std::vector<std::uint16_t>{2, 4, 0}));
+    BOOST_TEST(updater->keep(digest_of(sv), now).value());
+    BOOST_TEST(!updater->status()->trial);
+    BOOST_TEST(order(efi.vars.at("BootOrder")) == (std::vector<std::uint16_t>{4, 2, 0}));
+    // A slot without one needs only the pair's.
+    BOOST_TEST((offer(image('U', 2), image('G', 2), 2) == DiskUpdateResult::written));
+    BOOST_TEST(storage.slots.at(DiskSlot::a).storage_vm.empty());
+    power_cycle();
+    BOOST_TEST(updater->status()->storage_vm_kept);
+    BOOST_TEST(updater->keep(digest_of(image('U', 2)), now).value());
+    BOOST_TEST(updater->keep(digest_of(image('G', 2)), now).value());
+    BOOST_TEST(!updater->status()->trial);
 }
 
 BOOST_AUTO_TEST_CASE(the_running_pair_is_left_alone) {

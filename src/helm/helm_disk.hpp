@@ -11,8 +11,11 @@
 //   ak-helm-esp    the host UEFI's ESP. Slot A is EFI/ak/hull-a.efi, the
 //                  signed hull UKI, with the helm guest image beside it
 //                  as hull-a.efi.extra.d/helm-guest.raw and its signed
-//                  descriptor as helm-guest.raw.akhi.raw; slot B the same
-//                  with "b". Boot entries "ak-helm-a" and "ak-helm-b".
+//                  descriptor as helm-guest.raw.akhi.raw, and on a host
+//                  with storage VMs the storage VM image as
+//                  storage-vm.raw with storage-vm.raw.akhi.raw
+//                  (storage-vm-nvme task 6); slot B the same with "b".
+//                  Boot entries "ak-helm-a" and "ak-helm-b".
 //   ak-helm-store  helm's sealed store (raw, at least 2 GiB)
 //   ak-helm-state  helm's files (ext4: master key, store anchor)
 //   ak-helm-cache  the image cache (raw)
@@ -27,11 +30,16 @@
 // A slot is a pair, a hull image and a helm guest image, written
 // together to the inactive slot and booted together: helm guest and hull
 // are each other's mailbox peers, and a pair the controller has not
-// named is never assembled from two slots. An update: helm writes the
+// named is never assembled from two slots. A host the controller has
+// given a storage VM image (boot_image kind storage_vm) carries it in
+// the slot too, as a third member of the same set: written, booted and
+// kept with the pair, so a storage VM always runs the image its slot
+// was written with. An update: helm writes the
 // pair to the inactive slot and sets BootNext to it, so the slot boots
 // once at the host's next power cycle and runs on trial; a keep_image
 // for each of its two digests within the trial time (default 300 s)
-// makes it the primary. Otherwise the following boot is the primary's.
+// (and for the storage VM image's, when the slot has one) makes it the
+// primary. Otherwise the following boot is the primary's.
 // Boot control is the card's (helm/card_slots.hpp) with these entries.
 
 #include <chrono>
@@ -69,6 +77,10 @@ inline constexpr std::string_view helm_uki_b = "EFI/ak/hull-b.efi";
 inline constexpr std::string_view helm_guest_file = "helm-guest.raw";
 inline constexpr std::string_view helm_guest_descriptor_file = "helm-guest.raw.akhi.raw";
 inline constexpr std::string_view helm_guest_extra_dir = "/.extra/sysext";
+// The storage VM image beside them (hull/kvm_config.hpp
+// default_storage_vm_image).
+inline constexpr std::string_view storage_vm_file = "storage-vm.raw";
+inline constexpr std::string_view storage_vm_descriptor_file = "storage-vm.raw.akhi.raw";
 inline constexpr std::uint64_t min_helm_disk_store_size = std::uint64_t{2} << 30;
 inline constexpr std::chrono::seconds default_helm_disk_trial{300};
 // Sealed store objects: the descriptors of each slot's two images.
@@ -76,6 +88,8 @@ inline constexpr std::string_view helm_slot_hull_a = "helm.disk-slot-a.hull";
 inline constexpr std::string_view helm_slot_guest_a = "helm.disk-slot-a.guest";
 inline constexpr std::string_view helm_slot_hull_b = "helm.disk-slot-b.hull";
 inline constexpr std::string_view helm_slot_guest_b = "helm.disk-slot-b.guest";
+inline constexpr std::string_view helm_slot_storage_vm_a = "helm.disk-slot-a.storage-vm";
+inline constexpr std::string_view helm_slot_storage_vm_b = "helm.disk-slot-b.storage-vm";
 
 // A slot's UKI, relative to the ESP, and its extra files beside it.
 [[nodiscard]] auto helm_slot_uki(DiskSlot s) -> std::filesystem::path;
@@ -97,11 +111,15 @@ struct HelmDiskLayout {
 // ---- slot storage ------------------------------------------------------------
 
 // What one slot holds: the hull UKI, the helm guest image and the guest
-// image's descriptor (which hull-init verifies).
+// image's descriptor (which hull-init verifies), and the storage VM image
+// with its descriptor or, both empty, none (a slot written without one
+// has no storage VM files left from an earlier write).
 struct SlotPair {
     std::span<const std::byte> uki;
     std::span<const std::byte> guest;
     std::span<const std::byte> guest_descriptor;
+    std::span<const std::byte> storage_vm{};
+    std::span<const std::byte> storage_vm_descriptor{};
 };
 
 class HelmDiskStorage {
@@ -145,7 +163,7 @@ enum class DiskUpdateResult : std::uint8_t {
     not_booted,       // boot() has not succeeded
     fetch_failed,     // the boot layer did not deliver an image
     digest_mismatch,  // the bytes are not the descriptor's
-    bad_image,        // a descriptor is not a hull or a helm guest image's
+    bad_image,        // a descriptor is not a hull, helm guest or storage VM image's
     write_failed,     // the slot could not be written
     boot_control,     // BootNext could not be set
     store_failed,     // the slot's descriptors could not be recorded
@@ -156,8 +174,10 @@ enum class DiskUpdateResult : std::uint8_t {
 struct DiskSlotImages {
     std::optional<proto::HostImage> hull;
     std::optional<proto::HostImage> guest;
+    std::optional<proto::HostImage> storage_vm;  // none: the slot has no storage VM image
     [[nodiscard]] auto holds(const proto::ImageDigest& d) const noexcept -> bool {
-        return (hull && hull->digest == d) || (guest && guest->digest == d);
+        return (hull && hull->digest == d) || (guest && guest->digest == d) ||
+               (storage_vm && storage_vm->digest == d);
     }
 };
 
@@ -167,6 +187,9 @@ struct DiskSlotStatus {
     bool trial{false};
     bool hull_kept{false};   // on trial: keep_image named the running hull image
     bool guest_kept{false};  // on trial: keep_image named the running guest image
+    // on trial: keep_image named the running storage VM image, or the
+    // slot has none
+    bool storage_vm_kept{false};
 };
 
 class HelmDiskUpdater {
@@ -189,14 +212,16 @@ public:
     auto boot(Clock::time_point now) -> std::expected<void, BootControlError>;
 
     // The HostImage frames of the verified hull and helm guest
-    // assignments. Fetches only what the inactive slot needs.
+    // assignments, and of the storage VM assignment or, empty, none.
+    // Fetches only what the inactive slot needs.
     auto apply(std::span<const std::byte> hull_descriptor,
                std::span<const std::byte> guest_descriptor,
+               std::span<const std::byte> storage_vm_descriptor,
                objstore::ObjectStore::Clock::time_point fetch_deadline) -> DiskUpdateResult;
 
-    // keep_image: nullopt when `digest` is neither of the running slot's
+    // keep_image: nullopt when `digest` is none of the running slot's
     // images; true when it is, and the slot is now (or already was) the
-    // primary or waits for its other image's keep_image; false when the
+    // primary or waits for its other images' keep_image; false when the
     // trial has ended or BootOrder could not be written.
     auto keep(const proto::ImageDigest& digest, Clock::time_point now) -> std::optional<bool>;
 
@@ -204,8 +229,8 @@ public:
     [[nodiscard]] auto slot_images(DiskSlot s) const -> const DiskSlotImages&;
 
 private:
-    auto record(DiskSlot slot, std::span<const std::byte> hull, std::span<const std::byte> guest)
-        -> bool;
+    auto record(DiskSlot slot, std::span<const std::byte> hull, std::span<const std::byte> guest,
+                std::span<const std::byte> storage_vm) -> bool;
     auto forget(DiskSlot slot) -> bool;
     auto fetch(const proto::HostImage& image, objstore::ObjectStore::Clock::time_point deadline)
         -> std::expected<std::vector<std::byte>, DiskUpdateResult>;
@@ -221,6 +246,7 @@ private:
     DiskSlotImages _b;
     bool _hull_kept{false};
     bool _guest_kept{false};
+    bool _storage_vm_kept{false};
 };
 
 }  // namespace ak::helm

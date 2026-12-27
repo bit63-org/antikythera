@@ -344,7 +344,7 @@ BOOST_AUTO_TEST_CASE(an_update_is_armed_booted_and_kept_through_hull) {
     layer[digest_of(uki)] = uki;
     layer[digest_of(guest)] = guest;
     BOOST_TEST((updater->apply(descriptor(uki, proto::HostImageKind::hull),
-                               descriptor(guest, proto::HostImageKind::helm_guest),
+                               descriptor(guest, proto::HostImageKind::helm_guest), {},
                                {}) == DiskUpdateResult::written));
     BOOST_TEST((storage.written == std::vector<DiskSlot>{DiskSlot::b}));
     BOOST_TEST((loop.efi.vars.at("BootNext") == u16(4)));

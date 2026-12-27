@@ -470,8 +470,13 @@ struct DaemonConfig {
     // helm reads them at boot (again every few seconds until hull answers)
     // and only then boots helm_disk. Null: helm guest images are refused
     // and counted. Not owned.
+    // storage_vm_images (storage-vm-nvme task 6) keeps boot_image records
+    // of kind storage_vm; once it holds one, every slot helm_disk writes
+    // carries that storage VM image with the pair. Null: storage VM
+    // images are refused and counted, and slots carry none.
     HelmDiskUpdater* helm_disk{nullptr};
     BootImageKeeper* helm_guest_images{nullptr};
+    BootImageKeeper* storage_vm_images{nullptr};
     RelayedBootControl* disk_boot{nullptr};
     std::chrono::seconds card_fetch_timeout{300};
     // The card's health (bluefield2-control-card task 8): with

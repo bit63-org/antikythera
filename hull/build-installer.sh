@@ -13,13 +13,16 @@
 #   /usr/sbin/mke2fs    to format ak-helm-state, helm's files (e2fsprogs)
 #   /payload/           what both boot slots get: hull.efi (hull/
 #                       build-image.sh), helm-guest.raw and its signed
-#                       descriptor helm-guest.raw.akhi.raw
+#                       descriptor helm-guest.raw.akhi.raw, and with
+#                       --storage-vm storage-vm.raw and
+#                       storage-vm.raw.akhi.raw
 #
 # so the installer needs no network of its own. The kernel is
 # harbor/kernel/build.sh --variant host-installer (x86_64).
 #
 # Usage: hull/build-installer.sh --bin-dir DIR --hull-image-dir DIR
 #            --helm-guest IMAGE --helm-guest-descriptor FILE --out DIR
+#            [--storage-vm IMAGE --storage-vm-descriptor FILE]
 #            [--kernel BZIMAGE] [--sysroot DIR] [--mkfs-fat PATH]
 #            [--mke2fs PATH] [--stub EFI_STUB]
 #            [--key KEY --cert CERT | --unsigned] [--initramfs-only]
@@ -51,6 +54,8 @@ bin_dir=""
 hull_image_dir=""
 helm_guest=""
 helm_guest_descriptor=""
+storage_vm=""
+storage_vm_descriptor=""
 kernel=""
 out=""
 mkfs_fat=""
@@ -70,6 +75,8 @@ while [[ $# -gt 0 ]]; do
         --hull-image-dir) hull_image_dir="$2"; shift 2 ;;
         --helm-guest) helm_guest="$2"; shift 2 ;;
         --helm-guest-descriptor) helm_guest_descriptor="$2"; shift 2 ;;
+        --storage-vm) storage_vm="$2"; shift 2 ;;
+        --storage-vm-descriptor) storage_vm_descriptor="$2"; shift 2 ;;
         --kernel) kernel="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
         --sysroot) sysroot="$2"; shift 2 ;;
@@ -89,6 +96,10 @@ done
 [[ -f "${hull_image_dir}/hull.efi" ]] || die "--hull-image-dir must hold hull.efi (hull/build-image.sh)"
 [[ -f "${helm_guest}" ]] || die "--helm-guest IMAGE is required"
 [[ -f "${helm_guest_descriptor}" ]] || die "--helm-guest-descriptor FILE is required"
+if [[ -n "${storage_vm}${storage_vm_descriptor}" ]]; then
+    [[ -f "${storage_vm}" && -f "${storage_vm_descriptor}" ]] ||
+        die "--storage-vm IMAGE and --storage-vm-descriptor FILE go together"
+fi
 [[ -n "${out}" ]] || die "--out DIR is required"
 mkfs_fat="${mkfs_fat:-${sysroot%/}/usr/sbin/mkfs.fat}"
 [[ -f "${mkfs_fat}" ]] || mkfs_fat="${sysroot%/}/sbin/mkfs.fat"
@@ -109,6 +120,10 @@ install_bin "${mke2fs}" /usr/sbin/mke2fs
 cp "${hull_image_dir}/hull.efi" "${root}/payload/hull.efi"
 cp "${helm_guest}" "${root}/payload/helm-guest.raw"
 cp "${helm_guest_descriptor}" "${root}/payload/helm-guest.raw.akhi.raw"
+if [[ -n "${storage_vm}" ]]; then
+    cp "${storage_vm}" "${root}/payload/storage-vm.raw"
+    cp "${storage_vm_descriptor}" "${root}/payload/storage-vm.raw.akhi.raw"
+fi
 initramfs="${out}/installer.cpio.gz"
 (cd "${root}" && find . -print0 | LC_ALL=C sort -z |
     cpio --null -o -H newc --quiet --reproducible) | gzip -n -6 >"${initramfs}"

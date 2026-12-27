@@ -19,7 +19,8 @@
 //   4. write the partition table and have the kernel read it;
 //   5. format the ESP and, unless kept, ak-helm-state (ext4), and write
 //      both slots: the hull UKI with the helm guest image and its
-//      descriptor beside it (helm/helm_disk.hpp);
+//      descriptor beside it, and the storage VM image with its
+//      descriptor when the payload has one (helm/helm_disk.hpp);
 //   6. under UEFI, the ak-helm-a and ak-helm-b boot entries first in
 //      BootOrder, the firmware's own entries (its HTTP Boot among them)
 //      after them, so a host whose slots both fail comes back here;
@@ -31,7 +32,9 @@
 //
 // Options (after "--" on the kernel command line): --disk DEV (required:
 // a host's helm disk has no fixed name), --payload DIR (default
-// /payload: hull.efi, helm-guest.raw, helm-guest.raw.akhi.raw),
+// /payload: hull.efi, helm-guest.raw, helm-guest.raw.akhi.raw, and
+// storage-vm.raw with storage-vm.raw.akhi.raw for a host with storage
+// VMs),
 // --check-device BDF (repeatable), --keep-store, --no-mount,
 // --no-poweroff.
 
@@ -156,6 +159,16 @@ auto main(int argc, char** argv) -> int {
     const auto uki = read_all(o.payload / "hull.efi");
     const auto guest = read_all(o.payload / helm::helm_guest_file);
     const auto descriptor = read_all(o.payload / helm::helm_guest_descriptor_file);
+    // The storage VM image is optional, but never half there.
+    const bool has_storage_vm = std::filesystem::exists(o.payload / helm::storage_vm_file);
+    if (has_storage_vm != std::filesystem::exists(o.payload / helm::storage_vm_descriptor_file)) {
+        die("payload: storage-vm.raw and its descriptor go together");
+    }
+    const auto storage_vm =
+        has_storage_vm ? read_all(o.payload / helm::storage_vm_file) : std::vector<std::byte>{};
+    const auto storage_vm_descriptor = has_storage_vm
+                                           ? read_all(o.payload / helm::storage_vm_descriptor_file)
+                                           : std::vector<std::byte>{};
 
     // --- 4. the table --------------------------------------------------------
     const auto gpt = encode_gpt(*plan);
@@ -213,13 +226,17 @@ auto main(int argc, char** argv) -> int {
     }
     helm::EspHelmDiskStorage storage{layout->esp.device, "/run/ak-esp"};
     for (const auto slot : {helm::DiskSlot::a, helm::DiskSlot::b}) {
-        if (auto ok = storage.write_slot(
-                slot, {.uki = uki, .guest = guest, .guest_descriptor = descriptor});
+        if (auto ok = storage.write_slot(slot, {.uki = uki,
+                                                .guest = guest,
+                                                .guest_descriptor = descriptor,
+                                                .storage_vm = storage_vm,
+                                                .storage_vm_descriptor = storage_vm_descriptor});
             !ok) {
             die(std::string{"slot: "} + helm::to_string(ok.error()));
         }
     }
-    log("slots A and B written");
+    log(has_storage_vm ? "slots A and B written, with the storage VM image"
+                       : "slots A and B written");
 
     // --- 6. the boot entries -------------------------------------------------
     if (::access("/sys/firmware/efi/efivars", F_OK) == 0) {

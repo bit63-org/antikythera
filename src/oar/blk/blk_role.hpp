@@ -145,6 +145,7 @@
 #include "oar/blk/hydrating_backend.hpp"
 #include "oar/blk/lazy_image_backend.hpp"
 #include "oar/blk/khold_volume_backend.hpp"
+#include "oar/blk/network_configs.hpp"
 #include "oar/blk/network_volume_backend.hpp"
 #include "objstore/object_store.hpp"
 #include "proto/report.hpp"
@@ -210,8 +211,7 @@ struct RoleConfig {
     // ReplicaConfigs (message, signature, key ID), and the TLS client
     // configuration for sessions to hold roles (the storage certificate).
     std::uint64_t server_id{0};
-    std::function<bool(std::span<const std::byte>, std::span<const std::byte, 64>, std::uint16_t)>
-        verify_config;
+    VerifyConfig verify_config;
     std::optional<tls::Config> storage_tls;
     InitiatorConfig initiator;             // attachment_id is set per attachment
     KholdInitiatorConfig khold_initiator;  // likewise, for khold volumes
@@ -225,10 +225,6 @@ struct RoleConfig {
     // Empty: steady_clock::now (health's uptime).
     std::function<Clock::time_point()> clock;
 };
-
-// Network volume configs (ReplicaConfigs and VolumeLayouts together) a
-// role keeps at once.
-inline constexpr std::size_t max_network_configs = 1024;
 
 // What a GET_ID returns for a volume: "akv-" and its ID in 16 hex digits,
 // exactly the 20 bytes virtio-blk allows.
@@ -310,7 +306,10 @@ private:
         std::uint32_t generation{0};
     };
 
-    explicit BlkRole(RoleConfig config) : _config{std::move(config)} {}
+    explicit BlkRole(RoleConfig config)
+        : _config{std::move(config)},
+          _network{_config.server_id, _config.verify_config},
+          _reports{_config.server_id} {}
 
     [[nodiscard]] auto slot(helm::oar::FunctionNumber fn) -> Slot*;
     [[nodiscard]] auto slot_of_volume(std::uint64_t volume) -> Slot*;
@@ -329,9 +328,7 @@ private:
     // The backend for an image volume, ready for its key.
     [[nodiscard]] auto open_image_volume(const VolumeMetadata& m)
         -> std::expected<std::unique_ptr<LazyImageBackend>, std::string>;
-    auto prepare_network(Slot& s, const helm::oar::PrepareFunction& request,
-                         const helm::oar::BlkConfig& cfg) -> helm::oar::Status;
-    auto prepare_khold(Slot& s, const helm::oar::BlkConfig& cfg) -> helm::oar::Status;
+    auto prepare_network(Slot& s, const helm::oar::BlkConfig& cfg) -> helm::oar::Status;
     // The network attachment's backend, hold or khold; null otherwise.
     [[nodiscard]] static auto attached_volume(const Slot& s) -> AttachedVolume*;
     // Grows the slot's function to the backend's capacity, if larger.
@@ -340,9 +337,6 @@ private:
     auto serve_active(Slot& s, std::unique_ptr<VirtioBlkFunction> f, std::uint64_t volume,
                       LazyImageBackend* image, HydratingBackend* hydrating = nullptr)
         -> helm::oar::Status;
-    // Queues the initiator faults of a network attachment as reports.
-    auto report_faults(const Slot& s, const std::vector<FaultEvent>& faults) -> void;
-    auto queue_report(proto::ReportBody body) -> void;
 
     // A local <-> network copy, by its local volume.
     struct Copy {
@@ -356,12 +350,10 @@ private:
     RoleConfig _config;
     std::vector<Slot> _slots;
     std::map<std::uint64_t, Copy> _copies;
-    std::map<std::uint64_t, proto::ReplicaConfig> _configs;  // hold network volumes, newest
-    std::map<std::uint64_t, proto::VolumeLayout> _layouts;   // khold volumes, newest
+    NetworkConfigs _network;  // newest ReplicaConfig and VolumeLayout per volume
     RoleConfig::Clock::time_point _started;
     helm::RoleEnrollment* _enrollment{nullptr};
-    helm::oar::ReportQueue _reports;
-    std::uint64_t _next_report{1};
+    FaultReports _reports;
 };
 
 }  // namespace ak::oar::blk

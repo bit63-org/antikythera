@@ -588,13 +588,22 @@ target_link_libraries(ak_objstore_s3
   PUBLIC ak::objstore ak::http_response OpenSSL::SSL OpenSSL::Crypto
   PRIVATE ak::warnings ak::hardening)
 
+# The network-volume half of a blk role (configs, attachments, fault
+# reports), shared by BlkRole and the storage VM's StorageRole
+# (.kiro/specs/storage-vm-nvme/ task 10).
+add_library(ak_oar_blk_network oar/blk/network_configs.cpp)
+add_library(ak::oar_blk_network ALIAS ak_oar_blk_network)
+target_link_libraries(ak_oar_blk_network
+  PUBLIC ak::oar_blk_volume ak::helm
+  PRIVATE ak::warnings ak::hardening)
+
 # The storage role as helm drives it over the sideband: volume files and
 # one virtio-blk function per transport (oar-blk task 6). Kept apart from
 # ak_oar_blk so the data path does not depend on helm's library.
 add_library(ak_oar_blk_role oar/blk/blk_role.cpp)
 add_library(ak::oar_blk_role ALIAS ak_oar_blk_role)
 target_link_libraries(ak_oar_blk_role
-  PUBLIC ak::oar_blk_image ak::oar_blk_volume ak::helm
+  PUBLIC ak::oar_blk_image ak::oar_blk_network ak::helm
   PRIVATE ak::warnings ak::hardening)
 
 # vfio-user device servers, built against libvfio-user (the `vfio-user`

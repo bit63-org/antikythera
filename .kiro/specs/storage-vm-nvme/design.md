@@ -418,6 +418,13 @@ storage VM restart takes a guest boot of a small image (direct kernel
 boot) plus SPDK start-up, a few seconds; Linux's default I/O timeout is
 30 s.
 
+As built (task 11a): the storage VM beats on vsock port 2051 every 5 s,
+each beat only after a round trip through its SPDK reactor, so a wedged
+reactor stops it as surely as a dead process; hull fences a storage VM
+with no beat within 60 s of booting or for 15 s after. While a storage
+VM is up, hull retries each of its controllers that has no stream, so
+the relay joins them as helm prepares them again.
+
 An image update is the same, started on purpose. SPDK's vfio-user
 transport also supports vfio-user live migration of controller state; a
 later task can save each controller's state from the old storage VM and

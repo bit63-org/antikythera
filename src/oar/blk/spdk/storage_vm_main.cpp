@@ -28,7 +28,10 @@
 // connection that every controller shares; it is dialled before any
 // controller exists and dialled again, at the same descriptor number,
 // whenever it drops, so the controllers' notify fd stays valid.
-// --no-notify leaves interrupts as eventfds (tests only).
+// --no-notify leaves interrupts as eventfds and sends hull no heartbeat
+// (tests only). Otherwise a thread beats on the heartbeat port (CID 2,
+// port 2051) every 5 s once the reactor has answered, and hull fences a
+// storage VM that misses three (task 11).
 //
 // Network volumes (task 10), as ak-oar-blk takes them, all or none:
 // --server-id is this server, the one the controller's ReplicaConfigs and
@@ -79,8 +82,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -88,6 +93,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <future>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -406,7 +412,7 @@ auto boot(Options& o) -> std::expected<void, std::string> {
 }
 
 // A connected stream to the host's notify port, or -1.
-auto dial_notify() -> int {
+auto dial_host(std::uint32_t port) -> int {
     const int fd = ::socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
@@ -414,7 +420,7 @@ auto dial_notify() -> int {
     sockaddr_vm addr{};
     addr.svm_family = AF_VSOCK;
     addr.svm_cid = proto::storage_vm_host_cid;
-    addr.svm_port = proto::storage_vm_notify_port;
+    addr.svm_port = port;
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         ::close(fd);
         return -1;
@@ -543,6 +549,54 @@ auto image_volumes(const Options& o, ImageVolumes& out) -> std::expected<void, s
     return {};
 }
 
+// hull's heartbeat (task 11, Requirement 7.1): one byte per interval on
+// the heartbeat port, each only after a message has gone round the SPDK
+// reactor, so a wedged reactor, not just a dead process, stops the beat
+// and hull fences the VM. Redials whenever the connection drops.
+auto heartbeat(const std::atomic<bool>& stop, spdk_thread* app) -> void {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto interval = std::chrono::milliseconds{proto::storage_vm_heartbeat_interval_ms};
+    constexpr auto step = std::chrono::milliseconds{100};
+    int fd = -1;
+    auto next = Clock::now();
+    while (!stop.load()) {
+        if (const auto now = Clock::now(); now < next) {
+            std::this_thread::sleep_for(std::min<Clock::duration>(step, next - now));
+            continue;
+        }
+        next += interval;
+        // The message may run after this gives up waiting: it owns the promise.
+        auto round = std::make_shared<std::promise<void>>();
+        auto done = round->get_future();
+        auto* held = new std::shared_ptr<std::promise<void>>(round);
+        if (spdk_thread_send_msg(
+                app,
+                [](void* arg) {
+                    auto* p = static_cast<std::shared_ptr<std::promise<void>>*>(arg);
+                    (*p)->set_value();
+                    delete p;
+                },
+                held) != 0) {
+            delete held;
+            continue;
+        }
+        if (done.wait_for(interval) != std::future_status::ready) {
+            continue;  // the reactor did not answer: no beat
+        }
+        if (fd < 0) {
+            fd = dial_host(proto::storage_vm_heartbeat_port);
+        }
+        const std::byte beat{1};
+        if (fd >= 0 && ::send(fd, &beat, 1, MSG_NOSIGNAL) != 1) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+    if (fd >= 0) {
+        ::close(fd);
+    }
+}
+
 // The control thread: everything but SPDK's own reactor.
 auto control(Context& ctx, spdk_thread* app) -> void {
     const Options& o = ctx.opts;
@@ -551,9 +605,15 @@ auto control(Context& ctx, spdk_thread* app) -> void {
         // hull listens once it has the storage VM up; until then, retry.
         std::println(stderr, "{}: dialling hull's notify port {}", log_name,
                      proto::storage_vm_notify_port);
-        while (!ctx.stop.load() && (notify = dial_notify()) < 0) {
+        while (!ctx.stop.load() && (notify = dial_host(proto::storage_vm_notify_port)) < 0) {
             std::this_thread::sleep_for(std::chrono::seconds{1});
         }
+    }
+    // The heartbeat, for as long as the control thread serves.
+    std::atomic<bool> beat_stop{false};
+    std::thread beats;
+    if (o.notify) {
+        beats = std::thread{[&beat_stop, app] { heartbeat(beat_stop, app); }};
     }
     // Network volumes: the controller keys and the storage identity.
     ak::oar::blk::VerifyConfig verify;
@@ -624,7 +684,7 @@ auto control(Context& ctx, spdk_thread* app) -> void {
                     return;
                 }
                 // Keep the descriptor number the controllers were given.
-                if (const int fresh = dial_notify(); fresh >= 0) {
+                if (const int fresh = dial_host(proto::storage_vm_notify_port); fresh >= 0) {
                     static_cast<void>(::dup3(fresh, notify, O_CLOEXEC));
                     ::close(fresh);
                 }
@@ -635,6 +695,10 @@ auto control(Context& ctx, spdk_thread* app) -> void {
     }
     if (notify >= 0) {
         ::close(notify);
+    }
+    beat_stop.store(true);
+    if (beats.joinable()) {
+        beats.join();  // before the reactor stops: its last round trip may be out
     }
     static_cast<void>(spdk_thread_send_msg(app, [](void* /*arg*/) { spdk_app_stop(0); }, nullptr));
 }

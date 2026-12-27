@@ -52,6 +52,11 @@ inline constexpr std::uint32_t storage_vm_host_cid = 2;
 // "Notify protocol") and listens on the oar-blk sideband port.
 inline constexpr std::uint32_t storage_vm_notify_port = 2049;
 inline constexpr std::uint32_t storage_vm_sideband_port = 2050;
+// The storage VM connects out to the heartbeat port and writes one byte
+// per storage_vm_heartbeat_interval, each after a round trip through its
+// SPDK reactor, so a wedged reactor stops the beat (Requirement 7.1).
+inline constexpr std::uint32_t storage_vm_heartbeat_port = 2051;
+inline constexpr std::uint32_t storage_vm_heartbeat_interval_ms = 5000;
 inline constexpr std::uint32_t storage_vm_controller_port_base = 4096;
 [[nodiscard]] constexpr auto storage_vm_controller_port(std::uint16_t function) noexcept
     -> std::uint32_t {

@@ -92,6 +92,7 @@ struct KvmHostStats {
     std::uint64_t sideband_failures{0};  // the board's socket refused
     std::uint64_t listen_failures{0};
     std::uint64_t board_restarts{0};
+    std::uint64_t storage_vm_restarts{0};  // exits, fences and planned restarts
 };
 
 class KvmHost {

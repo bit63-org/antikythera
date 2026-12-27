@@ -367,6 +367,25 @@ oar-blk's block layer.
     planned update on a new image; restart reported as a host fault;
     paper check of carrying controller state with vfio-user migration
   - _Requirements: 7.1-7.6_
+  - Done (11a): hull's side. ak-storage-vm beats on vsock port 2051
+    every 5 s, each beat after a round trip through its SPDK reactor;
+    StorageVmHost listens on "<vsock>_2051" and the supervisor fences a
+    VM with no beat within 60 s of boot or for three intervals after
+    (killed, reaped, restarted as after an exit). `restart()` is the
+    planned stop (relaunched at once, from the image file as it is
+    then). Each loss is a HOST_FAULT device_lost naming the storage
+    VM's hull.conf slot, detail = reason << 32 | wait status (1 exited,
+    2 fenced, 3 planned). StorageAttach retries a controller with no
+    stream while its storage VM is up (100 ms doubling to 2 s), so a
+    restarted storage VM's controllers are joined as helm prepares them
+    again; the VM stays `recovering` until all are. Left: the storage
+    VM serving a controller only once its key is back and helm
+    re-preparing and re-keying after a restart (11b); virtio-blk's
+    away answers and the migration paper check (11c); what triggers a
+    planned update (nothing stages a new storage VM image while hull
+    runs yet), and storage VM restarts in `helm_group_status` (its
+    boards list has no storage VM entry; that needs a report format
+    change on both sides).
 
 - [ ] 12. Phase 2 interrupts
   - the notify BAR (task 2's patch) wired by hull to each tenant's

@@ -111,12 +111,12 @@ namespace detail {
     // and writes to the card's inactive eMMC slot (that spec's task 6), or
     // a helm guest image (.kiro/specs/helm-kvm-guests/ Requirement 8.2),
     // which a kvm host's helm writes beside the hull UKI in the helm
-    // disk's inactive slot (helm/helm_disk.hpp). The other kinds are
-    // assigned by kythira metal's boot layer, never through helm. A
-    // storage VM image waits for the storage-VM spec's slots
-    // (.kiro/specs/storage-vm-nvme/ task 6).
+    // disk's inactive slot (helm/helm_disk.hpp), or a storage VM image
+    // (.kiro/specs/storage-vm-nvme/ Requirement 1.3), written to the same
+    // slot. The other kinds are assigned by kythira metal's boot layer,
+    // never through helm.
     if (b.image.kind != HostImageKind::hull && b.image.kind != HostImageKind::card &&
-        b.image.kind != HostImageKind::helm_guest) {
+        b.image.kind != HostImageKind::helm_guest && b.image.kind != HostImageKind::storage_vm) {
         return std::unexpected(DecodeError::unknown_value);
     }
     return {};

@@ -3558,7 +3558,7 @@ BOOST_AUTO_TEST_CASE(card_images_go_to_the_inactive_slot_and_keep_image_promotes
 // helm-kvm-guests task 5b: on a kvm host helm asks hull for the helm
 // disk's boot entries once it boots, and only then can the updater run;
 // a hull image and a helm guest image together go to the inactive slot,
-// which hull arms. Nothing restarts.
+// which hull arms. Nothing restarts. A storage VM image joins the set.
 BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
     struct AcceptAll final : helm::RecordVerifier {
         [[nodiscard]] auto verify(std::span<const std::byte> /*message*/,
@@ -3568,12 +3568,14 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
         }
     } verifier;
     struct Storage final : helm::HelmDiskStorage {
-        auto write_slot(helm::DiskSlot slot, const helm::SlotPair& /*pair*/)
+        auto write_slot(helm::DiskSlot slot, const helm::SlotPair& pair)
             -> std::expected<void, helm::SlotWriteError> override {
             written.push_back(slot);
+            storage_vm_sizes.push_back(pair.storage_vm.size());
             return {};
         }
         std::vector<helm::DiskSlot> written;
+        std::vector<std::size_t> storage_vm_sizes;
     } storage;
     std::map<proto::ImageDigest, std::vector<std::byte>> layer;
     const auto make = [&](proto::HostImageKind kind, std::uint8_t fill) {
@@ -3603,6 +3605,8 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
     helm::BootImageKeeper hulls{server, nullptr, &verifier, &verifier};
     helm::BootImageKeeper guests{server, nullptr, &verifier, &verifier,
                                  proto::HostImageKind::helm_guest};
+    helm::BootImageKeeper storage_vms{server, nullptr, &verifier, &verifier,
+                                      proto::HostImageKind::storage_vm};
     Rig r{link_timeout,
           nullptr,
           false,
@@ -3616,6 +3620,7 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
           [&](helm::DaemonConfig& c) {
               c.boot_images = &hulls;
               c.helm_guest_images = &guests;
+              c.storage_vm_images = &storage_vms;
               c.helm_disk = &updater;
               c.disk_boot = &disk_boot;
           }};
@@ -3681,6 +3686,21 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
     BOOST_TEST((disk_boot.state()->next == 2U));
     BOOST_TEST(disk_boot.stats().refused == 0U);
     BOOST_TEST(r.backplane.host);  // nothing restarted
+
+    // storage-vm-nvme task 6: a storage VM image joins the set. Slot B is
+    // written again, now with it, and armed again.
+    const auto sv_image = make(proto::HostImageKind::storage_vm, 0x33);
+    r.daemon.on_boot_image(sv_image, proto::encode_boot_image(sv_image).value());
+    r.daemon.run_once(0ms);
+    BOOST_TEST(
+        (storage.written == std::vector<helm::DiskSlot>{helm::DiskSlot::b, helm::DiskSlot::b}));
+    BOOST_TEST((storage.storage_vm_sizes == std::vector<std::size_t>{0, 64}));
+    BOOST_TEST(r.daemon.stats().helm_disk_images == 2U);
+    BOOST_TEST(updater.slot_images(helm::DiskSlot::b).storage_vm.has_value());
+    const auto [rearm_seq, rearm] = next_request();
+    BOOST_TEST((rearm.op == mb::HelmDiskBootOp::arm_next));
+    answer(rearm_seq, {.running = 1, .primary = 1, .next = 2});
+    BOOST_TEST(r.daemon.stats().helm_disk_images_refused == 0U);
 }
 
 // bluefield2-control-card task 8: on a card, every poll pets the

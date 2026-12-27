@@ -370,8 +370,13 @@ auto HelmDaemon::apply_helm_disk() -> void {
         !_config.helm_guest_images->current()) {
         return;
     }
+    // The storage VM image, when the controller has given this host one,
+    // goes into the same slot (storage-vm-nvme task 6).
+    const bool storage_vm =
+        _config.storage_vm_images != nullptr && _config.storage_vm_images->current();
     const auto r = _config.helm_disk->apply(
         _config.boot_images->descriptor(), _config.helm_guest_images->descriptor(),
+        storage_vm ? _config.storage_vm_images->descriptor() : std::span<const std::byte>{},
         objstore::ObjectStore::Clock::now() + _config.card_fetch_timeout);
     if (r == DiskUpdateResult::not_booted) {
         return;  // applied once hull's entries arrive
@@ -1696,6 +1701,21 @@ auto HelmDaemon::handle(Item& item) -> void {
         const bool kept = _config.helm_disk != nullptr && _config.helm_guest_images != nullptr &&
                           _config.helm_guest_images->offer(guest->assignment, guest->frame) ==
                               PolicyVerdict::kept;
+        if (kept) {
+            apply_helm_disk();
+        } else {
+            const std::scoped_lock lock{_inbox_mutex};
+            ++_stats.helm_disk_images_refused;
+        }
+    } else if (const auto* sv = std::get_if<BootImageFrame>(&item);
+               sv != nullptr && sv->assignment.image.kind == proto::HostImageKind::storage_vm) {
+        // The storage VM image (storage-vm-nvme task 6): kept, and the
+        // set (hull, helm guest, storage VM) goes to the inactive slot
+        // like a helm guest image's change. hull boots storage VMs from it
+        // at the next power cycle.
+        const bool kept =
+            _config.helm_disk != nullptr && _config.storage_vm_images != nullptr &&
+            _config.storage_vm_images->offer(sv->assignment, sv->frame) == PolicyVerdict::kept;
         if (kept) {
             apply_helm_disk();
         } else {

@@ -353,6 +353,11 @@ the match at boot.
   helm guest image (systemd-stub copies the slot's `*.raw` extra files
   to `/.extra/sysext/`, hull.conf's default image path, and measures
   them into PCR 13), and updated by `boot_image` with kind `storage_vm`.
+  It is the slot set's third member: helm writes the hull UKI, the helm
+  guest image and the storage VM image to the inactive slot together,
+  and promotes the slot only after keep_image for each of them, so a
+  storage VM always boots the image its slot was written with. A host
+  without storage VMs has slots without one.
 
 ## Failure, restart and update
 

@@ -152,7 +152,7 @@ oar-blk's block layer.
   - left (5c): the hull image carrying ak-storage-relay and the
     storage VM image (task 6), capacity's storage VM state from hull
 
-- [ ] 6. Storage VM image
+- [x] 6. Storage VM image
   - minimal kernel (virtio, vsock, no NVMe driver), agent that maps
     windows and the control window, SPDK, oar-blk; signed image built
     reproducibly; delivered in the helm disk boot slot and by
@@ -175,10 +175,22 @@ oar-blk's block layer.
     6): a native build on an AVX-512 host died with SIGILL in DPDK on
     other CPUs. Default image `/.extra/sysext/storage-vm.raw`; hull-init
     matches every storage VM's image against its descriptor at boot.
-  - 6b left: the helm disk slot carrying the storage VM image beside the
-    hull UKI and helm guest image (written, booted and kept together),
-    `boot_image` kind `storage_vm`, the installer's payload; formatting
-    a blank drive once the controller assigns it (no carrier yet).
+  - 6b done: the helm disk slot carries the storage VM image
+    (`storage-vm.raw` and its descriptor in the UKI's extra.d) as a
+    third member of the slot's set: `HelmDiskUpdater::apply` takes the
+    storage VM descriptor (or none), writes and records it with the
+    pair, and a slot on trial needs keep_image for it too; a slot
+    written without one has the old files removed (`write_esp_files`
+    `remove`). `boot_image` accepts kind `storage_vm`; helm keeps it in
+    its own sealed-store object (`DaemonConfig::storage_vm_images`).
+    Every keeper kind now has its own object: the helm guest keeper had
+    shared `helm.boot-image` with the hull keeper, so either assignment
+    overwrote the other's across a restart. ak-host-install writes
+    `storage-vm.raw` from its payload when there is one
+    (`hull/build-installer.sh --storage-vm`).
+  - Left (task 10/11): formatting a blank drive once the controller
+    assigns it to the storage VM (no carrier yet; `--boot` leaves it
+    unassigned); kythira metal assigning storage VM images.
 
 - [x] 7. AK bdev
   - SPDK bdev module over oar-blk's `BlockBackend` chain with a worker

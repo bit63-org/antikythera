@@ -904,6 +904,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
     helm::RelayedBootControl disk_boot;
     std::unique_ptr<helm::EspHelmDiskStorage> disk_storage;
     std::optional<helm::BootImageKeeper> helm_guest_images;
+    std::optional<helm::BootImageKeeper> storage_vm_images;
     std::optional<helm::HelmDiskUpdater> helm_disk;
     if (cfg.profile == ak::proto::Profile::kvm) {
         auto layout = helm::find_helm_disk_layout();
@@ -930,6 +931,15 @@ auto run(const helm::HelmConfig& cfg) -> int {
                     : helm::release_fetch(card_stores, image_verifier.get(), &fetch_stats));
             daemon_config.helm_disk = &*helm_disk;
             daemon_config.helm_guest_images = &*helm_guest_images;
+            // The storage VM image the slots carry (storage-vm-nvme task 6).
+            storage_vm_images.emplace(cfg.server_id, &*store, verifier.get(), image_verifier.get(),
+                                      ak::proto::HostImageKind::storage_vm);
+            if (const auto v = storage_vm_images->load();
+                v != helm::PolicyVerdict::kept && v != helm::PolicyVerdict::none) {
+                std::println(stderr, "{}: stored storage VM image assignment: {}", log_name,
+                             helm::to_string(v));
+            }
+            daemon_config.storage_vm_images = &*storage_vm_images;
             daemon_config.disk_boot = &disk_boot;
         }
     }

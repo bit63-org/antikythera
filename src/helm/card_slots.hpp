@@ -206,13 +206,16 @@ enum class SlotWriteError : std::uint8_t {
 // a ".new" file, fsynced, renamed over the old one, the directory
 // fsynced. The ESP (`esp_device`, vfat) is mounted at `esp_dir` for the
 // writes only when `mount_esp`; otherwise `esp_dir` already holds it.
+// `remove` (paths relative to the ESP; one that is not there is fine) go
+// first, durably, before any file is written.
 struct EspFile {
     std::filesystem::path path;
     std::span<const std::byte> data;
 };
 [[nodiscard]] auto write_esp_files(const std::filesystem::path& esp_device,
                                    const std::filesystem::path& esp_dir, bool mount_esp,
-                                   std::span<const EspFile> files)
+                                   std::span<const EspFile> files,
+                                   std::span<const std::filesystem::path> remove = {})
     -> std::expected<void, SlotWriteError>;
 
 class CardSlotStorage {

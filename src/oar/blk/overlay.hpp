@@ -14,6 +14,11 @@
 // read back as written. discard() forgets every block and punches the file
 // empty: the backend calls it when the key is dropped.
 //
+// Where the blocks live is an OverlayStorage: by default that file; in
+// the storage VM (.kiro/specs/storage-vm-nvme/ task 10, Requirement 5.4)
+// the image volume's own thin logical volume on a drive, through
+// backend_overlay_storage(), so an overlay costs drive space, not memory.
+//
 // Not thread-safe: the role thread owns it.
 
 #include <cstddef>
@@ -25,6 +30,34 @@
 #include <vector>
 
 namespace ak::oar::blk {
+
+class BlockBackend;
+
+// An overlay's bytes, by byte offset in whole blocks the overlay checked.
+class OverlayStorage {
+public:
+    OverlayStorage() = default;
+    OverlayStorage(const OverlayStorage&) = delete;
+    auto operator=(const OverlayStorage&) -> OverlayStorage& = delete;
+    OverlayStorage(OverlayStorage&&) = delete;
+    auto operator=(OverlayStorage&&) -> OverlayStorage& = delete;
+    virtual ~OverlayStorage() = default;
+
+    [[nodiscard]] virtual auto read(std::uint64_t offset, std::span<std::byte> out) -> bool = 0;
+    [[nodiscard]] virtual auto write(std::uint64_t offset, std::span<const std::byte> in)
+        -> bool = 0;
+    // Gives the space of all `size_bytes` back (the blocks are forgotten
+    // anyway).
+    virtual auto discard_all(std::uint64_t size_bytes) -> void = 0;
+};
+
+// Over a BlockBackend, synchronously: each call submits and then runs the
+// backend's poll() on the calling thread (sleeping on its wake_fd) until
+// the request completes. For a backend whose completions come through
+// poll() on whichever thread calls it, as an LvolBackend's do; the
+// backend's size must cover the overlay's.
+[[nodiscard]] auto backend_overlay_storage(std::unique_ptr<BlockBackend> backend)
+    -> std::shared_ptr<OverlayStorage>;
 
 enum class OverlayError : std::uint8_t {
     full,          // the write would pass the overlay's limit
@@ -40,6 +73,12 @@ public:
     // may be written (0: no cap beyond the volume size).
     [[nodiscard]] static auto create(const std::filesystem::path& dir, std::uint64_t size_bytes,
                                      std::uint32_t logical_block_size, std::uint64_t limit_bytes)
+        -> std::expected<std::unique_ptr<Overlay>, int>;
+    // The same over `storage`, which must hold `size_bytes`; its old
+    // contents are discarded first.
+    [[nodiscard]] static auto create(std::shared_ptr<OverlayStorage> storage,
+                                     std::uint64_t size_bytes, std::uint32_t logical_block_size,
+                                     std::uint64_t limit_bytes)
         -> std::expected<std::unique_ptr<Overlay>, int>;
 
     Overlay(const Overlay&) = delete;
@@ -61,11 +100,12 @@ public:
     auto discard() -> void;
 
 private:
-    Overlay(int fd, std::uint64_t size, std::uint32_t block, std::uint64_t limit_blocks);
+    Overlay(std::shared_ptr<OverlayStorage> storage, std::uint64_t size, std::uint32_t block,
+            std::uint64_t limit_blocks);
 
     [[nodiscard]] auto check(std::uint64_t offset, std::size_t len) const noexcept -> bool;
 
-    int _fd;
+    std::shared_ptr<OverlayStorage> _storage;
     std::uint64_t _size;
     std::uint32_t _block;
     std::uint64_t _limit_blocks;

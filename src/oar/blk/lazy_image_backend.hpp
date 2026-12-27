@@ -80,6 +80,9 @@ struct LazyImageParams {
     std::uint32_t logical_block_size{512};
     std::uint64_t overlay_limit_bytes{0};  // 0: up to the capacity
     std::uint32_t max_readahead_chunks{8};
+    // Where the overlay's blocks go instead of a file in overlay_dir (the
+    // storage VM: the image volume's own logical volume); null: the file.
+    std::shared_ptr<OverlayStorage> overlay_storage{};
 };
 
 enum class LazyImageError : std::uint8_t {

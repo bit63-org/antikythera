@@ -55,8 +55,11 @@ auto LazyImageBackend::create(LazyImageParams params)
     if (params.capacity_bytes < m.image_bytes || params.capacity_bytes % lbs != 0) {
         return std::unexpected(LazyImageError::bad_capacity);
     }
-    auto overlay =
-        Overlay::create(params.overlay_dir, params.capacity_bytes, lbs, params.overlay_limit_bytes);
+    auto overlay = params.overlay_storage
+                       ? Overlay::create(params.overlay_storage, params.capacity_bytes, lbs,
+                                         params.overlay_limit_bytes)
+                       : Overlay::create(params.overlay_dir, params.capacity_bytes, lbs,
+                                         params.overlay_limit_bytes);
     if (!overlay) {
         return std::unexpected(LazyImageError::overlay);
     }

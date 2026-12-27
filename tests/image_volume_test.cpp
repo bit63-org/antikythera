@@ -287,7 +287,8 @@ struct Rig {
                                                 .capacity_bytes = capacity,
                                                 .logical_block_size = 512,
                                                 .overlay_limit_bytes = overlay_limit,
-                                                .max_readahead_chunks = readahead});
+                                                .max_readahead_chunks = readahead,
+                                                .overlay_storage = nullptr});
         BOOST_REQUIRE(b.has_value());
         return std::move(*b);
     }

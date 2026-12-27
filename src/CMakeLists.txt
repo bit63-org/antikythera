@@ -540,12 +540,13 @@ target_link_libraries(ak_objstore
 add_library(ak_oar_blk_image
   oar/blk/hydrating_backend.cpp
   oar/blk/image_pack.cpp
+  oar/blk/image_volumes.cpp
   oar/blk/lazy_image_backend.cpp
   oar/blk/overlay.cpp)
 add_library(ak::oar_blk_image ALIAS ak_oar_blk_image)
 target_link_libraries(ak_oar_blk_image
   PUBLIC ak::oar_blk ak::objstore Threads::Threads
-  PRIVATE ak::warnings ak::hardening)
+  PRIVATE ak::objstore_s3 ak::warnings ak::hardening)
 
 # oar-blk network volumes (.kiro/specs/block-volume-service/ task 7): the
 # initiator's protocol cores and the backends that carry them over TLS:

@@ -195,7 +195,8 @@ BOOST_AUTO_TEST_CASE(helm_drives_the_role_over_the_sideband) {
                      .config = oar::BlkConfig{.volume_id = volume,
                                               .interface = ak::proto::GuestBlockInterface::nvme}})
                 .has_value());
-        BOOST_TEST(fs::exists(d.root / "sock" / "fn-1" / "cntrl"));
+        // The controller comes up with the key (Requirement 7.3).
+        BOOST_TEST(!fs::exists(d.root / "sock" / "fn-1" / "cntrl"));
         BOOST_TEST(
             link.clean_function({.fn = 1, .action = ak::helm::CleaningAction::drop_volume_key})
                 .has_value());

@@ -242,12 +242,14 @@ BOOST_AUTO_TEST_CASE(a_volume_from_create_to_delete) {
     BOOST_TEST((r.role->volumes() == std::vector<std::uint64_t>{vol_a}));
 
     BOOST_TEST((r.prepare(1, vol_a) == Status::ok));
-    BOOST_TEST(std::filesystem::exists(r.socket(1)));
+    // No controller before its key (Requirement 7.3).
+    BOOST_TEST(!std::filesystem::exists(r.socket(1)));
     BOOST_TEST((r.prepare(2, vol_a) == Status::busy));  // one function per volume
     BOOST_TEST((r.prepare(1, vol_a) == Status::busy));
     BOOST_TEST(!engine_of(vol_a));
     BOOST_TEST((r.deliver(1, vol_a) == Status::ok));
     BOOST_TEST(engine_of(vol_a));
+    BOOST_TEST(std::filesystem::exists(r.socket(1)));
     BOOST_TEST((r.deliver(2, vol_a) == Status::busy));  // not prepared
     BOOST_TEST((r.role->drop_key({.fn = 1, .volume_id = vol_a}) == Status::ok));
     BOOST_TEST(!engine_of(vol_a));
@@ -312,6 +314,8 @@ BOOST_AUTO_TEST_CASE(endpoints_place_the_listeners) {
         Role r{e.get()};
         BOOST_TEST((r.create(vol_a) == Status::ok));
         BOOST_TEST((r.prepare(2, vol_a) == Status::ok));
+        BOOST_TEST(!std::filesystem::exists(root / "fn-2" / "cntrl"));
+        BOOST_TEST((r.deliver(2, vol_a) == Status::ok));
         BOOST_TEST(std::filesystem::exists(root / "fn-2" / "cntrl"));
         BOOST_TEST(!std::filesystem::exists(root / "fn-2" / "bar0"));
         BOOST_TEST((r.clean(2) == Status::ok));
@@ -320,9 +324,10 @@ BOOST_AUTO_TEST_CASE(endpoints_place_the_listeners) {
         // memory the doorbell page (no file of SPDK's).
         BOOST_TEST(
             (r.prepare(3, vol_a, owner, ak::proto::GuestBlockInterface::virtio_blk) == Status::ok));
+        BOOST_TEST(!std::filesystem::exists(root / "virtio" / "fn-3"));
+        BOOST_TEST((r.deliver(3, vol_a) == Status::ok));
         BOOST_TEST(std::filesystem::exists(root / "virtio" / "fn-3"));
         BOOST_TEST(!std::filesystem::exists(root / "virtio" / "fn-3_bar4"));
-        BOOST_TEST((r.deliver(3, vol_a) == Status::ok));
         BOOST_TEST((r.clean(3) == Status::ok));
         BOOST_TEST(!std::filesystem::exists(root / "virtio" / "fn-3"));
         BOOST_TEST((r.role->delete_volume({.volume_id = vol_a}) == Status::ok));
@@ -394,7 +399,7 @@ BOOST_AUTO_TEST_CASE(a_hold_network_volume_behind_an_nvme_controller) {
     BOOST_TEST((prepare_net(r, 0) == Status::failed));
     BOOST_TEST((r.role->replica_config(cfg(1)) == Status::ok));
     BOOST_TEST((prepare_net(r, 0) == Status::ok));
-    BOOST_TEST(std::filesystem::exists(r.socket(0)));
+    BOOST_TEST(!std::filesystem::exists(r.socket(0)));  // until the key
     BOOST_TEST(bdev_blocks(vol_net) == net_blocks);
     BOOST_TEST((prepare_net(r, 1) == Status::busy));  // one function per volume
 
@@ -407,6 +412,7 @@ BOOST_AUTO_TEST_CASE(a_hold_network_volume_behind_an_nvme_controller) {
     auto buf = plain;
     BOOST_TEST((io(vol_net, blk::IoType::write, 8, buf) == blk::IoStatus::no_key));
     BOOST_TEST((r.deliver(0, vol_net) == Status::ok));
+    BOOST_TEST(std::filesystem::exists(r.socket(0)));
     BOOST_TEST((io(vol_net, blk::IoType::write, 8, buf) == blk::IoStatus::ok));
     std::vector<std::byte> back(4096);
     BOOST_TEST((io(vol_net, blk::IoType::read, 8, back) == blk::IoStatus::ok));

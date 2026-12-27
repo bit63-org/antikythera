@@ -521,6 +521,7 @@ struct DaemonStats {
     std::uint64_t instance_metadata_dropped{0};  // removed when the NIC's detach completed
     std::uint64_t inbox_dropped{0};
     std::uint64_t sideband_failures{0};  // a slot's sideband or inventory could not be read
+    std::uint64_t roles_lost{0};  // hull replaced a slot's role: dialled again, then replayed
     // Block volumes.
     std::uint64_t replica_configs{0};  // received from the controller
     std::uint64_t volume_ops{0};
@@ -838,6 +839,7 @@ public:
     auto report(proto::ReportBody body) -> void override;
     auto on_slot_ready(SlotNumber slot) -> void override;
     auto on_slot_recovered(SlotNumber slot) -> void override;
+    auto on_role_lost(SlotNumber slot) -> void;
     auto on_slot_faulted(SlotNumber slot) -> void override;
 
 private:
@@ -1033,7 +1035,10 @@ private:
         std::unique_ptr<Binding> binding;
         std::unique_ptr<OarLink> link;  // set while attached
         std::optional<oar::Inventory> inventory;
-        bool pending{false};       // link-ready, attach failed: retried on check
+        bool pending{false};  // link-ready, attach failed: retried on check
+        // hull replaced the role (on_role_lost): replay attachments once
+        // the new one answers.
+        bool replay{false};
         bool card_refused{false};  // oar-blk refused for the card's crypto: reported once
         // The role has answered (or refused) role_identity at least once.
         bool identity_read{false};

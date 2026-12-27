@@ -204,10 +204,19 @@ public:
         ++_cleaned;
         return oar::Status::ok;
     }
-    auto deliver_key(const oar::DeliverKey& /*r*/) -> oar::Status override {
+    auto deliver_key(const oar::DeliverKey& r) -> oar::Status override {
+        const std::scoped_lock lock{_mutex};
+        _delivered.push_back(r.volume_id);
         return oar::Status::ok;
     }
+    [[nodiscard]] auto delivered() const -> std::vector<std::uint64_t> {
+        const std::scoped_lock lock{_mutex};
+        return _delivered;
+    }
     auto drop_key(const oar::DropKey& /*r*/) -> oar::Status override { return oar::Status::ok; }
+    auto create_volume(const oar::CreateVolume& /*r*/) -> oar::Status override {
+        return oar::Status::ok;
+    }
     auto map_update(std::span<const std::byte> frame) -> oar::Status override {
         const std::scoped_lock lock{_mutex};
         _frames.emplace_back(frame.begin(), frame.end());
@@ -613,6 +622,7 @@ private:
     std::vector<std::vector<std::byte>> _revocation_lists;
     std::vector<std::vector<std::byte>> _cell_keys;
     std::vector<oar::PrepareFunction> _prepared;
+    std::vector<std::uint64_t> _delivered;  // volume of each key
     std::vector<std::vector<std::byte>> _frames;
     std::vector<std::vector<std::byte>> _vpc_configs;
     std::vector<std::vector<std::byte>> _security_policies;
@@ -1068,6 +1078,56 @@ BOOST_AUTO_TEST_CASE(nic_attach_prepares_the_vf_over_the_sideband) {
     BOOST_REQUIRE(nic != nullptr);
     BOOST_TEST(nic->vni == vni);
     BOOST_TEST(nic->nic_id == nic_id);
+}
+
+BOOST_AUTO_TEST_CASE(a_role_hull_replaced_gets_its_attachments_again) {
+    // storage-vm-nvme task 11: hull reports the storage VM lost, its new
+    // role starts empty, and helm dials it again and replays the attach.
+    Rig r;
+    (void)r.daemon.boot();
+    r.daemon.on_envelope(
+        envelope(1, mb::CreateVm{.vm_id = vm_one, .vcpus = vcpus, .memory_mib = memory_mib}));
+    r.daemon.run_once(0ms);
+    r.daemon.post_host_slot(response(1, mb::Type::create_vm));
+    r.daemon.on_envelope(
+        envelope(2, mb::CreateVolume{.volume_id = 0x77, .owner_vm = vm_one, .size_gib = 1}));
+    r.daemon.run_once(0ms);
+    r.daemon.post_host_slot(response(2, mb::Type::create_volume));
+    const mb::AttachVolume attach{
+        .volume_id = 0x77,
+        .vm_id = vm_one,
+        .device = {.slot = blk_slot, .type = mb::DeviceType::blk_fn, .function = 0}};
+    r.daemon.on_envelope(envelope(3, attach));
+    r.daemon.run_once(0ms);
+    r.daemon.post_host_slot(response(3, mb::Type::attach_volume));
+    r.daemon.run_once(0ms);
+    BOOST_REQUIRE(r.blk.role.prepared().size() == 1U);
+    BOOST_REQUIRE(r.blk.role.delivered().size() == 1U);
+
+    // Lost, and not back yet: helm keeps dialling.
+    r.blk.refuse = true;
+    const auto connects = r.blk.connects.load();
+    r.daemon.post_host_slot(
+        event(mb::HostFault{.code = mb::FaultCode::device_lost, .slot = blk_slot, .detail = 1}));
+    r.daemon.run_once(0ms);
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.daemon.stats().roles_lost == 1U);
+    BOOST_TEST(r.blk.connects.load() > connects);
+    BOOST_TEST(r.blk.role.prepared().size() == 1U);
+    BOOST_TEST(r.count<proto::HostFaultReport>() == 1U);  // hull's, not one per dial
+
+    r.blk.refuse = false;
+    r.daemon.run_once(0ms);
+    const auto prepared = r.blk.role.prepared();
+    BOOST_REQUIRE(prepared.size() == 2U);
+    BOOST_TEST((prepared.at(1).config == prepared.at(0).config));
+    const auto delivered = r.blk.role.delivered();
+    BOOST_REQUIRE(delivered.size() == 2U);
+    BOOST_TEST(delivered.at(1) == 0x77U);
+    BOOST_TEST(r.daemon.router().stats().attachments_replayed == 1U);
+    // Only once.
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.blk.role.prepared().size() == 2U);
 }
 
 BOOST_AUTO_TEST_CASE(map_updates_reach_net_roles_only) {

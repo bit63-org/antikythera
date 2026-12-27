@@ -263,6 +263,46 @@ auto CommandRouter::slot_power_cycled(std::uint8_t slot) -> void {
     }
 }
 
+auto CommandRouter::replay_attachments(std::uint8_t slot) -> void {
+    auto* port = port_for(slot);
+    for (const auto& entry : _attached) {
+        const VolumeId volume = entry.first;
+        const auto& a = entry.second.command;
+        const auto info = _pool->find(entry.second.function);
+        if (a.device.slot != slot || !info || info->state != FunctionState::assigned ||
+            info->owner != a.vm_id) {
+            continue;
+        }
+        const auto lost = [this, slot, volume] {
+            ++_stats.attachments_lost;
+            _reports->report(proto::HostFaultReport{
+                .code = proto::FaultCode::device_lost, .slot = slot, .detail = volume});
+        };
+        if (port == nullptr || is_image_volume(volume)) {
+            lost();
+            continue;
+        }
+        oar::BlkConfig config{.volume_id = volume, .interface = guest_interface(a)};
+        const auto net = _network.find(volume);
+        if (net != _network.end() && net->second.attached_by == a.vm_id) {
+            config.attachment_id = net->second.attachment;
+            config.generation = net->second.generation;
+        }
+        if (!port->prepare_function({.fn = a.device.function,
+                                     .type = FunctionType::blk_fn,
+                                     .vm_id = a.vm_id,
+                                     .config = config})) {
+            lost();
+            continue;
+        }
+        const auto failures = _stats.key_delivery_failures;
+        deliver_volume_key(0, a);  // reports its own failure
+        if (_stats.key_delivery_failures == failures) {
+            ++_stats.attachments_replayed;
+        }
+    }
+}
+
 // ---- envelopes -------------------------------------------------------------
 
 auto CommandRouter::on_envelope(const proto::Envelope& envelope) -> void {
@@ -1510,7 +1550,7 @@ auto CommandRouter::check_attached(VolumeId volume, VmId vm, const mailbox::Devi
     const auto id = function_id(device);
     const auto it = _attached.find(volume);
     const auto info = _pool->find(id);
-    if (it == _attached.end() || it->second != id || !info ||
+    if (it == _attached.end() || it->second.function != id || !info ||
         info->state != FunctionState::assigned || info->owner != vm) {
         return std::unexpected(Status::conflict);
     }
@@ -1616,7 +1656,8 @@ auto CommandRouter::commit(std::uint64_t seq, const mailbox::Body& body, const U
         erase_volume(dv->volume_id);
         _volumes.erase(dv->volume_id);
     } else if (const auto* av = std::get_if<mailbox::AttachVolume>(&body)) {
-        _attached[av->volume_id] = function_id(av->device);
+        _attached.insert_or_assign(av->volume_id,
+                                   Attachment{.function = function_id(av->device), .command = *av});
         if (const auto net = _network.find(av->volume_id);
             net != _network.end() && !volume_owner(av->volume_id)) {
             if (const auto att = network_attachment(av->volume_id)) {
@@ -1982,6 +2023,10 @@ auto CommandRouter::on_event(const mailbox::Body& body) -> void {
     } else if (const auto* f = std::get_if<mailbox::HostFault>(&body)) {
         _reports->report(proto::HostFaultReport{
             .code = static_cast<proto::FaultCode>(f->code), .slot = f->slot, .detail = f->detail});
+        if (f->code == mailbox::FaultCode::device_lost && port_for(f->slot) != nullptr &&
+            _config.on_role_lost) {
+            _config.on_role_lost(f->slot);
+        }
         if (f->code == mailbox::FaultCode::agent_restarted) {
             ++_stats.agent_restarts;
             // A new agent holds no cell keys: send them all again, from the

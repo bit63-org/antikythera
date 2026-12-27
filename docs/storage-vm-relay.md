@@ -169,7 +169,11 @@ listener for the notify port), so the relay never needs a path to the
 storage VM's sockets.
 
 Each controller takes one tenant connection; a second is closed. Fds on
-the tenant's stream are matched to the message they arrived with. When the
+the tenant's stream are matched to the message they arrived with. The
+relay never reads past the message it is reading: a UNIX stream read
+runs on into the next `sendmsg`'s bytes and brings that one's fds
+along, so a client that sends its next message before the reply would
+otherwise have its fds given to the wrong message. When the
 tenant hangs up, the relay starts a fresh session for the next one and
 drops the storage stream, which belonged to the old client; hull
 reconnects it.

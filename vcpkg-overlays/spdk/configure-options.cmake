@@ -5,7 +5,15 @@
 # needs hardware or libraries the storage VM does not have (RDMA, FC,
 # io_uring, Ceph, DAOS, OCF, xNVMe, crypto, FUSE, CUSE, ublk, vhost and
 # virtio), plus SPDK's apps, examples and tests.
+#
+# --target-arch: SPDK's default is -march=native for SPDK and DPDK both,
+# which ties the build to the CPU it ran on (a build host with AVX-512
+# makes a storage VM image that dies with SIGILL in DPDK's start-up on a
+# CPU without it). The storage VM image is one signed file for every
+# server of a release, so it targets x86-64-v2 (SSE4.2 and POPCNT, DPDK's
+# floor); ISA-L and OpenSSL pick their vector code at run time.
 set(SPDK_CONFIGURE_OPTIONS
+    "--target-arch=x86-64-v2"
     "--without-shared"
     "--disable-tests"
     "--disable-unit-tests"

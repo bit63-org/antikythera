@@ -314,6 +314,46 @@ The storage VM's TCP stack is its own kernel's; hull still has none.
   free, SMART critical warnings), and the measured IOPS and bandwidth
   budget, which the controller places against.
 
+## The storage VM image
+
+One file, `storage-vm.raw`: the storage-vm kernel's vmlinux (PVH entry,
+as Cloud Hypervisor boots it directly) with its initramfs built in, and
+a HostImage descriptor of kind `storage_vm` beside it
+(`storage-vm.raw.akhi.raw`), signed with the helm image keys
+(`hull/build-storage-vm.sh`). hull verifies both before it boots a
+storage VM from them (`load_storage_vm_image`), and hull-init reports
+the match at boot.
+
+- Kernel (`harbor/kernel/storage-vm.config`): a fragment of its own on
+  allnoconfig, x86_64 only. PVH, x2APIC, ACPI and ECAM for Cloud
+  Hypervisor's six PCI segments, the 8250 console, virtio-pci, vsock,
+  virtio-net and IPv4/IPv6 for the storage network, vfio-pci with
+  no-IOMMU mode (the storage VM has no vIOMMU, and SPDK's NVMe driver
+  DMAs only to its own hugepages, by physical address), hugetlbfs and
+  `/proc/self/pagemap`. No NVMe or other block driver and no modules
+  (Requirement 1.2): nothing in the kernel can take a drive from SPDK.
+  The block layer itself stays, since only EXPERT can remove it.
+- Root: ak-card-init as `/init` with `hull/storage-vm-init.conf` (one
+  cgroup, one service), `ak-storage-vm` (SPDK and DPDK linked in) and an
+  OpenSSL configuration SPDK insists on. No shell.
+- Nothing per host is in the image. hull appends `ak.storage_vm=N
+  ak.slot=S ak.functions=F hugepages=P` to the image's built-in command
+  line (`proto/storage_vm_boot.hpp`; P is half the storage VM's memory in
+  2 MiB pages), and `ak-storage-vm --boot` reads it: its functions, its
+  sideband addresses (a board's in slot S: 0x10 + S and EID 16 + S, helm
+  0x08 and EID 8), the reactor on vCPU 1. It mounts hugetlbfs, hands
+  every NVMe function to vfio-pci, writes SPDK's configuration attaching
+  them (`nvme<i>`, bdev `nvme<i>n1`, in PCI address order), loads the
+  volume store on each drive that has one and leaves a blank drive
+  unassigned: formatting stays the controller's decision, sent once it
+  assigns the drive.
+- SPDK is built for x86-64-v2, not the build host's CPU, because one
+  image serves every server.
+- Delivery: in the helm disk's boot slot beside the hull UKI and the
+  helm guest image (systemd-stub copies the slot's `*.raw` extra files
+  to `/.extra/sysext/`, hull.conf's default image path, and measures
+  them into PCR 13), and updated by `boot_image` with kind `storage_vm`.
+
 ## Failure, restart and update
 
 ```

@@ -12,8 +12,10 @@
 //             store on each --drive and makes a new one on each
 //             --format-drive (the controller assigns a drive once, after
 //             sanitizing it; a drive that should hold a store and does not
-//             is an error, never silently formatted), then makes the
-//             endpoints and the StorageRole over them.
+//             is an error, never silently formatted), loads the store
+//             on each drive it was told it found (a found drive with no
+//             store is left alone and listed in unassigned_drives()), then
+//             makes the endpoints and the StorageRole over them.
 //   serve()   helm's sideband: accepts stream connections on a listening
 //             socket (vsock port storage_vm_sideband_port in the storage
 //             VM, which hull joins to the active helm guest), one at a
@@ -47,6 +49,9 @@ struct StorageVmServiceConfig {
     std::uint16_t queue_cap{default_queue_cap};
     std::vector<std::string> drives;         // bdevs holding a volume store
     std::vector<std::string> format_drives;  // bdevs to make a new store on
+    // Bdevs the storage VM found on its own (ak-storage-vm --boot): each
+    // store is loaded; a drive without one is left as it is, unassigned.
+    std::vector<std::string> found_drives;
     StorageVmEndpointsConfig endpoints{};
     helm::LinkConfig link{};
 };
@@ -70,11 +75,16 @@ public:
     [[nodiscard]] auto role() -> StorageRole& { return *_role; }
     [[nodiscard]] auto endpoints() -> StorageVmEndpoints& { return *_endpoints; }
     [[nodiscard]] auto connections() const noexcept -> std::uint64_t { return _connections; }
+    // found_drives with no store, each with the load's error, for the log.
+    [[nodiscard]] auto unassigned_drives() const -> const std::vector<std::string>& {
+        return _unassigned;
+    }
 
 private:
     StorageVmService() = default;
 
     StorageVmServiceConfig _config;
+    std::vector<std::string> _unassigned;
     std::unique_ptr<BackendWorker> _worker;
     std::unique_ptr<StorageVmEndpoints> _endpoints;
     std::unique_ptr<StorageRole> _role;

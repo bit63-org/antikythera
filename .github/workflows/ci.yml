@@ -370,6 +370,11 @@ jobs:
       - name: helm-guest
         run: harbor/kernel/build.sh --src "$RUNNER_TEMP/linux" --variant helm-guest
 
+      # The storage VM's kernel (storage-vm-nvme task 6); vfio-user.yml
+      # builds it with the storage VM's initramfs.
+      - name: storage-vm
+        run: harbor/kernel/build.sh --src "$RUNNER_TEMP/linux" --variant storage-vm
+
   hull-image:
     name: hull-image
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AK_SELF_HOSTED_RUNNER || 'ubuntu-24.04' }}

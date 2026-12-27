@@ -96,6 +96,7 @@ struct Dirs {
             .queue_cap = sb::default_queue_cap,
             .drives = std::move(drives),
             .format_drives = std::move(format),
+            .found_drives = {},
             .endpoints = {.pci_root = root / "pci",
                           .notify_fd = -1,
                           .vsock = false,
@@ -205,7 +206,19 @@ BOOST_AUTO_TEST_CASE(helm_drives_the_role_over_the_sideband) {
         BOOST_TEST(serving.service->connections() == 2U);
     }
     // The store and its volume outlive the service: load, not format.
-    auto s = sb::StorageVmService::start(d.service_config({"DriveA"}, {}), app_thread());
+    {
+        auto s = sb::StorageVmService::start(d.service_config({"DriveA"}, {}), app_thread());
+        BOOST_TEST_REQUIRE(s.has_value(), (s ? "" : s.error()));
+        BOOST_TEST(((*s)->role().volumes() == std::vector<std::uint64_t>{volume}));
+        BOOST_TEST((*s)->unassigned_drives().empty());
+    }
+    // Drives the storage VM found itself (--boot): the store is loaded and
+    // the blank drive is left alone, neither formatted nor an error.
+    auto found = d.service_config({}, {});
+    found.found_drives = {"Blank", "DriveA"};
+    auto s = sb::StorageVmService::start(std::move(found), app_thread());
     BOOST_TEST_REQUIRE(s.has_value(), (s ? "" : s.error()));
     BOOST_TEST(((*s)->role().volumes() == std::vector<std::uint64_t>{volume}));
+    BOOST_TEST_REQUIRE((*s)->unassigned_drives().size() == 1U);
+    BOOST_TEST((*s)->unassigned_drives().front().starts_with("Blank ("));
 }

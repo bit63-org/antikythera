@@ -96,6 +96,15 @@ auto load_storage_vm_image(const fs::path& image, const SignatureVerifier& image
     return load_host_image(proto::HostImageKind::storage_vm, image, image_keys);
 }
 
+auto storage_vm_payload(const StorageVmRule& rule) -> BootPayload {
+    return BootPayload{.firmware = {},
+                       .kernel = rule.image,
+                       .cmdline = proto::format_storage_vm_cmdline(
+                           {.number = rule.number, .slot = rule.slot, .functions = rule.functions},
+                           rule.memory_mib),
+                       .initramfs = {}};
+}
+
 auto window_device_id(std::uint32_t window) -> std::string {
     return "ak-win-" + std::to_string(window);
 }

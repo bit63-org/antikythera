@@ -1,0 +1,9 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# OpenSSL's configuration in the storage VM image
+# (/etc/ak-storage-vm/openssl.cnf; hull/build-storage-vm.sh,
+# storage-vm-nvme task 6). SPDK's environment loads a configuration file
+# at start-up and refuses to start without one; ak-storage-vm --boot
+# points OPENSSL_CONF here. OpenSSL's defaults are what the storage VM
+# uses (XTS through the default provider), so it says nothing more.

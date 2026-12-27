@@ -48,10 +48,12 @@
 //       SPDK reactor, backend worker; the reactor is vCPU 1 and should be
 //       alone on its core), its memory (default 4096 MiB) is locked 1 GiB
 //       pages, the backplane slot helm names its emulated NVMe
-//       controllers by, and how many it may serve at once (1 to 64);
-//       `image` is the storage VM image the boot loader delivered
-//       (default /.extra/storage-vm.img, descriptor beside it with
-//       ".akhi" appended);
+//       controllers by (0 to 111: its sideband addresses are a board's
+//       in that slot, proto/storage_vm_boot.hpp), and how many it may
+//       serve at once (1 to 64); `image` is the storage VM image the boot
+//       loader delivered (default /.extra/sysext/storage-vm.raw, where
+//       systemd-stub puts the slot's extra file, its descriptor beside it
+//       with ".akhi.raw" appended);
 //   storage-vm-drive <n> pci <bdf>
 //       a whole NVMe drive passed through to storage VM n (one line per
 //       drive; each alone in its IOMMU group, checked at boot);
@@ -163,7 +165,7 @@ struct BoardRule {
 inline constexpr std::uint8_t max_storage_vms = 8;
 inline constexpr std::size_t min_storage_vm_cpus = 3;
 inline constexpr std::uint32_t default_storage_vm_memory_mib = 4096;
-inline constexpr std::string_view default_storage_vm_image = "/.extra/storage-vm.img";
+inline constexpr std::string_view default_storage_vm_image = "/.extra/sysext/storage-vm.raw";
 
 enum class StorageNetKind : std::uint8_t {
     pci,           // a NIC port or VF passed through whole

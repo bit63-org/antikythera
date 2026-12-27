@@ -397,8 +397,7 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
         if (const auto img = load_storage_vm_image(rule.image, *image_verifier); !img) {
             die(rule.image.string() + ": " + to_string(img.error()));
         }
-        storage_payloads[rule.number] = {
-            .firmware = {}, .kernel = rule.image, .cmdline = {}, .initramfs = {}};
+        storage_payloads[rule.number] = storage_vm_payload(rule);
         storage_launch.extra_paths.push_back({.path = rule.image, .access = PathAccess::read_only});
     }
     JailedVmmLauncher storage_vmms{storage_launch, uids};

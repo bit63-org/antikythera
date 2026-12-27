@@ -8,6 +8,7 @@ The host kernel is `allnoconfig` plus committed fragments
 | `hull.config` | strict, arch-neutral: KVM, IOMMU (strict by default), VFIO + vfio-pci with SR-IOV, PCIe ports with AER and DPC, AF_UNIX, jail primitives, TPM (CRB and TIS), lockdown forced to confidentiality; no IP, NICs, USB, sound, GPU, pciehp, block layer or modules |
 | `x86_64.config` | x86_64 symbols: KVM Intel/AMD, Intel/AMD IOMMU with interrupt remapping (Intel on by default), EFI stub, 8250 console, NUMA and machine checks |
 | `l1-debug.config` | permissive overlay for harbor L1 only: IPv4, virtio disks and NIC, ext4, script interpreter, what systemd needs. Never ships |
+| `storage-vm.config` | the storage VM image's kernel (storage-vm-nvme task 6), x86_64 only and on its own: Cloud Hypervisor's PVH entry and PCI segments, vsock, virtio-net and IP for the storage network, vfio-pci in no-IOMMU mode for SPDK's NVMe driver, hugetlbfs; no NVMe or other block driver, no modules |
 | `build.sh` | resolves a variant against a Linux tree with `KCONFIG_ALLCONFIG` + `allnoconfig`, runs the checker, optionally builds |
 | `check-config.py` | fails if any fragment option was dropped by Kconfig, if a Requirement 2.2 option is not built in, or (strict variant) if a Requirement 2.3 option is enabled |
 

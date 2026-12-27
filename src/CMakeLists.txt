@@ -487,6 +487,7 @@ add_library(ak_oar_blk
   oar/blk/key_slot.cpp
   oar/blk/request_parser.cpp
   oar/blk/storage_vm_drives.cpp
+  oar/blk/storage_vm_net.cpp
   oar/blk/virtio_blk_function.cpp
   oar/blk/volume_copier.cpp
   oar/blk/volume_engine.cpp
@@ -829,7 +830,20 @@ if(AK_HAS_SPDK)
   target_compile_options(ak_oar_blk_spdk_role PRIVATE -Wno-pedantic)
   # The storage VM's program (task 9): SPDK's app with the role on helm's
   # sideband.
+  # What the image trusts for network volumes (task 10): the controller
+  # keys (hull's format) and the storage CA, per deployment.
+  set(AK_STORAGE_VM_CONTROLLER_KEYS "${AK_HULL_CONTROLLER_KEYS}" CACHE STRING
+    "ak-storage-vm's controller public keys: <id>:<hex>;<id>:<hex>...")
+  set(AK_STORAGE_CA_FILE "" CACHE FILEPATH
+    "the storage CA (PEM) compiled into ak-storage-vm")
+  set(AK_STORAGE_CA_PEM "")
+  if(AK_STORAGE_CA_FILE)
+    file(READ "${AK_STORAGE_CA_FILE}" AK_STORAGE_CA_PEM)
+  endif()
+  configure_file(oar/blk/spdk/storage_vm_trust.hpp.in
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/oar/blk/spdk/storage_vm_trust.hpp @ONLY)
   add_executable(ak-storage-vm oar/blk/spdk/storage_vm_main.cpp)
+  target_include_directories(ak-storage-vm PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
   target_link_libraries(ak-storage-vm
     PRIVATE ak::oar_blk_spdk_role ak::hull ak::warnings ak::hardening)
   target_compile_options(ak-storage-vm PRIVATE -Wno-pedantic)

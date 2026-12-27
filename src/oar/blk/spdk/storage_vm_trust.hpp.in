@@ -1,0 +1,29 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// What a storage VM image trusts for network volumes (.kiro/specs/
+// storage-vm-nvme/ task 10): the controller public keys that sign
+// ReplicaConfigs and VolumeLayouts, and the storage CA every hold and
+// khold certificate chains to. Per deployment, not per host, so they are
+// compiled into the image as hull's controller keys are into hull-agent.
+// CMake writes this header from src/oar/blk/spdk/storage_vm_trust.hpp.in,
+// the cache variables AK_STORAGE_VM_CONTROLLER_KEYS (hull's format,
+// default AK_HULL_CONTROLLER_KEYS) and AK_STORAGE_CA_FILE (a PEM file);
+// edit the template, not the generated copy. Either empty: the image
+// takes no network volumes.
+
+#include <string_view>
+
+namespace ak::oar::blk::spdk {
+
+constexpr auto compiled_storage_controller_keys() noexcept -> std::string_view {
+    return "@AK_STORAGE_VM_CONTROLLER_KEYS@";
+}
+
+constexpr auto compiled_storage_ca() noexcept -> std::string_view {
+    return R"ak-pem(@AK_STORAGE_CA_PEM@)ak-pem";
+}
+
+}  // namespace ak::oar::blk::spdk

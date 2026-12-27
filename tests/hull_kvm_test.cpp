@@ -1029,6 +1029,29 @@ BOOST_AUTO_TEST_CASE(storage_vm_lines_are_strict,
                "storage-vm-net vlan is 1 to 4094");
     BOOST_TEST(refusal(with_storage(one + "storage-vm-net 1 oar-net vlan 20" + net)) ==
                "second storage-vm-net line for one storage VM");
+
+    // Task 10: the storage network's addresses.
+    const auto addr = [&](std::string_view tail) {
+        return refusal(with_storage(one + "storage-vm-net 1 oar-net vlan 20 " + std::string{tail}));
+    };
+    BOOST_TEST(addr("address 10.0.0.5/24 gateway 10.0.0.1 address fd00::5/64").empty());
+    BOOST_TEST(addr("address 10.0.0.5") == "storage-vm-net address is ADDR/LEN");
+    BOOST_TEST(addr("address 10.0.0.5/24 address 10.0.0.6/24") ==
+               "storage-vm-net: one address per family");
+    BOOST_TEST(addr("gateway 10.0.0.1") ==
+               "storage-vm-net gateway follows an address of its family");
+    BOOST_TEST(addr("address fd00::5/64 gateway 10.0.0.1") ==
+               "storage-vm-net gateway follows an address of its family");
+    BOOST_TEST(addr("address 10.0.0.5/24 gateway 10.0.0.1 gateway 10.0.0.2") ==
+               "storage-vm-net gateway follows an address of its family");
+    BOOST_TEST(addr("address") == "storage-vm-net takes address <ADDR/LEN> [gateway <ADDR>] pairs");
+    BOOST_TEST(addr("mtu 9000") ==
+               "storage-vm-net takes address <ADDR/LEN> [gateway <ADDR>] pairs");
+    const auto k = kvm_of(with_storage(one + "storage-vm-net 1 pci 0000:19:00.3 "
+                                             "address 10.0.0.5/24 gateway 10.0.0.1"));
+    BOOST_TEST_REQUIRE(k.storage_vms.at(0).net.ips.size() == 1U);
+    BOOST_TEST(ak::proto::storage_vm_ip_text(k.storage_vms[0].net.ips[0]) == "10.0.0.5/24");
+    BOOST_TEST(k.storage_vms[0].net.ips[0].gateway.has_value());
 }
 
 BOOST_AUTO_TEST_CASE(storage_vms_fit_with_the_rest,

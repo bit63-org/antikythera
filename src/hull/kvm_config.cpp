@@ -464,26 +464,55 @@ auto KvmConfigParser::storage_vm_net(std::span<const std::string_view> w) -> Res
             return bad("second storage-vm-net line for one storage VM");
         }
     }
-    if (w.size() == 4 && w[2] == "pci") {
+    StorageNetRule rule;
+    std::size_t next = 0;
+    if (w.size() >= 4 && w[2] == "pci") {
         if (!valid_bdf(w[3])) {
             return bad("bad storage-vm-net address");
         }
-        _nets.emplace_back(
-            *number,
-            StorageNetRule{.kind = StorageNetKind::pci, .bdf = std::string{w[3]}, .vlan = 0});
-        return {};
-    }
-    if (w.size() == 5 && w[2] == "oar-net" && w[3] == "vlan") {
+        rule.kind = StorageNetKind::pci;
+        rule.bdf = std::string{w[3]};
+        next = 4;
+    } else if (w.size() >= 5 && w[2] == "oar-net" && w[3] == "vlan") {
         const auto vlan = decimal<unsigned>(w[4], 4094);
         if (!vlan || *vlan == 0) {
             return bad("storage-vm-net vlan is 1 to 4094");
         }
-        _nets.emplace_back(*number, StorageNetRule{.kind = StorageNetKind::oar_net_vlan,
-                                                   .bdf = {},
-                                                   .vlan = static_cast<std::uint16_t>(*vlan)});
-        return {};
+        rule.kind = StorageNetKind::oar_net_vlan;
+        rule.vlan = static_cast<std::uint16_t>(*vlan);
+        next = 5;
+    } else {
+        return bad("storage-vm-net <n> pci <bdf> | storage-vm-net <n> oar-net vlan <n>");
     }
-    return bad("storage-vm-net <n> pci <bdf> | storage-vm-net <n> oar-net vlan <n>");
+    // address <ADDR/LEN> [gateway <ADDR>], at most one per family.
+    if ((w.size() - next) % 2 != 0) {
+        return bad("storage-vm-net takes address <ADDR/LEN> [gateway <ADDR>] pairs");
+    }
+    for (std::size_t i = next; i + 1 < w.size(); i += 2) {
+        if (w[i] == "address") {
+            auto ip = proto::parse_storage_vm_ip(w[i + 1]);
+            if (!ip) {
+                return bad("storage-vm-net address is ADDR/LEN");
+            }
+            if (std::ranges::any_of(rule.ips, [&](const proto::StorageVmIp& x) {
+                    return x.family == ip->family;
+                })) {
+                return bad("storage-vm-net: one address per family");
+            }
+            rule.ips.push_back(*ip);
+        } else if (w[i] == "gateway") {
+            // The gateway of the last address, which must be its family's
+            // and not have one yet.
+            if (rule.ips.empty() || rule.ips.back().gateway ||
+                !proto::set_storage_vm_gateway(rule.ips.back(), w[i + 1])) {
+                return bad("storage-vm-net gateway follows an address of its family");
+            }
+        } else {
+            return bad("storage-vm-net takes address <ADDR/LEN> [gateway <ADDR>] pairs");
+        }
+    }
+    _nets.emplace_back(*number, std::move(rule));
+    return {};
 }
 
 auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, std::string> {

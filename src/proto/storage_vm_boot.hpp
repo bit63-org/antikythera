@@ -14,6 +14,16 @@
 //                      addresses, as for a board in slot S
 //   ak.functions=F     how many functions it serves, 1..64
 //   ak.queues=Q        optional, the per-controller queue cap, 1..64
+//   ak.server_id=N     optional (task 10), this server's ID, decimal, not
+//                      0: the server the controller's ReplicaConfigs and
+//                      VolumeLayouts must name. Without it the storage VM
+//                      takes no network volumes.
+//   ak.ip=ADDR/LEN     optional, at most one IPv4 and one IPv6: the storage
+//                      network function's address (hull.conf's
+//                      storage-vm-net `address`); IPv6 also autoconfigures
+//                      from router advertisements without one
+//   ak.gw=ADDR         optional, at most one per family, each with an
+//                      ak.ip of its family: the default route
 //   hugepages=P        the kernel's own: 2 MiB pages for SPDK, half of
 //                      the storage VM's memory
 //
@@ -29,7 +39,11 @@
 // both fit their fields). helm.conf's line for storage VM N is
 // `slot S vsock:<1040 + N> 0x08 <0x10 + S> 8 <16 + S>`.
 
+#include <arpa/inet.h>
+#include <sys/socket.h>
+
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <expected>
@@ -37,6 +51,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace ak::proto {
 
@@ -51,13 +67,88 @@ inline constexpr std::uint8_t storage_vm_helm_eid = 8;
 inline constexpr std::uint8_t storage_vm_board_addr_base = 0x10;
 inline constexpr std::uint8_t storage_vm_board_eid_base = 16;
 
+// One address of the storage network function, and the default route of
+// its family.
+struct StorageVmIp {
+    int family{AF_INET};                  // AF_INET or AF_INET6
+    std::array<std::uint8_t, 16> addr{};  // network order; IPv4 in the first 4
+    std::uint8_t prefix{0};
+    std::optional<std::array<std::uint8_t, 16>> gateway{};
+    friend auto operator==(const StorageVmIp&, const StorageVmIp&) -> bool = default;
+};
+
 struct StorageVmBoot {
     std::uint8_t number{0};
     std::uint8_t slot{0};
     std::uint16_t functions{0};
     std::optional<std::uint16_t> queues{};
+    std::optional<std::uint64_t> server_id{};
+    std::vector<StorageVmIp> ips{};  // at most one per family
     friend auto operator==(const StorageVmBoot&, const StorageVmBoot&) -> bool = default;
 };
+
+namespace detail {
+
+// An address of either family; its family.
+[[nodiscard]] inline auto boot_address(std::string_view s, std::array<std::uint8_t, 16>& out)
+    -> std::optional<int> {
+    const std::string text{s};
+    out = {};
+    if (::inet_pton(AF_INET, text.c_str(), out.data()) == 1) {
+        return AF_INET;
+    }
+    if (::inet_pton(AF_INET6, text.c_str(), out.data()) == 1) {
+        return AF_INET6;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline auto boot_address_text(int family, const std::array<std::uint8_t, 16>& a)
+    -> std::string {
+    std::array<char, INET6_ADDRSTRLEN> buf{};
+    if (::inet_ntop(family, a.data(), buf.data(), static_cast<socklen_t>(buf.size())) == nullptr) {
+        return {};
+    }
+    return std::string{buf.data()};
+}
+
+}  // namespace detail
+
+// ADDR/LEN (hull.conf's and ak.ip's form), with no gateway.
+[[nodiscard]] inline auto parse_storage_vm_ip(std::string_view s) -> std::optional<StorageVmIp> {
+    const auto slash = s.find('/');
+    if (slash == std::string_view::npos) {
+        return std::nullopt;
+    }
+    StorageVmIp ip;
+    const auto family = detail::boot_address(s.substr(0, slash), ip.addr);
+    const auto len = s.substr(slash + 1);
+    unsigned prefix = 0;
+    const auto [end, ec] = std::from_chars(len.data(), len.data() + len.size(), prefix);
+    if (!family || len.empty() || (len.size() > 1 && len.front() == '0') || ec != std::errc{} ||
+        end != len.data() + len.size() || prefix == 0 ||
+        prefix > (*family == AF_INET ? 32U : 128U)) {
+        return std::nullopt;
+    }
+    ip.family = *family;
+    ip.prefix = static_cast<std::uint8_t>(prefix);
+    return ip;
+}
+
+// A gateway for `ip` (same family); false if `s` is not one.
+[[nodiscard]] inline auto set_storage_vm_gateway(StorageVmIp& ip, std::string_view s) -> bool {
+    std::array<std::uint8_t, 16> gw{};
+    const auto family = detail::boot_address(s, gw);
+    if (!family || *family != ip.family) {
+        return false;
+    }
+    ip.gateway = gw;
+    return true;
+}
+
+[[nodiscard]] inline auto storage_vm_ip_text(const StorageVmIp& ip) -> std::string {
+    return std::format("{}/{}", detail::boot_address_text(ip.family, ip.addr), ip.prefix);
+}
 
 struct SidebandAddress {
     std::uint8_t addr{0};
@@ -89,6 +180,17 @@ struct SidebandAddress {
     if (boot.queues) {
         line += std::format(" ak.queues={}", *boot.queues);
     }
+    if (boot.server_id) {
+        line += std::format(" ak.server_id={}", *boot.server_id);
+    }
+    for (const auto& ip : boot.ips) {
+        line += " ak.ip=" + storage_vm_ip_text(ip);
+    }
+    for (const auto& ip : boot.ips) {
+        if (ip.gateway) {
+            line += " ak.gw=" + detail::boot_address_text(ip.family, *ip.gateway);
+        }
+    }
     line += std::format(" hugepages={}", storage_vm_hugepages(memory_mib));
     return line;
 }
@@ -119,6 +221,7 @@ namespace detail {
     bool have_number = false;
     bool have_slot = false;
     bool have_functions = false;
+    std::vector<std::pair<int, std::array<std::uint8_t, 16>>> gateways;
     constexpr std::string_view separators = " \t\n";
     while (!line.empty()) {
         const auto start = line.find_first_not_of(separators);
@@ -168,12 +271,45 @@ namespace detail {
                     std::format("ak.queues is 1 to {}", max_storage_vm_queue_cap));
             }
             boot.queues = static_cast<std::uint16_t>(*n);
+        } else if (key == "ak.server_id" && !boot.server_id) {
+            std::uint64_t id = 0;
+            const auto [e, ec] = std::from_chars(value.data(), value.data() + value.size(), id);
+            if (value.empty() || value.front() == '0' || ec != std::errc{} ||
+                e != value.data() + value.size()) {
+                return std::unexpected(std::string{"ak.server_id is a decimal number, not 0"});
+            }
+            boot.server_id = id;
+        } else if (key == "ak.ip") {
+            auto ip = parse_storage_vm_ip(value);
+            if (!ip) {
+                return std::unexpected(std::format("ak.ip={}: not ADDR/LEN", value));
+            }
+            if (std::ranges::any_of(boot.ips,
+                                    [&](const StorageVmIp& i) { return i.family == ip->family; })) {
+                return std::unexpected(std::string{"ak.ip: one per family"});
+            }
+            boot.ips.push_back(*ip);
+        } else if (key == "ak.gw") {
+            std::array<std::uint8_t, 16> gw{};
+            const auto family = detail::boot_address(value, gw);
+            if (!family ||
+                std::ranges::any_of(gateways, [&](const auto& g) { return g.first == *family; })) {
+                return std::unexpected(std::format("ak.gw={}: bad or repeated", value));
+            }
+            gateways.emplace_back(*family, gw);
         } else {
             return std::unexpected(std::format("{}: unknown or repeated", key));
         }
     }
     if (!have_number || !have_slot || !have_functions) {
         return std::unexpected("ak.storage_vm, ak.slot and ak.functions are required");
+    }
+    for (const auto& [family, gw] : gateways) {
+        const auto ip = std::ranges::find(boot.ips, family, &StorageVmIp::family);
+        if (ip == boot.ips.end()) {
+            return std::unexpected(std::string{"ak.gw without an ak.ip of its family"});
+        }
+        ip->gateway = gw;
     }
     return boot;
 }

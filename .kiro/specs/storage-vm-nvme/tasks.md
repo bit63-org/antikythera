@@ -341,6 +341,13 @@ oar-blk's block layer.
     Left: the storage network function inside the image and the per-host
     values in boot mode (10b), image volumes with the overlay on an lvol
     (10c).
+  - Done (10b): hull.conf `storage-vm-net ... address A/LEN [gateway G]`
+    (one per family) and this server's ID reach the storage VM as
+    `ak.server_id`, `ak.ip`, `ak.gw`; `ak-storage-vm --boot` brings up its
+    one Ethernet interface over rtnetlink (`oar/blk/storage_vm_net`) and,
+    with `AK_STORAGE_VM_CONTROLLER_KEYS` and `AK_STORAGE_CA_FILE` compiled
+    in, takes network volumes with a storage key made under /run each
+    boot. The QEMU smoke boots with a virtio-net NIC.
 
 - [ ] 11. Restart and update
   - heartbeat and exit detection; fence and restart with the same drives

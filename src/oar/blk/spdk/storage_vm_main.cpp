@@ -52,7 +52,11 @@
 // configuration attaching them to /run/ak-storage-vm/spdk.json, and
 // points OpenSSL at the image's configuration. A drive
 // with a volume store is loaded; one without is left unassigned, never
-// formatted.
+// formatted. The storage network function (the VM's one Ethernet
+// interface) comes up with ak.ip's addresses and ak.gw's routes; with
+// ak.server_id, and controller keys and a storage CA compiled into the
+// image (storage_vm_trust.hpp), the role takes network volumes, its
+// storage key made fresh under /run each boot and enrolled through helm.
 //
 // SIGINT or SIGTERM: every function is cleaned (controllers stopped, keys
 // wiped), the stores are unloaded, then SPDK stops.
@@ -89,6 +93,8 @@
 #include "hull/cell_keys.hpp"
 #include "hull/host_setup.hpp"
 #include "oar/blk/spdk/storage_vm_service.hpp"
+#include "oar/blk/spdk/storage_vm_trust.hpp"
+#include "oar/blk/storage_vm_net.hpp"
 #include "oar/blk/storage_vm_drives.hpp"
 #include "proto/storage_vm_boot.hpp"
 #include "proto/storage_vm_layout.hpp"
@@ -128,6 +134,7 @@ struct Options {
     std::optional<std::uint64_t> server_id;
     std::vector<ak::hull::ControllerKey> keys;
     std::string storage_ca, storage_key, storage_cert;
+    std::string storage_ca_pem;  // --boot: the image's, in place of --storage-ca
 };
 
 constexpr std::string_view boot_reactor_mask = "0x2";  // vCPU 1
@@ -322,6 +329,41 @@ auto boot(Options& o) -> std::expected<void, std::string> {
     }
     std::println(stderr, "{}: storage VM {}, slot {}, {} function(s), {} drive(s)", log_name,
                  b->number, b->slot, o.functions, taken.size());
+
+    // The storage network function, and what network volumes need.
+    if (const auto ifname = ak::oar::blk::storage_interface(); ifname) {
+        if (auto up = ak::oar::blk::configure_storage_network(*ifname, b->ips); !up) {
+            return std::unexpected("storage network: " + up.error());
+        }
+        std::string addrs;
+        for (const auto& ip : b->ips) {
+            addrs += " " + proto::storage_vm_ip_text(ip);
+        }
+        std::println(stderr, "{}: storage network on {}{}", log_name, *ifname,
+                     addrs.empty() ? std::string{", addresses from router advertisements"} : addrs);
+    } else if (!b->ips.empty()) {
+        return std::unexpected(std::string{"storage network: no single Ethernet interface"});
+    } else {
+        std::println(stderr, "{}: no storage network function", log_name);
+    }
+    if (b->server_id) {
+        const auto keys = ak::hull::parse_controller_keys(sb::compiled_storage_controller_keys());
+        const std::string_view ca = sb::compiled_storage_ca();
+        if (!keys || keys->empty() || ca.empty()) {
+            std::println(stderr,
+                         "{}: this image has no controller keys or storage CA: no network volumes",
+                         log_name);
+        } else {
+            o.server_id = b->server_id;
+            o.keys = *keys;
+            o.storage_ca_pem = std::string{ca};
+            o.storage_ca = "(compiled in)";
+            // Nothing in the storage VM persists: a new key each boot,
+            // enrolled again through helm.
+            o.storage_key = std::string{boot_run_dir} + "/storage.key";
+            o.storage_cert = std::string{boot_run_dir} + "/storage.crt";
+        }
+    }
     return {};
 }
 
@@ -406,7 +448,8 @@ auto network_volumes(const Options& o) -> std::expected<NetworkVolumes, std::str
         return std::unexpected(std::string{"controller keys: "} +
                                ak::hull::to_string(keys.error()));
     }
-    const auto ca = slurp(o.storage_ca);
+    const auto ca = o.storage_ca_pem.empty() ? slurp(o.storage_ca)
+                                             : std::optional<std::string>{o.storage_ca_pem};
     if (!ca) {
         return std::unexpected(o.storage_ca + ": unreadable");
     }

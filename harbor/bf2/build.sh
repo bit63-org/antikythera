@@ -23,7 +23,12 @@
 #                         /etc/ak/harbor-image, so its digest differs: what
 #                         `harbor/bluefield2.sh card-update` assigns
 #   OUT/hull-build/       with --hull: hull-init and hull-agent with
-#                         harbor's controller key compiled in
+#                         harbor's controller key compiled in, and the
+#                         tenant program (ak-harbor-tenant)
+#   OUT/kernel-tenant/    with --hull: the helm-guest kernel variant (a
+#                         PVH vmlinux with virtio-net), tenants' kernel
+#   OUT/tenant.cpio       with --hull: their initramfs, ak-harbor-tenant
+#                         as /init
 #   OUT/hull/             with --hull: the host's signed hull UKI
 #                         (hull/build-image.sh, with OUT/db.key), on the
 #                         hull-packet kernel (OUT/kernel-hull), for
@@ -229,8 +234,15 @@ printf 'update\n' >"${out}/overlay-update/etc/ak/harbor-image"
 # mailbox (server-id mailbox), which is the host's e1000e (prepare
 # --host-mailbox e1000e) under its kernel driver: a BlueField-2 with no
 # virtio-net emulation, where hull reaches helm over AF_PACKET on the
-# ConnectX port (dpu-profiles Requirement 2, fallback). The guest firmware
-# is a stand-in: no tenant boots here. hull-agent only takes commands
+# ConnectX port (dpu-profiles Requirement 2, fallback). Slot 1 is the
+# guest NIC functions (vm.sh: each on a root port of its own at 00:18.0,
+# 00:19.0, ..., so each is alone in its IOMMU group), the card's oar-net
+# guest ports, helm's slot 1. Tenants boot a kernel, not firmware: the
+# helm-guest variant, with ak-harbor-tenant as /init, which takes its
+# address from its MAC and pings its peer (bluefield2.sh hull-boot
+# --guests). Two 1 GiB pages and two isolated cores (of the host's
+# four) are theirs, and their VMMs' errors go to the host's console
+# (--vmm-stderr). hull-agent only takes commands
 # signed by a controller key compiled into it (Requirement 4.1), so
 # hull-init and hull-agent are built again in OUT/hull-build, configured
 # like the --hull tree but with harbor's controller key (pki/controller-
@@ -247,16 +259,28 @@ if [[ -n "${hull_bin}" ]]; then
         [[ -n "$(cache_value "${v}")" ]] && hull_cmake+=("-D${v}=$(cache_value "${v}")")
     done
     cmake -S "${REPO_DIR}" -B "${out}/hull-build" "${hull_cmake[@]}" >/dev/null
-    cmake --build "${out}/hull-build" --parallel "${jobs}" --target hull-init hull-agent >/dev/null
+    cmake --build "${out}/hull-build" --parallel "${jobs}" --target hull-init hull-agent \
+        ak-harbor-tenant >/dev/null
     hull_bin="${out}/hull-build/src"
     "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --variant hull-packet --arch x86_64 \
         --out "${out}/kernel-hull" --build -j "${jobs}"
-    printf 'mailbox 8086:10d3 packet\nserver-id mailbox\n' >"${out}/hull.conf"
-    head -c 4096 /dev/zero >"${out}/guest-firmware"
+    "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --variant helm-guest --arch x86_64 \
+        --out "${out}/kernel-tenant" --build -j "${jobs}"
+    rm -rf "${out}/tenant-root"
+    mkdir -p "${out}/tenant-root"
+    install -m 0755 "${hull_bin}/ak-harbor-tenant" "${out}/tenant-root/init"
+    python3 -I "${REPO_DIR}/hull/mkcpio.py" --root "${out}/tenant-root" --out "${out}/tenant.cpio" \
+        --node dev/console:0600:c:5:1
+    {
+        printf 'mailbox 8086:10d3 packet\nserver-id mailbox\n'
+        printf 'slot 1 port 0000:00:18.0 type nic_vf id 1af4:1041\n'
+        printf 'slot 1 port 0000:00:19.0 type nic_vf id 1af4:1041\n'
+    } >"${out}/hull.conf"
     "${REPO_DIR}/hull/build-image.sh" --bin-dir "${hull_bin}" \
         --kernel "${out}/kernel-hull/arch/x86/boot/bzImage" --hull-conf "${out}/hull.conf" \
-        --guest-firmware "${out}/guest-firmware" --key "${out}/db.key" --cert "${out}/db.crt" \
-        --out "${out}/hull"
+        --guest-kernel "${out}/kernel-tenant/vmlinux" --guest-initramfs "${out}/tenant.cpio" \
+        --cmdline-extra "hugepages=2 isolcpus=2-3" --vmm-stderr \
+        --key "${out}/db.key" --cert "${out}/db.crt" --out "${out}/hull"
     hull_args=(--host-cert "${out}/db.crt" --host-tpm --host-mailbox e1000e)
 fi
 log "built; prepare with:"

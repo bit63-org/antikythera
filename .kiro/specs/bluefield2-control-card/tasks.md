@@ -132,9 +132,13 @@ because its answers decide details in them.
     image (bf2/build.sh's OUT/image-update), helm writes slot B with
     nothing restarted, a host power cycle boots it on trial, keep_image
     makes it the primary (the next power cycle boots it again), and a
-    decommission clears helm's keys, media and identity. Open: the
-    enrollment window, guests with NICs and volumes, and the split
-    placement's sideband cable.
+    decommission clears helm's keys, media and identity. `hull-boot
+    --guests` (x86_64, KVM host): two tenants on hull, one guest NIC
+    function each (a kernel payload, ak-harbor-tenant), which ping
+    each other through the card's oar-net; both VMs are then destroyed.
+    Passed on the bit63 harbor runner 2026-12-27. Open: the enrollment
+    window, guests with volumes, and the split placement's sideband
+    cable.
 
 - [ ] 12. Migration paths
   - harbor tests combined to split and split to combined, with guests

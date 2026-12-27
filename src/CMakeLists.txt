@@ -477,6 +477,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(ak-guest-testdev PRIVATE -static-pie)
   endif()
   install(TARGETS ak-guest-testdev RUNTIME DESTINATION bin)
+  # The tenant guest of harbor's bluefield2 mode (/init of its
+  # initramfs, harbor/bf2/build.sh --hull), static for the same reason.
+  add_executable(ak-harbor-tenant harbor/tenant_main.cpp)
+  target_link_libraries(ak-harbor-tenant PRIVATE ak::warnings ak::hardening)
+  if(NOT AK_SANITIZE)
+    target_link_libraries(ak-harbor-tenant PRIVATE -static-pie)
+  endif()
 endif()
 
 # oar-blk: AES-256-XTS volume encryption, the locked key slot, the

@@ -12,8 +12,9 @@
 # with PCR 11 and PCR 15 checked. On x86_64, role-faults: helm crashes,
 # the data role (oar-net, which init runs) is killed and runs out of
 # memory, through harbor's fault agent in the card image; and hull-boot
-# runs the load test: controller-to-hull round trips over the mailbox
-# with the data roles' CPUs saturated. card-update: the card's own image
+# runs two tenants on hull, one guest NIC function each, which ping each
+# other through the card's oar-net, then the load test: controller-to-
+# hull round trips over the mailbox with the data roles' CPUs saturated. card-update: the card's own image
 # update through a host power cycle, keep_image, then a decommission.
 #
 # - native: an x86-64 build of the card image under KVM, on pull requests
@@ -164,12 +165,13 @@ jobs:
       # Prepared afresh: a blank eMMC, and a host with Secure Boot, a TPM
       # and the packet mailbox hull's image is built for. On x86_64 the
       # card is on QEMU's user network, for the fault agent the load test
-      # drives.
+      # drives, and the host runs tenants (nested KVM) on the card's oar-net,
+      # which the arm64 build has none of.
       - name: Hull boot
         run: |
           extra=() load=()
           if [[ "${{ matrix.arch }}" == x86_64 ]]; then
-            extra=(--oob-bridge none) load=(--load)
+            extra=(--oob-bridge none) load=(--guests --load)
           fi
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" prepare --arch "${{ matrix.arch }}" \
             --image-dir "$RUNNER_TEMP/bf2/image" --installer "$RUNNER_TEMP/bf2/installer/installer.efi" \

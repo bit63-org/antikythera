@@ -56,7 +56,7 @@
 #                 until fixed), cold start by AC loss, and both slots
 #                 refused (OOB fallback, then a reinstall); with
 #                 BF2_BMC_TIME_SCALE scaling ak-bmc-sim's delays
-#   hull-boot --hull-dir DIR --pki DIR --controller BIN [--load]
+#   hull-boot --hull-dir DIR --pki DIR --controller BIN [--load] [--guests]
 #                 the host boots hull from the card (dpu-profiles
 #                 Requirement 4, Clark's carrier choice of 2026-12-25): a
 #                 test controller (BIN, ak-test-controller, signing with
@@ -76,7 +76,10 @@
 #                 agent; each must come back before helm's command
 #                 timeout with the controller link up throughout, helm
 #                 not restarted and the card not reset. Needs the agent,
-#                 as role-faults does
+#                 as role-faults does. --guests first runs two tenants
+#                 on hull, one guest NIC function each, which ping each
+#                 other through the card's oar-net (task 11, guests);
+#                 needs a KVM host (nested KVM for hull's VMs)
 #   role-faults   task 11's faults inside the card, through the fault
 #                 agent in harbor's card image (src/harbor/card_agent.hpp):
 #                 helm crashes, the data role (oar-net) is killed, and it
@@ -719,15 +722,17 @@ round_trips() {
 # Task 11's load test, with hull up and the controller waiting on
 # load.go (see hull-boot --load).
 load_test() {
-    local rounds_idle=10 seconds=900 i
+    local rounds_idle=10 seconds=900 i start
+    # From here: hull-boot --guests has round trips of its own before.
+    start="$(($(wc -l <"${run}/controller.log") + 1))"
     : >"${run}/load.go"
     for i in $(seq 1 600); do
-        [[ "$(round_trips 1 | cut -d' ' -f1)" -ge "${rounds_idle}" ]] && break
+        [[ "$(round_trips "${start}" | cut -d' ' -f1)" -ge "${rounds_idle}" ]] && break
         kill -0 "$(cat "${run}/controller.pid")" 2>/dev/null || break
         sleep 1
     done
     local idle
-    idle="$(round_trips 1)"
+    idle="$(round_trips "${start}")"
     [[ "${idle%% *}" -ge "${rounds_idle}" ]] ||
         die "load: ${idle%% *} of ${rounds_idle} idle round trips (see ${run}/controller.log)"
     log "load: idle, ${rounds_idle} round trips, median $(cut -d' ' -f2 <<<"${idle}") ms, max $(cut -d' ' -f3 <<<"${idle}") ms"
@@ -753,6 +758,90 @@ load_test() {
         die "load: the host VM did not keep running"
     fi
     log "load: data roles saturated, ${busy%% *} round trips, median $(cut -d' ' -f2 <<<"${busy}") ms, max $(cut -d' ' -f3 <<<"${busy}") ms, each within helm's command timeout, the controller link up throughout"
+}
+
+# The guests' part of the controller script (hull-boot --guests), once
+# guests.go appears: VPC 5 with NICs 0x10 and 0x11 on the card's one
+# VTEP, then VM 1 on guest NIC function 0 and VM 2 on function 1, each
+# NIC with its host function's MAC (vm.sh's mac N 1: the card's
+# guest-port stand-in sets the MAC on its own end, not on the host's),
+# then, once guests.done appears, both VMs destroyed.
+guests_script() {
+    printf 'wait-file %s\n' "${run}/guests.go"
+    printf '%s\nexpect ok\n' "create-network 5" \
+        "create-vm 1 1 1024" "attach-device 1 1 nic 0 5 0x10 52:54:bf:01:00:02" \
+        "create-vm 2 1 1024" "attach-device 2 1 nic 1 5 0x11 52:54:bf:01:00:03"
+    printf 'map-update 5 1 0x10,52:54:bf:01:00:02,::1,10.0.0.2 0x11,52:54:bf:01:00:03,::1,10.0.0.3\n'
+    printf 'wait map_applied\n'
+    printf 'wait-file %s\n' "${run}/guests.done"
+    printf '%s\nexpect ok\n' "destroy-vm 1" "destroy-vm 2"
+}
+
+# Echo requests and replies of guest $1 (0 or 1) to its peer, from its
+# host function's pcap: "REQUESTS REPLIES".
+guest_pings() {
+    local self=$((2 + $1)) peer=$((3 - $1))
+    python3 -I "${bf2}/icmp_pcap.py" "${run}/guest$1.pcap" "10.0.0.${self}" "10.0.0.${peer}"
+}
+
+# Two tenants on hull, one guest NIC function each, with the card's
+# oar-net between them (hull-boot --guests): the controller creates the
+# VPC and both VMs and attaches the NICs, helm prepares each guest port
+# and relays each command to hull over the mailbox, hull boots each VM
+# on its function (a kernel payload, ak-harbor-tenant), and each guest
+# pings the other. The pings and their replies must cross the card:
+# each guest's host function carries both, in its pcap. Then both VMs
+# are destroyed.
+# Fail the guests test with $1, after printing what hull, its VMMs, helm
+# and oar-net said (the job's log is all a CI run shows without its
+# artifacts).
+guests_fail() {
+    {
+        printf -- '--- host: hull-agent and Cloud Hypervisor ---\n'
+        console_since host | grep -aiE 'hull-agent|cloud-hypervisor|error|vfio' | tail -n 40 || true
+        printf -- '--- card: helm and oar-net ---\n'
+        grep -aE 'ak-helm|oar-net' "${run}/card-console.log" | tail -n 40 || true
+        printf -- '--- controller ---\n'
+        tail -n 20 "${run}/controller.log" || true
+    } >&2
+    die "guests: $1"
+}
+
+guests_test() {
+    local pages
+    pages="$(console_since host | grep -aoE 'hull-agent: server 7.* [0-9]+ page\(s\)' | tail -1 |
+        grep -oE '[0-9]+ page' | cut -d' ' -f1)"
+    [[ "${pages:-0}" -ge 2 ]] ||
+        guests_fail "hull has ${pages:-no} 1 GiB page(s) for tenants, want 2 (prepare --host-mem 8G)"
+    : >"${run}/guests.go"
+    local i got0="0 0" got1="0 0" want=5
+    for i in $(seq 1 300); do
+        got0="$(guest_pings 0)" got1="$(guest_pings 1)"
+        if [[ "${got0#* }" -ge "${want}" && "${got1#* }" -ge "${want}" ]]; then
+            break
+        fi
+        kill -0 "$(cat "${run}/controller.pid")" 2>/dev/null ||
+            guests_fail "the controller stopped: $(tail -n 2 "${run}/controller.log")"
+        sleep 2
+    done
+    [[ "${got0#* }" -ge "${want}" && "${got1#* }" -ge "${want}" ]] ||
+        guests_fail "VM 1 sent ${got0% *} pings with ${got0#* } replies, VM 2 ${got1% *} with ${got1#* }, want ${want} replies each (see ${run}/controller.log)"
+    log "guests: VM 1 and VM 2 booted on hull and ping each other through the card's oar-net (${got0#* } and ${got1#* } replies)"
+    : >"${run}/guests.done"
+    # The guests' seven commands each log a round trip once their expect
+    # passes; the last two are the destroys. With --load the controller
+    # goes on to the load test, so it is not waited for here.
+    local pid done=0
+    pid="$(cat "${run}/controller.pid")"
+    for i in $(seq 1 300); do
+        done="$(grep -ac 'round trip' "${run}/controller.log" || true)"
+        [[ "${done}" -ge 7 ]] && break
+        kill -0 "${pid}" 2>/dev/null ||
+            guests_fail "the controller stopped: $(tail -n 2 "${run}/controller.log")"
+        sleep 1
+    done
+    [[ "${done}" -ge 7 ]] || guests_fail "both VMs were not destroyed within 300 s"
+    log "guests: both VMs destroyed"
 }
 
 # The boot layer (bf2/boot_layer.py) serving each FILE under its SHA-256,
@@ -889,13 +978,14 @@ cmd_card_update() {
 }
 
 cmd_hull_boot() {
-    local hull_dir="" pki="" controller="" load=no i
+    local hull_dir="" pki="" controller="" load=no guests=no i
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --hull-dir) hull_dir="$2"; shift 2 ;;
             --pki) pki="$2"; shift 2 ;;
             --controller) controller="$2"; shift 2 ;;
             --load) load=yes; shift ;;
+            --guests) guests=yes; shift ;;
             *) die "hull-boot: unknown argument: $1" ;;
         esac
     done
@@ -908,7 +998,13 @@ cmd_hull_boot() {
     [[ "${BF2_HOST_SECURE_BOOT}" == yes && "${BF2_HOST_TPM}" == yes &&
         "${BF2_HOST_MAILBOX}" == e1000e ]] ||
         die "hull-boot: prepare with --host-cert, --host-tpm and --host-mailbox e1000e"
-    rm -f "${run}/agent.port" "${run}/load.go" "${run}/load.on"
+    rm -f "${run}/agent.port" "${run}/load.go" "${run}/load.on" "${run}/guests.go" \
+        "${run}/guests.done" "${run}"/guest*.pcap
+    if [[ "${guests}" == yes ]]; then
+        [[ "${BF2_GUEST_NICS}" -ge 2 ]] || die "hull-boot --guests: prepare with --guest-nics 2 or more"
+        [[ "${BF2_HOST_ACCEL}" == kvm ]] ||
+            die "hull-boot --guests: tenants need nested KVM in the host (a KVM harbor host)"
+    fi
     if [[ "${load}" == yes ]]; then
         [[ -z "${BF2_OOB_BRIDGE}" ]] ||
             die "hull-boot --load: the agent is reached through QEMU's user network (prepare --oob-bridge none)"
@@ -930,12 +1026,13 @@ cmd_hull_boot() {
     # load.go appears and under load once load.on does, then ends.
     {
         printf 'boot-image 1 1 %s\n' "${hull_dir}/hull.efi"
+        [[ "${guests}" == yes ]] && guests_script
         if [[ "${load}" == yes ]]; then
             printf 'wait-file %s\n' "${run}/load.go"
             for i in $(seq 1 10); do printf 'vm-status 1\nexpect unknown_vm\nsleep 500\n'; done
             printf 'wait-file %s\n' "${run}/load.on"
             for i in $(seq 1 30); do printf 'vm-status 1\nexpect unknown_vm\nsleep 500\n'; done
-        else
+        elif [[ "${guests}" == no ]]; then
             printf 'wait vm_exited\n'
         fi
     } >"${run}/controller.script"
@@ -974,12 +1071,13 @@ cmd_hull_boot() {
     wait_console host "hull-agent: server 7, boot epoch [1-9][0-9]*, sequence floor" 300
     ! console_since host | grep -aq "Kernel panic" || die "the host's hull panicked: $(console_since host | grep -a 'hull-agent:' | tail -1)"
     log "host: hull-init measured helm's provisioning frame into PCR 15 (${pcr15:0:16}), and hull-agent serves the mailbox"
+    [[ "${guests}" == yes ]] && guests_test
     [[ "${load}" == yes ]] && load_test
 
     stop_helper "${run}/controller.pid"
     stop_helper "${run}/boot-layer.pid"
     rm -f "${run}/controller.port" "${run}/boot-layer.port" "${run}/agent.port" \
-        "${run}/load.go" "${run}/load.on"
+        "${run}/load.go" "${run}/load.on" "${run}/guests.go" "${run}/guests.done"
     cmd_down
     log "hull-boot PASS"
 }

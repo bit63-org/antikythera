@@ -446,6 +446,16 @@ find_package(Threads REQUIRED)
 target_link_libraries(ak_harbor_controller
   PUBLIC ak::helm ak::proto ak::tls Threads::Threads
   PRIVATE OpenSSL::Crypto ak::warnings ak::hardening)
+# harbor's fault agent in the bluefield2 card VM (bluefield2-control-card
+# task 11): only harbor's card image carries it.
+add_library(ak_harbor_card_agent harbor/card_agent.cpp)
+add_library(ak::harbor_card_agent ALIAS ak_harbor_card_agent)
+target_link_libraries(ak_harbor_card_agent
+  PUBLIC ak::helm
+  PRIVATE ak::warnings ak::hardening)
+add_executable(ak-harbor-card-agent harbor/card_agent_main.cpp)
+target_link_libraries(ak-harbor-card-agent
+  PRIVATE ak::harbor_card_agent ak::warnings ak::hardening)
 add_executable(ak-test-controller harbor/ak_test_controller.cpp)
 target_link_libraries(ak-test-controller
   PRIVATE ak::harbor_controller ak::warnings ak::hardening)

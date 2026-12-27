@@ -263,6 +263,7 @@ ak_add_test(proto_batch_signature_test SOURCES proto_batch_signature_test.cpp
             LIBS ak::proto ak::hull OpenSSL::Crypto)
 ak_add_test(controller_session_test SOURCES controller_session_test.cpp LIBS ak::helm)
 ak_add_test(controller_link_test    SOURCES controller_link_test.cpp    LIBS ak::helm OpenSSL::Crypto)
+ak_add_test(harbor_card_agent_test SOURCES harbor_card_agent_test.cpp LIBS ak::harbor_card_agent)
 ak_add_test(harbor_controller_test SOURCES harbor_controller_test.cpp LIBS ak::harbor_controller ak::oar_net_bulk ak::hull OpenSSL::Crypto)
 ak_add_test(bulk_fetch_test SOURCES bulk_fetch_test.cpp LIBS ak::oar_net_bulk ak::harbor_controller OpenSSL::Crypto)
 ak_add_test(vpc_stream_test SOURCES vpc_stream_test.cpp LIBS ak::proto)

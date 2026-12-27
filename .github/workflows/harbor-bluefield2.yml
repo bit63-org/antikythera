@@ -9,7 +9,9 @@
 # stops both VMs. Then the faults of task 11, and hull-boot: a test
 # controller assigns a signed hull image, the card's helm fetches it from
 # a boot layer and serves it, and the host HTTP-boots it under Secure Boot
-# with PCR 11 and PCR 15 checked.
+# with PCR 11 and PCR 15 checked. On x86_64, role-faults: helm crashes,
+# the data role (oar-net, which init runs) is killed and runs out of
+# memory, through harbor's fault agent in the card image.
 #
 # - native: an x86-64 build of the card image under KVM, on pull requests
 #   that touch the card, harbor or the card's helm code;
@@ -34,6 +36,9 @@ on:
       - "src/harbor/**"
       - "src/hull/init_main.cpp"
       - ".github/workflows/harbor-bluefield2.yml"
+      - "src/helm/power_sequencer*"
+      - "src/helm/helm_config*"
+      - "src/oar/net/guest_port*"
   schedule:
     - cron: "41 8 * * *"
   workflow_dispatch:
@@ -78,7 +83,7 @@ jobs:
             linux-source-6.8.0 flex bison bc libelf-dev libssl-dev bzip2 build-essential \
             erofs-utils cryptsetup-bin systemd-ukify sbsigntool systemd-boot-efi \
             dosfstools e2fsprogs mtools cpio gdisk ovmf python3-virt-firmware qemu-system-x86 \
-            swtpm swtpm-tools zstd curl ca-certificates \
+            swtpm swtpm-tools zstd curl ca-certificates meson libjson-c-dev libcmocka-dev git \
             ${{ matrix.arch == 'arm64' && 'qemu-system-arm qemu-efi-aarch64 gcc-aarch64-linux-gnu' || '' }}
           mkdir -p "$RUNNER_TEMP/linux"
           tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
@@ -88,11 +93,16 @@ jobs:
         if: matrix.arch == 'arm64'
         run: .github/scripts/arm64-multiarch.sh
 
+      # The card's data role (ak-oar-net) links libvfio-user.
+      - name: libvfio-user
+        run: .github/scripts/build-libvfio-user.sh "$RUNNER_TEMP/libvfio-user"
+
       - name: Build (native)
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DAK_TESTS=OFF -DAK_VFIO_USER=OFF
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DAK_TESTS=OFF -DAK_VFIO_USER=ON \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user"
           cmake --build build --parallel "$AK_JOBS" --target ak-helm ak-card-init ak-card-install ak-card-pack \
-            hull-init hull-agent ak-test-controller
+            hull-init hull-agent ak-test-controller ak-oar-net ak-harbor-card-agent
           harbor/deps.sh ch
 
       - name: Build (arm64)
@@ -123,6 +133,17 @@ jobs:
         env:
           BF2_BMC_TIME_SCALE: "0.05"
         run: harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" faults
+
+      # The arm64 build has no ak-oar-net (no cross-built libvfio-user), so
+      # its card runs no data role. Prepared afresh on QEMU's user network,
+      # through which the fault agent is reached.
+      - name: Role faults
+        if: matrix.arch == 'x86_64'
+        run: |
+          harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" prepare --arch x86_64 \
+            --image-dir "$RUNNER_TEMP/bf2/image" --installer "$RUNNER_TEMP/bf2/installer/installer.efi" \
+            --cert "$RUNNER_TEMP/bf2/db.crt" --pki "$RUNNER_TEMP/bf2/pki" --oob-bridge none
+          harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" role-faults
 
       # Prepared afresh: a blank eMMC, and a host with Secure Boot, a TPM
       # and the packet mailbox hull's image is built for.

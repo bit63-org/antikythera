@@ -111,11 +111,16 @@ because its answers decide details in them.
   - Done: `harbor/bluefield2.sh faults` on the combined card: a card
     reset under a running host, the BMC unreachable and host firmware
     drift (both keep the host parked), cold start by AC loss, and both
-    slots refused (OOB fallback, reinstall). Open: everything that needs
-    a controller (enrollment window, HTTP boot of hull, guests with NICs
-    and volumes, image update, decommission), a helm crash, the data
-    role killed for memory, the split placement's sideband cable, and
-    the load test of task 8.
+    slots refused (OOB fallback, reinstall). `hull-boot`: the host's
+    HTTP boot of the signed hull from helm, assigned by a test
+    controller. `role-faults`: helm crashes, and the data role (oar-net,
+    run by ak-card-init; helm's bluefield2 slot with no ARGV only opens
+    its sideband) is killed and runs out of its cgroup's memory, through
+    harbor's fault agent (`ak-harbor-card-agent`, harbor's image only);
+    each restarts alone and the host keeps running. Open: the
+    enrollment window, guests with NICs and volumes, image update,
+    decommission, the split placement's sideband cable, and the load
+    test of task 8.
 
 - [ ] 12. Migration paths
   - harbor tests combined to split and split to combined, with guests

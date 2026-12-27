@@ -349,6 +349,17 @@ PCR 15 is exactly one extend of the provisioning frame it asked helm for,
 and that hull-init then starts the agent with server 7 and helm's boot
 epoch.
 
+`role-faults` (x86_64, `--oob-bridge none`) needs a card image built
+from a tree with `ak-oar-net` (`AK_VFIO_USER=ON`): bf2/build.sh then adds
+the data role as an init.conf service, a helm.conf slot with no ARGV for
+it, and `ak-harbor-card-agent`, a fault agent only harbor's image
+carries, which `bluefield2.sh` reaches through a QEMU hostfwd. It crashes
+helm (SIGSEGV), kills oar-net, and starts a process in oar-net's cgroup
+that takes memory until `memory.oom.group` kills the cgroup whole. Each
+time ak-card-init restarts only that service, helm logs `slot 1:
+recovered` once it reopens the data role's sideband, the card VM is not
+reset and the host VM keeps running.
+
 helm.conf carries the R640 firmware policy and `up` gives ak-bmc-sim a
 BIOS that meets it. `BF2_BMC_TIME_SCALE=0.05` shortens ak-bmc-sim's AC
 recovery delay.

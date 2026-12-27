@@ -236,7 +236,10 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
         }
     }
     vm.devices.push_back(ref);
-    if (vm.state == mb::VmRunState::created && ref.type == mb::DeviceType::blk_fn) {
+    // A kernel payload (harbor) has no boot volume: its first function
+    // boots it.
+    if (vm.state == mb::VmRunState::created &&
+        (ref.type == mb::DeviceType::blk_fn || !_payload.kernel.empty())) {
         if (auto booted = api.boot(); !booted) {
             ++_stats.api_failures;
             // Not booted, so the VMM only drops it from the configuration.

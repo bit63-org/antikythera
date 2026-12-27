@@ -215,8 +215,11 @@ BOOST_AUTO_TEST_CASE(rejects_a_bad_allow_list) {
     BOOST_TEST(reason(head + "slot 1 port 0000:00:01.0 type nic_vf 8086:1889\n") ==
                "slot <n> port <bdf> type <type> id <vendor>:<device>");
     BOOST_TEST(reason(head + "slot 1 port 0000:00:01.0 type nic_vf id 8086:1889\n" +
-                      "slot 1 port 0000:00:02.0 type nic_vf id 8086:1889\n") ==
-               "slot listed twice");
+                      "slot 1 port 0000:00:02.0 type blk_fn id 8086:1889\n") ==
+               "a slot's lines name different functions");
+    BOOST_TEST(reason(head + "slot 1 port 0000:00:01.0 type nic_vf id 8086:1889\n" +
+                      "slot 1 port 0000:00:02.0 type nic_vf id 8086:1890\n") ==
+               "a slot's lines name different functions");
     BOOST_TEST(reason(head + "slot 1 port 0000:00:01.0 type nic_vf id 8086:1889\n" +
                       "slot 2 port 0000:00:01.0 type blk_fn id 1b36:0010\n") ==
                "port listed twice");
@@ -366,6 +369,29 @@ BOOST_AUTO_TEST_CASE(finds_the_mailbox_and_each_slots_functions) {
     BOOST_TEST(f[2].ref.function == 0U);
     BOOST_TEST(f[2].ref.type == mb::DeviceType::blk_fn);
     BOOST_TEST(f[2].reset == ResetMethod::bus);
+}
+
+// A slot on two ports (harbor's bluefield2 host: each guest NIC on a root
+// port of its own): one numbering across both, in address order.
+BOOST_AUTO_TEST_CASE(numbers_a_slot_across_its_ports) {
+    FakeSysfs sys;
+    sys.standard_host();
+    const auto config = parse_host_config(
+        "mailbox 1af4:10ff\nserver-id cmdline\n"
+        "slot 0 port 0000:00:03.0 type nic_vf id 8086:1889\n"
+        "slot 0 port 0000:00:01.0 type nic_vf id 8086:1889\n");
+    BOOST_TEST_REQUIRE(config.has_value());
+    const auto found = discover(*config, sys.root());
+    BOOST_TEST_REQUIRE(found.has_value());
+    BOOST_TEST_REQUIRE(found->functions.size() == 3U);
+    const auto& f = found->functions;
+    BOOST_TEST(f[0].bdf == "0000:01:01.0");
+    BOOST_TEST(f[1].bdf == "0000:01:01.1");
+    BOOST_TEST(f[2].bdf == "0000:03:00.1");
+    for (std::uint16_t i = 0; i < 3; ++i) {
+        BOOST_TEST(f[i].ref.slot == 0U);
+        BOOST_TEST(f[i].ref.function == i);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(refuses_a_missing_or_ambiguous_mailbox) {
@@ -549,6 +575,16 @@ BOOST_AUTO_TEST_CASE(requires_a_function_alone_in_its_group) {
     BOOST_TEST_REQUIRE(!shared.has_value());
     BOOST_TEST(shared.error().step == "iommu");
     BOOST_TEST(shared.error().detail.find("shared") != std::string::npos);
+    // The root port above a function may share its group: a bridge does
+    // no DMA. Another endpoint may not.
+    sys.device("0000:00:08.0", {}, "8086:7a38", 13);
+    std::ofstream{sys.root() / "devices/pci0000:00/0000:00:08.0/class"} << "0x060400\n";
+    sys.device("0000:08:00.0", "0000:00:08.0", "1af4:1041", 13);
+    const auto behind_port = isolated_group("0000:08:00.0", sys.root());
+    BOOST_TEST_REQUIRE(behind_port.has_value());
+    BOOST_TEST(*behind_port == 13U);
+    sys.device("0000:08:00.1", "0000:00:08.0", "1af4:1041", 13);
+    BOOST_TEST(!isolated_group("0000:08:00.0", sys.root()).has_value());
     const auto no_iommu = isolated_group("0000:00:07.0", sys.root());
     BOOST_TEST_REQUIRE(!no_iommu.has_value());
     BOOST_TEST(no_iommu.error().detail.find("no IOMMU group") != std::string::npos);

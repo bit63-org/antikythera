@@ -151,6 +151,13 @@ auto sysfs_hex16(const fs::path& p) -> std::optional<std::uint16_t> {
     return hex16(std::string_view{*s}.substr(2));
 }
 
+// Whether the device is a PCI-to-PCI bridge (class 0x0604, or 0x0609
+// semi-transparent): a port, which does no DMA of its own.
+auto is_bridge(const fs::path& device) -> bool {
+    const auto s = read_small(device / "class");
+    return s && (s->starts_with("0x0604") || s->starts_with("0x0609"));
+}
+
 auto write_attr(const fs::path& file, std::string_view value) -> int {
     // O_TRUNC as a shell's `echo value > file` does; sysfs ignores it.
     const int fd = ::open(file.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
@@ -283,8 +290,10 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
                     return bad(n, "bad PCI ID");
                 }
                 for (const auto& s : cfg.slots) {
-                    if (s.slot == *slot) {
-                        return bad(n, "slot listed twice");
+                    // A slot may span several ports, one line each, when
+                    // every line names the same kind of function.
+                    if (s.slot == *slot && (s.type != *type || s.id != *id)) {
+                        return bad(n, "a slot's lines name different functions");
                     }
                     if (s.port == w[3]) {
                         return bad(n, "port listed twice");
@@ -656,7 +665,15 @@ auto isolated_group(const std::string& bdf, const fs::path& sysfs)
     if (ec) {
         return fail("iommu", bdf + ": group " + name + " unreadable", ec.value());
     }
-    if (members != std::vector<std::string>{bdf}) {
+    // The function and nothing else that can do DMA: the ports above it
+    // may share its group (a root port without ACS isolation shares its
+    // device's), as VFIO itself allows, since a bridge masters no DMA.
+    const auto devices = sysfs / "bus" / "pci" / "devices";
+    const bool alone = std::ranges::find(members, bdf) != members.end() &&
+                       std::ranges::all_of(members, [&](const std::string& m) {
+                           return m == bdf || is_bridge(devices / m);
+                       });
+    if (!alone) {
         std::string list;
         for (const auto& m : members) {
             list += (list.empty() ? "" : " ") + m;

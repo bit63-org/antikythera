@@ -235,18 +235,15 @@ auto topology() -> CpuTopology {
 }
 
 struct Harness {
-    Harness()
+    explicit Harness(
+        BootPayload payload = {.firmware = "/fw", .kernel = {}, .cmdline = {}, .initramfs = {}})
         : topo{topology()},
           allocator{topo, std::vector<ak::hull::CpuId>{0, 1, 2, 3, 4, 5, 6, 7}, 8},
           inventory{std::vector<InventoryEntry>{
               {.ref = nic, .bdf = "0000:03:00.1", .iommu_group = 11, .reset = ResetMethod::flr},
               {.ref = blk, .bdf = "0000:04:00.0", .iommu_group = 12, .reset = ResetMethod::bus},
           }},
-          supervisor{allocator,
-                     launcher,
-                     resetter,
-                     inventory,
-                     {.firmware = "/fw", .kernel = {}, .cmdline = {}, .initramfs = {}}} {}
+          supervisor{allocator, launcher, resetter, inventory, std::move(payload)} {}
 
     static constexpr mb::DeviceRef nic{.slot = 3, .type = mb::DeviceType::nic_vf, .function = 1};
     static constexpr mb::DeviceRef blk{.slot = 4, .type = mb::DeviceType::blk_fn, .function = 0};
@@ -599,6 +596,27 @@ BOOST_AUTO_TEST_CASE(attach_cold_plugs_and_boots_on_the_volume,
                                    "boot",
                                }));
     BOOST_TEST(h.supervisor.stats().attached == 2U);
+}
+
+// A kernel payload (harbor) needs no boot volume: the VM boots once its
+// first function of any kind is cold-plugged, and later ones hot-plug.
+BOOST_AUTO_TEST_CASE(a_kernel_payload_boots_on_the_first_function,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h{{.firmware = {}, .kernel = "/k", .cmdline = {}, .initramfs = "/i"}};
+    BOOST_TEST_REQUIRE(
+        (h.supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+    BOOST_TEST((h.supervisor.attach(1, Harness::nic) == mb::Status::ok));
+    auto st = mb::decode_vm_status_payload(h.supervisor.status({.vm_id = 1}).payload).value();
+    BOOST_TEST((st.state == mb::VmRunState::running));
+    BOOST_TEST((h.supervisor.attach(1, Harness::blk) == mb::Status::ok));
+    BOOST_TEST((calls(h, 1) == std::vector<std::string>{
+                                   "create",
+                                   "grant 11",
+                                   "add ak-s3-nic-f1 /sys/bus/pci/devices/0000:03:00.1",
+                                   "boot",
+                                   "grant 12",
+                                   "add ak-s4-blk-f0 /sys/bus/pci/devices/0000:04:00.0",
+                               }));
 }
 
 BOOST_AUTO_TEST_CASE(attach_checks_vm_inventory_and_ownership,

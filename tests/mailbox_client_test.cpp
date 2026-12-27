@@ -556,4 +556,30 @@ BOOST_AUTO_TEST_CASE(device_reset_is_not_a_command,
     BOOST_TEST((take_response().second.status == mb::Status::ok));
 }
 
+// bluefield2-control-card task 12: helm's census is its own question,
+// unsigned, and goes to the handler with no sequence floor moved.
+BOOST_AUTO_TEST_CASE(a_census_is_answered_unsigned,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto body = mb::encode_body(mb::VmCensus{.from_vm = 3});
+    const std::array<std::byte, mb::signature_size> unsigned_sig{};
+    const auto slot = mb::encode({.type = mb::Type::vm_census,
+                                  .seq = 1,
+                                  .body_len = static_cast<std::uint16_t>(body.size()),
+                                  .key_id = mb::no_key_id,
+                                  .server_id = this_server},
+                                 body, unsigned_sig);
+    BOOST_REQUIRE(slot.has_value());
+    handler.next = {.status = mb::Status::ok,
+                    .payload = mb::encode_vm_census_page(
+                        {.vms = {{.vm_id = 3, .vcpus = 2, .hugepages = 1}}, .more = false})};
+    BOOST_TEST(exchange(*slot));
+    const auto [msg, rsp] = take_response();
+    BOOST_TEST((rsp.command == mb::Type::vm_census));
+    BOOST_TEST((rsp.status == mb::Status::ok));
+    BOOST_TEST(mb::decode_vm_census_page(rsp.payload_bytes(), 3).value().vms.size() == 1U);
+    BOOST_REQUIRE(handler.seen.size() == 1U);
+    BOOST_TEST((std::get<mb::VmCensus>(handler.seen[0].second).from_vm == 3U));
+    BOOST_TEST(sequence.last_accepted() == 0U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

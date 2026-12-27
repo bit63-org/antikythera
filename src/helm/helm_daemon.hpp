@@ -395,6 +395,10 @@ struct DaemonConfig {
     // Called on the loop thread when the sequencer recovers or faults a
     // slot after boot (`recovered` false: faulted), for helm's log.
     std::function<void(SlotNumber, bool recovered)> on_slot_change;
+    // Called on the loop thread when a slot's role says it still serves
+    // functions for VMs (helm restarted under running guests;
+    // bluefield2-control-card task 12), with how many: helm keeps them.
+    std::function<void(SlotNumber, std::size_t held)> on_functions_held;
     // Called on the loop thread for each card image assignment (boot_image
     // kind card): the assignment's verdict when it was not kept, else what
     // card_updater did with it; and for a keep_image that named the

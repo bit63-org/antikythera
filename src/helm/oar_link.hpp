@@ -235,6 +235,10 @@ public:
     // Who may log in to a blk role's target function (storage-vm-nvme
     // task 17). The body carries secrets: it is wiped once sent.
     auto target_access(const oar::TargetAccess& access) -> std::expected<void, LinkError>;
+    // Every function the role still serves for a VM, all pages
+    // (bluefield2-control-card task 12). unsupported from a role that
+    // predates the request.
+    auto held_functions() -> std::expected<std::vector<oar::HeldFunction>, LinkError>;
     // Takes up to `max` whole reports the hold role queued (encoded
     // proto::Reports, not yet decoded), oldest first; each is acknowledged
     // with the next request. A chunk that does not continue its report is
@@ -543,6 +547,12 @@ public:
     // is wiped after the call: copy what is kept.
     virtual auto target_access(const oar::TargetAccess& /*access*/) -> oar::Status {
         return oar::Status::unsupported;
+    }
+    // The functions prepared for a VM and not cleaned since, in fn order
+    // (the request pages them, oar::page_held_functions). A role that
+    // keeps none answers unsupported.
+    virtual auto held_functions() -> std::expected<std::vector<oar::HeldFunction>, oar::Status> {
+        return std::unexpected(oar::Status::unsupported);
     }
     virtual auto hold_reports(const oar::ReportRequest& /*request*/)
         -> std::expected<oar::ReportChunk, oar::Status> {

@@ -2114,3 +2114,62 @@ BOOST_AUTO_TEST_CASE(stream_status_pager_pages_one_snapshot) {
     BOOST_TEST(empty.total == 0U);
     BOOST_TEST(empty.entries.empty());
 }
+
+// bluefield2-control-card task 12: what a role still serves for a VM.
+BOOST_AUTO_TEST_CASE(held_functions_round_trip_page_and_rules) {
+    const auto req = oar::encode_held_functions_request(0x0203);
+    BOOST_TEST((req == ak::test::bytes_of(0x03, 0x02, 0, 0)));
+    BOOST_TEST(oar::decode_held_functions_request(req).value() == 0x0203U);
+    BOOST_TEST((oar::decode_held_functions_request(ak::test::bytes_of(0, 0, 1, 0)).error() ==
+                oar::BodyError::reserved_not_zero));
+    BOOST_TEST((oar::decode_held_functions_request(ak::test::bytes_of(0, 0, 0)).error() ==
+                oar::BodyError::truncated));
+
+    const oar::HeldFunctions held{
+        .functions = {{.fn = 2, .type = ak::helm::FunctionType::nic_vf, .vm_id = 0x1122},
+                      {.fn = 7, .type = ak::helm::FunctionType::blk_fn, .vm_id = 9}},
+        .more = false};
+    const auto b = oar::encode_held_functions(held, 1).value();
+    BOOST_TEST(b.size() == oar::held_functions_head_size + (2 * oar::held_function_size));
+    BOOST_TEST((oar::decode_held_functions(b, 1).value() == held));
+    // Below the request's start, out of order, VM 0, a reserved byte set.
+    BOOST_TEST((oar::decode_held_functions(b, 3).error() == oar::BodyError::not_increasing));
+    BOOST_TEST((oar::encode_held_functions(
+                    {.functions = {held.functions[1], held.functions[0]}, .more = false}, 0)
+                    .error() == oar::BodyError::not_increasing));
+    BOOST_TEST((oar::encode_held_functions(
+                    {.functions = {{.fn = 1, .type = ak::helm::FunctionType::nic_vf, .vm_id = 0}},
+                     .more = false},
+                    0)
+                    .error() == oar::BodyError::zero_id));
+    for (const std::size_t at :
+         {std::size_t{3}, std::size_t{7}, std::size_t{11}, std::size_t{12}}) {
+        auto bad = b;
+        bad[at] = std::byte{1};
+        BOOST_TEST(
+            (oar::decode_held_functions(bad, 1).error() == oar::BodyError::reserved_not_zero),
+            "byte " << at);
+    }
+    auto bad = b;
+    bad[2] = std::byte{2};
+    BOOST_TEST((oar::decode_held_functions(bad, 1).error() == oar::BodyError::unknown_enum));
+    bad = b;
+    bad.pop_back();
+    BOOST_TEST((oar::decode_held_functions(bad, 1).error() == oar::BodyError::truncated));
+    // More with nothing to ask after.
+    BOOST_TEST((oar::encode_held_functions({.functions = {}, .more = true}, 0).error() ==
+                oar::BodyError::bad_chunk));
+
+    // Pages: max_held_functions at a time, from the request's start.
+    std::vector<oar::HeldFunction> many;
+    for (std::uint16_t fn = 0; fn < oar::max_held_functions + 10; ++fn) {
+        many.push_back({.fn = fn, .type = ak::helm::FunctionType::nic_vf, .vm_id = 1U + fn});
+    }
+    const auto first = oar::page_held_functions(many, 0);
+    BOOST_TEST(first.functions.size() == oar::max_held_functions);
+    BOOST_TEST(first.more);
+    const auto next = oar::page_held_functions(many, first.functions.back().fn + 1);
+    BOOST_TEST(next.functions.size() == 10U);
+    BOOST_TEST(!next.more);
+    BOOST_TEST(oar::encode_held_functions(first, 0).has_value());
+}

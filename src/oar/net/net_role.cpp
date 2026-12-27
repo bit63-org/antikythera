@@ -463,6 +463,7 @@ auto NetRole::prepare_function(const oar::PrepareFunction& request) -> oar::Stat
             return oar::Status::failed;
         }
         s->nic = nic;
+        s->vm = request.vm_id;
         _nic_vnis.insert_or_assign(cfg->nic_id, cfg->vni);
         _security_nic_vnis.insert_or_assign(cfg->nic_id, cfg->vni);
         return oar::Status::ok;
@@ -476,9 +477,22 @@ auto NetRole::prepare_function(const oar::PrepareFunction& request) -> oar::Stat
         return oar::Status::failed;
     }
     s->nic = nic;
+    s->vm = request.vm_id;
     _nic_vnis.insert_or_assign(cfg->nic_id, cfg->vni);
     _security_nic_vnis.insert_or_assign(cfg->nic_id, cfg->vni);
     return oar::Status::ok;
+}
+
+auto NetRole::held_functions() -> std::expected<std::vector<oar::HeldFunction>, oar::Status> {
+    std::vector<oar::HeldFunction> held;
+    for (std::size_t fn = 0; fn < _slots.size(); ++fn) {
+        if (_slots[fn].nic) {
+            held.push_back({.fn = static_cast<oar::FunctionNumber>(fn),
+                            .type = helm::FunctionType::nic_vf,
+                            .vm_id = _slots[fn].vm});
+        }
+    }
+    return held;
 }
 
 auto NetRole::start_storage() -> void {
@@ -610,6 +624,7 @@ auto NetRole::release(oar::FunctionNumber fn, Slot& s) -> bool {
         }
         s.nic.reset();
     }
+    s.vm = 0;
     const auto placeholder =
         placeholder_identity(fn, _config.mtu.guest_mtu, _config.placeholder_board);
     if (s.port != nullptr) {

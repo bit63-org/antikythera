@@ -387,6 +387,20 @@ auto VmSupervisor::status(const mb::VmStatus& cmd) const -> CommandOutcome {
         })};
 }
 
+auto VmSupervisor::census(const mb::VmCensus& cmd) const -> CommandOutcome {
+    std::vector<mb::CensusVm> vms;
+    for (auto it = _vms.lower_bound(cmd.from_vm); it != _vms.end(); ++it) {
+        vms.push_back({.vm_id = it->first,
+                       .vcpus = it->second.allocation.vcpus,
+                       .hugepages = it->second.allocation.hugepages});
+        if (vms.size() > mb::max_census_vms) {
+            break;  // one more than a page says there is more
+        }
+    }
+    return {.status = mb::Status::ok,
+            .payload = mb::encode_vm_census_page(mb::census_page(vms, cmd.from_vm))};
+}
+
 auto VmSupervisor::poll_exits() -> std::size_t {
     std::size_t found = 0;
     for (auto it = _vms.begin(); it != _vms.end();) {

@@ -254,17 +254,124 @@ auto CommandRouter::storage_slot() const -> std::optional<std::uint8_t> {
 
 // ---- slots -----------------------------------------------------------------
 
-auto CommandRouter::add_slot(std::uint8_t slot, OarPort& port, const oar::Inventory& inventory)
-    -> void {
+auto CommandRouter::add_slot(std::uint8_t slot, OarPort& port, const oar::Inventory& inventory,
+                             std::span<const oar::HeldFunction> held) -> void {
     _ports[slot] = &port;
     _roles[slot] = inventory.role;
     for (const auto& entry : inventory.functions) {
         const auto id = make_function_id(slot, entry.fn);
+        const auto h = std::ranges::find(held, entry.fn, &oar::HeldFunction::fn);
+        if (h != held.end() && h->type == entry.type && !_pool->find(id) &&
+            _pool->adopt(id, entry.type, h->vm_id)) {
+            // A guest still runs on it: helm restarted, the role did not.
+            ++_stats.functions_adopted;
+            if (!_vms.contains(h->vm_id)) {
+                _vms[h->vm_id] = Vm{};  // its size comes with the census
+                _unconfirmed.insert(h->vm_id);
+            }
+            if (_unconfirmed.contains(h->vm_id)) {
+                _census_needed = true;
+            }
+            continue;
+        }
         // A function already known (the slot came back after a power
         // cycle) keeps its state; slot_power_cycled handles it.
         if (_pool->add(id, entry.type)) {
             start_cleaning(id);
         }
+    }
+    if (_census_needed) {
+        pump();  // the census, before any command reaches an adopted VM
+    }
+}
+
+namespace {
+
+// hull sizes a VM's memory in 1 GiB pages.
+constexpr std::uint32_t hugepage_mib = 1024;
+
+}  // namespace
+
+auto CommandRouter::census_step() -> bool {
+    if (!_census_needed && !_census) {
+        return false;
+    }
+    if (!_census) {
+        _census_needed = false;
+        _census = Census{};
+    }
+    if (_census->posted) {
+        return false;
+    }
+    const auto seq = post_helm_command(mailbox::VmCensus{.from_vm = _census->from});
+    if (!seq) {
+        on_census_response(mailbox::Status::internal_error, {});
+        return true;
+    }
+    _census->posted = true;
+    _in_flight = InFlight{.seq = *seq,
+                          .body = mailbox::VmCensus{.from_vm = _census->from},
+                          .undo = {},
+                          .deadline = now() + _config.command_timeout,
+                          .standing_entry = std::nullopt,
+                          .steps = {}};
+    return true;
+}
+
+auto CommandRouter::on_census_response(mailbox::Status status, std::span<const std::byte> payload)
+    -> void {
+    if (!_census) {
+        return;
+    }
+    std::optional<mailbox::VmCensusPage> page;
+    if (status == mailbox::Status::ok) {
+        if (auto p = mailbox::decode_vm_census_page(payload, _census->from)) {
+            page = std::move(*p);
+        }
+    }
+    if (!page) {
+        // hull is not up (a timeout), predates the census (unsupported) or
+        // answered nonsense: the adopted VMs stay as they are, and the
+        // census runs again when hull's agent says it came up.
+        ++_stats.census_failures;
+        _census.reset();
+        return;
+    }
+    _census->seen.insert(_census->seen.end(), page->vms.begin(), page->vms.end());
+    if (page->more) {
+        _census->from = page->vms.back().vm_id + 1;
+        _census->posted = false;
+        return;
+    }
+    ++_stats.censuses;
+    auto running = std::move(_census->seen);
+    _census.reset();
+    end_census(running);
+}
+
+auto CommandRouter::end_census(const std::vector<mailbox::CensusVm>& running) -> void {
+    for (const auto& vm : running) {
+        if (_unconfirmed.erase(vm.vm_id) != 0) {
+            _vms[vm.vm_id] = Vm{.vcpus = vm.vcpus, .memory_mib = vm.hugepages * hugepage_mib};
+            ++_stats.vms_adopted;
+        }
+    }
+    // hull runs none of the rest: each died, or the host was reset, while
+    // helm was down. Forgotten as host_reset forgets a VM.
+    const std::vector<VmId> gone{_unconfirmed.begin(), _unconfirmed.end()};
+    _unconfirmed.clear();
+    for (const auto vm : gone) {
+        const auto held = _pool->held_by(vm);
+        commit(0, mailbox::DestroyVm{.vm_id = vm, .persist_volumes = true}, Undo{});
+        for (const auto id : held) {
+            _deadlines.erase(id);
+            if (pool_event(id, PoolEvent::device_released)) {
+                start_cleaning(id);
+            }
+        }
+        ++_stats.vms_gone;
+        _reports->report(proto::VmExitedReport{
+            .vm_id = vm, .exit_status = 0, .reason = proto::ExitReason::vmm_failure});
     }
 }
 
@@ -477,6 +584,11 @@ auto CommandRouter::pump() -> void {
             continue;
         }
         if (disk_boot_step()) {
+            continue;
+        }
+        // Before any command: what an adopted VM's command finds is
+        // what hull says runs.
+        if (census_step()) {
             continue;
         }
         if (cell_key_step()) {
@@ -2053,6 +2165,11 @@ auto CommandRouter::on_response(const mailbox::Message& msg) -> void {
             pump();
             return;
         }
+        if (rsp.command == mailbox::Type::vm_census) {
+            on_census_response(rsp.status, rsp.payload_bytes());
+            pump();
+            return;
+        }
         if (mailbox::is_helm_command(rsp.command)) {
             on_standing_response(std::move(done), rsp.status);
             pump();
@@ -2147,6 +2264,10 @@ auto CommandRouter::on_event(const mailbox::Body& body) -> void {
             pump();
         }
         if (f->code == mailbox::FaultCode::agent_restarted) {
+            // A census that hull never answered: ask the agent now up.
+            if (!_unconfirmed.empty() && !_census) {
+                _census_needed = true;
+            }
             pump();  // the cell keys first
         }
     }
@@ -2182,6 +2303,9 @@ auto CommandRouter::record_outcome(std::uint64_t seq, std::uint16_t command,
 }
 
 auto CommandRouter::host_reset() -> void {
+    // Nothing adopted is left to confirm: every VM goes below.
+    _unconfirmed.clear();
+    _census_needed = false;
     std::vector<VmId> vms;
     vms.reserve(_vms.size());
     for (const auto& [vm, state] : _vms) {
@@ -2221,6 +2345,9 @@ auto CommandRouter::poll() -> void {
             pump();
         } else if (std::holds_alternative<mailbox::HelmDiskBoot>(done.body)) {
             on_disk_boot_response(mailbox::Status::timed_out, {});
+            pump();
+        } else if (std::holds_alternative<mailbox::VmCensus>(done.body)) {
+            on_census_response(mailbox::Status::timed_out, {});
             pump();
         } else {
             on_standing_response(std::move(done), mailbox::Status::timed_out);

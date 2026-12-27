@@ -46,6 +46,7 @@ auto AgentHandler::dispatch(const mb::Body& body) -> CommandOutcome {
             [&](const mb::DestroyVm& c) { return just(_supervisor->destroy(c)); },
             [&](const mb::ListVms&) { return _supervisor->list(); },
             [&](const mb::VmStatus& c) { return _supervisor->status(c); },
+            [&](const mb::VmCensus& c) { return _supervisor->census(c); },
             [&](const mb::AttachDevice& c) { return just(_supervisor->attach(c.vm_id, c.device)); },
             [&](const mb::AttachVolume& c) {
                 if (helm::oar::is_target_function(c.device.function)) {

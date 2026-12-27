@@ -459,6 +459,8 @@ public:
     auto function_inventory() -> std::expected<helm::oar::Inventory, helm::oar::Status> override;
     auto prepare_function(const helm::oar::PrepareFunction& request) -> helm::oar::Status override;
     auto clean_function(const helm::oar::CleanFunction& request) -> helm::oar::Status override;
+    auto held_functions()
+        -> std::expected<std::vector<helm::oar::HeldFunction>, helm::oar::Status> override;
     auto deliver_key(const helm::oar::DeliverKey& request) -> helm::oar::Status override;
     auto drop_key(const helm::oar::DropKey& request) -> helm::oar::Status override;
     auto map_update(std::span<const std::byte> frame) -> helm::oar::Status override;
@@ -625,6 +627,7 @@ private:
         std::unique_ptr<VirtioNetFunction> function;
         GuestPort* port{nullptr};
         std::optional<geneve::NicId> nic;
+        helm::VmId vm{0};  // the VM nic was prepared for (held_functions)
     };
 
     NetRole(NetRoleConfig config, MapVerifier verifier);

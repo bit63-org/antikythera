@@ -718,6 +718,19 @@ BOOST_AUTO_TEST_CASE(lifecycle_lines_parse) {
     BOOST_TEST(parse_error("decommission").find("want SEQ") != std::string::npos);
     BOOST_TEST(parse_error("decommission 0").find("non-zero") != std::string::npos);
     BOOST_TEST(parse_error("wait-reconnect now").find("takes nothing") != std::string::npos);
+    // host-power (bluefield2-control-card task 12): the drain check.
+    const auto off = std::get<harbor::SendHostPower>(action("host-power off"));
+    BOOST_TEST((off.action == ak::proto::HostPowerAction::off));
+    BOOST_TEST(!off.force);
+    const auto forced = std::get<harbor::SendHostPower>(action("host-power cycle force"));
+    BOOST_TEST((forced.action == ak::proto::HostPowerAction::cycle));
+    BOOST_TEST(forced.force);
+    BOOST_TEST((std::get<harbor::SendHostPower>(action("host-power hold")).action ==
+                ak::proto::HostPowerAction::hold));
+    for (const auto* bad :
+         {"host-power", "host-power sleep", "host-power off now", "host-power off force again"}) {
+        BOOST_TEST(parse_error(bad).find("want on|off|cycle|hold") != std::string::npos, bad);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(mistakes_are_named) {

@@ -151,6 +151,12 @@
 //                        with its default delays; with FILE, its SHA-256 as
 //                        keep_image, which promotes the hull or card image
 //                        helm booted (Requirement 4.7)
+//   host-power on|off|cycle|hold [force]
+//                        a signed host_power record (link record 21) with
+//                        the next command sequence number, so `expect`
+//                        reads its outcome: helm refuses all but `on` with
+//                        conflict while VMs run, unless forced (drain
+//                        first; bluefield2-control-card Requirement 8.4)
 //   decommission SEQ     the signed decommission (server-provisioning
 //                        Requirement 5): helm sanitizes, reports and forgets
 //                        its identity
@@ -357,6 +363,10 @@ struct SendPowerPolicy {
 struct SendDecommission {
     std::uint64_t seq{0};
 };
+struct SendHostPower {
+    proto::HostPowerAction action{proto::HostPowerAction::on};
+    bool force{false};
+};
 struct WaitReconnect {};
 struct ExpectOutcome {
     proto::CommandStatus status{proto::CommandStatus::ok};
@@ -382,7 +392,8 @@ using Action =
     std::variant<SendCommand, SendMapUpdate, SendGroupPolicy, SendTunnelPeers, SendVpcConfig,
                  SendGroupMembers, SendInstanceMetadata, SendSecurityPolicy, SendEdgeMapping,
                  IssueCredential, SendRevocations, SendFrameNotice, SendBootImage, SendPowerPolicy,
-                 SendDecommission, ExpectOutcome, WaitReport, SleepFor, WaitFile, WaitReconnect>;
+                 SendDecommission, SendHostPower, ExpectOutcome, WaitReport, SleepFor, WaitFile,
+                 WaitReconnect>;
 
 // One script line: an action, nothing (blank or comment), or a message
 // saying what is wrong with it.

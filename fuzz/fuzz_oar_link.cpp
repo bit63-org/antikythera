@@ -144,6 +144,14 @@ auto decoders(std::span<const std::byte> body) -> void {
     if (auto a = oar::decode_storage_access(body)) {
         same(body, oar::encode_storage_access(*a));
     }
+    if (auto from = oar::decode_held_functions_request(body)) {
+        same(body, std::optional{oar::encode_held_functions_request(*from)});
+    }
+    for (const oar::FunctionNumber from : {oar::FunctionNumber{0}, oar::FunctionNumber{0x100}}) {
+        if (auto h = oar::decode_held_functions(body, from)) {
+            same(body, oar::encode_held_functions(*h, from));
+        }
+    }
     if (auto a = oar::decode_target_access(body)) {
         same(body, oar::encode_target_access(*a));
     }

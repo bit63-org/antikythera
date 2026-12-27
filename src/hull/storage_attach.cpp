@@ -93,7 +93,8 @@ auto JailedRelayLauncher::launch(std::uint8_t number, const fs::path& control_so
                                                      .executable = _executable,
                                                      .control_socket = control_socket,
                                                      .cgroup_fd = -1,
-                                                     .stderr_fd = _stderr_fd}));
+                                                     .stderr_fd = _stderr_fd,
+                                                     .library_paths = _library_paths}));
     if (!process) {
         _uids->release(id);
         return std::unexpected(process.error().sys_errno == 0 ? EINVAL : process.error().sys_errno);

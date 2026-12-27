@@ -71,6 +71,7 @@
 #include <vector>
 
 #include "hull/jail.hpp"
+#include "hull/storage_relay/relay_jail.hpp"
 #include "hull/storage_relay_host.hpp"
 #include "hull/storage_vm_supervisor.hpp"
 #include "hull/vm_supervisor.hpp"
@@ -127,8 +128,13 @@ public:
 // ak-storage-relay in relay_jail_spec's jail.
 class JailedRelayLauncher final : public RelayLauncher {
 public:
+    // The jail also opens the host's shared library paths: the relay is a
+    // dynamic build.
     JailedRelayLauncher(UidPool& uids, std::filesystem::path executable, int stderr_fd = -1)
-        : _uids{&uids}, _executable{std::move(executable)}, _stderr_fd{stderr_fd} {}
+        : _uids{&uids},
+          _executable{std::move(executable)},
+          _stderr_fd{stderr_fd},
+          _library_paths{storage_relay::shared_library_paths()} {}
     [[nodiscard]] auto launch(std::uint8_t number, const std::filesystem::path& control_socket)
         -> std::expected<std::unique_ptr<RelayProcess>, int> override;
 
@@ -136,6 +142,7 @@ private:
     UidPool* _uids;
     std::filesystem::path _executable;
     int _stderr_fd;
+    std::vector<std::filesystem::path> _library_paths;
 };
 
 struct StorageAttachConfig {

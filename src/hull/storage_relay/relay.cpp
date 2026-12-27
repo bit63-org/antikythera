@@ -272,9 +272,21 @@ auto Relay::on_tenant(Controller& c, std::uint32_t events) -> void {
     }
     std::vector<std::byte> chunk(read_chunk);
     for (;;) {
+        // Never past the message being read: a UNIX stream read runs on
+        // into the next sendmsg's bytes and brings that one's fds along,
+        // which would then sit with the wrong message. Within one message
+        // every fd that comes is its own. `in` holds only part of one
+        // message here: whole ones are taken below.
+        std::size_t want = header_size - std::min(header_size, c.tenant.in.size());
+        if (want == 0) {
+            const auto size = message_size(c.tenant.in);
+            want = size && *size > c.tenant.in.size() ? *size - c.tenant.in.size() : 1;
+        }
         std::vector<Fd> fds;
         bool truncated = false;
-        const auto n = receive(c.tenant.fd.get(), chunk, max_message_fds, fds, truncated);
+        const auto n =
+            receive(c.tenant.fd.get(), std::span{chunk}.first(std::min(want, read_chunk)),
+                    max_message_fds, fds, truncated);
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
             break;
         }

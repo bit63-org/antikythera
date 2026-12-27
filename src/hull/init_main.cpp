@@ -360,6 +360,15 @@ auto main(int argc, char** argv) -> int {
                 all.push_back(b.uplink_bdf);
             }
         }
+        // Each storage VM's drives and PCI network function, which hull
+        // cold-plugs into it by their VFIO groups (storage-vm-nvme task 5):
+        // without vfio-pci there is no group node to grant.
+        for (const auto& sv : config->kvm->storage_vms) {
+            all.insert(all.end(), sv.drives.begin(), sv.drives.end());
+            if (sv.net.kind == ak::hull::StorageNetKind::pci) {
+                all.push_back(sv.net.bdf);
+            }
+        }
     }
     for (const auto& bdf : all) {
         if (auto b = bind_to_vfio(bdf, opt.sysfs); !b) {

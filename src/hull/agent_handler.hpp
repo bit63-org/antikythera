@@ -11,7 +11,13 @@
 //   ATTACH_VOLUME, DETACH_VOLUME                 the VmSupervisor (task 9); the
 //                                                volume key and the network
 //                                                identity are helm's, so hull
-//                                                sees only the function
+//                                                sees only the function. A
+//                                                target function (NVMe/TCP or
+//                                                iSCSI, storage-vm-nvme task
+//                                                17) has no device: the guest
+//                                                reaches it over its NIC, so
+//                                                hull plugs nothing and
+//                                                answers ok for a known VM
 //   CREATE_VOLUME, DELETE_VOLUME, REWRAP_VOLUME,
 //   CREATE_NETWORK, DELETE_NETWORK               ok: the work is helm's and
 //                                                the data-plane roles'. hull's
@@ -36,6 +42,8 @@ public:
         -> CommandOutcome override;
 
 private:
+    [[nodiscard]] auto target_function(std::uint64_t vm_id) const -> helm::mailbox::Status;
+
     VmSupervisor* _supervisor;
 };
 

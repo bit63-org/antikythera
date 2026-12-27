@@ -283,10 +283,12 @@ bdev per volume; the controller picks one per attachment:
   metadata, or the firmware's iSCSI configuration for boot), and drops it
   at detach. A guest that learns another attachment's address still has
   neither its NIC rule nor its secret.
-- **Target functions (as built, task 17a).** An NVMe/TCP or iSCSI
+- **Target functions (as built, tasks 17a and 17b).** An NVMe/TCP or iSCSI
   attachment is a *target function* of the blk role, numbered with
-  `target_function_bit` (0x8000) set and kept out of the inventory, since
-  no device stands behind it. helm drives it as it drives any blk
+  `target_function_bit` (0x8000) set and listed after the emulated
+  functions in the inventory, though no device stands behind it: the
+  controller names one in ATTACH_VOLUME (interface `nvme_tcp` or `iscsi`,
+  task 17b), hull plugs nothing for it, and helm drives it as any blk
   function, so keys and cleaning work as they do for an emulated
   function. `prepare_function` names `nvme_tcp` or `iscsi`. The OarLink
   request `target_access` (vendor type 0x29: fn, interface, then name,

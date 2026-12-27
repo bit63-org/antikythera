@@ -501,20 +501,30 @@ oar-blk's block layer.
     hostile-PDU fuzzing
   - _Requirements: 1.5, 14.1-14.4, 14.6, 14.7_
   - 17a built: the storage VM's role serves NVMe/TCP and iSCSI as target
-    functions (`fn | 0x8000`, outside the inventory) on the AK bdev, with
+    functions (`fn | 0x8000`) on the AK bdev, with
     one host NQN and DH-HMAC-CHAP secret, or one initiator name with
     CHAP (optionally mutual), per attachment. These come from the new
     OarLink request `target_access` (0x29). Nobody may log in, and no key
     is taken, before it arrives. The storage VM puts the storage target
     address on its storage interface and adds SPDK's TCP transport. The
     listeners are IPv4 only for now; fd00:ec2::252 is on the interface
-    but nothing listens on it yet. Left: helm's side (accept
-    `nvme_tcp`/`iscsi` in ATTACH_VOLUME, pick a target function, draw
-    the names and secrets, send `storage_access` to the guest NIC's net
-    role), the guest's half through hull's launch parameters, oar-net on
-    a kvm host routing the target address to the storage VM's VLAN port,
-    `IScsiDxe` boot, the harbor scenarios with a Linux initiator, and
-    hostile-PDU fuzzing.
+    but nothing listens on it yet.
+  - 17b built: the role lists its target functions after its emulated
+    ones, so helm's pool tracks them and the controller names one.
+    ATTACH_VOLUME takes interface 3 (`nvme_tcp`) or 4 (`iscsi`), at a
+    target function only (and a target function serves nothing else).
+    helm draws the logins (one host NQN or initiator name per VM, a
+    fresh DH-HMAC-CHAP or CHAP secret per attachment, bidirectional or
+    mutual always), sends `target_access` after the prepare, keeps them
+    with the attachment for a role restart and for the guest, and opens
+    the storage port to the VM's NICs (`storage_access`) while any such
+    attachment lasts. hull plugs nothing for a target function, so helm
+    cleans it at the detach without waiting for DEVICE_RELEASED. Left:
+    the guest's half through hull's launch parameters (helm holds the
+    logins: `CommandRouter::target_credentials`), oar-net on a kvm host
+    routing the target address to the storage VM's VLAN port, IPv6
+    listeners, `IScsiDxe` boot, the harbor scenarios with a Linux
+    initiator, and hostile-PDU fuzzing.
 
 - [ ] 18. BlueField-2 NVMe front end (needs a BlueField-2 server)
   - storage VM on a `bluefield2` host with an NVMe/TCP initiator back end

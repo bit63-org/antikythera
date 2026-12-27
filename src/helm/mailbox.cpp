@@ -315,8 +315,7 @@ auto decode_attach_volume(const Message& msg) noexcept -> std::expected<AttachVo
         out.interface = *r->u8();
         const auto rsvd = *r->bytes(3);
         // Named means named: 0 has the 20-byte shape.
-        if ((out.interface != volume_interface_virtio_blk &&
-             out.interface != volume_interface_nvme) ||
+        if (out.interface == volume_interface_none || out.interface > volume_interface_iscsi ||
             !all_zero(rsvd)) {
             return invalid();
         }

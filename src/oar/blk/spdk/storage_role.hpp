@@ -44,15 +44,15 @@
 // optionally bidirectional) or an iSCSI target (iscsi: LUN 0 behind the
 // role's one portal on the address, port 3260, one initiator with CHAP,
 // optionally mutual), both over the volume's AK bdev, so the owner check,
-// the key and every back end are an emulated function's. They are not in
-// the inventory (no device stands behind them) and need no endpoints or
-// memory windows (Requirement 14.6). prepare_function names the
-// interface, target_access gives who may log in (before the first key;
-// busy once up), deliver_key brings the target up and clean_function
-// takes it down with the secrets. A target function without
-// target_access refuses its key. The storage network gives the address
-// (oar-net routes 169.254.169.252 to the storage VM and lets a guest NIC
-// reach only these ports, helm's storage_access).
+// the key and every back end are an emulated function's. They follow the
+// emulated functions in the inventory, so helm tracks them as it does any
+// function, though no device stands behind them and the controller never
+// plugs one. They need no endpoints or memory windows (Requirement 14.6). prepare_function names
+// the interface, target_access gives who may log in (before the first key; busy once up),
+// deliver_key brings the target up and clean_function takes it down with the secrets. A target
+// function without target_access refuses its key. The storage network gives the address (oar-net
+// routes 169.254.169.252 to the storage VM and lets a guest NIC reach only these ports, helm's
+// storage_access).
 //
 // Network volumes (task 10, Requirement 5.3): helm sends each volume's
 // ReplicaConfig (hold) or VolumeLayout (khold) naming this server, the

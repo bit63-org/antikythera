@@ -243,6 +243,14 @@ auto HelmDaemon::SlotPort::group_membership(std::optional<std::uint32_t> since)
     return _slot->link->group_membership(since);
 }
 
+auto HelmDaemon::SlotPort::target_access(const oar::TargetAccess& access)
+    -> std::expected<void, LinkError> {
+    if (!_slot->link) {
+        return disconnected();
+    }
+    return _slot->link->target_access(access);
+}
+
 auto HelmDaemon::SlotPort::eject(const oar::Eject& request)
     -> std::expected<oar::EjectState, LinkError> {
     if (!_slot->link) {
@@ -272,6 +280,9 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
       _router{[this] {
                   auto router = _config.router;
                   router.on_role_lost = [this](std::uint8_t slot) { on_role_lost(slot); };
+                  router.on_storage_ports = [this](VmId vm, std::uint8_t ports) {
+                      set_storage_ports(vm, ports);
+                  };
                   return router;
               }(),
               _pool,

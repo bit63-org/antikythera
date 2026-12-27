@@ -1526,9 +1526,10 @@ struct StorageAccessRequest {
 // Target functions (.kiro/specs/storage-vm-nvme/ task 17, Requirement 14;
 // dpu-profiles task 8 on a card): a blk role that runs the storage target
 // serves NVMe/TCP and iSCSI attachments as functions numbered with
-// target_function_bit set, beside its emulated functions and outside its
-// inventory, since no device stands behind them. helm picks a free one per
-// attachment and drives it as any blk function: prepare_function names
+// target_function_bit set, listed in its inventory after its emulated
+// functions, though no device stands behind them (hull plugs nothing for
+// one). The controller names a free one per attachment, and helm drives
+// it as any blk function: prepare_function names
 // interface nvme_tcp or iscsi, target_access says who may log in,
 // deliver_key brings the target up (and, as for a controller, nothing
 // before it), clean_function takes it down. target_access comes before

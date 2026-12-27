@@ -717,9 +717,10 @@ public:
     // interfaces of its network attachments (iSCSI, NVMe/TCP); 0 closes
     // the target to them. Sent to each of the VM's NICs on its net role
     // now and whenever the NIC is prepared again or its role reconnects.
-    // NVMe/TCP and iSCSI volumes have no function for the router to
-    // prepare, so the attachment flow that serves them calls this. Call
-    // it on the thread that calls run_once.
+    // The router calls it (RouterConfig::on_storage_ports) as the VM's
+    // NVMe/TCP and iSCSI attachments, which a target function serves
+    // (storage-vm-nvme task 17), come and go. Call it on the thread that
+    // calls run_once.
     auto set_storage_ports(VmId vm, std::uint8_t ports) -> void;
     [[nodiscard]] auto storage_ports(VmId vm) const -> std::uint8_t;
     // Holds the host and powers every slot off.
@@ -1019,6 +1020,8 @@ private:
             -> std::expected<void, LinkError> override;
         auto group_membership(std::optional<std::uint32_t> since)
             -> std::expected<std::optional<OarLink::Memberships>, LinkError> override;
+        auto target_access(const oar::TargetAccess& access)
+            -> std::expected<void, LinkError> override;
         auto eject(const oar::Eject& request) -> std::expected<oar::EjectState, LinkError> override;
         auto copy_volume(const oar::CopyVolume& request, std::optional<ScopedKey> local_key,
                          std::optional<ScopedKey> network_key)

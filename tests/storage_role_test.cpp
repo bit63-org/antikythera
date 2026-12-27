@@ -733,9 +733,13 @@ BOOST_AUTO_TEST_CASE(target_function_refusals) {
         BOOST_TEST((r.role->target_access(tcp_access(t2)) == Status::unknown_function));
         BOOST_TEST((r.role->target_access(tcp_access(t0)) == Status::failed));  // not prepared
         BOOST_TEST((r.prepare(t0, vol_a, other_vm, I::nvme_tcp) == Status::failed));
-        // Not in the inventory: no device stands behind them.
+        // In the inventory after the emulated functions, so helm's pool
+        // tracks them.
         const auto inv = r.role->function_inventory().value();
-        BOOST_TEST(inv.functions.size() == std::size_t{functions});
+        BOOST_TEST_REQUIRE(inv.functions.size() == std::size_t{functions} + 2);
+        BOOST_TEST(inv.functions[functions].fn == t0);
+        BOOST_TEST(inv.functions[functions + 1].fn == t0 + 1);
+        BOOST_TEST((inv.functions[functions + 1].type == ak::helm::FunctionType::blk_fn));
     }
     // A role without the storage target has no target functions.
     Role plain;

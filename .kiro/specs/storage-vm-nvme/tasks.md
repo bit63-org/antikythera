@@ -477,10 +477,19 @@ oar-blk's block layer.
     replaced with the measurements
   - _Requirements: 8.2, 8.3, 10.2, 13.5_
 
-- [ ] 16. DPU binding (paper until a BlueField-3 is in budget)
+- [x] 16. DPU binding (paper until a BlueField-3 is in budget)
   - loopback NVMe/TCP export of the AK bdev for stock SNAP; SNAP-4 custom
     bdev question
   - _Requirements: 11.2, 11.3_
+  - Done on paper in `docs/storage-vm-dpu-binding.md`. The loopback
+    export is the existing `VolumeController` on 127.0.0.1 with SNAP's
+    host NQN and a DH-HMAC-CHAP secret, so it needs no new code. The SNAP-4
+    RPC sequence is written out. Serial, model, UUID and block size
+    match the storage VM; firmware revision, NGUID and write protection
+    cannot be set through SNAP's RPCs. SNAP-4 does load custom bdev
+    modules (open question 1), but they are built against its SPDK fork
+    for each release, so that stays an option to measure. Running it on
+    a card waits for a BlueField-3.
 
 - [ ] 17. NVMe/TCP and iSCSI targets in the storage VM
   - SPDK NVMe-oF TCP and iSCSI targets on the AK bdev; per-attachment host

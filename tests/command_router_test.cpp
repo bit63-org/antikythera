@@ -2837,3 +2837,140 @@ BOOST_AUTO_TEST_CASE(an_empty_standing_set_holds_nothing,
     BOOST_TEST((h.host.posted.back() == command_slot(live, create(vm_three))));
     BOOST_TEST(round.calls == 0);
 }
+
+// ---- a helm restarted in place (bluefield2-control-card task 12) -----------
+
+namespace {
+
+constexpr std::uint8_t restarted_slot = 6;
+
+// hull's answer to the census helm posted last: `vms` as one page.
+auto answer_census(Helm& h, std::vector<mb::CensusVm> vms, bool more = false) -> void {
+    const auto [header, body] = last_posted(h);
+    BOOST_REQUIRE(std::holds_alternative<mb::VmCensus>(body));
+    BOOST_TEST(header.key_id == mb::no_key_id);  // helm's own question: unsigned
+    const auto payload = mb::encode_vm_census_page({.vms = std::move(vms), .more = more});
+    mb::Response rsp{
+        .in_reply_to = header.seq, .command = mb::Type::vm_census, .status = mb::Status::ok};
+    rsp.payload_len = static_cast<std::uint8_t>(payload.size());
+    std::ranges::copy(payload, rsp.payload.begin());
+    h.router.on_host_slot(host_slot(rsp));
+}
+
+// The net role on restarted_slot says function 0 still serves vm_one.
+auto restart_under(Helm& h, FakeOar& role) -> void {
+    const std::vector<oar::HeldFunction> held{
+        {.fn = fn_zero, .type = FunctionType::nic_vf, .vm_id = vm_one}};
+    h.router.add_slot(restarted_slot, role, inventory(oar::Role::net, FunctionType::nic_vf), held);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_function_a_role_still_holds_is_adopted_and_hull_confirms_its_vm,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    FakeOar role;
+    restart_under(h, role);
+    // Function 0 kept for its guest; function 1, which serves nobody, cleaned.
+    const auto id = helm::make_function_id(restarted_slot, fn_zero);
+    BOOST_TEST((h.pool.find(id)->state == FunctionState::assigned));
+    BOOST_TEST((h.pool.find(id)->owner == vm_one));
+    BOOST_REQUIRE(role.cleaned.size() == 1U);
+    BOOST_TEST(role.cleaned.at(0).fn == fn_one);
+    BOOST_TEST(h.router.stats().functions_adopted == 1U);
+    BOOST_TEST(h.router.unconfirmed_vms() == 1U);
+    BOOST_TEST(h.router.vm_count() == 1U);  // a drain sees it before hull answers
+
+    // Commands wait behind the census.
+    const auto s = h.send(mb::CreateNetwork{.vni = vni});
+    BOOST_TEST(std::holds_alternative<mb::VmCensus>(last_posted(h).second));
+    answer_census(h, {{.vm_id = vm_one, .vcpus = vcpus, .hugepages = 4}});
+    BOOST_TEST(h.router.unconfirmed_vms() == 0U);
+    BOOST_TEST(h.router.stats().vms_adopted == 1U);
+    BOOST_TEST(h.router.stats().censuses == 1U);
+    const auto inv = h.router.inventory();
+    BOOST_REQUIRE(inv.vms.size() == 1U);
+    BOOST_TEST(inv.vms.at(0).vm_id == vm_one);
+    BOOST_TEST(inv.vms.at(0).vcpus == vcpus);
+    BOOST_TEST(inv.vms.at(0).memory_mib == 4096U);
+    BOOST_TEST((h.host.posted.back() == command_slot(s, mb::CreateNetwork{.vni = vni})));
+    h.answer(s, mb::CreateNetwork{.vni = vni});
+
+    // The adopted VM goes as any other: destroyed, its function reset by
+    // hull and then cleaned by the role.
+    const mb::DestroyVm destroy{.vm_id = vm_one, .persist_volumes = false};
+    h.run(destroy);
+    h.router.on_host_slot(host_slot(mb::DeviceReleased{
+        .vm_id = vm_one,
+        .device = {.slot = restarted_slot, .type = mb::DeviceType::nic_vf, .function = fn_zero},
+        .reset = mb::ResetResult::ok}));
+    BOOST_REQUIRE(role.cleaned.size() == 2U);
+    BOOST_TEST(role.cleaned.at(1).fn == fn_zero);
+    BOOST_TEST(h.router.vm_count() == 0U);
+}
+
+BOOST_AUTO_TEST_CASE(a_vm_hull_no_longer_runs_is_forgotten_and_its_function_cleaned,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    FakeOar role;
+    restart_under(h, role);
+    answer_census(h, {{.vm_id = vm_two, .vcpus = 1, .hugepages = 1}});
+    BOOST_TEST(h.router.stats().vms_gone == 1U);
+    BOOST_TEST(h.router.vm_count() == 0U);  // vm_two holds nothing helm knows of
+    BOOST_REQUIRE(role.cleaned.size() == 2U);
+    BOOST_TEST(role.cleaned.at(1).fn == fn_zero);
+    bool exited = false;
+    for (const auto& b : h.reports.all) {
+        if (const auto* e = std::get_if<proto::VmExitedReport>(&b)) {
+            exited = e->vm_id == vm_one && e->reason == proto::ExitReason::vmm_failure;
+        }
+    }
+    BOOST_TEST(exited);
+}
+
+BOOST_AUTO_TEST_CASE(a_census_hull_does_not_answer_keeps_the_guest_and_is_asked_again,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    FakeOar role;
+    restart_under(h, role);
+    const auto posted = h.host.posted.size();
+    h.t += command_timeout + std::chrono::seconds{1};
+    h.router.poll();
+    BOOST_TEST(h.router.stats().census_failures == 1U);
+    BOOST_TEST(h.router.unconfirmed_vms() == 1U);  // kept: nothing is cleaned on a guess
+    BOOST_TEST(role.cleaned.size() == 1U);
+    BOOST_TEST(h.host.posted.size() == posted);  // not asked again in a loop
+
+    // hull's agent comes up: asked again, and the census pages.
+    hull_is_up(h);
+    BOOST_TEST(h.host.posted.size() > posted);
+    std::vector<mb::CensusVm> page;
+    for (std::uint64_t vm = 1; vm <= mb::max_census_vms; ++vm) {
+        page.push_back({.vm_id = vm, .vcpus = 1, .hugepages = 1});
+    }
+    answer_census(h, page, true);
+    const auto [header, body] = last_posted(h);
+    BOOST_TEST(std::get<mb::VmCensus>(body).from_vm == mb::max_census_vms + 1);
+    answer_census(h, {{.vm_id = vm_one, .vcpus = vcpus, .hugepages = 2}});
+    BOOST_TEST(h.router.unconfirmed_vms() == 0U);
+    BOOST_TEST(h.router.vm_count() == 1U);  // only the VM a role served is helm's
+    BOOST_TEST(h.router.stats().censuses == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_role_that_holds_nothing_starts_no_census,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    FakeOar role;
+    const auto posted = h.host.posted.size();
+    h.router.add_slot(restarted_slot, role, inventory(oar::Role::net, FunctionType::nic_vf), {});
+    BOOST_TEST(h.host.posted.size() == posted);
+    BOOST_TEST(role.cleaned.size() == 2U);
+    // A held entry of the wrong type is not adopted: it is cleaned.
+    FakeOar other;
+    const std::vector<oar::HeldFunction> wrong{
+        {.fn = fn_zero, .type = FunctionType::blk_fn, .vm_id = vm_one}};
+    h.router.add_slot(restarted_slot + 1, other, inventory(oar::Role::net, FunctionType::nic_vf),
+                      wrong);
+    BOOST_TEST(other.cleaned.size() == 2U);
+    BOOST_TEST(h.router.stats().functions_adopted == 0U);
+}

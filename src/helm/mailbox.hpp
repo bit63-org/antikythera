@@ -118,6 +118,9 @@ enum class Type : std::uint16_t {
     host_power = 0x0060,      // a proto::HostPower record: power the host off or cycle it
     helm_group = 0x0061,      // a proto::HelmGroup record: grow, shrink or hand over the group
     helm_disk_boot = 0x0063,  // read or set the host's helm disk boot entries (0x0062: service_vm)
+    // bluefield2-control-card task 12: the VMs hull runs, for a helm that
+    // restarted in place (unsigned: it changes nothing).
+    vm_census = 0x0064,
 
     // Responses (host agent -> control plane).
     response = 0x0100,
@@ -747,6 +750,47 @@ struct HelmDiskBootState {
 [[nodiscard]] auto decode_helm_disk_boot_state(std::span<const std::byte> payload) noexcept
     -> std::expected<HelmDiskBootState, BodyError>;
 
+// VM_CENSUS: from_vm u64 (bluefield2-control-card task 12, Requirement
+// 8.5). helm's own question, after it restarted in place under running
+// guests: which VMs hull runs, with their sizes, so helm adopts the
+// functions its roles still hold for them instead of cleaning those.
+// hull answers `ok` with a VmCensusPage payload: the VMs from from_vm on,
+// ascending, at most max_census_vms; `more` 1 says to ask again from the
+// last ID + 1. Taken at any time.
+inline constexpr std::size_t vm_census_body_len = 8;
+inline constexpr std::size_t vm_census_fixed_size = 8;
+inline constexpr std::size_t vm_census_entry_size = 16;
+inline constexpr std::size_t max_census_vms = 8;
+
+struct VmCensus {
+    std::uint64_t from_vm{0};
+    friend auto operator==(const VmCensus&, const VmCensus&) -> bool = default;
+};
+
+// One VM: vm_id u64 | vcpus u16 | rsvd u16 | hugepages u32 (1 GiB pages).
+struct CensusVm {
+    std::uint64_t vm_id{0};
+    std::uint16_t vcpus{0};
+    std::uint32_t hugepages{0};
+    friend auto operator==(const CensusVm&, const CensusVm&) -> bool = default;
+};
+
+// count u8 | more u8 | rsvd [6] | count x CensusVm, IDs non-zero, strictly
+// ascending and at or above the request's from_vm.
+struct VmCensusPage {
+    std::vector<CensusVm> vms;
+    bool more{false};
+    friend auto operator==(const VmCensusPage&, const VmCensusPage&) -> bool = default;
+};
+
+// The page of `vms` (ascending by ID) from `from_vm` on, as hull answers.
+[[nodiscard]] auto census_page(std::span<const CensusVm> vms, std::uint64_t from_vm)
+    -> VmCensusPage;
+[[nodiscard]] auto encode_vm_census_page(const VmCensusPage& page) -> std::vector<std::byte>;
+// `from_vm` is the request's: an entry below it is refused.
+[[nodiscard]] auto decode_vm_census_page(std::span<const std::byte> payload, std::uint64_t from_vm)
+    -> std::expected<VmCensusPage, BodyError>;
+
 // ---- Any body -------------------------------------------------------------
 
 using Body =
@@ -754,7 +798,7 @@ using Body =
                  DeleteVolume, AttachVolume, DetachVolume, RewrapVolume, WithdrawDetach,
                  CreateNetwork, DeleteNetwork, Response, VmExited, DeviceReleased, HostFault,
                  ScrubDone, BootReleased, ConvertVolume, StandingChunk, StandingStart, CellKeyChunk,
-                 HostPowerRelay, HelmGroupRelay, HelmDiskBoot>;
+                 HostPowerRelay, HelmGroupRelay, HelmDiskBoot, VmCensus>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

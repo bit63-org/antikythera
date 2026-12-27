@@ -22,7 +22,8 @@ constexpr std::size_t header_type_offset = 0x06;
 constexpr std::size_t header_seq_offset = 0x08;
 
 auto takes_payload(mb::Type t) -> bool {
-    return t == mb::Type::list_vms || t == mb::Type::vm_status || t == mb::Type::helm_disk_boot;
+    return t == mb::Type::list_vms || t == mb::Type::vm_status || t == mb::Type::helm_disk_boot ||
+           t == mb::Type::vm_census;
 }
 
 // The type and sequence number a slot claims, read straight from their fixed
@@ -245,6 +246,13 @@ auto MailboxClient::service_helm_command(const mb::Message& msg) -> void {
         }
         ++_stats.commands;
         reply(_host_power->apply_power(*power));
+        return;
+    }
+    // VM_CENSUS (bluefield2-control-card task 12): helm's own question,
+    // read-only, answered from the VMs this agent runs.
+    if (std::holds_alternative<mb::VmCensus>(*body)) {
+        ++_stats.commands;
+        respond(msg.header.seq, msg.header.type, _handler->handle(msg, *body));
         return;
     }
     // HELM_DISK_BOOT (helm-kvm-guests task 5b): helm's own request, which

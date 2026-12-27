@@ -286,6 +286,9 @@ enum class VendorType : std::uint8_t {
     // storage-vm-nvme task 17: who may log in to a blk role's target
     // function (NVMe/TCP, iSCSI).
     target_access = 0x29,
+    // bluefield2-control-card task 12: what a role still serves for a VM,
+    // asked by a helm restarted in place.
+    held_functions = 0x2A,
     vpc_stream = 0x30,
     vtep_credential = 0x31,
     credential_revocations = 0x32,

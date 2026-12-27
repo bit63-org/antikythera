@@ -79,7 +79,13 @@
 #                 as role-faults does. --guests first runs two tenants
 #                 on hull, one guest NIC function each, which ping each
 #                 other through the card's oar-net (task 11, guests);
-#                 needs a KVM host (nested KVM for hull's VMs)
+#                 with both running, a host power-off is refused (the
+#                 drain), helm is crashed and restarted in place, keeps
+#                 both guests' functions instead of cleaning them, and
+#                 refuses the power-off again, with the guests' pings
+#                 never waiting long for a reply (task 12, Requirement
+#                 8.4-8.5); needs a KVM host (nested KVM for hull's VMs)
+#                 and the agent
 #   role-faults   task 11's faults inside the card, through the fault
 #                 agent in harbor's card image (src/harbor/card_agent.hpp):
 #                 helm crashes, the data role (oar-net) is killed, and it
@@ -765,7 +771,10 @@ load_test() {
 # VTEP, then VM 1 on guest NIC function 0 and VM 2 on function 1, each
 # NIC with its host function's MAC (vm.sh's mac N 1: the card's
 # guest-port stand-in sets the MAC on its own end, not on the host's),
-# then, once guests.done appears, both VMs destroyed.
+# then, once guests.drain appears, a host power-off that must be refused
+# while they run; once guests.restart appears (helm crashed), the link
+# served until helm comes back and the power-off refused again; then,
+# once guests.done appears, both VMs destroyed.
 guests_script() {
     printf 'wait-file %s\n' "${run}/guests.go"
     printf '%s\nexpect ok\n' "create-network 5" \
@@ -773,15 +782,36 @@ guests_script() {
         "create-vm 2 1 1024" "attach-device 2 1 nic 1 5 0x11 52:54:bf:01:00:03"
     printf 'map-update 5 1 0x10,52:54:bf:01:00:02,::1,10.0.0.2 0x11,52:54:bf:01:00:03,::1,10.0.0.3\n'
     printf 'wait map_applied\n'
+    printf 'wait-file %s\nhost-power off\nexpect conflict\n' "${run}/guests.drain"
+    printf 'wait-file %s\nwait-reconnect\n' "${run}/guests.restart"
+    printf 'host-power off\nexpect conflict\n'
     printf 'wait-file %s\n' "${run}/guests.done"
     printf '%s\nexpect ok\n' "destroy-vm 1" "destroy-vm 2"
 }
 
+# The controller's round trips so far (each expect that passed logs one).
+trips() { grep -ac 'round trip' "${run}/controller.log" || true; }
+
+# Waits up to $2 s for $1 round trips, failing the guests test with $3.
+wait_trips() {
+    local i pid
+    pid="$(cat "${run}/controller.pid")"
+    for i in $(seq 1 "$2"); do
+        [[ "$(trips)" -ge "$1" ]] && return 0
+        kill -0 "${pid}" 2>/dev/null ||
+            guests_fail "the controller stopped: $(tail -n 2 "${run}/controller.log")"
+        sleep 1
+    done
+    guests_fail "$3"
+}
+
 # Echo requests and replies of guest $1 (0 or 1) to its peer, from its
 # host function's pcap: "REQUESTS REPLIES".
+# With $2 (a `date +%s.%N` time), from then on, and a third number: the
+# longest wait for a reply in ms.
 guest_pings() {
     local self=$((2 + $1)) peer=$((3 - $1))
-    python3 -I "${bf2}/icmp_pcap.py" "${run}/guest$1.pcap" "10.0.0.${self}" "10.0.0.${peer}"
+    python3 -I "${bf2}/icmp_pcap.py" "${run}/guest$1.pcap" "10.0.0.${self}" "10.0.0.${peer}" ${2:+"$2"}
 }
 
 # Two tenants on hull, one guest NIC function each, with the card's
@@ -827,20 +857,41 @@ guests_test() {
     [[ "${got0#* }" -ge "${want}" && "${got1#* }" -ge "${want}" ]] ||
         guests_fail "VM 1 sent ${got0% *} pings with ${got0#* } replies, VM 2 ${got1% *} with ${got1#* }, want ${want} replies each (see ${run}/controller.log)"
     log "guests: VM 1 and VM 2 booted on hull and ping each other through the card's oar-net (${got0#* } and ${got1#* } replies)"
+
+    # The drain (Requirement 8.4): the five set-up commands, then a
+    # power-off helm refuses with conflict while the guests run.
+    : >"${run}/guests.drain"
+    wait_trips 6 120 "the host power-off was not refused while the guests ran"
+    log "guests: a host power-off is refused while they run"
+
+    # helm restarted in place (Requirement 8.5): it crashes, ak-card-init
+    # restarts it, and it keeps both functions oar-net still serves for
+    # the guests instead of cleaning them; hull's census confirms the VMs,
+    # so the power-off is refused again. The guests' pings go on.
+    local since
+    since="$(date +%s.%N)"
+    console_mark card
+    agent kill helm segv
+    : >"${run}/guests.restart"
+    wait_console card "ak-card-init: restarting helm in" 120
+    wait_console card "ak-helm: slot 1: 2 function\(s\) still serve guests: kept, not cleaned" 600
+    wait_trips 7 600 "the power-off was not refused after helm restarted (did hull's census confirm the VMs?)"
+    card_not_reset "after helm crashed under running guests"
+    log "guests: helm restarted in place, kept both guests' functions, and refuses the power-off again"
+    sleep 5  # pings after helm is back, too
+    local r0 r1 gap0 gap1 limit_ms=3000
+    read -r _ r0 gap0 <<<"$(guest_pings 0 "${since}")"
+    read -r _ r1 gap1 <<<"$(guest_pings 1 "${since}")"
+    [[ "${r0}" -ge 10 && "${r1}" -ge 10 ]] ||
+        guests_fail "after helm restarted VM 1 had ${r0} replies, VM 2 ${r1}, want 10 each"
+    [[ "${gap0}" -le "${limit_ms}" && "${gap1}" -le "${limit_ms}" ]] ||
+        guests_fail "guest traffic stopped while helm restarted: VM 1 waited ${gap0} ms for a reply, VM 2 ${gap1} ms (at most ${limit_ms})"
+    log "guests: their pings went on through helm's restart (${r0} and ${r1} replies, longest wait ${gap0} and ${gap1} ms)"
+
     : >"${run}/guests.done"
-    # The guests' seven commands each log a round trip once their expect
-    # passes; the last two are the destroys. With --load the controller
-    # goes on to the load test, so it is not waited for here.
-    local pid done=0
-    pid="$(cat "${run}/controller.pid")"
-    for i in $(seq 1 300); do
-        done="$(grep -ac 'round trip' "${run}/controller.log" || true)"
-        [[ "${done}" -ge 7 ]] && break
-        kill -0 "${pid}" 2>/dev/null ||
-            guests_fail "the controller stopped: $(tail -n 2 "${run}/controller.log")"
-        sleep 1
-    done
-    [[ "${done}" -ge 7 ]] || guests_fail "both VMs were not destroyed within 300 s"
+    # With --load the controller goes on to the load test, so it is not
+    # waited for here.
+    wait_trips 9 300 "both VMs were not destroyed within 300 s"
     log "guests: both VMs destroyed"
 }
 
@@ -999,15 +1050,15 @@ cmd_hull_boot() {
         "${BF2_HOST_MAILBOX}" == e1000e ]] ||
         die "hull-boot: prepare with --host-cert, --host-tpm and --host-mailbox e1000e"
     rm -f "${run}/agent.port" "${run}/load.go" "${run}/load.on" "${run}/guests.go" \
-        "${run}/guests.done" "${run}"/guest*.pcap
+        "${run}/guests.done" "${run}/guests.drain" "${run}/guests.restart" "${run}"/guest*.pcap
     if [[ "${guests}" == yes ]]; then
         [[ "${BF2_GUEST_NICS}" -ge 2 ]] || die "hull-boot --guests: prepare with --guest-nics 2 or more"
         [[ "${BF2_HOST_ACCEL}" == kvm ]] ||
             die "hull-boot --guests: tenants need nested KVM in the host (a KVM harbor host)"
     fi
-    if [[ "${load}" == yes ]]; then
+    if [[ "${load}" == yes || "${guests}" == yes ]]; then
         [[ -z "${BF2_OOB_BRIDGE}" ]] ||
-            die "hull-boot --load: the agent is reached through QEMU's user network (prepare --oob-bridge none)"
+            die "hull-boot --load and --guests: the agent is reached through QEMU's user network (prepare --oob-bridge none)"
         python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' \
             >"${run}/agent.port"
     fi
@@ -1077,7 +1128,8 @@ cmd_hull_boot() {
     stop_helper "${run}/controller.pid"
     stop_helper "${run}/boot-layer.pid"
     rm -f "${run}/controller.port" "${run}/boot-layer.port" "${run}/agent.port" \
-        "${run}/load.go" "${run}/load.on" "${run}/guests.go" "${run}/guests.done"
+        "${run}/load.go" "${run}/load.on" "${run}/guests.go" "${run}/guests.done" \
+        "${run}/guests.drain" "${run}/guests.restart"
     cmd_down
     log "hull-boot PASS"
 }

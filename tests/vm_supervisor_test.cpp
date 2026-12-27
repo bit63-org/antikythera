@@ -440,6 +440,33 @@ BOOST_AUTO_TEST_CASE(list_and_status, *boost::unit_test::timeout(unit_timeout_se
     BOOST_TEST(h.supervisor.status({.vm_id = 5}).payload.empty());
 }
 
+// bluefield2-control-card task 12: a restarted helm's census, paged.
+BOOST_AUTO_TEST_CASE(census_pages_every_vm_with_its_size,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    const auto none = mb::decode_vm_census_page(h.supervisor.census({.from_vm = 0}).payload, 0);
+    BOOST_TEST_REQUIRE(none.has_value());
+    BOOST_TEST(none->vms.empty());
+    BOOST_TEST(!none->more);
+    BOOST_TEST(
+        (h.supervisor.create({.vm_id = 9, .vcpus = 1, .memory_mib = 512}) == mb::Status::ok));
+    BOOST_TEST(
+        (h.supervisor.create({.vm_id = 4, .vcpus = 2, .memory_mib = 2048}) == mb::Status::ok));
+    const auto all = mb::decode_vm_census_page(h.supervisor.census({.from_vm = 0}).payload, 0);
+    BOOST_TEST_REQUIRE(all.has_value());
+    BOOST_TEST((all->vms == std::vector<mb::CensusVm>{{.vm_id = 4, .vcpus = 2, .hugepages = 2},
+                                                      {.vm_id = 9, .vcpus = 1, .hugepages = 1}}));
+    BOOST_TEST(!all->more);
+    // From an ID on (the next page's start).
+    const auto rest = mb::decode_vm_census_page(h.supervisor.census({.from_vm = 5}).payload, 5);
+    BOOST_TEST_REQUIRE(rest.has_value());
+    BOOST_TEST(rest->vms.size() == 1U);
+    BOOST_TEST(rest->vms.front().vm_id == 9U);
+    ak::hull::AgentHandler handler{h.supervisor};
+    BOOST_TEST(
+        (handler.handle(mb::Message{}, mb::VmCensus{.from_vm = 0}).status == mb::Status::ok));
+}
+
 // --- Payload codecs ----------------------------------------------------------
 
 BOOST_AUTO_TEST_CASE(vm_status_payload_round_trip_and_checks,

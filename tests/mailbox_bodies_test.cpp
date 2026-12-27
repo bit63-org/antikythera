@@ -548,3 +548,62 @@ BOOST_AUTO_TEST_CASE(hand_built_message_with_unknown_type,
     msg.header.type = static_cast<mb::Type>(not_a_type);
     BOOST_TEST((mb::decode_body(msg).error() == BodyError::wrong_type));
 }
+
+// bluefield2-control-card task 12: helm's census of hull's VMs.
+BOOST_AUTO_TEST_CASE(vm_census_body_and_pages, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    BOOST_TEST(mb::is_helm_command(mb::Type::vm_census));
+    const mb::VmCensus census{.from_vm = 0x0102030405060708ULL};
+    const auto bytes = mb::encode_body(census);
+    BOOST_TEST(bytes.size() == mb::vm_census_body_len);
+    mb::Message m;
+    m.header = {.type = mb::Type::vm_census,
+                .seq = 1,
+                .body_len = static_cast<std::uint16_t>(bytes.size()),
+                .key_id = mb::no_key_id,
+                .server_id = 7};
+    std::ranges::copy(bytes, m.body.begin());
+    const auto body = mb::decode_body(m);
+    BOOST_REQUIRE(body.has_value());
+    BOOST_TEST((std::get<mb::VmCensus>(*body) == census));
+
+    std::vector<mb::CensusVm> vms;
+    for (std::uint64_t id = 10; id < 10 + mb::max_census_vms + 2; ++id) {
+        vms.push_back({.vm_id = id, .vcpus = 2, .hugepages = 3});
+    }
+    const auto page = mb::census_page(vms, 11);
+    BOOST_TEST(page.vms.size() == mb::max_census_vms);
+    BOOST_TEST(page.more);
+    BOOST_TEST(page.vms.front().vm_id == 11U);
+    const auto payload = mb::encode_vm_census_page(page);
+    BOOST_TEST(payload.size() <= mb::max_response_payload);
+    BOOST_TEST((mb::decode_vm_census_page(payload, 11).value() == page));
+    BOOST_TEST(!mb::census_page(vms, 13).more);
+    // An entry below the request's start, a reserved byte, more with none.
+    BOOST_TEST(!mb::decode_vm_census_page(payload, 12).has_value());
+    auto bad = payload;
+    bad[2] = std::byte{1};
+    BOOST_TEST(!mb::decode_vm_census_page(bad, 11).has_value());
+    bad = payload;
+    bad[18] = std::byte{1};  // the first entry's reserved u16
+    BOOST_TEST(!mb::decode_vm_census_page(bad, 11).has_value());
+    BOOST_TEST(!mb::decode_vm_census_page(mb::encode_vm_census_page({.vms = {}, .more = true}), 0)
+                    .has_value());
+    bad = payload;
+    bad.pop_back();
+    BOOST_TEST(!mb::decode_vm_census_page(bad, 11).has_value());
+    const auto empty = mb::encode_vm_census_page({});
+    BOOST_TEST(mb::decode_vm_census_page(empty, 0).value().vms.empty());
+
+    // An ok answer to it may carry the page.
+    mb::Response rsp{.in_reply_to = 1, .command = mb::Type::vm_census, .status = mb::Status::ok};
+    rsp.payload_len = static_cast<std::uint8_t>(payload.size());
+    std::ranges::copy(payload, rsp.payload.begin());
+    const auto rb = mb::encode_body(rsp);
+    mb::Message r;
+    r.header = {.type = mb::Type::response,
+                .seq = 0,
+                .body_len = static_cast<std::uint16_t>(rb.size()),
+                .key_id = mb::no_key_id};
+    std::ranges::copy(rb, r.body.begin());
+    BOOST_TEST(mb::decode_body(r).has_value());
+}

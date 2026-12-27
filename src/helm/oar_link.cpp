@@ -4,6 +4,7 @@
 #include "helm/oar_link.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <tuple>
 #include <utility>
 
@@ -790,6 +791,30 @@ auto OarLink::storage_access(const oar::StorageAccessRequest& request)
     return expect_empty(transact(mctp::VendorType::storage_access, *body));
 }
 
+auto OarLink::held_functions() -> std::expected<std::vector<oar::HeldFunction>, LinkError> {
+    std::vector<oar::HeldFunction> all;
+    oar::FunctionNumber from = 0;
+    // Each page names functions above the last: at most one page per
+    // function number, so a role cannot keep helm asking.
+    for (std::size_t pages = 0; pages <= std::numeric_limits<oar::FunctionNumber>::max(); ++pages) {
+        auto body = oar::encode_held_functions_request(from);
+        auto response = transact(mctp::VendorType::held_functions, body);
+        if (!response) {
+            return std::unexpected(response.error());
+        }
+        auto page = oar::decode_held_functions(*response, from);
+        if (!page) {
+            return std::unexpected(bad_response());
+        }
+        all.insert(all.end(), page->functions.begin(), page->functions.end());
+        if (!page->more) {
+            return all;
+        }
+        from = static_cast<oar::FunctionNumber>(page->functions.back().fn + 1);
+    }
+    return std::unexpected(bad_response());
+}
+
 auto OarLink::target_access(const oar::TargetAccess& access) -> std::expected<void, LinkError> {
     auto body = oar::encode_target_access(access);
     if (!body) {
@@ -1291,6 +1316,19 @@ auto OarEndpoint::dispatch(OarHandler& handler, mctp::VendorType type,
         case mctp::VendorType::storage_access: {
             auto req = oar::decode_storage_access(body);
             return status_only(req ? handler.storage_access(*req) : oar::Status::bad_request);
+        }
+        case mctp::VendorType::held_functions: {
+            const auto from = oar::decode_held_functions_request(body);
+            if (!from) {
+                return status_only(oar::Status::bad_request);
+            }
+            auto held = handler.held_functions();
+            if (!held) {
+                return status_only(held.error() == oar::Status::ok ? oar::Status::failed
+                                                                   : held.error());
+            }
+            return with_body(
+                oar::encode_held_functions(oar::page_held_functions(*held, *from), *from));
         }
         case mctp::VendorType::target_access: {
             auto req = oar::decode_target_access(body);

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <limits>
 #include <tuple>
 #include <utility>
 
@@ -2670,6 +2671,138 @@ auto decode_storage_access(std::span<const std::byte> body) noexcept
         return std::unexpected(BodyError::unknown_enum);
     }
     return StorageAccessRequest{.fn = fn, .ports = ports};
+}
+
+auto encode_held_functions_request(FunctionNumber from_fn) -> std::vector<std::byte> {
+    std::vector<std::byte> out;
+    out.reserve(held_functions_request_size);
+    wire::Writer w{out};
+    w.le16(from_fn);
+    w.le16(0);
+    return out;
+}
+
+auto decode_held_functions_request(std::span<const std::byte> body) noexcept
+    -> std::expected<FunctionNumber, BodyError> {
+    if (auto ok = check_size(body, held_functions_request_size); !ok) {
+        return std::unexpected(ok.error());
+    }
+    wire::Reader r{body};
+    const auto from = r.le16().value_or(0);
+    if (r.le16().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    return from;
+}
+
+namespace {
+
+auto check_held_functions(const HeldFunctions& held, FunctionNumber from_fn)
+    -> std::expected<void, BodyError> {
+    if (held.functions.size() > max_held_functions) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    std::optional<FunctionNumber> last;
+    for (const auto& f : held.functions) {
+        if (!known_function_type(std::to_underlying(f.type))) {
+            return std::unexpected(BodyError::unknown_enum);
+        }
+        if (f.vm_id == 0) {
+            return std::unexpected(BodyError::zero_id);
+        }
+        if (f.fn < from_fn || (last && f.fn <= *last)) {
+            return std::unexpected(BodyError::not_increasing);
+        }
+        last = f.fn;
+    }
+    // More to ask for needs a page to ask after, and a function after it.
+    if (held.more && (!last || *last == std::numeric_limits<FunctionNumber>::max())) {
+        return std::unexpected(BodyError::bad_chunk);
+    }
+    return {};
+}
+
+}  // namespace
+
+auto encode_held_functions(const HeldFunctions& held, FunctionNumber from_fn)
+    -> std::expected<std::vector<std::byte>, BodyError> {
+    if (auto ok = check_held_functions(held, from_fn); !ok) {
+        return std::unexpected(ok.error());
+    }
+    std::vector<std::byte> out;
+    out.reserve(held_functions_head_size + (held.functions.size() * held_function_size));
+    wire::Writer w{out};
+    w.le16(static_cast<std::uint16_t>(held.functions.size()));
+    w.u8(held.more ? 1 : 0);
+    w.bytes(std::array<std::byte, 5>{});
+    for (const auto& f : held.functions) {
+        w.le16(f.fn);
+        w.u8(std::to_underlying(f.type));
+        w.u8(0);
+        w.le32(0);
+        w.le64(f.vm_id);
+    }
+    return out;
+}
+
+auto decode_held_functions(std::span<const std::byte> body, FunctionNumber from_fn)
+    -> std::expected<HeldFunctions, BodyError> {
+    if (body.size() < held_functions_head_size) {
+        return std::unexpected(BodyError::truncated);
+    }
+    wire::Reader r{body};
+    const auto count = r.le16().value_or(0);
+    const auto more = r.u8().value_or(0xFF);
+    const auto reserved = r.bytes(5).value_or(std::span<const std::byte>{});
+    if (std::ranges::any_of(reserved, [](std::byte b) { return b != std::byte{0}; })) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    if (more > 1) {
+        return std::unexpected(BodyError::unknown_enum);
+    }
+    if (count > max_held_functions) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    if (auto ok = check_size(r.rest(), std::size_t{count} * held_function_size); !ok) {
+        return std::unexpected(ok.error());
+    }
+    HeldFunctions held;
+    held.more = more == 1;
+    held.functions.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto fn = r.le16().value_or(0);
+        const auto type = r.u8().value_or(0);
+        const auto rsvd8 = r.u8().value_or(1);
+        const auto rsvd32 = r.le32().value_or(1);
+        const auto vm = r.le64().value_or(0);
+        if (rsvd8 != 0 || rsvd32 != 0) {
+            return std::unexpected(BodyError::reserved_not_zero);
+        }
+        if (!known_function_type(type)) {
+            return std::unexpected(BodyError::unknown_enum);
+        }
+        held.functions.push_back({.fn = fn, .type = static_cast<FunctionType>(type), .vm_id = vm});
+    }
+    if (auto ok = check_held_functions(held, from_fn); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return held;
+}
+
+auto page_held_functions(std::span<const HeldFunction> held, FunctionNumber from_fn)
+    -> HeldFunctions {
+    HeldFunctions page;
+    for (const auto& f : held) {
+        if (f.fn < from_fn) {
+            continue;
+        }
+        if (page.functions.size() == max_held_functions) {
+            page.more = true;
+            break;
+        }
+        page.functions.push_back(f);
+    }
+    return page;
 }
 
 namespace {

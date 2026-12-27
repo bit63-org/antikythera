@@ -472,6 +472,10 @@ auto run(const helm::HelmConfig& cfg) -> int {
         std::println(stderr, "{}: slot {}: {}", log_name, unsigned{slot},
                      recovered ? "recovered, its sideband reopened" : "faulted");
     };
+    daemon_config.on_functions_held = [](helm::SlotNumber slot, std::size_t held) {
+        std::println(stderr, "{}: slot {}: {} function(s) still serve guests: kept, not cleaned",
+                     log_name, unsigned{slot}, held);
+    };
     daemon_config.on_card_image =
         [](const std::expected<helm::CardUpdateResult, helm::PolicyVerdict>& r) {
             if (r) {

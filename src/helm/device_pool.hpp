@@ -189,6 +189,10 @@ public:
     // `cleaning`: helm cannot know what a previous boot left in it.
     auto add(FunctionId id, FunctionType type) -> std::expected<CleaningAction, PoolError>;
 
+    // Registers a function a role still serves for `vm` (a helm restarted
+    // in place under running guests; bluefield2-control-card task 12): it
+    // starts `assigned` to the VM, as if helm had attached it.
+    auto adopt(FunctionId id, FunctionType type, VmId vm) -> std::expected<void, PoolError>;
     auto assign(FunctionId id, VmId vm) -> std::expected<void, PoolError>;
     auto release(FunctionId id, VmId vm) -> std::expected<void, PoolError>;
     // hull reported DEVICE_RELEASED; returns what the data-plane role must do.

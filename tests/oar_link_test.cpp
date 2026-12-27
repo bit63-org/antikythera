@@ -2220,3 +2220,64 @@ BOOST_AUTO_TEST_CASE(stream_status_crosses) {
     const Server server{other, fake};
     BOOST_TEST((other_link.stream_status().error().status == oar::Status::unsupported));
 }
+
+namespace {
+
+// A network role serving `count` NICs (bluefield2-control-card task 12):
+// held_functions takes more than one page.
+struct HoldingRole final : OarHandler {
+    explicit HoldingRole(std::uint16_t count) {
+        for (std::uint16_t fn = 0; fn < count; ++fn) {
+            held.push_back({.fn = fn, .type = ak::helm::FunctionType::nic_vf, .vm_id = 1000U + fn});
+        }
+    }
+    auto function_inventory() -> std::expected<oar::Inventory, oar::Status> override {
+        return oar::Inventory{.role = oar::Role::net, .vtep = {}, .functions = {}};
+    }
+    auto prepare_function(const oar::PrepareFunction& /*r*/) -> oar::Status override {
+        return oar::Status::ok;
+    }
+    auto clean_function(const oar::CleanFunction& /*r*/) -> oar::Status override {
+        return oar::Status::ok;
+    }
+    auto deliver_key(const oar::DeliverKey& /*r*/) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto drop_key(const oar::DropKey& /*r*/) -> oar::Status override {
+        return oar::Status::unsupported;
+    }
+    auto map_update(std::span<const std::byte> /*f*/) -> oar::Status override {
+        return oar::Status::ok;
+    }
+    auto health() -> std::expected<oar::Health, oar::Status> override { return oar::Health{}; }
+    auto held_functions() -> std::expected<std::vector<oar::HeldFunction>, oar::Status> override {
+        ++asked;
+        return held;
+    }
+    std::vector<oar::HeldFunction> held;
+    int asked{0};
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(held_functions_reach_helm_page_by_page) {
+    auto [helm_b, oar_b] = InProcessBinding::make_pair();
+    HoldingRole role{static_cast<std::uint16_t>(oar::max_held_functions + 3)};
+    OarEndpoint endpoint{*oar_b, oar_config()};
+    OarLink link{*helm_b, config()};
+    {
+        const Server server{endpoint, role};
+        const auto got = link.held_functions();
+        BOOST_REQUIRE(got.has_value());
+        BOOST_TEST((*got == role.held));
+        BOOST_TEST(role.asked == 2);
+    }
+
+    // A role that predates it (the default handler) says unsupported.
+    auto [helm_c, oar_c] = InProcessBinding::make_pair();
+    oar_link::StorageNetRole old;  // predates held_functions
+    OarEndpoint old_endpoint{*oar_c, oar_config()};
+    OarLink old_link{*helm_c, config()};
+    const Server server{old_endpoint, old};
+    BOOST_TEST((old_link.held_functions().error().status == oar::Status::unsupported));
+}

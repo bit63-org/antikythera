@@ -344,8 +344,13 @@ auto prepare_representor(const std::string& interface, std::uint16_t mtu,
     if (::ioctl(fd, SIOCGIFFLAGS, &req) != 0) {
         return fail("flags");
     }
-    if ((req.ifr_flags & IFF_UP) == 0) {
-        req.ifr_flags = static_cast<short>(req.ifr_flags | IFF_UP);
+    // Promiscuous: every frame the guest sends is the role's whatever its
+    // destination MAC. A real representor delivers them all anyway; a
+    // stand-in NIC (harbor's virtio-net) filters on its own MAC and would
+    // drop a guest's frames for another guest.
+    constexpr auto wanted = static_cast<short>(IFF_UP | IFF_PROMISC);
+    if ((req.ifr_flags & wanted) != wanted) {
+        req.ifr_flags = static_cast<short>(req.ifr_flags | wanted);
         if (::ioctl(fd, SIOCSIFFLAGS, &req) != 0) {
             return fail("up");
         }

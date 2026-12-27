@@ -52,6 +52,7 @@
 #include "oar/blk/image_pack.hpp"
 #include "proto/replica_config.hpp"
 #include "proto/server_identity.hpp"
+#include "hold_test_support.hpp"
 #include "test_support.hpp"
 #include "tls/role_identity.hpp"
 #include "tls_test_support.hpp"
@@ -362,147 +363,33 @@ private:
 constexpr std::uint16_t image_store_id = 4;
 constexpr std::string_view image_prefix = "images";
 
-// Network volumes (block-volume-service task 12).
-constexpr std::uint64_t compute_id = 2;  // this server
-constexpr std::uint64_t hold_id = 5;
-constexpr std::uint64_t net_attachment = 77;
-constexpr std::uint16_t controller_key = 3;
-constexpr auto good_sig = std::byte{0xA5};
+// Network volumes (block-volume-service task 12): the shared hold
+// fixture (hold_test_support.hpp) for vol_one.
+using ak::test::compute_id;
+using ak::test::controller_key;
+using ak::test::good_sig;
+using ak::test::hold_id;
+using ak::test::net_attachment;
+using ak::test::server_san;
+constexpr ak::test::NetVolume net_volume{
+    .volume_id = vol_one, .capacity_blocks = volume_sectors, .block_size = blk::sector_size};
 
-// A hung-up hold must not end the test (the roles' mains ignore SIGPIPE).
-struct IgnoreSigpipe {
-    IgnoreSigpipe() { static_cast<void>(std::signal(SIGPIPE, SIG_IGN)); }
-};
-const IgnoreSigpipe ignore_sigpipe;
-
-auto server_san(std::uint64_t id) -> std::string {
-    return "URI:" + ak::proto::server_uri(id);
-}
-
-// A network volume's ReplicaConfig as the controller signs it for
-// `server`: one primary hold on 127.0.0.1:`port`, attached here.
 auto net_config(std::uint64_t server, std::uint16_t port, std::uint64_t epoch = 1,
                 ak::proto::AttachMode mode = ak::proto::AttachMode::rw)
     -> ak::proto::ReplicaConfig {
-    ak::proto::ReplicaConfig c;
-    c.key_id = controller_key;
-    c.server_id = server;
-    c.volume_id = vol_one;
-    c.epoch = epoch;
-    c.lineage_id = 9;
-    c.capacity_blocks = volume_sectors;
-    c.block_size = blk::sector_size;
-    c.qos = {.iops = 100000, .mib_per_s = 10000, .burst_iops = 100000, .burst_mib = 10000};
-    c.lease_ms = 4000;
-    ak::proto::ReplicaMember m;
-    m.server_id = hold_id;
-    m.endpoint[10] = std::byte{0xFF};  // ::ffff:127.0.0.1
-    m.endpoint[11] = std::byte{0xFF};
-    m.endpoint[12] = std::byte{127};
-    m.endpoint[15] = std::byte{1};
-    m.port = port;
-    m.role = ak::proto::ReplicaRole::primary;
-    m.replica_gen = 1;
-    c.members = {m};
-    c.attachments = {
-        {.attachment_id = net_attachment, .server_id = compute_id, .generation = 1, .mode = mode}};
-    c.signature.fill(good_sig);
-    return c;
+    return ak::test::net_config(net_volume, server, port, epoch, mode);
 }
 
-auto frame_of(const ak::proto::ReplicaConfig& c) -> std::vector<std::byte> {
-    auto f = ak::proto::encode_replica_config(c);
-    BOOST_REQUIRE(f.has_value());
-    return *f;
-}
+using ak::test::compute_tls;
+using ak::test::frame_of;
 
-// A hold primary on 127.0.0.1, on its own thread.
-class Hold {
+// A hold primary for vol_one on 127.0.0.1.
+class Hold : public ak::test::TestHold {
 public:
-    // With `source`, the volume is restored from it (block-volume task 23).
     explicit Hold(ak::test::TestCa& ca,
-                  std::optional<ak::proto::VolumeSource> source = std::nullopt) {
-        const auto pem = ca.issue("hold", "IP:127.0.0.1, " + server_san(hold_id));
-        auto node = ak::hold::Node::create(
-            _files, {.host = "127.0.0.1",
-                     .port = 0,
-                     .tls = {.role = ak::tls::Role::server,
-                             .ca_pem = ca.cert_pem(),
-                             .cert_pem = pem.cert,
-                             .key_pem = pem.key,
-                             .peer_name = {}},
-                     .server = {.server_id = hold_id, .data_dir = "/srv/hold", .leases = false},
-                     .handshake_timeout = std::chrono::milliseconds{2000},
-                     .write_timeout = std::chrono::milliseconds{2000}});
-        BOOST_REQUIRE(node.has_value());
-        _node = std::move(*node);
-        auto first = net_config(hold_id, port());
-        if (source) {
-            first.source = *source;
-        }
-        BOOST_REQUIRE(_node->server().apply_config(first, ak::hold::Clock::now()).has_value());
-        _thread = std::thread{[this] {
-            while (!_stop.load()) {
-                {
-                    const std::scoped_lock lock{_mutex};
-                    if (_pending) {
-                        _applied = _node->server()
-                                       .apply_config(*_pending, ak::hold::Clock::now())
-                                       .has_value();
-                        _pending.reset();
-                    }
-                }
-                _node->run_once(std::chrono::milliseconds{20});
-            }
-        }};
-    }
-    // Applies `c` on the node's thread (the server is single-threaded).
-    auto apply(const ak::proto::ReplicaConfig& c) -> bool {
-        {
-            const std::scoped_lock lock{_mutex};
-            _applied.reset();
-            _pending = c;
-        }
-        for (int i = 0; i < 200; ++i) {
-            {
-                const std::scoped_lock lock{_mutex};
-                if (_applied) {
-                    return *_applied;
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds{10});
-        }
-        return false;
-    }
-    Hold(const Hold&) = delete;
-    auto operator=(const Hold&) -> Hold& = delete;
-    Hold(Hold&&) = delete;
-    auto operator=(Hold&&) -> Hold& = delete;
-    ~Hold() {
-        _stop.store(true);
-        _thread.join();
-    }
-    [[nodiscard]] auto port() const -> std::uint16_t { return _node->port(); }
-
-private:
-    ak::hold::store::MemFiles _files;
-    std::unique_ptr<ak::hold::Node> _node;
-    std::atomic<bool> _stop{false};
-    std::mutex _mutex;
-    std::optional<ak::proto::ReplicaConfig> _pending;
-    std::optional<bool> _applied;
-    std::thread _thread;
+                  std::optional<ak::proto::VolumeSource> source = std::nullopt)
+        : TestHold{ca, net_volume, std::move(source)} {}
 };
-
-// The storage certificate of this (compute) server.
-auto compute_tls(ak::test::TestCa& ca) -> ak::tls::Config {
-    const auto pem = ca.issue("compute", server_san(compute_id));
-    return {.role = ak::tls::Role::client,
-            .ca_pem = ca.cert_pem(),
-            .cert_pem = pem.cert,
-            .key_pem = pem.key,
-            .peer_name = {}};
-}
 
 // A role over two fake transports and a fresh volume directory; with
 // `images`, also an image store (in memory) and a chunk cache.

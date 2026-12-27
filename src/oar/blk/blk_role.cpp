@@ -272,7 +272,7 @@ auto BlkRole::prepare_function(const oar::PrepareFunction& request) -> oar::Stat
         return oar::Status::busy;
     }
     if (cfg->network()) {
-        return prepare_network(*s, request, *cfg);
+        return prepare_network(*s, *cfg);
     }
     const auto m = FileBackend::read_metadata(volume_path(cfg->volume_id));
     if (!m || m->volume_id != cfg->volume_id || m->owner_vm != request.vm_id) {
@@ -329,46 +329,38 @@ auto BlkRole::serve_active(Slot& s, std::unique_ptr<VirtioBlkFunction> f, std::u
     return oar::Status::ok;
 }
 
-auto BlkRole::prepare_network(Slot& s, const oar::PrepareFunction& /*request*/,
-                              const oar::BlkConfig& cfg) -> oar::Status {
-    if (!_config.verify_config) {
+auto BlkRole::prepare_network(Slot& s, const oar::BlkConfig& cfg) -> oar::Status {
+    if (!_network.enabled()) {
         return oar::Status::unsupported;
     }
     if (!_config.storage_tls) {
         return oar::Status::failed;  // not enrolled yet: no certificate to present
     }
-    if (_layouts.contains(cfg.volume_id)) {
-        return prepare_khold(s, cfg);
+    auto att =
+        _network.open_attachment(cfg.volume_id, cfg.attachment_id, cfg.generation,
+                                 *_config.storage_tls, _config.initiator, _config.khold_initiator);
+    if (!att) {
+        return att.error();
     }
-    const auto c = _configs.find(cfg.volume_id);
-    if (c == _configs.end()) {
-        return oar::Status::failed;  // helm sends the config first
+    const std::uint32_t sectors_per_block = att->block_size / oar::sector_size;
+    VolumeGeometry g{.capacity_sectors = att->capacity_blocks * sectors_per_block,
+                     .logical_block_size = att->block_size,
+                     .read_only = att->read_only,
+                     .seg_max = _config.seg_max,
+                     .max_transfer_bytes = _config.max_transfer_bytes};
+    if (att->trim) {
+        g.trim = true;
+        // Whole logical blocks, at least one.
+        g.max_trim_sectors = std::max<std::uint32_t>(
+            sectors_per_block, (_config.max_trim_bytes / att->block_size) * sectors_per_block);
     }
-    const auto& rc = c->second;
-    const auto att = std::ranges::find_if(rc.attachments, [&](const proto::VolumeAttachment& a) {
-        return a.attachment_id == cfg.attachment_id;
-    });
-    if (att == rc.attachments.end() || att->generation != cfg.generation ||
-        att->server_id != _config.server_id) {
-        return oar::Status::failed;
-    }
-    auto initiator = _config.initiator;
-    initiator.attachment_id = cfg.attachment_id;
-    auto backend =
-        NetworkVolumeBackend::create({.initiator = initiator,
-                                      .tls = *_config.storage_tls,
-                                      .connect_timeout = NetworkVolumeConfig{}.connect_timeout,
-                                      .write_timeout = NetworkVolumeConfig{}.write_timeout});
-    if (!backend || !(*backend)->set_route(rc)) {
-        return oar::Status::failed;
-    }
-    NetworkVolumeBackend* network = backend->get();
-    // A volume restored from an image under another key (task 23): oar-blk
-    // hydrates it, in front of the network backend.
-    std::unique_ptr<BlockBackend> served = std::move(*backend);
+    std::unique_ptr<BlockBackend> served = std::move(att->backend);
+    // A hold volume restored from an image under another key (task 23):
+    // oar-blk hydrates it, in front of the network backend.
     HydratingBackend* hydrating = nullptr;
-    if (rc.source.kind == proto::SourceKind::image) {
-        auto opened = open_image(rc.source.store_id, rc.source.manifest_name);
+    const auto* rc = att->network != nullptr ? _network.config(cfg.volume_id) : nullptr;
+    if (rc != nullptr && rc->source.kind == proto::SourceKind::image) {
+        auto opened = open_image(rc->source.store_id, rc->source.manifest_name);
         if (!opened) {
             return oar::Status::failed;
         }
@@ -377,8 +369,8 @@ auto BlkRole::prepare_network(Slot& s, const oar::PrepareFunction& /*request*/,
         auto h = HydratingBackend::create({.volume = std::move(target),
                                            .image = std::move(opened->image),
                                            .fetcher = opened->fetcher,
-                                           .logical_block_size = rc.block_size,
-                                           .hydrate_mib_per_s = rc.source.hydrate_mib_per_s,
+                                           .logical_block_size = rc->block_size,
+                                           .hydrate_mib_per_s = rc->source.hydrate_mib_per_s,
                                            .max_background = _config.hydrate_max_background,
                                            .max_read_tries = HydratingParams{}.max_read_tries,
                                            .retry_backoff = HydratingParams{}.retry_backoff,
@@ -389,12 +381,6 @@ auto BlkRole::prepare_network(Slot& s, const oar::PrepareFunction& /*request*/,
         hydrating = h->get();
         served = std::move(*h);
     }
-    const VolumeGeometry g{
-        .capacity_sectors = rc.capacity_blocks * (rc.block_size / oar::sector_size),
-        .logical_block_size = rc.block_size,
-        .read_only = att->mode == proto::AttachMode::ro,
-        .seg_max = _config.seg_max,
-        .max_transfer_bytes = _config.max_transfer_bytes};
     // Requests wait on the network: let the rest of the ring go past them.
     auto f = VirtioBlkFunction::create(
         params(g, volume_serial(cfg.volume_id), _config.image_max_in_flight), s.transport->memory(),
@@ -404,52 +390,8 @@ auto BlkRole::prepare_network(Slot& s, const oar::PrepareFunction& /*request*/,
     }
     const auto st = serve_active(s, std::move(*f), cfg.volume_id, nullptr, hydrating);
     if (st == oar::Status::ok) {
-        s.network = network;
-        s.attachment_id = cfg.attachment_id;
-        s.generation = cfg.generation;
-    }
-    return st;
-}
-
-auto BlkRole::prepare_khold(Slot& s, const oar::BlkConfig& cfg) -> oar::Status {
-    const auto& l = _layouts.at(cfg.volume_id);
-    const auto att = std::ranges::find(l.attachments, cfg.attachment_id,
-                                       &proto::VolumeAttachment::attachment_id);
-    if (att == l.attachments.end() || att->generation != cfg.generation ||
-        att->server_id != _config.server_id) {
-        return oar::Status::failed;
-    }
-    auto initiator = _config.khold_initiator;
-    initiator.attachment_id = cfg.attachment_id;
-    auto backend =
-        KholdVolumeBackend::create({.initiator = initiator,
-                                    .tls = *_config.storage_tls,
-                                    .connect_timeout = KholdVolumeConfig{}.connect_timeout,
-                                    .write_timeout = KholdVolumeConfig{}.write_timeout});
-    if (!backend || !(*backend)->set_layout(l)) {
-        return oar::Status::failed;
-    }
-    KholdVolumeBackend* khold = backend->get();
-    const std::uint32_t sectors_per_block = l.block_size / oar::sector_size;
-    const VolumeGeometry g{
-        .capacity_sectors = l.capacity_blocks * sectors_per_block,
-        .logical_block_size = l.block_size,
-        .read_only = att->mode == proto::AttachMode::ro,
-        .seg_max = _config.seg_max,
-        .max_transfer_bytes = _config.max_transfer_bytes,
-        .trim = true,
-        // Whole logical blocks, at least one.
-        .max_trim_sectors = std::max<std::uint32_t>(
-            sectors_per_block, (_config.max_trim_bytes / l.block_size) * sectors_per_block)};
-    auto f = VirtioBlkFunction::create(
-        params(g, volume_serial(cfg.volume_id), _config.image_max_in_flight), s.transport->memory(),
-        s.transport->interrupts(), std::move(*backend));
-    if (!f) {
-        return oar::Status::failed;
-    }
-    const auto st = serve_active(s, std::move(*f), cfg.volume_id, nullptr);
-    if (st == oar::Status::ok) {
-        s.khold = khold;
+        s.network = att->network;
+        s.khold = att->khold;
         s.attachment_id = cfg.attachment_id;
         s.generation = cfg.generation;
     }
@@ -521,25 +463,9 @@ auto BlkRole::set_storage_tls(const tls::Config& config) -> void {
 }
 
 auto BlkRole::replica_config(std::span<const std::byte> frame) -> oar::Status {
-    if (!_config.verify_config) {
-        return oar::Status::unsupported;
-    }
-    auto c = proto::decode_replica_config(frame);
+    auto c = _network.check_config(frame);
     if (!c) {
-        return oar::Status::bad_request;
-    }
-    if (c->server_id != _config.server_id ||
-        !_config.verify_config(proto::replica_config_signed_bytes(frame), c->signature,
-                               c->key_id)) {
-        return oar::Status::failed;
-    }
-    auto it = _configs.find(c->volume_id);
-    if (it == _configs.end()) {
-        if (_configs.size() + _layouts.size() >= max_network_configs) {
-            return oar::Status::busy;
-        }
-    } else if (c->epoch < it->second.epoch) {
-        return oar::Status::failed;
+        return c.error();
     }
     // A live attachment follows the new epoch: a new primary, fencing, new
     // QoS limits, or a larger capacity, which the guest then sees through
@@ -558,30 +484,14 @@ auto BlkRole::replica_config(std::span<const std::byte> frame) -> oar::Status {
             return oar::Status::failed;
         }
     }
-    _configs[c->volume_id] = std::move(*c);
+    _network.keep(std::move(*c));
     return oar::Status::ok;
 }
 
 auto BlkRole::volume_layout(std::span<const std::byte> frame) -> oar::Status {
-    static_assert(oar::max_volume_layout_frame == proto::max_volume_layout_size);
-    if (!_config.verify_config) {
-        return oar::Status::unsupported;
-    }
-    auto l = proto::decode_volume_layout(frame);
+    auto l = _network.check_layout(frame);
     if (!l) {
-        return oar::Status::bad_request;
-    }
-    if (l->server_id != _config.server_id ||
-        !_config.verify_config(proto::volume_layout_signed_bytes(frame), l->signature, l->key_id)) {
-        return oar::Status::failed;
-    }
-    auto it = _layouts.find(l->volume_id);
-    if (it == _layouts.end()) {
-        if (_configs.size() + _layouts.size() >= max_network_configs) {
-            return oar::Status::busy;
-        }
-    } else if (l->epoch < it->second.epoch) {
-        return oar::Status::failed;
+        return l.error();
     }
     // A live attachment follows the new epoch: new members or leaders'
     // candidates, fencing, QoS, or a larger capacity the guest then sees.
@@ -593,7 +503,7 @@ auto BlkRole::volume_layout(std::span<const std::byte> frame) -> oar::Status {
             return oar::Status::failed;
         }
     }
-    _layouts[l->volume_id] = std::move(*l);
+    _network.keep(std::move(*l));
     return oar::Status::ok;
 }
 
@@ -693,61 +603,13 @@ auto BlkRole::poll() -> bool {
             more = s.active->poll() || more;
         }
         if (auto* v = attached_volume(s); v != nullptr) {
-            report_faults(s, v->take_faults());
+            _reports.faults(s.attachment_id, s.volume, s.generation, v->take_faults());
         }
     }
     for (auto& [local, copy] : _copies) {
         more = copy.copier->poll() || more;
     }
     return more;
-}
-
-auto BlkRole::queue_report(proto::ReportBody body) -> void {
-    const auto seq = _next_report;
-    _next_report = _next_report == std::numeric_limits<std::uint64_t>::max() ? 1 : _next_report + 1;
-    auto bytes = proto::encode_report(
-        {.server_id = _config.server_id, .report_seq = seq, .body = std::move(body)});
-    if (bytes) {
-        static_cast<void>(_reports.push(seq, std::move(*bytes)));
-    }
-}
-
-auto BlkRole::report_faults(const Slot& s, const std::vector<FaultEvent>& faults) -> void {
-    for (const auto& f : faults) {
-        // helm stamps the data-plane slot, which the role does not know.
-        if (f.kind == InitiatorFault::fenced) {
-            queue_report(proto::AttachmentStatus{.attachment_id = s.attachment_id,
-                                                 .volume_id = s.volume,
-                                                 .generation = s.generation,
-                                                 .state = proto::AttachmentState::fenced,
-                                                 .slot = 0,
-                                                 .in_flight = 0});
-            continue;
-        }
-        if (f.server == 0 || f.epoch == 0) {
-            continue;  // nothing to name: no route yet
-        }
-        proto::VolumeFaultKind kind = proto::VolumeFaultKind::primary_timeout;
-        switch (f.kind) {
-            case InitiatorFault::primary_timeout:
-                kind = proto::VolumeFaultKind::primary_timeout;
-                break;
-            case InitiatorFault::checksum:
-                kind = proto::VolumeFaultKind::checksum_mismatch;
-                break;
-            case InitiatorFault::media_error:
-                kind = proto::VolumeFaultKind::media_error;
-                break;
-            case InitiatorFault::fenced:
-                continue;
-        }
-        queue_report(proto::VolumeFault{.volume_id = s.volume,
-                                        .epoch = f.epoch,
-                                        .suspect = f.server,
-                                        .kind = kind,
-                                        .reporter = proto::FaultReporter::initiator,
-                                        .slot = 0});
-    }
 }
 
 auto BlkRole::hold_reports(const oar::ReportRequest& request)
@@ -852,7 +714,7 @@ auto BlkRole::copy_volume(const oar::CopyVolume& request)
 }
 
 auto BlkRole::start_copy(const oar::CopyVolume& request) -> oar::Status {
-    if (!_config.verify_config) {
+    if (!_network.enabled()) {
         return oar::Status::unsupported;
     }
     if (!request.local_key || !request.network_key) {
@@ -869,18 +731,14 @@ auto BlkRole::start_copy(const oar::CopyVolume& request) -> oar::Status {
     }
     const bool to_network = request.direction == oar::CopyDirection::to_network;
     // The network side: the attachment the request names, for this server.
-    const auto c = _configs.find(network);
-    if (c == _configs.end()) {
+    const auto* c = _network.config(network);
+    if (c == nullptr) {
         return oar::Status::failed;
     }
-    const auto& rc = c->second;
-    const auto att = std::ranges::find_if(rc.attachments, [&](const proto::VolumeAttachment& a) {
-        return a.attachment_id == request.attachment_id;
-    });
-    if (att == rc.attachments.end() || att->generation != request.generation ||
-        att->server_id != _config.server_id ||
-        (to_network &&
-         (att->mode != proto::AttachMode::rw || rc.source.kind != proto::SourceKind::none))) {
+    const auto& rc = *c;
+    const auto* att = _network.attachment(rc, request.attachment_id, request.generation);
+    if (att == nullptr || (to_network && (att->mode != proto::AttachMode::rw ||
+                                          rc.source.kind != proto::SourceKind::none))) {
         return oar::Status::failed;
     }
     // The local side: a disk volume file of the same block size.

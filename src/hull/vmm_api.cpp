@@ -280,8 +280,8 @@ auto parse_vm_info(std::string_view body) -> std::expected<VmmInfo, VmmApiFailur
     return info;
 }
 
-auto ChApiClient::call(std::string_view method, std::string_view endpoint, std::string_view body)
-    -> std::expected<HttpReply, VmmApiFailure> {
+auto ChApiClient::call(std::string_view method, std::string_view endpoint, std::string_view body,
+                       std::span<const int> fds) -> std::expected<HttpReply, VmmApiFailure> {
     const auto deadline = Clock::now() + _timeout;
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -313,7 +313,24 @@ auto ChApiClient::call(std::string_view method, std::string_view endpoint, std::
     const auto request = format_request(method, endpoint, body);
     std::size_t sent = 0;
     while (sent < request.size()) {
-        const auto n = ::send(fd.get(), request.data() + sent, request.size() - sent, MSG_NOSIGNAL);
+        ssize_t n = 0;
+        if (sent == 0 && !fds.empty()) {
+            iovec iov{.iov_base = const_cast<char*>(request.data()), .iov_len = request.size()};
+            msghdr msg{};
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            std::vector<char> control(CMSG_SPACE(fds.size() * sizeof(int)));
+            msg.msg_control = control.data();
+            msg.msg_controllen = control.size();
+            cmsghdr* c = CMSG_FIRSTHDR(&msg);
+            c->cmsg_level = SOL_SOCKET;
+            c->cmsg_type = SCM_RIGHTS;
+            c->cmsg_len = CMSG_LEN(fds.size() * sizeof(int));
+            std::memcpy(CMSG_DATA(c), fds.data(), fds.size() * sizeof(int));
+            n = ::sendmsg(fd.get(), &msg, MSG_NOSIGNAL);
+        } else {
+            n = ::send(fd.get(), request.data() + sent, request.size() - sent, MSG_NOSIGNAL);
+        }
         if (n > 0) {
             sent += static_cast<std::size_t>(n);
             continue;
@@ -400,6 +417,15 @@ auto ChApiClient::add_ivshmem(std::string_view id, const std::filesystem::path& 
                       ",\"pci_segment\":" + std::to_string(segment) +
                       ",\"pci_device_id\":" + std::to_string(device) + "}";
     return drop_body(call("PUT", "vm.add-ivshmem", body));
+}
+
+auto ChApiClient::notify_set(std::string_view id, std::uint32_t slot, int fd) -> Result {
+    const auto body = "{\"id\":" + json::quote(id) + ",\"slot\":" + std::to_string(slot) + "}";
+    if (fd < 0) {
+        return drop_body(call("PUT", "vm.notify-set", body));
+    }
+    const std::array fds{fd};
+    return drop_body(call("PUT", "vm.notify-set", body, fds));
 }
 
 auto ChApiClient::remove_device(std::string_view id) -> Result {

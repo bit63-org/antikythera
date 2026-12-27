@@ -283,6 +283,14 @@ auto RelaySession::tenant_set_irqs(const Message& m, std::vector<ReceivedFd> fds
             slots.push_back(notify_slot(set->index, vector));
         }
         tenant_forward(m, encode_irq_set_slots(*set, slots), Pending{.cmd = h.cmd}, out);
+        if (set->index == msix_index) {
+            // The storage VM has these on notify frames now; the new
+            // irqfds are offered for wiring. Away, storage_up offers them.
+            forget_direct(set->start, set->count);
+            if (_state == State::connected) {
+                offer_direct(set->start, set->count, out);
+            }
+        }
         return;
     }
     if (!fds.empty()) {
@@ -292,6 +300,9 @@ auto RelaySession::tenant_set_irqs(const Message& m, std::vector<ReceivedFd> fds
     if ((set->flags & irq_data_none) != 0 && (set->flags & irq_action_trigger) != 0 &&
         set->count == 0) {
         _irqs.at(set->index).clear();  // the whole index disabled
+        if (set->index == msix_index) {
+            forget_direct(0, max_irq_vectors);
+        }
     }
     tenant_forward(m, encode_irq_set(*set), Pending{.cmd = h.cmd}, out);
 }
@@ -512,6 +523,9 @@ auto RelaySession::storage_down() -> Output {
 
 auto RelaySession::go_away(Output& out) -> void {
     _state = State::away;
+    // The notify device went with the storage VM: storage_up offers every
+    // vector again.
+    forget_direct(0, max_irq_vectors);
     auto pending = std::exchange(_pending, {});
     for (const auto& [id, p] : pending) {
         if (!p.internal) {
@@ -578,6 +592,8 @@ auto RelaySession::storage_up() -> Output {
             send_internal(Command::device_set_irqs, encode_irq_set_slots(set, slots), {}, out);
         }
     }
+    // A new storage VM's notify device has nothing wired.
+    offer_direct(0, direct_vectors, out);
     for (const auto& [offset, data] : std::exchange(_queued_config, {})) {
         send_internal(Command::region_write,
                       encode_region_access(offset, config_region,
@@ -625,6 +641,76 @@ auto RelaySession::send_internal(Command cmd, std::vector<std::byte> body, Pendi
     p.internal = true;
     _pending.insert_or_assign(id, p);
     out.to_storage.push_back(build_message(command_header(id, cmd), body));
+}
+
+// --- Direct interrupts -----------------------------------------------------------
+
+auto RelaySession::offer_direct(std::uint32_t start, std::uint32_t count, Output& out) -> void {
+    if (!_config.direct || start >= direct_vectors) {
+        return;
+    }
+    const auto& vectors = _irqs.at(msix_index);
+    const auto end = std::min(direct_vectors, start + std::min(count, direct_vectors));
+    IrqWire wire;
+    const auto flush = [&out, &wire] {
+        if (!wire.fds.empty()) {
+            out.irq_wires.push_back(std::move(wire));
+        }
+        wire = IrqWire{};
+    };
+    for (auto vector = start; vector < end; ++vector) {
+        const auto it = vectors.find(vector);
+        if (it == vectors.end() || it->second.get() < 0) {
+            flush();
+            continue;
+        }
+        if (wire.fds.empty()) {
+            wire.generation = ++_next_generation;
+            wire.start = vector;
+        }
+        _wire_generation.insert_or_assign(vector, wire.generation);
+        wire.fds.push_back(it->second.get());
+    }
+    flush();
+}
+
+auto RelaySession::forget_direct(std::uint32_t start, std::uint32_t count) -> void {
+    const auto end = start + std::min(count, max_irq_vectors);
+    for (auto it = _wire_generation.lower_bound(start);
+         it != _wire_generation.end() && it->first < end;) {
+        _direct_on.erase(it->first);
+        it = _wire_generation.erase(it);
+    }
+}
+
+auto RelaySession::irqs_wired(std::uint32_t generation, bool ok) -> Output {
+    Output out;
+    if (!ok || _state == State::away) {
+        return out;  // those vectors stay on notify frames
+    }
+    const auto& vectors = _irqs.at(msix_index);
+    std::vector<std::uint32_t> ready;
+    for (const auto& [vector, g] : _wire_generation) {
+        if (g == generation && !_direct_on.contains(vector) && vectors.contains(vector)) {
+            ready.push_back(vector);
+        }
+    }
+    std::size_t i = 0;
+    while (i < ready.size()) {
+        const auto start = ready[i];
+        std::vector<std::uint32_t> slots;
+        while (i < ready.size() && ready[i] == start + slots.size()) {
+            slots.push_back(notify_slot(msix_index, ready[i]) | irq_slot_direct);
+            _direct_on.insert(ready[i]);
+            ++i;
+        }
+        const IrqSet set{.flags = irq_data_eventfd | irq_action_trigger,
+                         .index = msix_index,
+                         .start = start,
+                         .count = static_cast<std::uint32_t>(slots.size())};
+        send_internal(Command::device_set_irqs, encode_irq_set_slots(set, slots), {}, out);
+    }
+    return out;
 }
 
 // --- Answers while away ---------------------------------------------------------
@@ -788,6 +874,7 @@ auto RelaySession::set_shadow(std::size_t offset, std::size_t width, std::uint64
 }
 
 auto RelaySession::irq_fd(std::uint32_t slot) const noexcept -> int {
+    slot &= ~irq_slot_direct;  // a frame for a direct slot: the storage VM had no doorbell
     const auto index = slot >> 16U;
     if (index >= irq_index_count) {
         return -1;

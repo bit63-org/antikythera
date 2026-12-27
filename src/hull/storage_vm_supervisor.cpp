@@ -55,6 +55,10 @@ public:
         return _vmm->set_memlock(bytes);
     }
 
+    [[nodiscard]] auto notify_set(std::uint32_t slot, int fd) -> bool override {
+        return _vmm->api().notify_set(proto::storage_vm_notify_id, slot, fd).has_value();
+    }
+
     [[nodiscard]] auto gid() const noexcept -> gid_t override { return _vmm->gid(); }
 
     [[nodiscard]] auto vsock_socket() const -> fs::path override { return _socket; }
@@ -290,7 +294,11 @@ auto JailedStorageVmLauncher::launch(const StorageVmRule& rule,
     const VmExtras extras{.vsock = VsockDevice{.cid = storage_vm_cid, .socket = socket},
                           .prefault = true,
                           .pci_segments = storage_vm_pci_segments,
-                          .ivshmem = std::move(*doorbells)};
+                          .ivshmem = std::move(*doorbells),
+                          .notify = NotifyDevice{.id = std::string{proto::storage_vm_notify_id},
+                                                 .slots = proto::storage_vm_notify_slots,
+                                                 .segment = proto::storage_vm_notify_device.segment,
+                                                 .device = proto::storage_vm_notify_device.device}};
     auto& api = (*vmm)->api();
     if (!api.create(vm_config_json(allocation, payload->second, extras))) {
         return exited("vm.create");
@@ -505,6 +513,11 @@ auto StorageVmSupervisor::poll() -> bool {
         changed = true;
     }
     return changed;
+}
+
+auto StorageVmSupervisor::notify_set(std::uint8_t number, std::uint32_t slot, int fd) -> bool {
+    Vm* v = find(number);
+    return v != nullptr && v->vm && v->booted && v->vm->notify_set(slot, fd);
 }
 
 auto StorageVmSupervisor::open_window(std::uint8_t number, VmId tenant,

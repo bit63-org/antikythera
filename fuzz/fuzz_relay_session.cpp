@@ -3,11 +3,15 @@
 
 // Fuzzes the storage VM relay's session (.kiro/specs/storage-vm-nvme/
 // Requirement 12.1): an input is a script of tenant messages (with fds of
-// the tenant's window, another file, or none), storage VM messages, and
-// storage VM restarts. Whatever comes in, everything the session sends must
-// be a well-formed vfio-user message, the tenant only ever gets the
-// doorbell fd, and every DMA map the storage VM sees is inside the tenant's
-// window.
+// the tenant's window, another file, or none), storage VM messages,
+// storage VM restarts, and hull's answers to direct-interrupt offers.
+// Whatever comes in, everything the session sends must be a well-formed
+// vfio-user message, the tenant only ever gets the doorbell fd, every DMA
+// map the storage VM sees is inside the tenant's window, and hull is only
+// offered real irqfds for MSI-X vectors below direct_vectors.
+
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -32,7 +36,20 @@ constexpr std::uint32_t window_id = 5;
 constexpr int doorbell_fd = 1000;
 constexpr std::size_t max_script_message = 4096;
 
+auto irqfd() -> int {
+    static const int fd = ::eventfd(0, EFD_CLOEXEC);
+    return fd;
+}
+
 auto check(const sr::Output& out) -> void {
+    // Direct interrupts: only MSI-X vectors below direct_vectors, each run
+    // with real irqfds.
+    for (const auto& w : out.irq_wires) {
+        if (w.fds.empty() || w.start + w.fds.size() > sr::direct_vectors ||
+            std::ranges::any_of(w.fds, [](int fd) { return fd < 0; })) {
+            std::abort();
+        }
+    }
     for (const auto& m : out.to_tenant) {
         auto msg = sr::decode_message(m.bytes);
         if (!msg || !msg->header.is_reply()) {
@@ -77,7 +94,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                        {sr::Window{.file = tenant_file, .size = window_size, .window = window_id}})
                        .value(),
         .doorbell_fd = doorbell_fd,
-        .doorbell_size = 0x4000}};
+        .doorbell_size = 0x4000,
+        .direct = true}};
     while (script.remaining() > 0) {
         const auto op = script.u8().value_or(0);
         sr::Output out;
@@ -93,8 +111,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     std::vector<sr::ReceivedFd> fds;
                     const unsigned kinds = (op >> 2U) & 0x7U;
                     for (unsigned i = 0; i < kinds % 4U; ++i) {
+                        // A real fd (a dup of one eventfd), so vectors can be
+                        // offered for wiring.
                         fds.push_back(
-                            sr::ReceivedFd{.fd = sr::Fd{},
+                            sr::ReceivedFd{.fd = sr::Fd{::dup(irqfd())},
                                            .file = (kinds & 0x4U) != 0 ? other_file : tenant_file});
                     }
                     out = session.from_tenant(*bytes, std::move(fds));
@@ -104,7 +124,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 break;
             }
             case 2:
-                out = session.storage_down();
+                out = (op & 0x80U) != 0
+                          ? session.irqs_wired(script.u8().value_or(0) % 8U, (op & 0x40U) != 0)
+                          : session.storage_down();
                 break;
             default:
                 out = session.storage_up();

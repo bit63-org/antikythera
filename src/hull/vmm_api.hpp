@@ -102,6 +102,13 @@ public:
                                            std::uint8_t /*device*/) -> Result {
         return std::unexpected(VmmApiFailure{.error = VmmApiError::refused, .http_status = 404});
     }
+    // Wires slot `slot` of notify device `id` to eventfd `fd`, or unwires
+    // it (fd -1): only hull's patched Cloud Hypervisor has the device
+    // (patch 0003, vm.notify-set). A VMM without it refuses.
+    [[nodiscard]] virtual auto notify_set(std::string_view /*id*/, std::uint32_t /*slot*/,
+                                          int /*fd*/) -> Result {
+        return std::unexpected(VmmApiFailure{.error = VmmApiError::refused, .http_status = 404});
+    }
     [[nodiscard]] virtual auto info() -> std::expected<VmmInfo, VmmApiFailure> = 0;
     [[nodiscard]] virtual auto shutdown_vmm() -> Result = 0;
 };
@@ -161,14 +168,19 @@ public:
     [[nodiscard]] auto add_ivshmem(std::string_view id, const std::filesystem::path& file,
                                    std::uint64_t size, std::uint16_t segment, std::uint8_t device)
         -> Result override;
+    [[nodiscard]] auto notify_set(std::string_view id, std::uint32_t slot, int fd)
+        -> Result override;
     [[nodiscard]] auto info() -> std::expected<VmmInfo, VmmApiFailure> override;
     [[nodiscard]] auto shutdown_vmm() -> Result override;
     // vmm.ping: the VMM's API is up (a VM need not exist yet).
     [[nodiscard]] auto ping() -> Result;
 
-    // One request and its reply; any 2xx other than 200/204 counts as refused.
+    // One request and its reply; any 2xx other than 200/204 counts as
+    // refused. `fds` go with the request's first bytes (SCM_RIGHTS), as
+    // Cloud Hypervisor reads them.
     [[nodiscard]] auto call(std::string_view method, std::string_view endpoint,
-                            std::string_view body) -> std::expected<HttpReply, VmmApiFailure>;
+                            std::string_view body, std::span<const int> fds = {})
+        -> std::expected<HttpReply, VmmApiFailure>;
 
 private:
     std::filesystem::path _socket;

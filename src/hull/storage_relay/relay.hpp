@@ -109,6 +109,8 @@ private:
     auto drop_storage(Controller& c, bool report) -> void;
     auto apply(Controller& c, Output out) -> void;
     auto report(ControlType type, std::uint32_t controller, Fault fault = {}) -> void;
+    // Offers hull a run of irqfds to wire to the notify device (task 12).
+    auto report_wire(std::uint32_t controller, const IrqWire& wire) -> void;
 
     auto watch(int fd, Kind kind, std::uint32_t id, std::uint32_t events) -> void;
     auto rewatch(int fd, Kind kind, std::uint32_t id, std::uint32_t events) -> void;

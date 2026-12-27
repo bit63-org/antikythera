@@ -694,6 +694,9 @@ if(LIBVFIO_USER_FOUND)
                       AK_HAS_VFU_WINDOWS)
   check_symbol_exists(vfu_setup_irq_notify "stddef.h;linux/pci_regs.h;libvfio-user.h"
                       AK_HAS_VFU_NOTIFY)
+  # Patch 0006: direct interrupt doorbells (task 12).
+  check_symbol_exists(vfu_setup_irq_direct "stddef.h;linux/pci_regs.h;libvfio-user.h"
+                      AK_HAS_VFU_DIRECT)
   unset(CMAKE_REQUIRED_DEFINITIONS)
   unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
   unset(CMAKE_REQUIRED_INCLUDES)
@@ -820,6 +823,9 @@ if(AK_HAS_SPDK)
   target_compile_options(ak_oar_blk_spdk PRIVATE -Wno-pedantic)
   # The controllers' firmware revision is the oar-blk release.
   target_compile_definitions(ak_oar_blk_spdk PRIVATE AK_RELEASE="${PROJECT_VERSION}")
+  if(AK_HAS_VFU_DIRECT)
+    target_compile_definitions(ak_oar_blk_spdk PUBLIC AK_HAS_VFU_DIRECT=1)
+  endif()
   # The storage VM's oar-blk role as helm drives it (task 9), apart from
   # the data path as ak_oar_blk_role is, since it takes helm's library.
   add_library(ak_oar_blk_spdk_role oar/blk/spdk/storage_role.cpp

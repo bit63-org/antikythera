@@ -76,10 +76,14 @@ struct VsockConnectFailure {
     -> std::expected<storage_relay::WindowTable, int>;
 
 struct RelayReport {
-    storage_relay::ControlType type{};  // fault, tenant_closed or storage_lost
+    storage_relay::ControlType type{};  // fault, tenant_closed, storage_lost or irq_wire
     std::uint32_t controller{0};
     storage_relay::Fault fault{};
-    friend auto operator==(const RelayReport&, const RelayReport&) -> bool = default;
+    // irq_wire: wire MSI-X vector start + i of `controller` to fds[i], then
+    // answer irqs_wired(controller, generation, ...).
+    std::uint32_t generation{0};
+    std::uint16_t start{0};
+    std::vector<Fd> fds{};
 };
 
 class StorageRelayHost {
@@ -99,14 +103,17 @@ public:
     [[nodiscard]] auto add_controller(std::uint32_t controller,
                                       const std::filesystem::path& tenant_socket, int doorbell,
                                       std::uint64_t doorbell_size,
-                                      const storage_relay::WindowTable& windows)
-        -> std::expected<void, int>;
+                                      const storage_relay::WindowTable& windows,
+                                      bool direct = false) -> std::expected<void, int>;
     [[nodiscard]] auto remove_controller(std::uint32_t controller) -> std::expected<void, int>;
     // `stream`: hybrid_vsock_connect to the storage VM's controller port.
     [[nodiscard]] auto storage_up(std::uint32_t controller, int stream) -> std::expected<void, int>;
     // The storage VM went (hull fenced or lost it): one per controller.
     [[nodiscard]] auto storage_down(std::uint32_t controller) -> std::expected<void, int>;
     [[nodiscard]] auto notify_listener(int listener) -> std::expected<void, int>;
+    // The answer to an irq_wire report: its vectors are wired (`ok`) or not.
+    [[nodiscard]] auto irqs_wired(std::uint32_t controller, std::uint32_t generation, bool ok)
+        -> std::expected<void, int>;
 
     // Reads every report waiting. False once the relay hung up or sent
     // something that does not decode: it is then to be restarted.

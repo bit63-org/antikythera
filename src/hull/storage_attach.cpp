@@ -249,7 +249,7 @@ auto StorageAttach::records(Relay& r) -> int {
 
 auto StorageAttach::add(Relay& r, std::uint16_t function, const Controller& c) -> bool {
     if (!r.host->add_controller(function, socket_path(r.number, function), c.doorbell.get(),
-                                storage_vm_doorbell_size, c.windows)) {
+                                storage_vm_doorbell_size, c.windows, _config.direct_interrupts)) {
         ++_stats.relay_failures;
         return false;
     }
@@ -397,6 +397,7 @@ auto StorageAttach::close(const InventoryEntry& entry, VmId vm_id) -> void {
     if (r->host) {
         static_cast<void>(r->host->remove_controller(entry.ref.function));
     }
+    unwire(*r, entry.ref.function, it->second);
     static_cast<void>(::unlink(socket(entry).c_str()));
     static_cast<void>(write_window_record(r->records.get(), entry.ref.function, {}));
     r->controllers.erase(it);
@@ -408,6 +409,37 @@ auto StorageAttach::close(const InventoryEntry& entry, VmId vm_id) -> void {
         return;
     }
     finish_release(*r, vm_id);
+}
+
+auto StorageAttach::wire(Relay& r, const RelayReport& report) -> void {
+    const auto it = r.controllers.find(static_cast<std::uint16_t>(report.controller));
+    bool ok = it != r.controllers.end() && r.vsock.has_value() &&
+              report.start + report.fds.size() <= proto::storage_vm_notify_vectors;
+    for (std::size_t i = 0; ok && i < report.fds.size(); ++i) {
+        const auto vector = static_cast<std::uint32_t>(report.start + i);
+        ok = _storage_vms->notify_set(r.number, proto::storage_vm_notify_slot(it->first, vector),
+                                      report.fds[i].get());
+        if (ok) {
+            it->second.wired.insert(vector);
+            ++_stats.vectors_wired;
+        }
+    }
+    if (!ok) {
+        ++_stats.wire_failures;  // those vectors stay on notify frames
+    }
+    if (r.host) {
+        static_cast<void>(r.host->irqs_wired(report.controller, report.generation, ok));
+    }
+}
+
+auto StorageAttach::unwire(Relay& r, std::uint16_t function, Controller& c) -> void {
+    if (r.vsock) {
+        for (const auto vector : c.wired) {
+            static_cast<void>(_storage_vms->notify_set(
+                r.number, proto::storage_vm_notify_slot(function, vector), -1));
+        }
+    }
+    c.wired.clear();
 }
 
 auto StorageAttach::finish_release(Relay& r, VmId tenant) -> void {
@@ -456,6 +488,7 @@ auto StorageAttach::on_event(const StorageVmEvent& event) -> void {
     for (auto& [f, c] : r->controllers) {
         c.connected = false;
         c.backoff = std::chrono::milliseconds{0};
+        c.wired.clear();  // the notify device went with the VM
         if (r->host) {
             static_cast<void>(r->host->storage_down(f));
         }
@@ -484,6 +517,9 @@ auto StorageAttach::poll() -> void {
                     break;
                 case sr::ControlType::tenant_closed:
                     ++_stats.tenant_closes;
+                    break;
+                case sr::ControlType::irq_wire:
+                    wire(r, report);
                     break;
                 case sr::ControlType::storage_lost:
                     if (const auto c =

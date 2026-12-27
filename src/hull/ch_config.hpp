@@ -67,6 +67,16 @@ struct MemoryZone {
     friend auto operator==(const MemoryZone&, const MemoryZone&) -> bool = default;
 };
 
+// A notify device (Cloud Hypervisor patch 0003): `slots` doorbells,
+// wired at run time (VmmApi::notify_set).
+struct NotifyDevice {
+    std::string id;
+    std::uint32_t slots{0};
+    std::uint16_t segment{0};
+    std::uint8_t device{0};
+    friend auto operator==(const NotifyDevice&, const NotifyDevice&) -> bool = default;
+};
+
 // A memory window present from boot (Cloud Hypervisor's ivshmem, patch
 // 0001): a storage VM's doorbell pages.
 struct IvshmemDevice {
@@ -98,6 +108,8 @@ struct VmExtras {
     std::uint16_t pci_segments{1};
     // ivshmem devices in the configuration, so they exist at boot.
     std::vector<IvshmemDevice> ivshmem{};
+    // A storage VM's notify device (storage-vm-nvme task 12).
+    std::optional<NotifyDevice> notify{};
     // The guest's serial port on the VMM's stdout (Cloud Hypervisor's Tty
     // mode) instead of off: a debug build's helm guest console
     // (hull-agent --vmm-stderr). Off everywhere else.

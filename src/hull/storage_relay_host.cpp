@@ -246,7 +246,8 @@ auto StorageRelayHost::send(const sr::ControlFrame& frame, std::span<const int> 
 
 auto StorageRelayHost::add_controller(std::uint32_t controller, const fs::path& tenant_socket,
                                       int doorbell, std::uint64_t doorbell_size,
-                                      const sr::WindowTable& windows) -> std::expected<void, int> {
+                                      const sr::WindowTable& windows, bool direct)
+    -> std::expected<void, int> {
     auto listener = listen_unix(tenant_socket, SOCK_STREAM);
     if (!listener) {
         return std::unexpected(listener.error());
@@ -255,6 +256,7 @@ auto StorageRelayHost::add_controller(std::uint32_t controller, const fs::path& 
     auto sent = send({.type = sr::ControlType::add_controller,
                       .controller = controller,
                       .doorbell_size = doorbell_size,
+                      .direct = direct,
                       .windows = windows,
                       .fault = {}},
                      fds);
@@ -283,6 +285,15 @@ auto StorageRelayHost::notify_listener(int listener) -> std::expected<void, int>
     return send({.type = sr::ControlType::notify_listener, .controller = 0}, fds);
 }
 
+auto StorageRelayHost::irqs_wired(std::uint32_t controller, std::uint32_t generation, bool ok)
+    -> std::expected<void, int> {
+    return send({.type = sr::ControlType::irqs_wired,
+                 .controller = controller,
+                 .generation = generation,
+                 .ok = ok},
+                {});
+}
+
 auto StorageRelayHost::poll(std::vector<RelayReport>& out) -> bool {
     for (;;) {
         std::array<std::byte, sr::max_control_frame> buf{};
@@ -290,7 +301,7 @@ auto StorageRelayHost::poll(std::vector<RelayReport>& out) -> bool {
         msghdr msg{};
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
-        alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int) * sr::max_control_fds)> control{};
+        alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int) * sr::max_report_fds)> control{};
         msg.msg_control = control.data();
         msg.msg_controllen = control.size();
         const auto n = ::recvmsg(_control.get(), &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
@@ -303,31 +314,36 @@ auto StorageRelayHost::poll(std::vector<RelayReport>& out) -> bool {
         if (n <= 0) {
             return false;
         }
-        // The relay sends no fds; close any that came, and refuse the frame.
-        std::size_t fd_count = 0;
+        // Only irq_wire carries fds; they are owned here at once, so a
+        // frame refused below closes them.
+        std::vector<Fd> fds;
         for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
             if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
                 const auto count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
                 for (std::size_t i = 0; i < count; ++i) {
                     int fd = -1;
                     std::memcpy(&fd, CMSG_DATA(c) + (i * sizeof(int)), sizeof(int));
-                    ::close(fd);
+                    fds.emplace_back(fd);
                 }
-                fd_count += count;
             }
         }
         if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
             return false;
         }
         const auto frame =
-            sr::decode_control(std::span{buf}.first(static_cast<std::size_t>(n)), fd_count);
+            sr::decode_control(std::span{buf}.first(static_cast<std::size_t>(n)), fds.size());
         if (!frame || (frame->type != sr::ControlType::fault &&
                        frame->type != sr::ControlType::tenant_closed &&
-                       frame->type != sr::ControlType::storage_lost)) {
+                       frame->type != sr::ControlType::storage_lost &&
+                       frame->type != sr::ControlType::irq_wire)) {
             return false;
         }
-        out.push_back(RelayReport{
-            .type = frame->type, .controller = frame->controller, .fault = frame->fault});
+        out.push_back(RelayReport{.type = frame->type,
+                                  .controller = frame->controller,
+                                  .fault = frame->fault,
+                                  .generation = frame->generation,
+                                  .start = frame->start,
+                                  .fds = std::move(fds)});
     }
 }
 

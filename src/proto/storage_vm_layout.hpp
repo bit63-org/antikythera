@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <expected>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "common/wire.hpp"
@@ -101,6 +102,28 @@ inline constexpr PciSlot storage_vm_record_slot{.segment = 5, .device = 31};
     -> std::uint64_t {
     return std::uint64_t{function} * storage_vm_record_stride;
 }
+
+// The notify device (hull's Cloud Hypervisor patch 0003, task 12): VMM
+// device "ak-ntf", BAR0 a row of 4-byte doorbells, storage_vm_notify_vectors
+// per function. hull wires doorbell storage_vm_notify_slot(f, v) to the
+// irqfd of MSI-X vector v of function f's tenant; the storage VM raises
+// that vector with a store there (libvfio-user patch 0006), which KVM
+// turns into the tenant's interrupt. The storage VM maps BAR0 through
+// sysfs `resource0`.
+inline constexpr std::string_view storage_vm_notify_id = "ak-ntf";
+inline constexpr PciSlot storage_vm_notify_device{.segment = 5, .device = 30};
+inline constexpr std::uint32_t storage_vm_notify_vectors = 64;
+inline constexpr std::uint32_t storage_vm_notify_slots =
+    std::uint32_t{max_storage_vm_functions} * storage_vm_notify_vectors;
+[[nodiscard]] constexpr auto storage_vm_notify_slot(std::uint16_t function,
+                                                    std::uint32_t vector) noexcept
+    -> std::uint32_t {
+    return (std::uint32_t{function} * storage_vm_notify_vectors) + vector;
+}
+static_assert(storage_vm_doorbell_slot(max_storage_vm_functions - 1).segment <
+                  storage_vm_notify_device.segment ||
+              storage_vm_doorbell_slot(max_storage_vm_functions - 1).device <
+                  storage_vm_notify_device.device);
 
 // The held word, the last 4 bytes of a function's slot: hull sets it to
 // window_held_magic when it opens the function's windows, and the storage

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/wire.hpp"
+#include "hull/storage_relay/control.hpp"
 #include "hull/storage_relay/notify.hpp"
 #include "hull/storage_relay/relay_session.hpp"
 #include "hull/storage_relay/vfio_user_wire.hpp"
@@ -737,6 +738,229 @@ BOOST_AUTO_TEST_CASE(untrusted_peers, *boost::unit_test::timeout(unit_timeout_se
     out = s.from_tenant(Bytes(16, std::byte{0xFF}), {});
     BOOST_TEST(out.drop_tenant);
     BOOST_TEST((out.faults.at(0) == sr::Fault::bad_tenant_message));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// Direct interrupts (task 12): MSI-X vectors offered to hull for wiring to
+// the storage VM's notify device, upgraded to direct slots once wired.
+BOOST_AUTO_TEST_SUITE(direct)
+
+namespace {
+
+constexpr auto eventfd_trigger = sr::irq_data_eventfd | sr::irq_action_trigger;
+
+auto direct_session() -> sr::RelaySession {
+    sr::RelaySession s{sr::SessionConfig{.controller = 3,
+                                         .windows = windows(),
+                                         .doorbell_fd = doorbell_fd,
+                                         .doorbell_size = doorbell_size,
+                                         .direct = true}};
+    BOOST_TEST(s.storage_up().to_storage.empty());
+    const Bytes version = {std::byte{0}, std::byte{0}, std::byte{2}, std::byte{0}};
+    auto out = s.from_tenant(command(1, sr::Command::version, version), {});
+    out = s.from_storage(reply(1, sr::Command::version, version));
+    BOOST_TEST_REQUIRE(out.to_tenant.size() == 1U);
+    return s;
+}
+
+// SET_IRQS for MSI-X [start, start + count), each with a new eventfd.
+auto set_vectors(sr::RelaySession& s, std::uint16_t id, std::uint32_t start, std::uint32_t count,
+                 std::vector<int>& raw) -> sr::Output {
+    std::vector<sr::ReceivedFd> fds;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        raw.push_back(::eventfd(0, EFD_CLOEXEC));
+        fds.push_back(sr::ReceivedFd{.fd = sr::Fd{raw.back()}});
+    }
+    auto out = s.from_tenant(
+        command(id, sr::Command::device_set_irqs, u32s({20, eventfd_trigger, 2, start, count})),
+        std::move(fds));
+    BOOST_TEST_REQUIRE(out.to_storage.size() == 1U);
+    BOOST_TEST(s.from_storage(reply(id, sr::Command::device_set_irqs)).to_tenant.size() == 1U);
+    return out;
+}
+
+auto slots_of(const Bytes& msg) -> std::vector<std::uint32_t> {
+    const auto body = body_of(msg);
+    std::vector<std::uint32_t> slots;
+    for (std::size_t at = 20; at + 4 <= body.size(); at += 4) {
+        slots.push_back(static_cast<std::uint32_t>(value_of(body.subspan(at, 4))));
+    }
+    return slots;
+}
+
+// Answers every internal message in `out` as the storage VM would.
+auto answer(sr::RelaySession& s, const sr::Output& out) -> void {
+    for (const auto& m : out.to_storage) {
+        const auto h = header_of(m);
+        Bytes body;
+        if (h.cmd == static_cast<std::uint16_t>(sr::Command::version)) {
+            body = Bytes(body_of(m).begin(), body_of(m).end());
+        }
+        BOOST_TEST(
+            s.from_storage(reply(h.msg_id, static_cast<sr::Command>(h.cmd), body)).faults.empty());
+    }
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(wired_vectors_become_direct,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    auto s = direct_session();
+    std::vector<int> raw;
+    auto out = set_vectors(s, 2, 0, 3, raw);
+    // The storage VM gets plain slots first; hull is offered the irqfds.
+    BOOST_TEST((slots_of(out.to_storage[0]) == std::vector<std::uint32_t>{sr::notify_slot(2, 0),
+                                                                          sr::notify_slot(2, 1),
+                                                                          sr::notify_slot(2, 2)}));
+    BOOST_TEST_REQUIRE(out.irq_wires.size() == 1U);
+    const auto wire = out.irq_wires[0];
+    BOOST_TEST(wire.start == 0U);
+    BOOST_TEST(wire.fds == raw);
+    BOOST_TEST(s.direct_count() == 0U);
+
+    // Not wired: nothing changes.
+    BOOST_TEST(s.irqs_wired(wire.generation, false).to_storage.empty());
+    // Wired: one SET_IRQS with the direct bit, the relay's own.
+    out = s.irqs_wired(wire.generation, true);
+    BOOST_TEST_REQUIRE(out.to_storage.size() == 1U);
+    BOOST_TEST(header_of(out.to_storage[0]).msg_id >= 0x8000U);
+    BOOST_TEST((slots_of(out.to_storage[0]) ==
+                std::vector<std::uint32_t>{sr::notify_slot(2, 0) | sr::irq_slot_direct,
+                                           sr::notify_slot(2, 1) | sr::irq_slot_direct,
+                                           sr::notify_slot(2, 2) | sr::irq_slot_direct}));
+    BOOST_TEST(s.direct_count() == 3U);
+    answer(s, out);
+    // The same answer again upgrades nothing more.
+    BOOST_TEST(s.irqs_wired(wire.generation, true).to_storage.empty());
+    // A frame for a direct slot (a storage VM with no doorbells) still
+    // finds the irqfd.
+    BOOST_TEST(s.irq_fd(sr::notify_slot(2, 1) | sr::irq_slot_direct) == raw[1]);
+}
+
+BOOST_AUTO_TEST_CASE(a_late_answer_for_an_old_irqfd_is_ignored,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    auto s = direct_session();
+    std::vector<int> raw;
+    const auto first = set_vectors(s, 2, 0, 2, raw).irq_wires.at(0);
+    // Vector 1 is set again before hull answers.
+    const auto second = set_vectors(s, 3, 1, 1, raw).irq_wires.at(0);
+    BOOST_TEST(second.generation != first.generation);
+    BOOST_TEST(second.start == 1U);
+    auto out = s.irqs_wired(first.generation, true);
+    BOOST_TEST_REQUIRE(out.to_storage.size() == 1U);
+    BOOST_TEST((slots_of(out.to_storage[0]) ==
+                std::vector<std::uint32_t>{sr::notify_slot(2, 0) | sr::irq_slot_direct}));
+    answer(s, out);
+    out = s.irqs_wired(second.generation, true);
+    BOOST_TEST_REQUIRE(out.to_storage.size() == 1U);
+    BOOST_TEST((slots_of(out.to_storage[0]) ==
+                std::vector<std::uint32_t>{sr::notify_slot(2, 1) | sr::irq_slot_direct}));
+    answer(s, out);
+    BOOST_TEST(s.direct_count() == 2U);
+
+    // Setting a direct vector again puts it back on frames until wired.
+    const auto third = set_vectors(s, 4, 0, 1, raw).irq_wires.at(0);
+    BOOST_TEST(s.direct_count() == 1U);
+    // Disabling the index forgets every offer.
+    out = s.from_tenant(command(5, sr::Command::device_set_irqs,
+                                u32s({20, sr::irq_data_none | sr::irq_action_trigger, 2, 0, 0})),
+                        {});
+    BOOST_TEST(s.direct_count() == 0U);
+    BOOST_TEST(s.irqs_wired(third.generation, true).to_storage.empty());
+}
+
+BOOST_AUTO_TEST_CASE(only_low_msix_vectors_are_offered,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    auto s = direct_session();
+    std::vector<int> raw;
+    auto out = set_vectors(s, 2, sr::direct_vectors - 1, 2, raw);
+    BOOST_TEST_REQUIRE(out.irq_wires.size() == 1U);
+    BOOST_TEST(out.irq_wires[0].start == sr::direct_vectors - 1);
+    BOOST_TEST(out.irq_wires[0].fds.size() == 1U);
+
+    // MSI (index 1) is never offered.
+    std::vector<sr::ReceivedFd> fds;
+    fds.push_back(sr::ReceivedFd{.fd = sr::Fd{::eventfd(0, EFD_CLOEXEC)}});
+    out = s.from_tenant(
+        command(3, sr::Command::device_set_irqs, u32s({20, eventfd_trigger, 1, 0, 1})),
+        std::move(fds));
+    BOOST_TEST(out.irq_wires.empty());
+
+    // Nor anything without direct interrupts.
+    auto plain = connected_session();
+    raw.clear();
+    out = set_vectors(plain, 2, 0, 2, raw);
+    BOOST_TEST(out.irq_wires.empty());
+}
+
+BOOST_AUTO_TEST_CASE(a_new_storage_vm_is_offered_everything_again,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    auto s = direct_session();
+    std::vector<int> raw;
+    const auto wire = set_vectors(s, 2, 0, 2, raw).irq_wires.at(0);
+    answer(s, s.irqs_wired(wire.generation, true));
+    BOOST_TEST(s.direct_count() == 2U);
+
+    auto out = s.storage_down();
+    BOOST_TEST(s.direct_count() == 0U);
+    // An answer for the old storage VM is ignored while away.
+    BOOST_TEST(s.irqs_wired(wire.generation, true).to_storage.empty());
+    out = s.storage_up();
+    // The replay gives plain slots, and offers the vectors again.
+    const auto set_irqs = std::ranges::find_if(out.to_storage, [](const Bytes& m) {
+        return header_of(m).cmd == static_cast<std::uint16_t>(sr::Command::device_set_irqs);
+    });
+    BOOST_TEST_REQUIRE((set_irqs != out.to_storage.end()));
+    BOOST_TEST((slots_of(*set_irqs) ==
+                std::vector<std::uint32_t>{sr::notify_slot(2, 0), sr::notify_slot(2, 1)}));
+    BOOST_TEST_REQUIRE(out.irq_wires.size() == 1U);
+    BOOST_TEST(out.irq_wires[0].generation != wire.generation);
+    BOOST_TEST(out.irq_wires[0].fds == raw);
+    // Wired during the replay: the upgrade joins it.
+    const auto upgrade = s.irqs_wired(out.irq_wires[0].generation, true);
+    BOOST_TEST(upgrade.to_storage.size() == 1U);
+    answer(s, out);
+    BOOST_TEST((s.state() == sr::RelaySession::State::replaying));
+    answer(s, upgrade);
+    BOOST_TEST((s.state() == sr::RelaySession::State::connected));
+    BOOST_TEST(s.direct_count() == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(control_frames, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const sr::ControlFrame wire{.type = sr::ControlType::irq_wire,
+                                .controller = 7,
+                                .generation = 9,
+                                .start = 60,
+                                .count = 4};
+    const auto bytes = sr::encode_control(wire);
+    BOOST_TEST(sr::control_fd_count(wire) == 4U);
+    BOOST_TEST((sr::decode_control(bytes, 4).value() == wire));
+    BOOST_TEST((sr::decode_control(bytes, 3).error() == sr::ControlError::bad_fds));
+    auto past = bytes;
+    past[12] = std::byte{61};  // start 61 + 4 > 64
+    BOOST_TEST((sr::decode_control(past, 4).error() == sr::ControlError::bad_body));
+    auto none = bytes;
+    none[12] = std::byte{0};
+    none[14] = std::byte{0};
+    BOOST_TEST((sr::decode_control(none, 0).error() == sr::ControlError::bad_body));
+
+    const sr::ControlFrame wired{
+        .type = sr::ControlType::irqs_wired, .controller = 7, .generation = 9, .ok = true};
+    auto wb = sr::encode_control(wired);
+    BOOST_TEST((sr::decode_control(wb, 0).value() == wired));
+    wb[12] = std::byte{2};
+    BOOST_TEST((sr::decode_control(wb, 0).error() == sr::ControlError::bad_body));
+
+    const sr::ControlFrame add{.type = sr::ControlType::add_controller,
+                               .controller = 2,
+                               .doorbell_size = 0x4000,
+                               .direct = true,
+                               .windows = windows()};
+    auto ab = sr::encode_control(add);
+    BOOST_TEST((sr::decode_control(ab, 2).value() == add));
+    ab[16] = std::byte{3};  // an unknown flag
+    BOOST_TEST((sr::decode_control(ab, 2).error() == sr::ControlError::bad_body));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

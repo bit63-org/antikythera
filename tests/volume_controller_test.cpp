@@ -715,6 +715,9 @@ BOOST_AUTO_TEST_CASE(storage_vm_controllers_map_only_their_windows) {
     file(e->window_path(1), window_size);
     file(e->window_path(2), window_size);
     file(e->window_path(3), window_size);
+    // The notify device's BAR0: function 1 gets its row of doorbells.
+    BOOST_TEST(e->notify_path() == root / "pci" / "0005:00:1e.0" / "resource0");
+    file(e->notify_path(), std::size_t{ak::proto::storage_vm_notify_slots} * 4);
     std::filesystem::create_directories(root / "sock" / "fn-1");
     // Function 1's tenant has windows 1 and 3.
     {
@@ -768,6 +771,9 @@ BOOST_AUTO_TEST_CASE(storage_vm_controllers_map_only_their_windows) {
     }
     BOOST_TEST(e->stats().attaches == 1U);
     BOOST_TEST(e->stats().bad_records == 0U);
+#ifdef AK_HAS_VFU_DIRECT
+    BOOST_TEST(e->stats().direct_attaches == 1U);
+#endif
     v.destroy();
     {
         // hull marked the function held when it opened the windows.

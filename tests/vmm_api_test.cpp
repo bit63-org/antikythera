@@ -9,7 +9,9 @@
 #define BOOST_TEST_MODULE vmm_api_test
 #include <boost/test/unit_test.hpp>
 
+#include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -344,9 +346,28 @@ public:
                 std::array<char, 4096> buf{};
                 // Read the head and any body the request announces.
                 for (;;) {
-                    const auto n = ::recv(c, buf.data(), buf.size(), 0);
+                    iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
+                    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int) * 4)> control{};
+                    msghdr msg{};
+                    msg.msg_iov = &iov;
+                    msg.msg_iovlen = 1;
+                    msg.msg_control = control.data();
+                    msg.msg_controllen = control.size();
+                    const auto n = ::recvmsg(c, &msg, MSG_CMSG_CLOEXEC);
                     if (n <= 0) {
                         break;
+                    }
+                    for (cmsghdr* h = CMSG_FIRSTHDR(&msg); h != nullptr; h = CMSG_NXTHDR(&msg, h)) {
+                        const auto count = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                        for (std::size_t k = 0; k < count; ++k) {
+                            int fd = -1;
+                            std::memcpy(&fd, CMSG_DATA(h) + (k * sizeof(int)), sizeof(int));
+                            struct stat st{};
+                            static_cast<void>(::fstat(fd, &st));
+                            ::close(fd);
+                            const std::scoped_lock lock{_mutex};
+                            _fds.push_back(st.st_ino);
+                        }
                     }
                     req.append(buf.data(), static_cast<std::size_t>(n));
                     const auto end = req.find("\r\n\r\n");
@@ -394,11 +415,18 @@ public:
         return _requests;
     }
 
+    // The inodes of the fds that came with the requests.
+    [[nodiscard]] auto fds() -> std::vector<ino_t> {
+        const std::scoped_lock lock{_mutex};
+        return _fds;
+    }
+
     std::vector<int> stalled;  // server thread only, until the join
 
 private:
     std::mutex _mutex;
     std::vector<std::string> _requests;
+    std::vector<ino_t> _fds;
     std::filesystem::path _path;
     int _fd{-1};
     std::thread _thread;
@@ -464,6 +492,45 @@ BOOST_AUTO_TEST_CASE(client_adds_a_window, *boost::unit_test::timeout(unit_timeo
         BOOST_TEST(requests[0].ends_with(
             R"({"path":"/run/hull/mem/vm-16/zone-0","size":4294967296,"id":"ak-win-3","pci_segment":1,"pci_device_id":3})"));
     }
+}
+
+// storage-vm-nvme task 12: a notify slot, as patch 0003's vm.notify-set
+// takes it (the eventfd with the request, none to unwire).
+BOOST_AUTO_TEST_CASE(client_wires_a_notify_slot, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto path = socket_path("ntf");
+    {
+        OneShotServer server{path, 2, [](const std::string&) -> std::string {
+                                 return "HTTP/1.1 204 No Content\r\n\r\n";
+                             }};
+        ChApiClient client{path, std::chrono::seconds{5}};
+        const int efd = ::eventfd(0, EFD_CLOEXEC);
+        struct stat st{};
+        BOOST_TEST_REQUIRE(::fstat(efd, &st) == 0);
+        BOOST_TEST(client.notify_set("ak-ntf", 67, efd).has_value());
+        BOOST_TEST(client.notify_set("ak-ntf", 67, -1).has_value());
+        ::close(efd);
+        const auto requests = server.requests();
+        BOOST_TEST_REQUIRE(requests.size() == 2U);
+        BOOST_TEST(requests[0].starts_with("PUT /api/v1/vm.notify-set HTTP/1.1\r\n"));
+        BOOST_TEST(requests[0].ends_with(R"({"id":"ak-ntf","slot":67})"));
+        BOOST_TEST(requests[1].ends_with(R"({"id":"ak-ntf","slot":67})"));
+        BOOST_TEST((server.fds() == std::vector<ino_t>{st.st_ino}));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_storage_vm_has_its_notify_device,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const ak::hull::Allocation a{.vm_id = 7, .vcpus = 1, .cpus = {4}, .hugepages = 1};
+    const ak::hull::BootPayload p{
+        .firmware = {}, .kernel = "/boot/vmlinux", .cmdline = {}, .initramfs = {}};
+    const auto j = ak::hull::vm_config_json(
+        a, p,
+        ak::hull::VmExtras{.notify = ak::hull::NotifyDevice{
+                               .id = "ak-ntf", .slots = 4096, .segment = 5, .device = 30}});
+    BOOST_TEST(
+        j.find(R"("notify":[{"id":"ak-ntf","slots":4096,"pci_segment":5,"pci_device_id":30}])") !=
+        std::string::npos);
+    BOOST_TEST(json::parse(j).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(client_reports_refusals_and_garbage,

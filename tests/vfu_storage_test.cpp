@@ -421,14 +421,15 @@ namespace {
 constexpr std::uint32_t controller = 3;
 
 // A relay session through VERSION, as the relay process holds one.
-auto connected_session() -> sr::RelaySession {
+auto connected_session(bool direct = false) -> sr::RelaySession {
     auto windows = sr::WindowTable::make(
                        {sr::Window{.file = {.dev = 1, .ino = 2}, .size = 0x10000, .window = 7}})
                        .value();
     sr::RelaySession s{sr::SessionConfig{.controller = controller,
                                          .windows = std::move(windows),
                                          .doorbell_fd = -1,
-                                         .doorbell_size = 0x1000}};
+                                         .doorbell_size = 0x1000,
+                                         .direct = direct}};
     BOOST_REQUIRE(s.storage_up().to_storage.empty());
     vfio_user_version v{};
     v.major = LIB_VFIO_USER_MAJOR;
@@ -453,8 +454,9 @@ auto connected_session() -> sr::RelaySession {
 
 // A tenant's SET_IRQS for MSI-X vectors [start, start + fds.size()) with
 // one eventfd each, as the relay rewrites it for the storage VM: the body.
-auto relayed_set_irqs(sr::RelaySession& s, std::uint32_t start, std::span<const int> efds)
-    -> std::vector<std::byte> {
+// With direct interrupts, `generation` gets the session's offer to hull.
+auto relayed_set_irqs(sr::RelaySession& s, std::uint32_t start, std::span<const int> efds,
+                      std::uint32_t* generation = nullptr) -> std::vector<std::byte> {
     vfio_irq_set set{};
     set.argsz = sizeof(set);
     set.flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER;
@@ -475,6 +477,9 @@ auto relayed_set_irqs(sr::RelaySession& s, std::uint32_t start, std::span<const 
         std::move(fds));
     BOOST_REQUIRE(out.faults.empty());
     BOOST_REQUIRE(out.to_storage.size() == 1U);
+    if (generation != nullptr && !out.irq_wires.empty()) {
+        *generation = out.irq_wires.back().generation;
+    }
     const auto body = std::span{out.to_storage[0]}.subspan(sr::header_size);
     return {body.begin(), body.end()};
 }
@@ -571,6 +576,51 @@ BOOST_AUTO_TEST_CASE(relayed_vectors_raise_their_slots) {
     BOOST_TEST(vfu_irq_trigger(server.ctx, 1) == -1);
     BOOST_TEST(!notify.pending());
 }
+
+#ifdef AK_HAS_VFU_DIRECT
+// Patch 0006: once hull has wired a vector, the relay gives the storage VM
+// its slot with VFU_IRQ_SLOT_DIRECT, and libvfio-user raises it with a
+// store to the vector's notify doorbell instead of a frame.
+BOOST_AUTO_TEST_CASE(wired_vectors_ring_their_doorbells) {
+    Server server(VFU_TRANS_SOCK, unique_path(), 4);
+    NotifyPair notify;
+    BOOST_REQUIRE(vfu_setup_irq_notify(server.ctx, notify.fds[0], controller) == 0);
+    std::array<std::uint32_t, 4> doorbells{};
+    // Doorbells for vectors 0-2 only.
+    BOOST_REQUIRE(vfu_setup_irq_direct(server.ctx, doorbells.data(), 3) == 0);
+    errno = 0;
+    BOOST_TEST(vfu_setup_irq_direct(server.ctx, nullptr, 3) == -1);
+    BOOST_TEST(errno == EINVAL);
+    auto client = Client::unix(server.path);
+    server.attach(*client);
+
+    // The relay with direct interrupts: vectors 1-3 set, then wired.
+    auto session = connected_session(true);
+    const std::array<int, 3> efds{::eventfd(0, EFD_CLOEXEC), ::eventfd(0, EFD_CLOEXEC),
+                                  ::eventfd(0, EFD_CLOEXEC)};
+    std::uint32_t generation = 0;
+    const auto plain = relayed_set_irqs(session, 1, efds, &generation);
+    BOOST_TEST(!server.request(*client, VFIO_USER_DEVICE_SET_IRQS, plain).is_error);
+    // Before hull answers, vector 1 is a frame.
+    BOOST_TEST(vfu_irq_trigger(server.ctx, 1) == 0);
+    BOOST_TEST(notify.records(1)[0].slot == sr::notify_slot(VFIO_PCI_MSIX_IRQ_INDEX, 1));
+    BOOST_TEST(doorbells[1] == 0U);
+
+    auto out = session.irqs_wired(generation, true);
+    BOOST_REQUIRE(out.to_storage.size() == 1U);
+    const auto direct = std::span{out.to_storage[0]}.subspan(sr::header_size);
+    BOOST_TEST(!server.request(*client, VFIO_USER_DEVICE_SET_IRQS, direct).is_error);
+
+    BOOST_TEST(vfu_irq_trigger(server.ctx, 1) == 0);
+    BOOST_TEST(vfu_irq_trigger(server.ctx, 2) == 0);
+    BOOST_TEST(doorbells[1] == 1U);
+    BOOST_TEST(doorbells[2] == 1U);
+    // Vector 3 has no doorbell: its frame comes, with the bit cleared.
+    BOOST_TEST(vfu_irq_trigger(server.ctx, 3) == 0);
+    BOOST_TEST(notify.records(1)[0].slot == sr::notify_slot(VFIO_PCI_MSIX_IRQ_INDEX, 3));
+    BOOST_TEST(!notify.pending());
+}
+#endif
 
 BOOST_AUTO_TEST_CASE(slot_data_outside_the_rules_is_refused) {
     Server server(VFU_TRANS_SOCK, unique_path(), 4);

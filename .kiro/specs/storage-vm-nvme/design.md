@@ -160,6 +160,22 @@ cost the guest nothing, is met by the mapping instead.
   kernel. The relay leaves the interrupt path. The guest-visible device
   does not change between phases.
 
+  As built (task 12): the relay stays in charge of which path each
+  vector takes, so no new trust is needed. hull gives each storage VM
+  one notify device, "ak-ntf", with 64 slots per function. When a tenant
+  sets MSI-X vector v (v < 64) the relay forwards it with a phase 1 slot
+  as before and offers hull the irqfd; hull wires slot `f * 64 + v` to it
+  through `vm.notify-set` and answers. Only then does the relay give the
+  storage VM the slot again with bit 31 set, and libvfio-user (patch
+  0006) raises that vector with one store to its doorbell. Each offer
+  has a generation, so an answer for an irqfd the tenant has since
+  replaced upgrades nothing, and a storage VM that restarts starts on
+  phase 1 again until hull has wired its new device. Vectors past 63,
+  MSI and INTx stay on phase 1, as does everything when the device is
+  absent. The store is a posted MMIO write that KVM takes through
+  `KVM_IOEVENTFD`, so a vector costs the storage VM one VM exit and no
+  host process wakes up.
+
 ### What the relay knows about NVMe
 
 Only enough to keep a tenant's driver calm while the storage VM is away:

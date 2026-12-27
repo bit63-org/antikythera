@@ -172,6 +172,11 @@ public:
     [[nodiscard]] virtual auto add_window(std::uint32_t window, const std::filesystem::path& file,
                                           std::uint64_t size) -> bool = 0;
     [[nodiscard]] virtual auto remove_window(std::uint32_t window) -> bool = 0;
+    // Wires slot `slot` of the notify device to eventfd `fd`, or unwires
+    // it (-1). False if the VMM refused, or has no notify device.
+    [[nodiscard]] virtual auto notify_set(std::uint32_t /*slot*/, int /*fd*/) -> bool {
+        return false;
+    }
     // RLIMIT_MEMLOCK of the VMM.
     [[nodiscard]] virtual auto set_memlock(std::uint64_t bytes) -> bool = 0;
     // The VMM's GID, which the tenants' memory files are shared with.
@@ -326,6 +331,9 @@ public:
         -> std::expected<void, WindowError>;
     // How many of `tenant`'s controllers hold its window on `number`.
     [[nodiscard]] auto window_holders(std::uint8_t number, VmId tenant) const -> std::uint32_t;
+    // Wires notify slot `slot` of booted storage VM `number` to `fd` (-1
+    // unwires). False if it is down or its VMM refused.
+    [[nodiscard]] auto notify_set(std::uint8_t number, std::uint32_t slot, int fd) -> bool;
 
     // running (up), recovering (up again after an exit, until
     // note_recovered), or nullopt while down or unknown.

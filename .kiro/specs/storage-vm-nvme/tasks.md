@@ -424,12 +424,18 @@ oar-blk's block layer.
     (`--notify slots=<n>`, `vm.notify-set` with an eventfd over
     `SCM_RIGHTS`, `ch-remote notify-set`), new pins in harbor/lib.sh,
     and window-check.sh step 5 (a wired slot signals its eventfd, an
-    unwired one does not, refusals) under KVM in CI. Left (12b): hull
-    adds the device to each storage VM and wires each controller's
-    vectors to the tenant's irqfds (the relay hands them over), the
-    storage VM's SPDK stores to the slot instead of sending a notify
-    frame, fallback to phase 1 when the device is absent; the harbor
-    latency comparison runs on reliant (Clark's).
+    unwired one does not, refusals) under KVM in CI.
+  - Done (12b): libvfio-user patch 0006 (`vfu_setup_irq_direct`, slot
+    bit 31 raises a vector by a store); hull gives each storage VM the
+    notify device `ak-ntf` (64 slots per function, segment 5 device 30)
+    and wires the vectors the relay offers (`irq_wire` / `irqs_wired`
+    control frames, `vm.notify-set` with the irqfd); the relay upgrades
+    a vector only after hull has wired it, per generation; the storage
+    VM maps the device's BAR0 and gives each controller its row. Also
+    fixed: the relay read a tenant's pipelined messages so that one's
+    fds could land on the message before it. Left: the harbor latency
+    comparison with phase 1, which runs on reliant (Clark's); the
+    window-check under KVM covers the device itself.
 
 - [ ] 13. harbor `storage-vm` mode
   - topology flag; QEMU NVMe drives in L1 with their own IOMMU groups

@@ -13,6 +13,7 @@
 #include <array>
 #include <cerrno>
 #include <cstddef>
+#include <cstring>
 #include <optional>
 #include <system_error>
 #include <utility>
@@ -143,36 +144,56 @@ auto StorageAttach::controllers(std::uint8_t number) const -> std::size_t {
     return r == nullptr ? 0 : r->controllers.size();
 }
 
+auto StorageAttach::fail(Relay& r, const std::string& what, int err) -> void {
+    ++_stats.relay_failures;
+    auto line = "storage VM " + std::to_string(r.number) + " relay: " + what;
+    if (err != 0) {
+        line += std::string{": "} + std::strerror(err);
+    }
+    if (_config.log && line != r.last_failure) {
+        _config.log(line);
+    }
+    r.last_failure = std::move(line);
+}
+
 auto StorageAttach::start(Relay& r) -> bool {
     std::error_code ec;
     fs::create_directories(r.dir, ec);
     // The relay's jail sees this directory (relay_jail_spec): only the
     // control socket and the tenant sockets hull made are in it.
-    if (ec || ::chmod(r.dir.c_str(), 0711) != 0) {
-        ++_stats.relay_failures;
+    if (ec) {
+        fail(r, "create " + r.dir.string(), ec.value());
+        return false;
+    }
+    if (::chmod(r.dir.c_str(), 0711) != 0) {
+        fail(r, "chmod " + r.dir.string(), errno);
         return false;
     }
     const auto control_path = r.dir / "control";
     auto listener = listen_unix(control_path, SOCK_SEQPACKET);
     if (!listener) {
-        ++_stats.relay_failures;
+        fail(r, "listen " + control_path.string(), listener.error());
         return false;
     }
     auto process = _launcher->launch(r.number, control_path);
     if (!process) {
-        ++_stats.relay_failures;
+        fail(r, "launch", process.error());
         return false;
     }
     auto host = StorageRelayHost::accept_relay(listener->get(), _config.connect_timeout);
     // Nothing else may connect: the listener goes now.
     static_cast<void>(::unlink(control_path.c_str()));
     if (!host) {
-        ++_stats.relay_failures;
+        fail(r, "accept its control connection", host.error());
         return false;
     }
     r.process = std::move(*process);
     r.host.emplace(std::move(*host));
     ++_stats.relay_starts;
+    if (_config.log) {
+        _config.log("storage VM " + std::to_string(r.number) + " relay started");
+    }
+    r.last_failure.clear();
     // A restarted relay knows nothing: every controller again, and the
     // storage VM's streams if it is up.
     for (const auto& [f, c] : r.controllers) {
@@ -327,8 +348,10 @@ auto StorageAttach::storage_up(Relay& r, const fs::path& vsock) -> void {
                    ::chmod(path.c_str(), 0660) != 0)) {
         notify = std::unexpected(gid ? errno : ESRCH);
     }
-    if (!notify || !r.host->notify_listener(notify->get())) {
-        ++_stats.relay_failures;
+    if (!notify) {
+        fail(r, "notify listener " + path.string(), notify.error());
+    } else if (!r.host->notify_listener(notify->get())) {
+        fail(r, "send the notify listener", 0);
     } else {
         r.notify = std::move(*notify);
     }

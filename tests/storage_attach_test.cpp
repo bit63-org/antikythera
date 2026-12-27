@@ -143,9 +143,13 @@ private:
 class ThreadRelayLauncher final : public ak::hull::RelayLauncher {
 public:
     int launches{0};
+    int fail_with{0};  // non-zero: every launch fails with this errno
     auto launch(std::uint8_t /*number*/, const fs::path& control)
         -> std::expected<std::unique_ptr<ak::hull::RelayProcess>, int> override {
         ++launches;
+        if (fail_with != 0) {
+            return std::unexpected(fail_with);
+        }
         const int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
         if (fd < 0) {
             return std::unexpected(errno);
@@ -240,6 +244,7 @@ struct Harness {
     std::vector<MemoryZone> zones;
     std::vector<std::uint8_t> numbers{1};
     std::unique_ptr<StorageAttach> attach;
+    std::vector<std::string> log;
 
     Harness() {
         fs::create_directories(tmp.path / "db");
@@ -250,9 +255,11 @@ struct Harness {
         BOOST_TEST_REQUIRE(
             ak::hull::create_tenant_memory(zones, ::getuid(), ::getgid()).has_value());
         attach = std::make_unique<StorageAttach>(
-            ak::hull::StorageAttachConfig{.run_dir = tmp.path / "run",
-                                          .doorbell_dir = tmp.path / "db",
-                                          .connect_timeout = 2s},
+            ak::hull::StorageAttachConfig{
+                .run_dir = tmp.path / "run",
+                .doorbell_dir = tmp.path / "db",
+                .connect_timeout = 2s,
+                .log = [this](const std::string& line) { log.push_back(line); }},
             vms, relay_launcher, numbers);
     }
     Harness(const Harness&) = delete;
@@ -408,6 +415,23 @@ BOOST_AUTO_TEST_CASE(a_controller_waits_for_a_storage_vm_that_is_down,
     h.attach->poll();
     BOOST_TEST(h.attach->stats().relay_failures == 0U);
     h.attach->close(e, 0x20);
+}
+
+// A relay that will not start says why, once, and says when it starts.
+BOOST_AUTO_TEST_CASE(a_relay_that_will_not_start_is_logged_once,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    h.relay_launcher.fail_with = EACCES;
+    h.up();
+    h.attach->poll();
+    BOOST_TEST(h.relay_launcher.launches == 2);
+    BOOST_TEST(h.attach->stats().relay_failures == 2U);
+    BOOST_TEST_REQUIRE(h.log.size() == 1U);
+    BOOST_TEST(h.log[0] == "storage VM 1 relay: launch: " + std::string{std::strerror(EACCES)});
+    h.relay_launcher.fail_with = 0;
+    h.attach->poll();
+    BOOST_TEST((h.log.back() == "storage VM 1 relay started"));
+    BOOST_TEST(fs::exists(ak::hull::hybrid_vsock_port_path(h.vsock, 2049)));
 }
 
 // Task 11: after a restart the storage VM has no controller until helm

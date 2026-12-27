@@ -645,7 +645,11 @@ auto main(int argc, char** argv) -> int {
         if (r < 0 && errno != EINTR) {
             die(std::string{"poll: "} + std::strerror(errno));
         }
-        if ((fds[0].revents & POLLIN) != 0) {
+        // The function's interrupt is an eventfd, drained here. The packet
+        // transport's fd is its AF_PACKET socket, which client.service()
+        // reads: an eventfd_read() there would take the frame that woke
+        // the poll, cut to eight bytes, and drop it.
+        if (!packet && (fds[0].revents & POLLIN) != 0) {
             std::uint64_t count = 0;
             static_cast<void>(::eventfd_read(fds[0].fd, &count));
         }

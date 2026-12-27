@@ -82,8 +82,6 @@
 #include "oar/blk/blk_role.hpp"
 #include "objstore/chunk_cache.hpp"
 #include "objstore/fetcher.hpp"
-#include "objstore/image_store_config.hpp"
-#include "objstore/s3_object_store.hpp"
 #include "oar/blk/key_slot.hpp"
 #include "oar/vfu/virtio_binding.hpp"
 #include "tls/role_identity.hpp"
@@ -114,7 +112,6 @@ constexpr std::size_t key_hex_digits = 2 * ak::hull::ed25519_public_key_size;
 constexpr int base_hex = 16;
 constexpr std::uint64_t default_image_cache_bytes = std::uint64_t{1} << 30U;
 constexpr std::uint64_t max_store_id = 0xFFFF;
-constexpr mode_t group_other_bits = 077;
 constexpr std::string_view log_name = "ak-oar-blk";
 constexpr int base_auto = 0;
 constexpr int poll_forever = -1;
@@ -343,40 +340,6 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
     return o;
 }
 
-// One configured image store and the fetcher in front of it.
-struct LoadedStore {
-    std::unique_ptr<objstore::S3ObjectStore> store;
-    std::unique_ptr<objstore::Fetcher> fetcher;
-    std::string prefix;
-};
-
-auto load_store(const std::string& path) -> std::expected<LoadedStore, std::string> {
-    struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) {
-        return std::unexpected(std::format("{}: {}", path, std::strerror(errno)));
-    }
-    std::ifstream in{path};
-    if (!in) {
-        return std::unexpected(std::format("{}: cannot read", path));
-    }
-    const std::string text{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
-    auto cfg = objstore::parse_image_store_config(text);
-    if (!cfg) {
-        return std::unexpected(std::format("{}: {}", path, cfg.error()));
-    }
-    if (cfg->s3.credentials && (st.st_mode & group_other_bits) != 0) {
-        return std::unexpected(
-            std::format("{}: holds a secret key but is readable by group or others", path));
-    }
-    auto store = objstore::S3ObjectStore::create(std::move(cfg->s3));
-    if (!store) {
-        return std::unexpected(std::format("{}: {}", path, objstore::to_string(store.error())));
-    }
-    LoadedStore out{.store = std::move(*store), .fetcher = nullptr, .prefix = cfg->prefix};
-    out.fetcher = objstore::Fetcher::create(*out.store, objstore::FetcherConfig{});
-    return out;
-}
-
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
@@ -402,7 +365,7 @@ auto main(int argc, char** argv) -> int {
         raw.push_back(transports.back().get());
     }
     // Image stores, their fetchers and the cache outlive the role.
-    std::map<std::uint16_t, LoadedStore> stores;
+    std::map<std::uint16_t, blk::LoadedImageStore> stores;
     std::map<std::uint16_t, blk::ImageStore> image_stores;
     std::unique_ptr<objstore::ChunkCache> cache;
     if (!opts->image_cache.empty()) {
@@ -414,7 +377,7 @@ auto main(int argc, char** argv) -> int {
         }
         cache = std::move(*c);
         for (const auto& [id, path] : opts->image_stores) {
-            auto loaded = load_store(path);
+            auto loaded = blk::load_image_store(path);
             if (!loaded) {
                 std::println(stderr, "{}: image store {}: {}", log_name, id, loaded.error());
                 return EXIT_FAILURE;

@@ -143,6 +143,7 @@
 #include "objstore/fetcher.hpp"
 #include "oar/blk/file_backend.hpp"
 #include "oar/blk/hydrating_backend.hpp"
+#include "oar/blk/image_volumes.hpp"
 #include "oar/blk/lazy_image_backend.hpp"
 #include "oar/blk/khold_volume_backend.hpp"
 #include "oar/blk/network_configs.hpp"
@@ -174,14 +175,6 @@ public:
     // the next serve().
     [[nodiscard]] virtual auto serve(virtio::PciFunction& function, std::function<void()> on_flr)
         -> std::expected<void, std::string> = 0;
-};
-
-// An object store image volumes can name, as the role is configured with
-// it. Both pointers must outlive the role.
-struct ImageStore {
-    objstore::ObjectStore* store{nullptr};
-    objstore::Fetcher* fetcher{nullptr};  // fetches from `store`
-    std::string prefix;                   // object keys are <prefix>/<image name>/...
 };
 
 struct RoleConfig {
@@ -308,6 +301,11 @@ private:
 
     explicit BlkRole(RoleConfig config)
         : _config{std::move(config)},
+          _images{.stores = _config.image_stores,
+                  .cache = _config.image_cache,
+                  .manifest_deadline = _config.manifest_deadline,
+                  .max_readahead_chunks = _config.max_readahead_chunks,
+                  .overlay_limit_bytes = _config.overlay_limit_bytes},
           _network{_config.server_id, _config.verify_config},
           _reports{_config.server_id} {}
 
@@ -317,10 +315,6 @@ private:
                               std::uint16_t max_in_flight = 1) const -> BlkParams;
     // Wipes the key, closes the volume and puts the placeholder back.
     auto close(Slot& s) -> bool;
-    struct OpenedImage {
-        std::shared_ptr<objstore::CachedImage> image;
-        objstore::Fetcher* fetcher{nullptr};
-    };
     // An image (never a snapshot) from one of the configured stores, its
     // manifest checked against the name, opened in the chunk cache.
     [[nodiscard]] auto open_image(std::uint32_t store_id, const objstore::ImageDigest& name)
@@ -350,6 +344,7 @@ private:
     RoleConfig _config;
     std::vector<Slot> _slots;
     std::map<std::uint64_t, Copy> _copies;
+    ImageSources _images;     // the configured image stores and cache
     NetworkConfigs _network;  // newest ReplicaConfig and VolumeLayout per volume
     RoleConfig::Clock::time_point _started;
     helm::RoleEnrollment* _enrollment{nullptr};

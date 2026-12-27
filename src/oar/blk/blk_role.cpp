@@ -58,11 +58,6 @@ auto on_flr(VirtioBlkFunction& f, LazyImageBackend* image = nullptr,
     };
 }
 
-// Largest manifest: the header and 2^20 chunk digests (32 MiB).
-constexpr std::size_t max_manifest_bytes =
-    objstore::manifest_header_size_chunked +
-    (std::size_t{objstore::max_image_chunks} * objstore::image_digest_size);
-
 }  // namespace
 
 auto volume_serial(std::uint64_t volume_id) -> std::string {
@@ -179,68 +174,13 @@ auto BlkRole::close(Slot& s) -> bool {
 
 auto BlkRole::open_image(std::uint32_t store_id, const objstore::ImageDigest& name)
     -> std::expected<OpenedImage, std::string> {
-    const auto store = store_id > std::numeric_limits<std::uint16_t>::max()
-                           ? _config.image_stores.end()
-                           : _config.image_stores.find(static_cast<std::uint16_t>(store_id));
-    if (_config.image_cache == nullptr || store == _config.image_stores.end() ||
-        store->second.store == nullptr || store->second.fetcher == nullptr) {
-        return std::unexpected(std::format("no image store {}", store_id));
-    }
-    const ImageStore& is = store->second;
-    const std::string hex = objstore::image_name_hex(name);
-    const auto deadline = objstore::ObjectStore::Clock::now() + _config.manifest_deadline;
-    const auto bytes =
-        is.store->get(objstore::image_manifest_key(is.prefix, hex), max_manifest_bytes, deadline);
-    if (!bytes) {
-        return std::unexpected(std::format("manifest {}: {}", hex, to_string(bytes.error())));
-    }
-    // The name pins the manifest: a store that returns another one is caught here.
-    const auto manifest = objstore::decode_named_manifest(*bytes, name);
-    if (!manifest) {
-        return std::unexpected(std::format("manifest {}: {}", hex, to_string(manifest.error())));
-    }
-    if (manifest->chunked) {
-        // A snapshot, not an image: restores hydrate through hold
-        // (block-volume-service task 22), never from oar-blk.
-        return std::unexpected(std::format("image {} is a snapshot", hex));
-    }
-    auto image =
-        _config.image_cache->open_image(name, *manifest, objstore::image_data_key(is.prefix, hex));
-    if (!image) {
-        return std::unexpected(std::format("image {}: cache errno {}", hex, image.error()));
-    }
-    return OpenedImage{.image = std::move(*image), .fetcher = is.fetcher};
+    return blk::open_image(_images, store_id, name);
 }
 
 auto BlkRole::open_image_volume(const VolumeMetadata& m)
     -> std::expected<std::unique_ptr<LazyImageBackend>, std::string> {
-    auto opened = open_image(m.image->store_id, m.image->name);
-    if (!opened) {
-        return std::unexpected(opened.error());
-    }
-    const std::string hex = objstore::image_name_hex(m.image->name);
-    const objstore::ImageManifest& mf = opened->image->manifest();
-    // An encrypted image's volume holds K_img wrapped by helm (task 15),
-    // and a plain image's holds no key: one without the other would only
-    // fail at delivery, after the VMM has the function.
-    if (mf.encrypted && m.wrapped_key.empty()) {
-        return std::unexpected(std::format("image {} is encrypted and the volume has no key", hex));
-    }
-    if (!mf.encrypted && !m.wrapped_key.empty()) {
-        return std::unexpected(std::format("image {} is plain and the volume has a key", hex));
-    }
-    auto backend = LazyImageBackend::create(
-        {.image = std::move(opened->image),
-         .fetcher = opened->fetcher,
-         .overlay_dir = _config.overlay_dir.empty() ? _config.volume_dir : _config.overlay_dir,
-         .capacity_bytes = m.capacity_sectors * sector_size,
-         .logical_block_size = m.logical_block_size,
-         .overlay_limit_bytes = _config.overlay_limit_bytes,
-         .max_readahead_chunks = _config.max_readahead_chunks});
-    if (!backend) {
-        return std::unexpected(std::format("image {}: {}", hex, to_string(backend.error())));
-    }
-    return std::move(*backend);
+    return blk::open_image_volume(
+        _images, m, _config.overlay_dir.empty() ? _config.volume_dir : _config.overlay_dir);
 }
 
 // ---- functions -------------------------------------------------------------

@@ -189,7 +189,7 @@ stop_tpm() {
 }
 
 host_args() {
-    local accel="tcg" i=0 name boot reconnect machine="q35,kernel-irqchip=split" model nic_opts
+    local accel="tcg" i=0 name boot reconnect machine="q35,kernel-irqchip=split" model nic_opts addr
     [[ "${BF2_HOST_ACCEL}" == kvm ]] && accel="kvm"
     reconnect="$(reconnect_opt)"
     printf '%s\n' "${BF2_HOST_QEMU}"
@@ -198,8 +198,11 @@ host_args() {
     accel_args "${accel}" "${machine}"
     [[ "${BF2_HOST_SECURE_BOOT:-no}" == yes ]] &&
         printf '%s\n' -global driver=cfi.pflash01,property=secure,value=on
+    # aw-bits=48, as in harbor/kvm.sh: q35 puts 64-bit BARs above 2^39,
+    # QEMU's default IOMMU width, and Cloud Hypervisor maps a guest NIC's
+    # BARs for peer-to-peer; at 39 bits that map fails with EINVAL.
     printf '%s\n' -name "ak-host" -smp "${BF2_HOST_CPUS}" -m "${BF2_HOST_MEM}" \
-        -device "intel-iommu,intremap=on,caching-mode=on,device-iotlb=off" \
+        -device "intel-iommu,intremap=on,caching-mode=on,device-iotlb=off,aw-bits=48" \
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=${BF2_HOST_FW_CODE}" \
         -drive "if=pflash,format=raw,unit=1,file=${run}/host-vars.fd" \
         -display none -serial "file:${console}" -no-user-config -nodefaults \
@@ -231,8 +234,17 @@ host_args() {
             model="e1000e" nic_opts=",romfile="
         fi
         # A root port each: every function is alone in its IOMMU group, and
-        # the mailbox can go to vfio-pci without the others.
-        printf '%s\n' -device "pcie-root-port,id=hf${i},chassis=$((64 + i)),slot=$((64 + i))" \
+        # the mailbox can go to vfio-pci without the others. The guest
+        # NICs' ports are at fixed addresses, 00:18.0 on (hull.conf's slot
+        # 1 names them: harbor/bf2/build.sh; QEMU's switch downstream
+        # ports have no ACS, so one switch would make them one group),
+        # and QEMU writes what crosses each to run/<name>.pcap.
+        addr=""
+        if [[ "${name}" == guest* ]]; then
+            addr=",addr=0x$(printf '%x' $((0x18 + ${name#guest})))"
+            printf '%s\n' -object "filter-dump,id=dump-${name},netdev=${name},file=${run}/${name}.pcap"
+        fi
+        printf '%s\n' -device "pcie-root-port,id=hf${i},chassis=$((64 + i)),slot=$((64 + i))${addr}" \
             -netdev "stream,id=${name},server=off,${reconnect},addr.type=unix,addr.path=${run}/${name}.sock" \
             -device "${model},netdev=${name},id=${name},bus=hf${i}${nic_opts},mac=$(mac "${i}" 1)${boot}"
         i=$((i + 1))

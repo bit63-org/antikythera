@@ -15,6 +15,10 @@
 #                     (passed to the active guest; L0 is 10.0.2.2)
 #         hull        hull-init, hull-agent, the helm group under
 #                     Cloud Hypervisor, every guest from the slot's image
+#         NVMe drive  QEMU nvme 00:05.0  } build --storage-vm only: passed
+#         storage net virtio-net 00:06.0 } to storage VM 1
+#                     (.kiro/specs/storage-vm-nvme/ task 13), the NIC on
+#                     a user network of its own, 10.0.3.0/24
 #
 # Commands (all take --run DIR, default harbor/.run/kvm):
 #
@@ -24,12 +28,21 @@
 #                 only verify with keys compiled in
 #   build --bin-dir DIR --linux SRC [-j N] [--seat-cpus LIST]
 #                 [--seat-memory MIB] [--mem SIZE] [--cpus N]
+#                 [--storage-vm [--storage-vm-cpus LIST]
+#                  [--storage-vm-memory MIB]]
 #       everything L1 boots: a throwaway PKI and the helm guest's
 #       helm.conf (controller 10.0.2.2:7443), the helm guest image
 #       (hull/build-helm-guest.sh) with its descriptor signed by the image
 #       key, the hull image for a `profile kvm` hull.conf signed for
 #       Secure Boot, and the host installer holding both. --bin-dir is a
 #       build tree's src/ configured with the `keys` arguments.
+#       --storage-vm adds storage VM 1 (storage-vm-nvme task 13): its
+#       image (hull/build-storage-vm.sh, so --bin-dir needs
+#       AK_VFIO_USER=ON with SPDK for ak-storage-vm, and ak-storage-relay)
+#       signed with the same image key, hull.conf's storage-vm lines with
+#       L1's NVMe drive and second NIC passed to it, the relay in the hull image and the
+#       image in both slots; L1 grows to 8G and 6 vCPUs unless --mem and
+#       --cpus say otherwise
 #   install       boot the installer against a blank helm disk: it writes
 #                 both slots and the ak-helm-a/b entries and powers off;
 #                 then the VM's firmware gets its Secure Boot keys
@@ -41,7 +54,10 @@
 #   smoke         the per-change check: install, up, then on L1's console
 #                 slot A's hull image (its predicted PCR 11), hull-agent
 #                 starting the kvm host, helm guest 1 promoted and its
-#                 helm connected to the mailbox; then down
+#                 helm connected to the mailbox; with --storage-vm also
+#                 storage VM 1's image matched, booted under Cloud
+#                 Hypervisor with the drive, oar-blk serving inside it
+#                 and its heartbeat reaching hull; then down
 #
 # Needs /dev/kvm on L0 with nested virtualization (harbor/check-host.sh):
 # without it L1 runs on TCG, which boots hull but cannot run its guests.
@@ -118,7 +134,8 @@ cmd_keys() {
 }
 
 cmd_build() {
-    local bin_dir="" linux="" jobs seat_cpus="1" seat_memory=1024 mem="4G" cpus=4
+    local bin_dir="" linux="" jobs seat_cpus="1" seat_memory=1024 mem="" cpus=""
+    local storage_vm=0 sv_cpus="2,3,4" sv_memory=2048
     jobs="$(nproc)"
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -129,6 +146,9 @@ cmd_build() {
             --seat-memory) seat_memory="$2"; shift 2 ;;
             --mem) mem="$2"; shift 2 ;;
             --cpus) cpus="$2"; shift 2 ;;
+            --storage-vm) storage_vm=1; shift ;;
+            --storage-vm-cpus) sv_cpus="$2"; shift 2 ;;
+            --storage-vm-memory) sv_memory="$2"; shift 2 ;;
             *) die "build: unknown argument: $1" ;;
         esac
     done
@@ -136,9 +156,18 @@ cmd_build() {
     [[ -f "${keys}/image.pem" && -f "${keys}/controller.pem" ]] ||
         die "no keys in ${keys}: run 'harbor/kvm.sh keys' and build with its arguments"
     local b
-    for b in hull-init hull-agent ak-host-install ak-card-init ak-helm ak-image-pack; do
+    local bins=(hull-init hull-agent ak-host-install ak-card-init ak-helm ak-image-pack)
+    ((storage_vm)) && bins+=(ak-storage-vm ak-storage-relay)
+    for b in "${bins[@]}"; do
         [[ -f "${bin_dir}/${b}" ]] || die "${bin_dir}/${b} not built"
     done
+    if ((storage_vm)); then
+        mem="${mem:-8G}"
+        cpus="${cpus:-6}"
+    else
+        mem="${mem:-4G}"
+        cpus="${cpus:-4}"
+    fi
     # The key is a string in both binaries: a tree built without the
     # `keys` arguments would boot to "no helm image keys compiled in".
     local image_hex
@@ -148,6 +177,7 @@ cmd_build() {
             die "${bin_dir}/${b} was not built with this run's keys ('harbor/kvm.sh keys')"
     done
     [[ "${seat_memory}" =~ ^[0-9]+$ ]] || die "--seat-memory takes MiB"
+    [[ "${sv_memory}" =~ ^[0-9]+$ ]] || die "--storage-vm-memory takes MiB"
     local tool
     for tool in openssl virt-fw-vars swtpm mcopy sgdisk ukify sbsign; do
         command -v "${tool}" >/dev/null || die "${tool} not found (harbor/deps.sh system)"
@@ -196,6 +226,19 @@ CONF
         -j "${jobs}"
     sign_descriptor "${run}/helm-guest/helm-guest.raw.akhi.raw" "${keys}/image.pem"
 
+    # --- the storage VM image (--storage-vm) --------------------------------
+    # One image for every storage VM, verified by hull with the helm
+    # image keys (hull/storage_vm_supervisor.hpp), so this run's image key
+    # signs it too.
+    local installer_sv=()
+    if ((storage_vm)); then
+        "${REPO_DIR}/hull/build-storage-vm.sh" --bin-dir "${bin_dir}" --linux "${linux}" \
+            --out "${run}/storage-vm" -j "${jobs}"
+        sign_descriptor "${run}/storage-vm/storage-vm.raw.akhi.raw" "${keys}/image.pem"
+        installer_sv=(--storage-vm "${run}/storage-vm/storage-vm.raw"
+            --storage-vm-descriptor "${run}/storage-vm/storage-vm.raw.akhi.raw")
+    fi
+
     # --- the hull image ----------------------------------------------------
     local db="${run}/db"
     if [[ ! -f "${db}.crt" ]]; then
@@ -212,6 +255,17 @@ helm-control-port pci 0000:00:03.0
 helm-disk pci 0000:00:04.0
 CONF
     local pages=$(((seat_memory + 1023) / 1024 + 1))
+    if ((storage_vm)); then
+        # Slot 4 and two functions, as hull/storage-vm-smoke.sh's; the
+        # drive and the storage network function are L1's 00:05.0 and
+        # 00:06.0 (l1_args), each alone in its IOMMU group on the root bus.
+        cat >>"${run}/hull.conf" <<CONF
+storage-vm 1 cpus ${sv_cpus} memory ${sv_memory} slot 4 functions 2
+storage-vm-drive 1 pci 0000:00:05.0
+storage-vm-net 1 pci 0000:00:06.0 address 10.0.3.15/24 gateway 10.0.3.2
+CONF
+        pages=$((pages + (sv_memory + 1023) / 1024))
+    fi
     "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --out "${run}/kernel-hull" --variant hull \
         --build -j "${jobs}"
     head -c 4096 /dev/zero >"${run}/guest-firmware"
@@ -226,7 +280,7 @@ CONF
     "${REPO_DIR}/hull/build-installer.sh" --bin-dir "${bin_dir}" \
         --hull-image-dir "${run}/hull-image" --helm-guest "${run}/helm-guest/helm-guest.raw" \
         --helm-guest-descriptor "${run}/helm-guest/helm-guest.raw.akhi.raw" \
-        --out "${run}/installer" --initramfs-only
+        "${installer_sv[@]+"${installer_sv[@]}"}" --out "${run}/installer" --initramfs-only
 
     local qemu accel="tcg" fw_code fw_vars
     qemu="$(qemu_bin)"
@@ -240,6 +294,7 @@ CONF
         printf 'KVM_QEMU=%q\nKVM_ACCEL=%q\n' "${qemu}" "${accel}"
         printf 'KVM_FW_CODE=%q\nKVM_FW_VARS=%q\n' "${fw_code}" "${fw_vars}"
         printf 'KVM_MEM=%q\nKVM_CPUS=%q\n' "${mem}" "${cpus}"
+        printf 'KVM_STORAGE_VM=%q\n' "${storage_vm}"
     } >"$(env_file)"
     log "kvm mode built in ${run} (L1 on ${accel})"
 }
@@ -275,6 +330,18 @@ l1_args() {
         -device "virtio-net-pci,netdev=ctl,mac=${control_mac},bus=pcie.0,addr=0x3,disable-legacy=on,iommu_platform=on"
         -drive "file=${run}/helm-disk.img,format=raw,if=none,id=helm"
         -device "virtio-blk-pci,drive=helm,bus=pcie.0,addr=0x4,disable-legacy=on,iommu_platform=on"
+    )
+    if [[ "${KVM_STORAGE_VM:-0}" == 1 ]]; then
+        # Storage VM 1's drive and NIC, both passed through by VFIO: the
+        # storage VM's SPDK drives the NVMe from user space (an emulated
+        # NVMe device honours the vIOMMU on its own), its kernel the NIC
+        # (iommu_platform=on, as the helm guest's).
+        a+=(-drive "file=${run}/storage-drive.img,format=raw,if=none,id=sv1d0"
+            -device "nvme,serial=aksvdrive0,drive=sv1d0,bus=pcie.0,addr=0x5"
+            -netdev "user,id=sv1n,net=10.0.3.0/24,restrict=on"
+            -device "virtio-net-pci,netdev=sv1n,bus=pcie.0,addr=0x6,disable-legacy=on,iommu_platform=on")
+    fi
+    a+=(
         -display none -no-reboot -monitor none
         -serial "file:${run}/console.log"
     )
@@ -309,8 +376,9 @@ wait_console() {
 cmd_install() {
     load_env
     pid_running l1 && die "L1 is running: 'harbor/kvm.sh down' first"
-    rm -f "${run}/helm-disk.img" "${run}/console.log"
+    rm -f "${run}/helm-disk.img" "${run}/storage-drive.img" "${run}/console.log"
     truncate -s 10G "${run}/helm-disk.img"
+    [[ "${KVM_STORAGE_VM:-0}" == 1 ]] && truncate -s 1G "${run}/storage-drive.img"
     cp "${KVM_FW_VARS}" "${run}/vars.fd"
     local a=()
     mapfile -t a < <(l1_args install)
@@ -404,6 +472,20 @@ cmd_smoke() {
     log "ok: helm guest 1 booted and was promoted"
     wait_console "hull-agent: helm mailbox: connected"
     log "ok: its helm dialled the mailbox"
+    if [[ "${KVM_STORAGE_VM:-0}" == 1 ]]; then
+        # hull-init prints its image check before the agent starts, so
+        # it is on the console by now.
+        wait_console "hull-init: storage VM 1 image version .* matches its descriptor" 10
+        log "ok: slot A's storage VM image matches its descriptor"
+        wait_console "hull-agent: storage VM 1 up"
+        log "ok: storage VM 1 booted under Cloud Hypervisor"
+        wait_console "ak-storage-vm: drive .* is nvme0n1"
+        wait_console "ak-storage-vm: storage network on .* 10.0.3.15/24"
+        wait_console "ak-storage-vm: .*function\\(s\\), 1 drive\\(s\\), .*serving"
+        log "ok: oar-blk serves in it, with L1's NVMe drive under SPDK"
+        wait_console "hull-agent: storage VM 1 heartbeat"
+        log "ok: its heartbeat reaches hull"
+    fi
     log "kvm smoke passed"
 }
 

@@ -35,9 +35,11 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "helm/mailbox.hpp"
@@ -64,6 +66,9 @@ struct StorageVmHostConfig {
     std::vector<std::uint8_t> numbers;  // the storage VMs in hull.conf
     // Bound on the CONNECT to a storage VM's sideband port.
     std::chrono::milliseconds connect_timeout{std::chrono::seconds{2}};
+    // One line per storage VM event: up, its first heartbeat after each
+    // boot, recovered, lost (hull-agent's log; harbor waits on them).
+    std::function<void(const std::string&)> log{};
 };
 
 struct StorageVmHostStats {
@@ -120,11 +125,13 @@ private:
     struct Heartbeat {
         Fd listener;
         Fd connection;
+        bool beaten{false};  // a beat came since this boot
     };
 
     auto accept(Sideband& s) -> void;
     auto listen_heartbeat(std::uint8_t number, const std::filesystem::path& vsock) -> void;
     auto read_heartbeats() -> void;
+    auto say(const std::string& line) const -> void;
 
     StorageVmHostConfig _config;
     StorageVmSupervisor* _vms;

@@ -29,6 +29,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -215,7 +216,12 @@ struct Harness {
         vms,
         relays,
         numbers};
-    ak::hull::StorageVmHost host{{.numbers = numbers, .connect_timeout = 2s}, vms, attach};
+    std::vector<std::string> logs;
+    ak::hull::StorageVmHost host{{.numbers = numbers,
+                                  .connect_timeout = 2s,
+                                  .log = [this](const std::string& line) { logs.push_back(line); }},
+                                 vms,
+                                 attach};
 
     [[nodiscard]] auto sideband_path() const -> std::string {
         return ak::hull::hybrid_vsock_port_path(helm_vsock,
@@ -386,4 +392,13 @@ BOOST_AUTO_TEST_CASE(heartbeats_reach_the_supervisor_and_a_loss_is_a_fault,
     BOOST_TEST(faults[0].slot == 10);
     BOOST_TEST((faults[0].detail >> 32U) == 1U);  // exited
     BOOST_TEST(h.host.take_faults().empty());
+    // hull-agent's log, which harbor's storage smoke waits on.
+    const auto logged = [&](std::string_view prefix) {
+        return std::ranges::any_of(h.logs,
+                                   [&](const std::string& l) { return l.starts_with(prefix); });
+    };
+    BOOST_TEST(logged("storage VM 2 up"));
+    BOOST_TEST(logged("storage VM 2 heartbeat"));
+    BOOST_TEST(logged("storage VM 2 lost: exited"));
+    BOOST_TEST(std::ranges::count(h.logs, std::string{"storage VM 2 heartbeat"}) == 1);
 }

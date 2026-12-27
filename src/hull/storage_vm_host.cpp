@@ -142,7 +142,16 @@ auto StorageVmHost::read_heartbeats() -> void {
         }
         if (beat) {
             _vms->note_heartbeat(number);
+            if (!std::exchange(h.beaten, true)) {
+                say("storage VM " + std::to_string(number) + " heartbeat");
+            }
         }
+    }
+}
+
+auto StorageVmHost::say(const std::string& line) const -> void {
+    if (_config.log) {
+        _config.log(line);
     }
 }
 
@@ -160,9 +169,12 @@ auto StorageVmHost::step() -> void {
             }
             _up[up->number] = up->vsock_socket;
             listen_heartbeat(up->number, up->vsock_socket);
+            say("storage VM " + std::to_string(up->number) + (up->restarted ? " up again" : " up"));
         } else {
             const auto& lost = std::get<StorageVmLost>(e);
             const auto number = lost.number;
+            say("storage VM " + std::to_string(number) + " lost: " + to_string(lost.reason) +
+                ", wait status " + std::to_string(lost.wait_status));
             _up.erase(number);
             _heartbeats.erase(number);
             _faults.push_back(helm::mailbox::HostFault{
@@ -184,6 +196,7 @@ auto StorageVmHost::step() -> void {
         if (_vms->state(number) == proto::StorageVmState::recovering &&
             _attach->disconnected(number) == 0) {
             _vms->note_recovered(number);
+            say("storage VM " + std::to_string(number) + " recovered");
         }
     }
     for (auto& s : _sidebands) {

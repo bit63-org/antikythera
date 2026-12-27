@@ -755,12 +755,15 @@ auto LvolBackend::finished(std::unique_ptr<Request> r) -> void {
         --_outstanding;
     }
     const std::uint64_t one = 1;
-    static_cast<void>(::write(_wake_fd, &one, sizeof(one)));
+    // A failed eventfd write only loses a wake the next poll covers;
+    // a cast to void does not silence warn_unused_result under
+    // _FORTIFY_SOURCE, so keep the result.
+    [[maybe_unused]] const auto written = ::write(_wake_fd, &one, sizeof(one));
 }
 
 auto LvolBackend::poll() -> bool {
     std::uint64_t v = 0;
-    static_cast<void>(::read(_wake_fd, &v, sizeof(v)));
+    [[maybe_unused]] const auto got = ::read(_wake_fd, &v, sizeof(v));
     std::vector<std::unique_ptr<Request>> ready;
     {
         const std::lock_guard lock{_mutex};

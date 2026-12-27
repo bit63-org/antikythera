@@ -30,11 +30,15 @@
 #include "oar/blk/volume_engine.hpp"
 #include "proto/storage_vm_layout.hpp"
 #include "hold_test_support.hpp"
+#include "image_test_support.hpp"
+#include "objstore/chunk_cache.hpp"
+#include "objstore/fetcher.hpp"
 #include "spdk_test_app.hpp"
 
 namespace blk = ak::oar::blk;
 namespace sb = ak::oar::blk::spdk;
 namespace oar = ak::helm::oar;
+namespace objstore = ak::objstore;
 using oar::Status;
 using Store = std::unique_ptr<sb::VolumeStore>;
 
@@ -60,6 +64,8 @@ constexpr std::uint64_t vol_a = 0x0123456789abcdefULL;
 constexpr std::uint64_t vol_b = 0x42;
 constexpr std::uint64_t capacity_sectors = 16U * 1024U * 2U;  // 16 MiB
 constexpr std::uint16_t functions = 4;
+constexpr std::uint16_t image_store_id = 4;
+constexpr std::string_view image_prefix = "images";
 
 struct Global {
     std::unique_ptr<ak::test::SpdkApp> app = std::make_unique<ak::test::SpdkApp>(config);
@@ -98,13 +104,33 @@ auto runner() -> sb::SpdkRun {
 struct Role {
     std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("ak-storage-role-" + std::to_string(::getpid()));
+    // Image volumes' store, chunk cache and fetcher (with `images`).
+    ak::test::MemoryStore store;
+    std::unique_ptr<objstore::ChunkCache> cache;
+    std::unique_ptr<objstore::Fetcher> fetcher;
     std::unique_ptr<sb::StorageRole> role;
     std::vector<std::byte> wrapped = std::vector<std::byte>(95, std::byte{0x5A});
     std::array<std::byte, ak::helm::volume_key_size> key{};
 
     // With `tls`, network volumes too, as this (compute) server.
     explicit Role(sb::StorageVmEndpoints* endpoints = nullptr,
-                  std::optional<ak::tls::Config> tls = std::nullopt) {
+                  std::optional<ak::tls::Config> tls = std::nullopt, bool images = false) {
+        blk::ImageSources sources{};
+        if (images) {
+            std::filesystem::create_directories(dir / "cache");
+            auto c = objstore::ChunkCache::create(dir / "cache", std::uint64_t{16} << 20U);
+            BOOST_REQUIRE(c.has_value());
+            cache = std::move(*c);
+            fetcher = objstore::Fetcher::create(store, {.workers = 2,
+                                                        .deadline = std::chrono::milliseconds{2000},
+                                                        .attempts = 2,
+                                                        .backoff = std::chrono::milliseconds{1},
+                                                        .max_queued_prefetch = 8});
+            sources.stores[image_store_id] = {
+                .store = &store, .fetcher = fetcher.get(), .prefix = std::string{image_prefix}};
+            sources.cache = cache.get();
+            sources.manifest_deadline = std::chrono::milliseconds{1000};
+        }
         std::vector<Store> stores;
         stores.push_back(init("DriveA"));
         stores.push_back(init("DriveB"));
@@ -118,7 +144,8 @@ struct Role {
                  network ? blk::VerifyConfig{ak::test::verify_good_sig} : blk::VerifyConfig{},
              .storage_tls = std::move(tls),
              .initiator = {},
-             .khold_initiator = {}},
+             .khold_initiator = {},
+             .images = std::move(sources)},
             std::move(stores), *g->worker, runner());
         BOOST_REQUIRE(role);
         for (std::size_t i = 0; i < key.size(); ++i) {
@@ -140,6 +167,16 @@ struct Role {
                                     .capacity_sectors = capacity_sectors,
                                     .block_size = 4096,
                                     .wrapped_key = wrapped});
+    }
+    auto create_image(std::uint64_t volume, const objstore::ImageDigest& name,
+                      std::uint16_t store_id = image_store_id) -> Status {
+        return role->create_volume({.volume_id = volume,
+                                    .owner_vm = owner,
+                                    .capacity_sectors = capacity_sectors,
+                                    .block_size = 4096,
+                                    .wrapped_key = {},
+                                    .image_store = store_id,
+                                    .image_name = name});
     }
     auto prepare(std::uint16_t fn, std::uint64_t volume, std::uint64_t vm = owner,
                  std::optional<ak::proto::GuestBlockInterface> interface =
@@ -165,7 +202,8 @@ struct Role {
                                       .verify_config = {},
                                       .storage_tls = {},
                                       .initiator = {},
-                                      .khold_initiator = {}},
+                                      .khold_initiator = {},
+                                      .images = {}},
                                      fn) /
                "cntrl";
     }
@@ -245,7 +283,7 @@ BOOST_AUTO_TEST_CASE(refusals) {
                                        .capacity_sectors = capacity_sectors,
                                        .block_size = 4096,
                                        .wrapped_key = r.wrapped,
-                                       .image_store = 2}) == Status::unsupported));
+                                       .image_store = 2}) == Status::unsupported));  // no images
     // The failed prepares left nothing open: the owner's goes through.
     BOOST_TEST((r.prepare(0, vol_b) == Status::ok));
     // Deleting an attached volume closes its function first.
@@ -315,8 +353,8 @@ auto prepare_net(Role& r, std::uint16_t fn) -> Status {
 
 // One request through the volume's AK bdev engine, as the NVMe target
 // would submit it.
-auto io(std::uint64_t volume, blk::IoType type, std::uint64_t block, std::vector<std::byte>& buf)
-    -> blk::IoStatus {
+auto io(std::uint64_t volume, blk::IoType type, std::uint64_t block, std::vector<std::byte>& buf,
+        std::size_t block_size = 512) -> blk::IoStatus {
     sb::AkBdev* ak = nullptr;
     g->app->run([&] { ak = sb::AkBdev::find("ak-" + sb::volume_id_text(volume)); });
     BOOST_REQUIRE(ak != nullptr);
@@ -324,7 +362,7 @@ auto io(std::uint64_t volume, blk::IoType type, std::uint64_t block, std::vector
     auto f = done.get_future();
     ak->engine().submit({.type = type,
                          .offset_blocks = block,
-                         .num_blocks = buf.size() / 512,
+                         .num_blocks = buf.size() / block_size,
                          .iov = {{.iov_base = buf.data(), .iov_len = buf.size()}},
                          .done = [&done](blk::IoStatus st) { done.set_value(st); }});
     return f.get();
@@ -430,4 +468,108 @@ BOOST_AUTO_TEST_CASE(network_volume_refusals) {
                          .attachment_id = ak::test::net_attachment,
                          .generation = 2,
                          .interface = ak::proto::GuestBlockInterface::nvme}}) == Status::failed));
+}
+
+// ---- image volumes (task 10c) ----------------------------------------------
+
+namespace {
+
+constexpr std::uint64_t vol_img = 0x501;
+constexpr std::size_t img_block = 4096;
+constexpr std::uint64_t image_blocks = 24;  // 96 KiB: a 64 KiB chunk and a 32 KiB tail
+constexpr std::uint64_t far_block = 1000;   // past the image: zeros
+
+auto image_raw() -> std::vector<std::byte> {
+    std::vector<std::byte> raw(image_blocks * img_block);
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        raw[i] = static_cast<std::byte>((i / img_block) + 1);
+    }
+    return raw;
+}
+
+auto read_block(std::uint64_t volume, std::uint64_t block) -> std::vector<std::byte> {
+    std::vector<std::byte> buf(img_block);
+    BOOST_TEST((io(volume, blk::IoType::read, block, buf, img_block) == blk::IoStatus::ok));
+    return buf;
+}
+
+auto image_block(std::uint64_t block) -> std::vector<std::byte> {
+    return std::vector<std::byte>(img_block, static_cast<std::byte>(block + 1));
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(an_image_volume_with_its_overlay_on_the_drive) {
+    BOOST_TEST_REQUIRE(g->app->ok());
+    Role r{nullptr, std::nullopt, true};
+    const auto name = ak::test::publish_image(r.store, image_prefix, image_raw(), img_block);
+    BOOST_TEST((r.create_image(vol_img, name) == Status::ok));
+    BOOST_TEST((r.create_image(vol_img, name) == Status::failed));        // never overwritten
+    BOOST_TEST((r.create_image(vol_b, name, 9) == Status::unsupported));  // no such store
+    BOOST_TEST((r.role->volumes() == std::vector<std::uint64_t>{vol_img}));
+
+    BOOST_TEST((r.prepare(0, vol_img, other_vm) == Status::failed));  // not the owner
+    BOOST_REQUIRE(r.prepare(0, vol_img) == Status::ok);
+    BOOST_TEST((r.prepare(1, vol_img) == Status::busy));
+    // A plain image takes no image key.
+    const std::array<std::byte, 64> k_img_bytes{};
+    const blk::XtsKey k_img{k_img_bytes};
+    BOOST_TEST(
+        (r.role->deliver_key({.fn = 0, .volume_id = vol_img, .key = r.key, .image_key = k_img}) ==
+         Status::failed));
+    BOOST_TEST(!engine_of(vol_img));
+    BOOST_REQUIRE(r.deliver(0, vol_img) == Status::ok);
+    BOOST_TEST(engine_of(vol_img));
+
+    BOOST_TEST((read_block(vol_img, 3) == image_block(3)));
+    BOOST_TEST((read_block(vol_img, 20) == image_block(20)));
+    BOOST_TEST((read_block(vol_img, far_block) == std::vector<std::byte>(img_block)));
+    // Writes land in the overlay on the drive and read back.
+    auto mine = std::vector<std::byte>(img_block, std::byte{0xEE});
+    BOOST_TEST((io(vol_img, blk::IoType::write, 3, mine, img_block) == blk::IoStatus::ok));
+    BOOST_TEST((io(vol_img, blk::IoType::write, far_block, mine, img_block) == blk::IoStatus::ok));
+    BOOST_TEST((read_block(vol_img, 3) == mine));
+    BOOST_TEST((read_block(vol_img, far_block) == mine));
+
+    // drop_key takes the overlay with the key: the image is as it was.
+    BOOST_TEST((r.role->drop_key({.fn = 0, .volume_id = vol_img}) == Status::ok));
+    BOOST_TEST(!engine_of(vol_img));
+    BOOST_REQUIRE(r.deliver(0, vol_img) == Status::ok);
+    BOOST_TEST((read_block(vol_img, 3) == image_block(3)));
+    BOOST_TEST((read_block(vol_img, far_block) == std::vector<std::byte>(img_block)));
+
+    // So does cleaning, and the next attachment starts from the image.
+    BOOST_TEST((io(vol_img, blk::IoType::write, 3, mine, img_block) == blk::IoStatus::ok));
+    BOOST_TEST((r.clean(0) == Status::ok));
+    BOOST_REQUIRE(r.prepare(1, vol_img) == Status::ok);
+    BOOST_REQUIRE(r.deliver(1, vol_img) == Status::ok);
+    BOOST_TEST((read_block(vol_img, 3) == image_block(3)));
+    BOOST_TEST((io(vol_img, blk::IoType::write, 5, mine, img_block) == blk::IoStatus::ok));
+
+    // A local volume beside it on the same drives.
+    BOOST_TEST((r.create(vol_a) == Status::ok));
+    BOOST_TEST((r.prepare(2, vol_a) == Status::ok));
+    BOOST_TEST((r.deliver(2, vol_a) == Status::ok));
+    BOOST_TEST(
+        (r.role->deliver_key({.fn = 2, .volume_id = vol_a, .key = r.key, .image_key = k_img}) ==
+         Status::failed));  // a local volume takes no image key
+    BOOST_TEST((r.clean(2) == Status::ok));
+    BOOST_TEST((r.role->delete_volume({.volume_id = vol_a}) == Status::ok));
+
+    // Deleting the attached image volume closes its function first.
+    BOOST_TEST((r.role->delete_volume({.volume_id = vol_img}) == Status::ok));
+    BOOST_TEST(r.role->volumes().empty());
+    BOOST_TEST((r.deliver(1, vol_img) == Status::busy));
+}
+
+BOOST_AUTO_TEST_CASE(an_image_volume_whose_image_is_gone) {
+    BOOST_TEST_REQUIRE(g->app->ok());
+    Role r{nullptr, std::nullopt, true};
+    objstore::ImageDigest missing{};
+    missing.fill(std::byte{7});
+    BOOST_TEST((r.create_image(vol_img, missing) == Status::ok));  // checked on attach
+    BOOST_TEST((r.prepare(0, vol_img) == Status::failed));
+    // The failed prepare closed the volume again.
+    BOOST_TEST((r.prepare(0, vol_img) == Status::failed));
+    BOOST_TEST((r.role->delete_volume({.volume_id = vol_img}) == Status::ok));
 }

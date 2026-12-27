@@ -11,6 +11,7 @@
 //                 [--sideband-unix PATH] [--no-notify]
 //                 [--server-id N --controller-key ID:HEX [--controller-key ID:HEX ...]
 //                  --storage-ca FILE --storage-key FILE --storage-cert FILE]
+//                 [--image-cache DIR [--image-cache-bytes N] --image-store ID=PATH ...]
 //
 // --spdk-config is SPDK's JSON configuration: it attaches the drives
 // (bdev_nvme_attach_controller over the passed-through NVMe functions)
@@ -37,6 +38,14 @@
 // the role's ECDSA key (made on first start, 0600) and --storage-cert
 // where the certificate helm enrolls goes. Without them the role refuses
 // network attachments.
+//
+// Image volumes (task 10), as ak-oar-blk takes them: each --image-store
+// names an object store by the ID volumes carry and the file configuring
+// it (image_store_config.hpp); --image-cache is the directory of the chunk
+// cache they share, --image-cache-bytes its budget (default 1 GiB). Each
+// attachment's overlay is the volume's own data area on the drive. Boot
+// mode has no image stores yet: the image carries no store configuration
+// or credentials (a gap noted in tasks.md).
 //
 //   ak-storage-vm --boot [--cmdline FILE] [--pci-root DIR]
 //
@@ -81,6 +90,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <print>
@@ -92,6 +102,8 @@
 
 #include "hull/cell_keys.hpp"
 #include "hull/host_setup.hpp"
+#include "objstore/chunk_cache.hpp"
+#include "oar/blk/image_volumes.hpp"
 #include "oar/blk/spdk/storage_vm_service.hpp"
 #include "oar/blk/spdk/storage_vm_trust.hpp"
 #include "oar/blk/storage_vm_net.hpp"
@@ -135,6 +147,10 @@ struct Options {
     std::vector<ak::hull::ControllerKey> keys;
     std::string storage_ca, storage_key, storage_cert;
     std::string storage_ca_pem;  // --boot: the image's, in place of --storage-ca
+    // Image volumes.
+    std::string image_cache;
+    std::uint64_t image_cache_bytes{std::uint64_t{1} << 30U};
+    std::map<std::uint16_t, std::string> image_stores;
 };
 
 constexpr std::string_view boot_reactor_mask = "0x2";  // vCPU 1
@@ -153,6 +169,7 @@ auto usage() -> int {
                  "       [--pci-root DIR] [--sideband-unix PATH] [--no-notify]\n"
                  "       [--server-id N --controller-key ID:HEX [...] --storage-ca FILE\n"
                  "        --storage-key FILE --storage-cert FILE]\n"
+                 "       [--image-cache DIR [--image-cache-bytes N] --image-store ID=PATH ...]\n"
                  "   or: {} --boot [--cmdline FILE] [--pci-root DIR]",
                  log_name, log_name);
     return exit_usage;
@@ -238,6 +255,24 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             o.storage_key = value;
         } else if (arg == "--storage-cert") {
             o.storage_cert = value;
+        } else if (arg == "--image-cache") {
+            o.image_cache = value;
+        } else if (arg == "--image-cache-bytes") {
+            const auto n = parse_u64(value, UINT64_MAX);
+            if (!n || *n == 0) {
+                return std::nullopt;
+            }
+            o.image_cache_bytes = *n;
+        } else if (arg == "--image-store") {
+            const auto eq = value.find('=');
+            const auto id = eq == std::string_view::npos
+                                ? std::nullopt
+                                : parse_u64(value.substr(0, eq), UINT16_MAX);
+            if (!id || *id == 0 || eq + 1 == value.size() ||
+                !o.image_stores.emplace(static_cast<std::uint16_t>(*id), value.substr(eq + 1))
+                     .second) {
+                return std::nullopt;
+            }
         } else {
             return std::nullopt;
         }
@@ -249,8 +284,11 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
     if (any_network && !all_network) {
         return std::nullopt;
     }
+    if (o.image_stores.empty() != o.image_cache.empty()) {
+        return std::nullopt;  // both or neither
+    }
     if (o.boot) {
-        if (any_network) {
+        if (any_network || !o.image_cache.empty()) {
             return std::nullopt;
         }
         // Everything else comes from the image and hull's command line.
@@ -473,6 +511,38 @@ auto network_volumes(const Options& o) -> std::expected<NetworkVolumes, std::str
     return n;
 }
 
+// Image volumes' stores and their shared chunk cache; they outlive the
+// service.
+struct ImageVolumes {
+    std::unique_ptr<ak::objstore::ChunkCache> cache;
+    std::map<std::uint16_t, ak::oar::blk::LoadedImageStore> loaded;
+    ak::oar::blk::ImageSources sources;
+};
+
+// What failed.
+auto image_volumes(const Options& o, ImageVolumes& out) -> std::expected<void, std::string> {
+    if (o.image_cache.empty()) {
+        return {};
+    }
+    auto c = ak::objstore::ChunkCache::create(o.image_cache, o.image_cache_bytes);
+    if (!c) {
+        return std::unexpected(
+            std::format("image cache {}: {}", o.image_cache, std::strerror(c.error())));
+    }
+    out.cache = std::move(*c);
+    for (const auto& [id, path] : o.image_stores) {
+        auto loaded = ak::oar::blk::load_image_store(path);
+        if (!loaded) {
+            return std::unexpected(std::format("image store {}: {}", id, loaded.error()));
+        }
+        auto& l = out.loaded.emplace(id, std::move(*loaded)).first->second;
+        out.sources.stores[id] = {
+            .store = l.store.get(), .fetcher = l.fetcher.get(), .prefix = l.prefix};
+    }
+    out.sources.cache = out.cache.get();
+    return {};
+}
+
 // The control thread: everything but SPDK's own reactor.
 auto control(Context& ctx, spdk_thread* app) -> void {
     const Options& o = ctx.opts;
@@ -505,6 +575,14 @@ auto control(Context& ctx, spdk_thread* app) -> void {
             static_cast<void>(std::signal(SIGPIPE, SIG_IGN));
         }
     }
+    ImageVolumes images;
+    if (!ctx.stop.load()) {
+        if (auto ok = image_volumes(o, images); !ok) {
+            std::println(stderr, "{}: {}", log_name, ok.error());
+            ctx.exit_code = EXIT_FAILURE;
+            ctx.stop.store(true);
+        }
+    }
     if (!ctx.stop.load()) {
         auto service = sb::StorageVmService::start(
             {.functions = o.functions,
@@ -522,7 +600,8 @@ auto control(Context& ctx, spdk_thread* app) -> void {
                       .timeout = {}},
              .server_id = o.server_id.value_or(0),
              .verify_config = std::move(verify),
-             .identity = identity ? &*identity : nullptr},
+             .identity = identity ? &*identity : nullptr,
+             .images = images.sources},
             app);
         const int listener = service ? listen_sideband(o.sideband_unix) : -1;
         if (service) {
@@ -537,8 +616,9 @@ auto control(Context& ctx, spdk_thread* app) -> void {
             std::println(stderr, "{}: sideband listen: {}", log_name, std::strerror(errno));
             ctx.exit_code = EXIT_FAILURE;
         } else {
-            std::println(stderr, "{}: {} function(s), {} drive(s), serving", log_name, o.functions,
-                         o.drives.size() + o.format_drives.size());
+            std::println(stderr, "{}: {} function(s), {} drive(s), {} image store(s), serving",
+                         log_name, o.functions, o.drives.size() + o.format_drives.size(),
+                         o.image_stores.size());
             (*service)->serve(listener, ctx.stop, [&notify] {
                 if (notify < 0 || !hung_up(notify)) {
                     return;

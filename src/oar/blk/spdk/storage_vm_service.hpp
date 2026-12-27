@@ -64,6 +64,9 @@ struct StorageVmServiceConfig {
     std::uint64_t server_id{0};
     VerifyConfig verify_config;
     tls::RoleIdentity* identity{nullptr};
+    // Image volumes (task 10): the stores and chunk cache, which must
+    // outlive the service (no cache: none).
+    ImageSources images{};
 };
 
 class StorageVmService {

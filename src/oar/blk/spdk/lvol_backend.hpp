@@ -13,7 +13,11 @@
 //              (reads as zeros) until written
 //
 // so a local volume has one format whether it sits in a file or on a
-// drive.
+// drive. An image volume (task 10, Requirement 5.4) is laid out the same:
+// its header names the image, and its data area is the overlay of the
+// attachment that has it open (backend_overlay_storage over its
+// LvolBackend): thin, so it holds only what the guest wrote, discarded
+// with the attachment's key and again when the next attachment opens it.
 //
 // The store is an SPDK blobstore on the drive's bdev, typed "ak-volumes"
 // so a store of anything else is never loaded as one; each volume is a
@@ -74,7 +78,6 @@ inline constexpr std::uint32_t default_cluster_bytes = 1U << 20U;
 struct LvolFailure {
     enum class Kind : std::uint8_t {
         bad_metadata,   // see `metadata`
-        image_volume,   // an image volume's header: no data to serve here
         exists,         // create(): the volume ID is taken
         not_found,      // open()/erase(): no such volume
         busy,           // open()/erase(): the volume is open

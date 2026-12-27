@@ -115,8 +115,6 @@ auto to_string(LvolFailure::Kind k) noexcept -> const char* {
     switch (k) {
         case LvolFailure::Kind::bad_metadata:
             return "bad_metadata";
-        case LvolFailure::Kind::image_volume:
-            return "image_volume";
         case LvolFailure::Kind::exists:
             return "exists";
         case LvolFailure::Kind::not_found:
@@ -256,9 +254,6 @@ struct VolumeStore::Ops {
     // divide the volume's logical block, and the blob must hold it all.
     static auto fits(VolumeStore& s, spdk_blob* blob, const VolumeMetadata& m)
         -> std::expected<void, LvolFailure> {
-        if (m.image) {
-            return failure(LvolFailure::Kind::image_volume);
-        }
         if (m.logical_block_size % spdk_bs_get_io_unit_size(s._bs) != 0) {
             return std::unexpected(LvolFailure{.kind = LvolFailure::Kind::bad_metadata,
                                                .metadata = MetadataError::bad_block_size});
@@ -385,10 +380,6 @@ auto VolumeStore::closed(std::uint64_t volume_id) -> void {
 }
 
 auto VolumeStore::create(const VolumeMetadata& m, BackendDone done) -> void {
-    if (m.image) {
-        done(failure(LvolFailure::Kind::image_volume));
-        return;
-    }
     auto block = encode_metadata(m);
     if (!block) {
         done(std::unexpected(

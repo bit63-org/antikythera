@@ -325,7 +325,7 @@ oar-blk's block layer.
     revoke the mapping under SPDK. hull-agent's StorageVmHost steps every
     100 ms while anything is releasing (the cleared word wakes no fd).
 
-- [ ] 10. Network and image back ends in the storage VM
+- [x] 10. Network and image back ends in the storage VM
   - storage network function (oar-net infrastructure NIC by default,
     VFIO port or VF as an option); khold and hold initiators; image
     volumes with the overlay on an lvol; local and network volumes side
@@ -348,6 +348,18 @@ oar-blk's block layer.
     with `AK_STORAGE_VM_CONTROLLER_KEYS` and `AK_STORAGE_CA_FILE` compiled
     in, takes network volumes with a storage key made under /run each
     boot. The QEMU smoke boots with a virtio-net NIC.
+  - Done (10c): image volumes in StorageRole. The image half of BlkRole
+    (`open_image`, `open_image_volume`, `load_image_store`) is
+    `oar/blk/image_volumes`, shared by both roles; the lvol store now
+    keeps image-volume headers, whose data area is the attachment's
+    overlay (`OverlayStorage`, `backend_overlay_storage` over the
+    volume's LvolBackend; `LazyImageParams.overlay_storage`). Each image
+    function's engine has its own backend worker, the manifest fetch and
+    the key steps run on the sideband thread, and drop_key and cleaning
+    discard the overlay. ak-storage-vm takes `--image-cache`,
+    `--image-cache-bytes`, `--image-store ID=PATH`. Left as a gap: boot
+    mode has no image stores (the image carries no store configuration
+    or credentials; a later task must say where they come from).
 
 - [ ] 11. Restart and update
   - heartbeat and exit detection; fence and restart with the same drives

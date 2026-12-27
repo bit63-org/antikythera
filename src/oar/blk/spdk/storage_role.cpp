@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <format>
 #include <future>
+#include <limits>
 #include <optional>
 #include <system_error>
 #include <thread>
@@ -204,8 +205,9 @@ auto StorageRole::function_inventory() -> std::expected<oar::Inventory, oar::Sta
 
 auto StorageRole::expose(std::uint16_t fn, Function f, const AkBdevParams& params,
                          std::unique_ptr<BlockBackend> backend, Exposure where,
-                         std::move_only_function<void(Status)> finish) -> void {
-    auto ak = AkBdev::create(params, std::move(backend), _worker);
+                         BackendWorker& worker, std::move_only_function<void(Status)> finish)
+    -> void {
+    auto ak = AkBdev::create(params, std::move(backend), worker);
     if (!ak) {
         finish(Status::failed);
         return;
@@ -273,7 +275,10 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
     if (cfg->network()) {
         return prepare_network(fn, request, *cfg, std::move(where));
     }
-    return call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
+    // An image volume comes back open, to be built on this thread.
+    std::unique_ptr<LvolBackend> image_volume;
+    VolumeMetadata image_header{};
+    const Status status = call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
         if (_functions.contains(fn) || attached(volume)) {
             finish(Status::busy);
             return;
@@ -283,7 +288,8 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
             finish(Status::failed);
             return;
         }
-        store->open(volume, [this, fn, vm, volume, where = std::move(where),
+        // The caller waits for `finish`, so its locals outlive the open.
+        store->open(volume, [this, fn, vm, volume, &where, &image_header, &image_volume,
                              finish = std::move(finish)](auto opened) mutable {
             if (!opened) {
                 finish(opened.error().kind == LvolFailure::Kind::busy ? Status::busy
@@ -291,7 +297,8 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
                 return;
             }
             const VolumeMetadata m = (*opened)->metadata();
-            if (m.owner_vm != vm || m.logical_block_size == 0) {
+            if (m.owner_vm != vm || m.logical_block_size == 0 ||
+                (m.image && _config.images.cache == nullptr)) {
                 // Another VM's volume. Answer once the store has closed
                 // it, so the owner's prepare that may follow finds it free.
                 opened->reset();
@@ -301,6 +308,12 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
                         return s == nullptr || !s->is_open(volume);
                     },
                     [f = std::move(finish)]() mutable { f(Status::failed); });
+                return;
+            }
+            if (m.image) {
+                image_header = m;
+                image_volume = std::move(*opened);
+                finish(Status::ok);
                 return;
             }
             const AkBdevParams params{
@@ -321,10 +334,77 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
                        .khold = nullptr,
                        .attachment_id = 0,
                        .generation = 0};
-            expose(fn, std::move(f), params, std::move(*opened), std::move(where),
+            expose(fn, std::move(f), params, std::move(*opened), std::move(where), _worker,
                    std::move(finish));
         });
     });
+    if (status != Status::ok || !image_volume) {
+        return status;
+    }
+    return prepare_image(fn, vm, image_header, std::move(image_volume), std::move(where));
+}
+
+auto StorageRole::image_worker(std::uint16_t fn) -> BackendWorker* {
+    auto& w = _image_workers[fn];
+    if (!w) {
+        w = BackendWorker::create();
+    }
+    return w.get();
+}
+
+auto StorageRole::prepare_image(std::uint16_t fn, helm::VmId vm, const VolumeMetadata& m,
+                                std::unique_ptr<LvolBackend> volume, Exposure where)
+    -> oar::Status {
+    // The manifest fetch, and the overlay's discard of what an earlier
+    // attachment left, wait on the network and on the app thread: here,
+    // on the sideband thread. Failing drops the volume, which closes it.
+    BackendWorker* worker = image_worker(fn);
+    if (worker == nullptr) {
+        return Status::failed;
+    }
+    auto lazy =
+        open_image_volume(_config.images, m, {}, backend_overlay_storage(std::move(volume)));
+    if (!lazy) {
+        return Status::failed;
+    }
+    LazyImageBackend* image = lazy->get();
+    const auto id = m.volume_id;
+    return call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
+        // Image blocks are never freed, so the bdev offers no unmap.
+        const AkBdevParams params{
+            .name = "ak-" + volume_id_text(id),
+            .volume = {.block_size = m.logical_block_size,
+                       .num_blocks = m.capacity_sectors * sector_size / m.logical_block_size,
+                       .trim = false},
+            .uuid = {},
+            .read_only = false};
+        Function f{.vm = vm,
+                   .volume = id,
+                   .bdev = {},
+                   .ak = nullptr,
+                   .controller = nullptr,
+                   .virtio = nullptr,
+                   .network = nullptr,
+                   .hold = nullptr,
+                   .khold = nullptr,
+                   .attachment_id = 0,
+                   .generation = 0,
+                   .image = image};
+        expose(fn, std::move(f), params, std::move(*lazy), std::move(where), *worker,
+               std::move(finish));
+    });
+}
+
+auto StorageRole::keyed(std::uint16_t fn, helm::VolumeId volume) -> std::optional<Keyed> {
+    return call<std::optional<Keyed>>(
+        _run, [&](std::move_only_function<void(std::optional<Keyed>)> finish) {
+            const auto it = _functions.find(fn);
+            if (it == _functions.end() || it->second.volume != volume) {
+                finish(std::nullopt);
+                return;
+            }
+            finish(Keyed{.ak = it->second.ak, .image = it->second.image});
+        });
 }
 
 auto StorageRole::prepare_network(std::uint16_t fn, const oar::PrepareFunction& request,
@@ -369,7 +449,7 @@ auto StorageRole::prepare_network(std::uint16_t fn, const oar::PrepareFunction& 
                    .khold = att->khold,
                    .attachment_id = cfg.attachment_id,
                    .generation = cfg.generation};
-        expose(fn, std::move(f), params, std::move(att->backend), std::move(where),
+        expose(fn, std::move(f), params, std::move(att->backend), std::move(where), _worker,
                std::move(finish));
     });
 }
@@ -382,48 +462,82 @@ auto StorageRole::clean_function(const oar::CleanFunction& request) -> oar::Stat
         return Status::wrong_type;
     }
     const auto fn = request.fn;
+    drop_image_keys(fn);
     return call<Status>(_run, [this, fn](std::move_only_function<void(Status)> finish) {
         close(fn, [f = std::move(finish)]() mutable { f(Status::ok); });
     });
+}
+
+auto StorageRole::drop_image_keys(std::uint16_t fn) -> void {
+    // An image volume's overlay is discarded with its keys, before the
+    // engine closes (the discard waits for the app thread).
+    const auto k = call<Keyed>(_run, [&](std::move_only_function<void(Keyed)> finish) {
+        const auto it = _functions.find(fn);
+        finish(it == _functions.end() ? Keyed{}
+                                      : Keyed{.ak = it->second.ak, .image = it->second.image});
+    });
+    if (auto* image = k.image; image != nullptr) {
+        static_cast<void>(
+            k.ak->engine().with_backend([image](BlockBackend&) { image->drop_keys(); }));
+    }
 }
 
 auto StorageRole::deliver_key(const oar::DeliverKey& request) -> oar::Status {
     if (request.fn >= _config.functions) {
         return Status::unknown_function;
     }
-    if (request.image_key) {
-        return Status::failed;  // no image volumes here (task 10)
+    const auto k = keyed(request.fn, request.volume_id);
+    if (!k) {
+        return Status::busy;
     }
-    // The key is copied into the engine's slot during the step, while the
-    // caller's message still holds it.
-    const auto fn = request.fn;
-    return call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
-        const auto it = _functions.find(fn);
-        if (it == _functions.end() || it->second.volume != request.volume_id) {
-            finish(Status::busy);
-            return;
-        }
-        auto ok = it->second.ak->engine().deliver_key(request.key);
-        finish(ok ? Status::ok
-                  : (ok.error() == KeyError::occupied ? Status::busy : Status::failed));
-    });
+    // Only an image volume takes an image key.
+    if (request.image_key && k->image == nullptr) {
+        return Status::failed;
+    }
+    // The engine copies the key into its slot now, while the caller's
+    // message still holds it.
+    auto& engine = k->ak->engine();
+    if (auto ok = engine.deliver_key(request.key); !ok) {
+        return ok.error() == KeyError::occupied ? Status::busy : Status::failed;
+    }
+    if (k->image == nullptr) {
+        return Status::ok;
+    }
+    // An image volume's backend re-encrypts image blocks under the same
+    // key, decrypting an encrypted image's under K_img first; both hold
+    // the key or neither does, and the backend refuses a K_img for a
+    // plain image and its absence for an encrypted one.
+    std::optional<XtsKey> image_key;
+    if (request.image_key) {
+        image_key = *request.image_key;
+    }
+    bool loaded = false;
+    auto* image = k->image;
+    const bool ran = engine.with_backend(
+        [&](BlockBackend&) { loaded = image->load_keys(request.key, image_key).has_value(); });
+    if (!ran || !loaded) {
+        engine.drop_key();
+        static_cast<void>(engine.with_backend([image](BlockBackend&) { image->drop_keys(); }));
+        return Status::failed;
+    }
+    return Status::ok;
 }
 
 auto StorageRole::drop_key(const oar::DropKey& request) -> oar::Status {
     if (request.fn >= _config.functions) {
         return Status::unknown_function;
     }
-    const auto fn = request.fn;
-    const auto volume = request.volume_id;
-    return call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
-        const auto it = _functions.find(fn);
-        if (it == _functions.end() || it->second.volume != volume) {
-            finish(Status::busy);
-            return;
-        }
-        it->second.ak->engine().drop_key();
-        finish(Status::ok);
-    });
+    const auto k = keyed(request.fn, request.volume_id);
+    if (!k) {
+        return Status::busy;
+    }
+    auto& engine = k->ak->engine();
+    engine.drop_key();
+    if (auto* image = k->image; image != nullptr) {
+        // And the overlay with it.
+        static_cast<void>(engine.with_backend([image](BlockBackend&) { image->drop_keys(); }));
+    }
+    return Status::ok;
 }
 
 auto StorageRole::function_of(helm::VolumeId volume) -> Function* {
@@ -542,15 +656,22 @@ auto StorageRole::health() -> std::expected<oar::Health, oar::Status> {
 }
 
 auto StorageRole::create_volume(const oar::CreateVolume& request) -> oar::Status {
+    VolumeMetadata m{.volume_id = request.volume_id,
+                     .owner_vm = request.owner_vm,
+                     .capacity_sectors = request.capacity_sectors,
+                     .logical_block_size = request.block_size,
+                     .wrapped_key = {request.wrapped_key.begin(), request.wrapped_key.end()},
+                     .image = std::nullopt};
     if (request.image_store != 0) {
-        return Status::unsupported;  // image volumes: task 10
+        // A store this role knows; whether the image is there is checked
+        // when the volume is attached.
+        if (_config.images.cache == nullptr ||
+            request.image_store > std::numeric_limits<std::uint16_t>::max() ||
+            !_config.images.stores.contains(static_cast<std::uint16_t>(request.image_store))) {
+            return Status::unsupported;
+        }
+        m.image = ImageSource{.store_id = request.image_store, .name = request.image_name};
     }
-    const VolumeMetadata m{.volume_id = request.volume_id,
-                           .owner_vm = request.owner_vm,
-                           .capacity_sectors = request.capacity_sectors,
-                           .logical_block_size = request.block_size,
-                           .wrapped_key = {request.wrapped_key.begin(), request.wrapped_key.end()},
-                           .image = std::nullopt};
     return call<Status>(_run, [this, &m](std::move_only_function<void(Status)> finish) {
         if (store_of(m.volume_id) != nullptr) {
             finish(Status::failed);  // never overwrite

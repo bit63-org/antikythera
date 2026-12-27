@@ -877,6 +877,40 @@ BOOST_AUTO_TEST_CASE(a_restarted_storage_role_gets_its_attachments_again,
     BOOST_TEST(h.router.stats().attachments_lost == 3U);
 }
 
+BOOST_AUTO_TEST_CASE(virtio_blk_on_a_restarted_storage_vm_is_lost,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // storage-vm-nvme task 11c: the relay keeps the guest's device, but a
+    // virtio driver cannot recover lost ring state, so it is reported.
+    Helm h;
+    h.run(mb::CreateVm{.vm_id = vm_one, .vcpus = vcpus, .memory_mib = memory_mib});
+    h.run(mb::CreateVolume{.volume_id = vol_one, .owner_vm = vm_one, .size_gib = size_gib});
+    h.run(mb::AttachVolume{.volume_id = vol_one,
+                           .vm_id = vm_one,
+                           .device = blk(fn_one),
+                           .interface = mb::volume_interface_virtio_blk});
+    h.blk_role.prepared.clear();
+
+    // A software board's loss (a bare wait status): replayed, since hull
+    // re-plugs the board's functions and the guest starts the device afresh.
+    h.router.on_host_slot(host_slot(
+        mb::HostFault{.code = mb::FaultCode::device_lost, .slot = blk_slot, .detail = 9}));
+    h.router.replay_attachments(blk_slot);
+    BOOST_TEST(h.blk_role.prepared.size() == 1U);
+    BOOST_TEST(h.router.stats().attachments_replayed == 1U);
+
+    // A storage VM's (reason 1, exited, in the high word): reported.
+    h.reports.all.clear();
+    h.router.on_host_slot(host_slot(mb::HostFault{
+        .code = mb::FaultCode::device_lost, .slot = blk_slot, .detail = (1ULL << 32U) | 9U}));
+    h.reports.all.clear();
+    h.router.replay_attachments(blk_slot);
+    BOOST_TEST(h.blk_role.prepared.size() == 1U);
+    const auto faults = h.host_faults();
+    BOOST_REQUIRE(faults.size() == 1U);
+    BOOST_TEST(faults.at(0).detail == vol_one);
+    BOOST_TEST(h.router.stats().attachments_lost == 1U);
+}
+
 BOOST_AUTO_TEST_CASE(destroy_vm_deletes_its_image_volumes_unless_persisted,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     Helm h;

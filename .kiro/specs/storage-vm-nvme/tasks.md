@@ -391,11 +391,29 @@ oar-blk's block layer.
     An image volume cannot come back (its key lived only for the
     attachment, so its overlay is unreadable): it, and any attachment
     the new role refuses, is reported device_lost with the volume ID
-    for the controller to detach. Left: virtio-blk's away answers and
-    the migration paper check (11c); what triggers a planned update
-    (nothing stages a new storage VM image while hull runs yet), and
-    storage VM restarts in `helm_group_status` (its boards list has no
-    storage VM entry; that needs a report format change on both sides).
+    for the controller to detach.
+  - Done (11c): virtio-blk on a storage VM is reported device_lost on a
+    restart rather than replayed (coordinator's pick, 2026-12-27): the
+    relay keeps the guest's device, but unlike an NVMe driver resetting
+    a controller, Linux's virtio-blk cannot recover a device whose ring
+    state is gone, so a replayed function would leave its I/O hanging.
+    helm tells a storage VM's loss from a software board's by the
+    non-zero reason in the detail's high word (a board's is a bare wait
+    status, and hull re-plugs its functions, so those are replayed).
+    The vfio-user migration paper check is in the design ("Carrying
+    controller state"). Left, as follow-ups: virtio ring resume (below);
+    what triggers a planned update (nothing stages a new storage VM
+    image while hull runs yet); storage VM restarts in
+    `helm_group_status` (its boards list has no storage VM entry; that
+    needs a report format change on both sides); NIC functions on a
+    restarted oar-net board are not replayed.
+  - Follow-up (unscheduled): virtio-blk ring resume across a restart.
+    An SPDK `vfu_virtio` patch that re-enables each queue at a saved
+    position, an in-flight table per queue kept outside the storage VM
+    (hull-owned, mapped in like the record table, so a crash cannot
+    lose it), and the relay shadowing and replaying the driver's
+    common-configuration writes. Requests the old storage VM had taken
+    but not completed are run again from the table, in avail order.
 
 - [ ] 12. Phase 2 interrupts
   - the notify BAR (task 2's patch) wired by hull to each tenant's

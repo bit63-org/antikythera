@@ -578,6 +578,11 @@ public:
     // key lived only for that attachment and its overlay is unreadable
     // without it, so it is reported device_lost (detail = the volume ID)
     // for the controller to detach, as is any attachment the role refuses.
+    // So is a virtio-blk volume on a storage VM (hull's device_lost names
+    // a storage VM by a non-zero reason in the detail's high word): the
+    // relay keeps the guest's device across the restart, but the virtio
+    // driver cannot recover a device that lost its ring state the way an
+    // NVMe driver resets a controller (task 11c).
     auto replay_attachments(std::uint8_t slot) -> void;
 
     // A controller envelope (shape and server already checked by the
@@ -900,6 +905,7 @@ private:
         mailbox::AttachVolume command;  // as committed, for replay_attachments
     };
     std::map<VolumeId, Attachment> _attached;
+    std::set<std::uint8_t> _storage_vm_slots;  // hull named a storage VM's loss here
     std::map<VolumeId, NetworkVolume> _network;
     std::map<VolumeId, Conversion> _converting;        // by local volume
     std::map<std::uint32_t, std::uint64_t> _networks;  // vni -> applied map version

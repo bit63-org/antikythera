@@ -670,6 +670,10 @@ BOOST_AUTO_TEST_CASE(expectations_parse) {
     BOOST_TEST((std::get<harbor::ExpectOutcome>(ws).status == proto::CommandStatus::wrong_server));
     auto w = action("wait map_applied");
     BOOST_TEST((std::get<harbor::WaitReport>(w).kind == proto::ReportKind::map_applied));
+    auto s = action("sleep 250");
+    BOOST_TEST(std::get<harbor::SleepFor>(s).duration.count() == 250);
+    auto f = action("wait-file /run/harbor/go");
+    BOOST_TEST(std::get<harbor::WaitFile>(f).path == "/run/harbor/go");
 }
 
 BOOST_AUTO_TEST_CASE(frame_notices_parse) {
@@ -720,6 +724,9 @@ BOOST_AUTO_TEST_CASE(mistakes_are_named) {
         std::string::npos);
     BOOST_TEST(parse_error("expect fine").find("unknown status") != std::string::npos);
     BOOST_TEST(parse_error("wait forever").find("unknown report kind") != std::string::npos);
+    BOOST_TEST(parse_error("sleep").find("sleep: want MS") != std::string::npos);
+    BOOST_TEST(parse_error("sleep soon").find("sleep MS") != std::string::npos);
+    BOOST_TEST(parse_error("wait-file a b").find("wait-file: want PATH") != std::string::npos);
     BOOST_TEST(parse_error("map-update 5").find("map-update") != std::string::npos);
     BOOST_TEST(parse_error("map-update 5 1 0x10,02:00:00:00:00,fd00::1").find("MAC") !=
                std::string::npos);
@@ -859,6 +866,25 @@ BOOST_AUTO_TEST_CASE(drives_a_controller_link) {
     }
     BOOST_TEST(fake.last_seq.load() == 42U);
     BOOST_TEST(fake.problems.load() == 0);
+    // The last expect's outcome and round trip.
+    BOOST_REQUIRE(controller->last_outcome().has_value());
+    BOOST_TEST(controller->last_outcome()->seq == 42U);
+    BOOST_TEST(controller->last_outcome()->round_trip.count() > 0);
+
+    // sleep and wait-file keep the link served, and wait-file goes on
+    // once its file appears.
+    BOOST_REQUIRE(controller->run(action("sleep 50")).has_value());
+    const auto go =
+        std::filesystem::temp_directory_path() / ("ak-harbor-go-" + std::to_string(::getpid()));
+    std::filesystem::remove(go);
+    std::jthread toucher{[&go] {
+        std::this_thread::sleep_for(300ms);
+        std::ofstream{go} << "go\n";
+    }};
+    auto waited = controller->run(action("wait-file " + go.string()));
+    BOOST_TEST_REQUIRE(waited.has_value(), (waited ? std::string{} : waited.error()));
+    toucher.join();
+    std::filesystem::remove(go);
 
     // A wrong expectation fails with a message naming both statuses.
     auto wrong = controller->run(action("list-vms"));

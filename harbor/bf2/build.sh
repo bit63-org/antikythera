@@ -19,6 +19,8 @@
 #                         a helm.conf on the bluefield2 profile (below)
 #   OUT/installer/        card/build-installer.sh; the installer writes
 #                         /dev/vda, which is the card VM's eMMC
+#   OUT/hull-build/       with --hull: hull-init and hull-agent with
+#                         harbor's controller key compiled in
 #   OUT/hull/             with --hull: the host's signed hull UKI
 #                         (hull/build-image.sh, with OUT/db.key), on the
 #                         hull-packet kernel (OUT/kernel-hull), for
@@ -32,9 +34,10 @@
 #              ak-card-install, ak-card-pack)
 #   --sysroot  --arch's libraries and mkfs.fat (default /)
 #   --pack     a native ak-card-pack when --bin-dir is a cross build
-#   --hull     an x86_64 build tree's src/ (hull-init, hull-agent): also
-#              build the host's hull image. The host is x86_64 whatever
-#              --arch the card is
+#   --hull     an x86_64 build tree's src/: also build the host's hull
+#              image, with hull-init and hull-agent rebuilt in OUT/hull-build
+#              from that tree's compiler and build type plus harbor's
+#              controller key. The host is x86_64 whatever --arch the card is
 
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -214,9 +217,25 @@ pack_args=()
 # --host-mailbox e1000e) under its kernel driver: a BlueField-2 with no
 # virtio-net emulation, where hull reaches helm over AF_PACKET on the
 # ConnectX port (dpu-profiles Requirement 2, fallback). The guest firmware
-# is a stand-in: no tenant boots here.
+# is a stand-in: no tenant boots here. hull-agent only takes commands
+# signed by a controller key compiled into it (Requirement 4.1), so
+# hull-init and hull-agent are built again in OUT/hull-build, configured
+# like the --hull tree but with harbor's controller key (pki/controller-
+# ed25519.pem, which ak-test-controller signs with): the --hull tree itself
+# is left as it is, so no harbor key ends up in it.
 hull_args=()
 if [[ -n "${hull_bin}" ]]; then
+    hull_cache="$(dirname "${hull_bin}")/CMakeCache.txt"
+    [[ -f "${hull_cache}" ]] || die "--hull: no CMakeCache.txt above ${hull_bin}"
+    cache_value() { sed -n "s/^$1:[A-Z]*=//p" "${hull_cache}" | head -1; }
+    hull_cmake=(-DAK_TESTS=OFF "-DAK_HULL_CONTROLLER_KEYS=1:${signing_pub}")
+    [[ -n "$(cache_value CMAKE_GENERATOR)" ]] && hull_cmake+=(-G "$(cache_value CMAKE_GENERATOR)")
+    for v in CMAKE_BUILD_TYPE CMAKE_CXX_COMPILER CMAKE_C_COMPILER; do
+        [[ -n "$(cache_value "${v}")" ]] && hull_cmake+=("-D${v}=$(cache_value "${v}")")
+    done
+    cmake -S "${REPO_DIR}" -B "${out}/hull-build" "${hull_cmake[@]}" >/dev/null
+    cmake --build "${out}/hull-build" --parallel "${jobs}" --target hull-init hull-agent >/dev/null
+    hull_bin="${out}/hull-build/src"
     "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --variant hull-packet --arch x86_64 \
         --out "${out}/kernel-hull" --build -j "${jobs}"
     printf 'mailbox 8086:10d3 packet\nserver-id mailbox\n' >"${out}/hull.conf"

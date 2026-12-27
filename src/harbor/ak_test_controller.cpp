@@ -251,6 +251,13 @@ auto main(int argc, char** argv) -> int {
             std::cerr << script << ":" << line << ": " << ok.error() << "\n";
             return exit_failed;
         }
+        // Each expect's round trip, for harbor's load scenario (bluefield2
+        // task 11: the controller link and mailbox within their timeouts).
+        if (const auto& o = controller->last_outcome();
+            o && std::holds_alternative<ak::harbor::ExpectOutcome>(action)) {
+            std::cerr << "command " << o->seq << ": round trip " << o->round_trip.count()
+                      << " us\n";
+        }
     }
     return 0;
 }

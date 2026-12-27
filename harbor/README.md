@@ -360,6 +360,17 @@ time ak-card-init restarts only that service, helm logs `slot 1:
 recovered` once it reopens the data role's sideband, the card VM is not
 reset and the host VM keeps running.
 
+`hull-boot --load` (x86_64, `--oob-bridge none`) is task 11's load test
+(Requirement 6.7). With hull's agent up, ak-test-controller sends
+`vm-status` commands, which helm relays to hull over the mailbox. It
+times each one (`command N: round trip X us` in controller.log), first
+with the card idle and then with the fault agent spinning every CPU of
+the oar-net and oar-blk cgroups. Every command must come back before
+helm's command timeout, the controller link must stay up, helm must not
+restart and the card must not reset. bf2/build.sh builds hull-init and
+hull-agent again in OUT/hull-build with harbor's controller key compiled
+in, because hull-agent takes commands only under a compiled-in key.
+
 helm.conf carries the R640 firmware policy and `up` gives ak-bmc-sim a
 BIOS that meets it. `BF2_BMC_TIME_SCALE=0.05` shortens ak-bmc-sim's AC
 recovery delay.

@@ -117,10 +117,18 @@ because its answers decide details in them.
     run by ak-card-init; helm's bluefield2 slot with no ARGV only opens
     its sideband) is killed and runs out of its cgroup's memory, through
     harbor's fault agent (`ak-harbor-card-agent`, harbor's image only);
-    each restarts alone and the host keeps running. Open: the
-    enrollment window, guests with NICs and volumes, image update,
-    decommission, the split placement's sideband cable, and the load
-    test of task 8.
+    each restarts alone and the host keeps running. `hull-boot --load`
+    (x86_64): the load test of task 8, with hull's agent up. The test
+    controller times vm-status commands, which helm relays to hull over
+    the mailbox, first idle and then with every CPU of the oar-net and
+    oar-blk cgroups spinning. Each must come back before helm's command
+    timeout, the controller link must stay up, helm must not restart and
+    the card must not reset. Locally under single-threaded TCG the
+    median went from 57 ms idle to 507 ms loaded (max 831 ms). There all
+    of the card's vCPUs share one host thread, so only the KVM run on a
+    harbor host says anything about the cpuset isolation itself. Open:
+    the enrollment window, guests with NICs and volumes, image update,
+    decommission, and the split placement's sideband cable.
 
 - [ ] 12. Migration paths
   - harbor tests combined to split and split to combined, with guests

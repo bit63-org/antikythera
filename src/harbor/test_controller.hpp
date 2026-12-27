@@ -143,7 +143,13 @@
 //                        v1/images/<sha256>/data (cold-start Requirement 2)
 //   expect STATUS        the last command's outcome must be STATUS
 //                        (ok, accepted, bad_signature, stale_sequence, wrong_server,
-//                        busy, ...)
+//                        busy, ...); its round trip, from the command's send
+//                        to its outcome, is kept for last_outcome() (put the
+//                        expect right after its command, or the time includes
+//                        the lines between)
+//   sleep MS             keeps the link served for MS milliseconds
+//   wait-file PATH       keeps the link served until PATH exists (a harbor
+//                        scenario's go-ahead), within the timeout
 //   wait KIND            wait for a report of KIND (inventory, command_outcome,
 //                        pool_state, vm_exited, map_applied, host_fault,
 //                        group_usage, replica_status, volume_fault,
@@ -330,11 +336,25 @@ struct ExpectOutcome {
 struct WaitReport {
     proto::ReportKind kind{proto::ReportKind::inventory};
 };
+struct SleepFor {
+    std::chrono::milliseconds duration{0};
+};
+struct WaitFile {
+    std::string path;
+};
 
-using Action = std::variant<SendCommand, SendMapUpdate, SendGroupPolicy, SendTunnelPeers,
-                            SendVpcConfig, SendGroupMembers, SendInstanceMetadata,
-                            SendSecurityPolicy, SendEdgeMapping, IssueCredential, SendRevocations,
-                            SendFrameNotice, SendBootImage, ExpectOutcome, WaitReport>;
+// The outcome the last `expect` matched.
+struct LastOutcome {
+    std::uint64_t seq{0};
+    proto::CommandStatus status{proto::CommandStatus::ok};
+    std::chrono::microseconds round_trip{0};
+};
+
+using Action =
+    std::variant<SendCommand, SendMapUpdate, SendGroupPolicy, SendTunnelPeers, SendVpcConfig,
+                 SendGroupMembers, SendInstanceMetadata, SendSecurityPolicy, SendEdgeMapping,
+                 IssueCredential, SendRevocations, SendFrameNotice, SendBootImage, ExpectOutcome,
+                 WaitReport, SleepFor, WaitFile>;
 
 // One script line: an action, nothing (blank or comment), or a message
 // saying what is wrong with it.
@@ -372,6 +392,9 @@ public:
     // The sequence number the next command gets.
     [[nodiscard]] auto next_seq() const noexcept -> std::uint64_t { return _next_seq; }
     [[nodiscard]] auto boot_id() const noexcept -> std::uint64_t { return _boot_id; }
+    [[nodiscard]] auto last_outcome() const noexcept -> const std::optional<LastOutcome>& {
+        return _last_outcome;
+    }
     [[nodiscard]] auto inventory() const noexcept -> const std::optional<proto::Inventory>& {
         return _inventory;
     }
@@ -384,6 +407,10 @@ private:
     // Reads and handles records until `done` holds or the timeout passes.
     auto pump(const std::function<bool(const proto::Report&)>& done)
         -> std::expected<proto::Report, std::string>;
+    // The same until `deadline`: nullopt once it passes.
+    auto pump_until(const std::function<bool(const proto::Report&)>& done,
+                    tls::Clock::time_point deadline)
+        -> std::expected<std::optional<proto::Report>, std::string>;
     auto handle(const proto::Record& rec)
         -> std::expected<std::optional<proto::Report>, std::string>;
 
@@ -396,6 +423,8 @@ private:
     std::uint64_t _last_report_seq{0};
     std::uint64_t _next_seq{1};
     std::uint64_t _last_command_seq{0};
+    tls::Clock::time_point _last_command_sent;
+    std::optional<LastOutcome> _last_outcome;
     std::optional<proto::Inventory> _inventory;
     std::vector<proto::Report> _backlog;  // reports read but not yet waited for
     std::uint64_t _next_serial{1};        // the next VtepCredential serial

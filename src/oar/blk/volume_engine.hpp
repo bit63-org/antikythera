@@ -193,7 +193,19 @@ public:
     // Requests submitted afterwards end failed. Once only.
     auto close(std::move_only_function<void()> done) -> void;
 
+    // Runs `task` on the worker with the backend (a network volume's new
+    // route, a renewed certificate, its faults) and waits; false, without
+    // running it, once the engine is closing. Not on the worker.
+    auto with_backend(std::move_only_function<void(BlockBackend&)> task) -> bool;
+    // Grows the volume to `num_blocks` (a network volume whose capacity
+    // went up): requests submitted after this returns may use the new
+    // blocks. False if the backend holds less or the engine is closing;
+    // never shrinks (a smaller count is a no-op). Waits for the worker.
+    [[nodiscard]] auto grow(std::uint64_t num_blocks) -> bool;
+
+    // num_blocks is the creation size: grow() changes only the worker's copy.
     [[nodiscard]] auto params() const noexcept -> const VolumeParams& { return _params; }
+    [[nodiscard]] auto num_blocks() const noexcept -> std::uint64_t { return _num_blocks.load(); }
     [[nodiscard]] auto counters() const -> VolumeCounters;
 
 private:
@@ -222,6 +234,7 @@ private:
     KeySlot _key;                      // worker only
     std::optional<XtsCipher> _cipher;  // worker only
     std::atomic<bool> _holds_key{false};
+    std::atomic<std::uint64_t> _num_blocks{0};  // grows; set by the worker
     std::atomic<bool> _closing{false};
     std::size_t _in_flight{0};                    // worker only: backend requests not yet done
     bool _submitting{false};                      // worker only: inside a backend submit

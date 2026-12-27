@@ -281,7 +281,11 @@ auto VolumeEngine::create(const VolumeParams& params, std::unique_ptr<BlockBacke
 
 VolumeEngine::VolumeEngine(const VolumeParams& params, std::unique_ptr<BlockBackend> backend,
                            BackendWorker& worker, KeySlot key)
-    : _params{params}, _backend{std::move(backend)}, _worker{worker}, _key{std::move(key)} {}
+    : _params{params},
+      _backend{std::move(backend)},
+      _worker{worker},
+      _key{std::move(key)},
+      _num_blocks{params.num_blocks} {}
 
 VolumeEngine::~VolumeEngine() {
     assert(!_worker.on_worker());
@@ -360,6 +364,49 @@ auto VolumeEngine::drop_key() -> void {
         done.set_value();
     });
     f.wait();
+}
+
+auto VolumeEngine::with_backend(std::move_only_function<void(BlockBackend&)> task) -> bool {
+    assert(!_worker.on_worker());
+    if (_closing.load()) {
+        return false;
+    }
+    std::promise<bool> ran;
+    auto f = ran.get_future();
+    _worker.post([this, &task, &ran] {
+        if (!_backend || _closing.load()) {
+            ran.set_value(false);
+            return;
+        }
+        task(*_backend);
+        ran.set_value(true);
+    });
+    return f.get();
+}
+
+auto VolumeEngine::grow(std::uint64_t num_blocks) -> bool {
+    assert(!_worker.on_worker());
+    std::promise<bool> grown;
+    auto f = grown.get_future();
+    _worker.post([this, num_blocks, &grown] {
+        if (!_backend || _closing.load()) {
+            grown.set_value(false);
+            return;
+        }
+        const std::uint64_t bs = _params.block_size;
+        if (num_blocks <= _num_blocks.load()) {
+            grown.set_value(true);
+            return;
+        }
+        if (num_blocks > std::numeric_limits<std::uint64_t>::max() / bs ||
+            _backend->size_bytes() < num_blocks * bs) {
+            grown.set_value(false);
+            return;
+        }
+        _num_blocks.store(num_blocks);
+        grown.set_value(true);
+    });
+    return f.get();
 }
 
 auto VolumeEngine::do_drop_key() noexcept -> void {
@@ -475,8 +522,8 @@ auto VolumeEngine::start(IoRequest request) -> void {
         return;
     }
     const std::uint64_t bs = _params.block_size;
-    if (request.offset_blocks > _params.num_blocks ||
-        request.num_blocks > _params.num_blocks - request.offset_blocks) {
+    const std::uint64_t blocks = _num_blocks.load();
+    if (request.offset_blocks > blocks || request.num_blocks > blocks - request.offset_blocks) {
         finish(request, IoStatus::out_of_range);
         return;
     }

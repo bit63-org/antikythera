@@ -183,6 +183,16 @@ auto AkBdev::create(const AkBdevParams& params, std::unique_ptr<BlockBackend> ba
     return self.release();
 }
 
+auto AkBdev::grow(std::uint64_t num_blocks) -> bool {
+    if (num_blocks <= _impl->bdev.blockcnt) {
+        return true;
+    }
+    // The engine first, so a request for the new blocks that the
+    // notification lets through finds them in range.
+    return _engine->grow(num_blocks) &&
+           spdk_bdev_notify_blockcnt_change(&_impl->bdev, num_blocks) == 0;
+}
+
 auto AkBdev::find(std::string_view name) -> AkBdev* {
     const std::string n{name};
     spdk_bdev* b = spdk_bdev_get_by_name(n.c_str());

@@ -34,8 +34,20 @@
 // `virtio_blk`, or none named (which means virtio-blk), is SPDK's
 // virtio-blk over vfio-user (virtio_controller.hpp), served only with
 // endpoints, since its listener is the storage VM's like the controller's.
-// Image and network volumes are unsupported: tasks 10 and 11 bring their
-// back ends into the storage VM.
+// Network volumes (task 10, Requirement 5.3): helm sends each volume's
+// ReplicaConfig (hold) or VolumeLayout (khold) naming this server, the
+// role checks its signature under a controller key and keeps the newest
+// (NetworkConfigs, shared with harbor's BlkRole), and prepare_function
+// with an attachment puts the AK bdev over a NetworkVolumeBackend or a
+// KholdVolumeBackend instead of a volume store. Their sessions run over
+// the storage VM's own network function and kernel TCP, with the storage
+// certificate the role enrolls for through helm (cert_request,
+// role_certificate), so khold and hold see only ciphertext, as from any
+// other oar-blk. A later config or layout re-routes the live attachment
+// and grows it (AkBdev::grow: the guest gets a namespace attribute
+// changed event); hold_reports takes each attachment's initiator faults
+// first, so helm relays them on its next read. Without verify_config the
+// role takes no network volumes. Image volumes are task 10's next part.
 //
 // Threads. The handler's calls come from the sideband's thread; every
 // SPDK step runs on the SPDK app thread through `run`, which blocks the
@@ -44,14 +56,19 @@
 // and drops go to the AK bdev's engine, which takes them from any thread.
 
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "helm/oar_link.hpp"
+#include "helm/role_enrollment.hpp"
+#include "oar/blk/network_configs.hpp"
 #include "oar/blk/spdk/ak_bdev.hpp"
 #include "oar/blk/spdk/lvol_backend.hpp"
 #include "oar/blk/spdk/storage_vm_endpoints.hpp"
@@ -81,6 +98,14 @@ struct StorageRoleConfig {
     // In the storage VM: listeners on vsock with the doorbell pages and
     // windows (function_dir is then unused). Outlives the role.
     StorageVmEndpoints* endpoints{nullptr};
+    // Network volumes: this server, the controller-key check for their
+    // configs and layouts, and the storage certificate's client TLS
+    // configuration (none until enrolled: attachments are refused).
+    std::uint64_t server_id{0};
+    VerifyConfig verify_config;
+    std::optional<tls::Config> storage_tls;
+    InitiatorConfig initiator;             // attachment_id is set per attachment
+    KholdInitiatorConfig khold_initiator;  // likewise, for khold volumes
 };
 
 inline constexpr std::uint16_t max_storage_functions = 64;  // hull.conf's storage-vm functions
@@ -115,6 +140,21 @@ public:
     auto health() -> std::expected<helm::oar::Health, helm::oar::Status> override;
     auto create_volume(const helm::oar::CreateVolume& request) -> helm::oar::Status override;
     auto delete_volume(const helm::oar::DeleteVolume& request) -> helm::oar::Status override;
+    auto replica_config(std::span<const std::byte> frame) -> helm::oar::Status override;
+    auto volume_layout(std::span<const std::byte> frame) -> helm::oar::Status override;
+    auto cert_request() -> std::expected<helm::oar::CertAnswer, helm::oar::Status> override;
+    auto role_certificate(std::span<const std::byte> chain) -> helm::oar::Status override;
+    auto hold_reports(const helm::oar::ReportRequest& request)
+        -> std::expected<helm::oar::ReportChunk, helm::oar::Status> override;
+
+    // Enrollment through `enrollment` (must outlive the role); its Apply
+    // should call set_storage_tls.
+    auto set_enrollment(helm::RoleEnrollment& enrollment) noexcept -> void {
+        _enrollment = &enrollment;
+    }
+    // The storage certificate, first or renewed: new attachments use it,
+    // and live ones on their next connection.
+    auto set_storage_tls(const tls::Config& config) -> void;
 
     // For tests and the capacity report: volumes on each store.
     [[nodiscard]] auto volumes() -> std::vector<std::uint64_t>;
@@ -127,6 +167,19 @@ private:
         AkBdev* ak{nullptr};
         std::unique_ptr<VolumeController> controller;  // nvme
         std::unique_ptr<VirtioController> virtio;      // virtio_blk
+        // A network attachment: its backend (the engine's, touched on the
+        // worker only), hold or khold, and what its reports name.
+        AttachedVolume* network{nullptr};
+        NetworkVolumeBackend* hold{nullptr};
+        KholdVolumeBackend* khold{nullptr};
+        std::uint64_t attachment_id{0};
+        std::uint32_t generation{0};
+    };
+    // Where a prepared function's controller listens.
+    struct Exposure {
+        bool virtio{false};
+        StorageVmEndpoints::Listen listen;
+        VirtioParams virtio_params;
     };
 
     StorageRole(StorageRoleConfig config, std::vector<std::unique_ptr<VolumeStore>> stores,
@@ -136,12 +189,27 @@ private:
     auto close(std::uint16_t fn, std::move_only_function<void()> done) -> void;
     [[nodiscard]] auto store_of(helm::VolumeId volume) -> VolumeStore*;
     [[nodiscard]] auto attached(helm::VolumeId volume) const -> bool;
+    [[nodiscard]] auto function_of(helm::VolumeId volume) -> Function*;
+    // On the app thread: registers the AK bdev for `f` over `backend`,
+    // brings up its controller and keeps the function, then `finish`.
+    auto expose(std::uint16_t fn, Function f, const AkBdevParams& params,
+                std::unique_ptr<BlockBackend> backend, Exposure where,
+                std::move_only_function<void(helm::oar::Status)> finish) -> void;
+    auto prepare_network(std::uint16_t fn, const helm::oar::PrepareFunction& request,
+                         const helm::oar::BlkConfig& cfg, Exposure where) -> helm::oar::Status;
+    // On the app thread: the live attachment of `volume` follows a new
+    // route (`route` on its backend) and grows to `blocks`.
+    [[nodiscard]] auto follow(helm::VolumeId volume, std::uint64_t blocks,
+                              std::move_only_function<bool(Function&)> route) -> bool;
 
     StorageRoleConfig _config;
     std::vector<std::unique_ptr<VolumeStore>> _stores;
     BackendWorker& _worker;
     SpdkRun _run;
     std::map<std::uint16_t, Function> _functions;  // prepared ones only
+    NetworkConfigs _network;                       // app thread
+    FaultReports _reports;                         // app thread
+    helm::RoleEnrollment* _enrollment{nullptr};    // sideband thread
 };
 
 }  // namespace ak::oar::blk::spdk

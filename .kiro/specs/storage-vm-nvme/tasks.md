@@ -331,6 +331,16 @@ oar-blk's block layer.
     volumes with the overlay on an lvol; local and network volumes side
     by side
   - _Requirements: 5.3, 5.4_
+  - Done (10a): network volumes in StorageRole. The hold/khold half of
+    BlkRole (signed configs and layouts kept per volume, the attachment's
+    backend, initiator faults as reports) is `oar/blk/network_configs`,
+    shared by both roles; the AK bdev sits over a NetworkVolumeBackend or
+    KholdVolumeBackend, re-routed and grown (`AkBdev::grow`) by later
+    configs; enrollment and `hold_reports` as oar-blk's. ak-storage-vm
+    takes `--server-id`, `--controller-key`, `--storage-ca/-key/-cert`.
+    Left: the storage network function inside the image and the per-host
+    values in boot mode (10b), image volumes with the overlay on an lvol
+    (10c).
 
 - [ ] 11. Restart and update
   - heartbeat and exit detection; fence and restart with the same drives

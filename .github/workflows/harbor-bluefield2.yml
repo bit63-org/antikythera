@@ -11,7 +11,9 @@
 # a boot layer and serves it, and the host HTTP-boots it under Secure Boot
 # with PCR 11 and PCR 15 checked. On x86_64, role-faults: helm crashes,
 # the data role (oar-net, which init runs) is killed and runs out of
-# memory, through harbor's fault agent in the card image.
+# memory, through harbor's fault agent in the card image; and hull-boot
+# runs the load test: controller-to-hull round trips over the mailbox
+# with the data roles' CPUs saturated.
 #
 # - native: an x86-64 build of the card image under KVM, on pull requests
 #   that touch the card, harbor or the card's helm code;
@@ -146,15 +148,21 @@ jobs:
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" role-faults
 
       # Prepared afresh: a blank eMMC, and a host with Secure Boot, a TPM
-      # and the packet mailbox hull's image is built for.
+      # and the packet mailbox hull's image is built for. On x86_64 the
+      # card is on QEMU's user network, for the fault agent the load test
+      # drives.
       - name: Hull boot
         run: |
+          extra=() load=()
+          if [[ "${{ matrix.arch }}" == x86_64 ]]; then
+            extra=(--oob-bridge none) load=(--load)
+          fi
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" prepare --arch "${{ matrix.arch }}" \
             --image-dir "$RUNNER_TEMP/bf2/image" --installer "$RUNNER_TEMP/bf2/installer/installer.efi" \
             --cert "$RUNNER_TEMP/bf2/db.crt" --pki "$RUNNER_TEMP/bf2/pki" \
-            --host-cert "$RUNNER_TEMP/bf2/db.crt" --host-tpm --host-mailbox e1000e
+            --host-cert "$RUNNER_TEMP/bf2/db.crt" --host-tpm --host-mailbox e1000e "${extra[@]}"
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" hull-boot --hull-dir "$RUNNER_TEMP/bf2/hull" \
-            --pki "$RUNNER_TEMP/bf2/pki" --controller build/src/ak-test-controller
+            --pki "$RUNNER_TEMP/bf2/pki" --controller build/src/ak-test-controller "${load[@]}"
 
       - name: Stop
         if: always()

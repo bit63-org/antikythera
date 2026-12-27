@@ -16,6 +16,7 @@
 #include <charconv>
 #include <climits>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <utility>
@@ -1794,6 +1795,22 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
         }
         return std::optional<Action>{WaitReport{.kind = *k}};
     }
+    if (verb == "sleep") {
+        if (args.size() != 1) {
+            return std::unexpected("sleep: want MS");
+        }
+        auto ms = number<std::uint32_t>(args[0], "sleep MS");
+        if (!ms) {
+            return std::unexpected(ms.error());
+        }
+        return std::optional<Action>{SleepFor{.duration = std::chrono::milliseconds{*ms}}};
+    }
+    if (verb == "wait-file") {
+        if (args.size() != 1) {
+            return std::unexpected("wait-file: want PATH");
+        }
+        return std::optional<Action>{WaitFile{.path = std::string{args[0]}}};
+    }
     if (verb == "map-update") {
         if (args.size() < 2) {
             return std::unexpected(
@@ -2390,6 +2407,19 @@ auto TestController::handle(const proto::Record& rec)
 
 auto TestController::pump(const std::function<bool(const proto::Report&)>& done)
     -> std::expected<proto::Report, std::string> {
+    auto r = pump_until(done, tls::Clock::now() + _options.timeout);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    if (!r->has_value()) {
+        return std::unexpected("timed out");
+    }
+    return std::move(**r);
+}
+
+auto TestController::pump_until(const std::function<bool(const proto::Report&)>& done,
+                                tls::Clock::time_point deadline)
+    -> std::expected<std::optional<proto::Report>, std::string> {
     if (auto it = std::ranges::find_if(_backlog, done); it != _backlog.end()) {
         auto r = std::move(*it);
         _backlog.erase(it);
@@ -2398,7 +2428,6 @@ auto TestController::pump(const std::function<bool(const proto::Report&)>& done)
     if (!_stream) {
         return std::unexpected("not connected");
     }
-    const auto deadline = tls::Clock::now() + _options.timeout;
     std::array<std::byte, 16 * 1024> buf{};
     while (tls::Clock::now() < deadline) {
         for (;;) {
@@ -2432,7 +2461,7 @@ auto TestController::pump(const std::function<bool(const proto::Report&)>& done)
         }
         _decoder.feed(std::span{buf}.first(*got));
     }
-    return std::unexpected("timed out");
+    return std::optional<proto::Report>{};
 }
 
 auto TestController::accept(tls::Listener& listener) -> std::expected<void, std::string> {
@@ -2469,6 +2498,7 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                     return ok;
                 }
                 _last_command_seq = seq;
+                _last_command_sent = tls::Clock::now();
                 ++_next_seq;
                 return {};
             } else if constexpr (std::is_same_v<T, SendMapUpdate>) {
@@ -2679,10 +2709,37 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                     return std::unexpected("expect: " + r.error());
                 }
                 const auto got = std::get<proto::CommandOutcome>(r->body).status;
+                _last_outcome =
+                    LastOutcome{.seq = want_seq,
+                                .status = got,
+                                .round_trip = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    tls::Clock::now() - _last_command_sent)};
                 if (got != a.status) {
                     return std::unexpected(
                         std::string{"expect: command "} + std::to_string(want_seq) + " got " +
                         name_of(status_names, got) + ", wanted " + name_of(status_names, a.status));
+                }
+                return {};
+            } else if constexpr (std::is_same_v<T, SleepFor>) {
+                auto r = pump_until([](const proto::Report&) { return false; },
+                                    tls::Clock::now() + a.duration);
+                if (!r) {
+                    return std::unexpected("sleep: " + r.error());
+                }
+                return {};
+            } else if constexpr (std::is_same_v<T, WaitFile>) {
+                const auto deadline = tls::Clock::now() + _options.timeout;
+                std::error_code ec;
+                while (!std::filesystem::exists(a.path, ec)) {
+                    if (tls::Clock::now() >= deadline) {
+                        return std::unexpected("wait-file: " + a.path + " did not appear");
+                    }
+                    auto r = pump_until(
+                        [](const proto::Report&) { return false; },
+                        std::min(deadline, tls::Clock::now() + std::chrono::milliseconds{250}));
+                    if (!r) {
+                        return std::unexpected("wait-file: " + r.error());
+                    }
                 }
                 return {};
             } else {

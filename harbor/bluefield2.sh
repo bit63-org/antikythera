@@ -56,7 +56,7 @@
 #                 until fixed), cold start by AC loss, and both slots
 #                 refused (OOB fallback, then a reinstall); with
 #                 BF2_BMC_TIME_SCALE scaling ak-bmc-sim's delays
-#   hull-boot --hull-dir DIR --pki DIR --controller BIN
+#   hull-boot --hull-dir DIR --pki DIR --controller BIN [--load]
 #                 the host boots hull from the card (dpu-profiles
 #                 Requirement 4, Clark's carrier choice of 2026-12-25): a
 #                 test controller (BIN, ak-test-controller, signing with
@@ -67,7 +67,16 @@
 #                 Boot the host's PCR 11 must match the build's pcr11, and
 #                 hull-init must measure the provisioning frame it asks
 #                 helm for into PCR 15 before using it. Needs prepare
-#                 --host-cert, --host-tpm and --host-mailbox e1000e
+#                 --host-cert, --host-tpm and --host-mailbox e1000e.
+#                 --load then runs task 11's load test (Requirement 6.7)
+#                 with hull up: the controller times vm-status commands,
+#                 which helm relays to hull over the mailbox, first with
+#                 the card idle and then with every CPU of the data roles'
+#                 cgroups (oar-net, oar-blk) spinning through the fault
+#                 agent; each must come back before helm's command
+#                 timeout with the controller link up throughout, helm
+#                 not restarted and the card not reset. Needs the agent,
+#                 as role-faults does
 #   role-faults   task 11's faults inside the card, through the fault
 #                 agent in harbor's card image (src/harbor/card_agent.hpp):
 #                 helm crashes, the data role (oar-net) is killed, and it
@@ -691,13 +700,61 @@ stop_helper() {
     rm -f "$1"
 }
 
+# The controller's round trips in its log from line $1 on, in ms:
+# "COUNT MEDIAN MAX".
+round_trips() {
+    tail -n "+$1" "${run}/controller.log" | { grep -ao 'round trip [0-9]* us' || true; } | awk '{print $3}' |
+        sort -n | awk '{v[NR] = $1} END {if (NR == 0) {print "0 0 0"; exit}
+            printf "%d %d %d\n", NR, v[int((NR + 1) / 2)] / 1000, v[NR] / 1000}'
+}
+
+# Task 11's load test, with hull up and the controller waiting on
+# load.go (see hull-boot --load).
+load_test() {
+    local rounds_idle=10 seconds=900 i
+    : >"${run}/load.go"
+    for i in $(seq 1 600); do
+        [[ "$(round_trips 1 | cut -d' ' -f1)" -ge "${rounds_idle}" ]] && break
+        kill -0 "$(cat "${run}/controller.pid")" 2>/dev/null || break
+        sleep 1
+    done
+    local idle
+    idle="$(round_trips 1)"
+    [[ "${idle%% *}" -ge "${rounds_idle}" ]] ||
+        die "load: ${idle%% *} of ${rounds_idle} idle round trips (see ${run}/controller.log)"
+    log "load: idle, ${rounds_idle} round trips, median $(cut -d' ' -f2 <<<"${idle}") ms, max $(cut -d' ' -f3 <<<"${idle}") ms"
+
+    local mark host_pid
+    mark="$(($(wc -l <"${run}/controller.log") + 1))"
+    host_pid="$(cat "${run}/host.pid")"
+    console_mark card
+    agent load oar-net "${seconds}"
+    agent load oar-blk "${seconds}"
+    : >"${run}/load.on"
+    local pid status=0
+    pid="$(cat "${run}/controller.pid")"
+    wait "${pid}" || status=$?
+    rm -f "${run}/controller.pid"
+    [[ "${status}" -eq 0 ]] ||
+        die "load: the controller failed under load, status ${status}: $(tail -n 2 "${run}/controller.log")"
+    local busy
+    busy="$(round_trips "${mark}")"
+    ! console_since card | grep -aq "restarting helm" || die "load: helm restarted under load"
+    card_not_reset "under load"
+    if [[ "$(cat "${run}/host.pid")" != "${host_pid}" ]] || ! vm_running host; then
+        die "load: the host VM did not keep running"
+    fi
+    log "load: data roles saturated, ${busy%% *} round trips, median $(cut -d' ' -f2 <<<"${busy}") ms, max $(cut -d' ' -f3 <<<"${busy}") ms, each within helm's command timeout, the controller link up throughout"
+}
+
 cmd_hull_boot() {
-    local hull_dir="" pki="" controller=""
+    local hull_dir="" pki="" controller="" load=no i
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --hull-dir) hull_dir="$2"; shift 2 ;;
             --pki) pki="$2"; shift 2 ;;
             --controller) controller="$2"; shift 2 ;;
+            --load) load=yes; shift ;;
             *) die "hull-boot: unknown argument: $1" ;;
         esac
     done
@@ -710,6 +767,13 @@ cmd_hull_boot() {
     [[ "${BF2_HOST_SECURE_BOOT}" == yes && "${BF2_HOST_TPM}" == yes &&
         "${BF2_HOST_MAILBOX}" == e1000e ]] ||
         die "hull-boot: prepare with --host-cert, --host-tpm and --host-mailbox e1000e"
+    rm -f "${run}/agent.port" "${run}/load.go" "${run}/load.on"
+    if [[ "${load}" == yes ]]; then
+        [[ -z "${BF2_OOB_BRIDGE}" ]] ||
+            die "hull-boot --load: the agent is reached through QEMU's user network (prepare --oob-bridge none)"
+        python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' \
+            >"${run}/agent.port"
+    fi
     cmd_install
 
     # The boot layer, holding the image under the key helm asks for.
@@ -729,14 +793,26 @@ cmd_hull_boot() {
     local port
     port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
     printf '%s\n' "${port}" >"${run}/controller.port"
-    printf 'boot-image 1 1 %s\nwait vm_exited\n' "${hull_dir}/hull.efi" >"${run}/controller.script"
+    # With --load it then times vm-status (VM 1 is unknown to hull, so
+    # helm relays each to hull over the mailbox and back), idle once
+    # load.go appears and under load once load.on does, then ends.
+    {
+        printf 'boot-image 1 1 %s\n' "${hull_dir}/hull.efi"
+        if [[ "${load}" == yes ]]; then
+            printf 'wait-file %s\n' "${run}/load.go"
+            for i in $(seq 1 10); do printf 'vm-status 1\nexpect unknown_vm\nsleep 500\n'; done
+            printf 'wait-file %s\n' "${run}/load.on"
+            for i in $(seq 1 30); do printf 'vm-status 1\nexpect unknown_vm\nsleep 500\n'; done
+        else
+            printf 'wait vm_exited\n'
+        fi
+    } >"${run}/controller.script"
     "${controller}" --listen "127.0.0.1:${port}" --ca "${pki}/ca.pem" \
         --cert "${pki}/controller.pem" --key "${pki}/controller.key" \
         --signing-key "${pki}/controller-ed25519.pem" --key-id 1 --server-id 7 \
         --client-name server-7 --timeout "${boot_timeout_s}" --script "${run}/controller.script" \
         >"${run}/controller.log" 2>&1 &
     printf '%s\n' "$!" >"${run}/controller.pid"
-    local i
     for i in $(seq 1 100); do
         [[ -f "${run}/boot-layer.port" ]] && grep -q "listening on" "${run}/controller.log" && break
         sleep 0.1
@@ -773,11 +849,17 @@ cmd_hull_boot() {
     [[ -n "${frame}" && "${pcr15}" == "${expect}" ]] ||
         die "host PCR 15 is ${pcr15:-unread}, want ${expect} for the frame ${frame:-unread}"
     wait_console host "hull-init: mailbox [0-9a-f:.]+ \(packet\), [0-9]+ function\(s\), server 7, boot epoch [1-9]" 120
-    log "host: hull-init measured helm's provisioning frame into PCR 15 (${pcr15:0:16}) and started the agent"
+    # hull-agent up on the mailbox: it takes the controller key the
+    # harbor build compiled into it, attached, and serves.
+    wait_console host "hull-agent: server 7, boot epoch [1-9][0-9]*, sequence floor" 300
+    ! console_since host | grep -aq "Kernel panic" || die "the host's hull panicked: $(console_since host | grep -a 'hull-agent:' | tail -1)"
+    log "host: hull-init measured helm's provisioning frame into PCR 15 (${pcr15:0:16}), and hull-agent serves the mailbox"
+    [[ "${load}" == yes ]] && load_test
 
     stop_helper "${run}/controller.pid"
     stop_helper "${run}/boot-layer.pid"
-    rm -f "${run}/controller.port" "${run}/boot-layer.port"
+    rm -f "${run}/controller.port" "${run}/boot-layer.port" "${run}/agent.port" \
+        "${run}/load.go" "${run}/load.on"
     cmd_down
     log "hull-boot PASS"
 }

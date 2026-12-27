@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <variant>
+#include <vector>
 
 #include "harbor/card_agent.hpp"
 
@@ -70,6 +71,19 @@ BOOST_AUTO_TEST_CASE(commands_parse) {
     BOOST_REQUIRE(h.has_value());
     BOOST_TEST(std::get<harbor::AgentHog>(*h).service == "oar-blk");
     BOOST_TEST(std::holds_alternative<harbor::AgentRoles>(*harbor::parse_agent_command("roles")));
+    auto l = harbor::parse_agent_command("load oar-blk 120");
+    BOOST_REQUIRE(l.has_value());
+    BOOST_TEST(std::get<harbor::AgentLoad>(*l).cgroup == "oar-blk");
+    BOOST_TEST(std::get<harbor::AgentLoad>(*l).seconds == 120U);
+}
+
+BOOST_AUTO_TEST_CASE(cpu_lists_parse) {
+    BOOST_TEST((*harbor::parse_cpu_list("2-5\n") == std::vector<unsigned>{2, 3, 4, 5}));
+    BOOST_TEST((*harbor::parse_cpu_list("0,3-4,7") == std::vector<unsigned>{0, 3, 4, 7}));
+    BOOST_TEST((*harbor::parse_cpu_list("6") == std::vector<unsigned>{6}));
+    for (const auto* bad : {"", "\n", "5-2", "1,,2", "a", "1-", "-1", "1024", "0-99999"}) {
+        BOOST_TEST(!harbor::parse_cpu_list(bad).has_value(), bad);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(mistakes_are_named) {
@@ -80,6 +94,11 @@ BOOST_AUTO_TEST_CASE(mistakes_are_named) {
     BOOST_TEST(error_of("kill ../etc kill") == "bad service name");
     BOOST_TEST(error_of("hog Helm") == "bad service name");
     BOOST_TEST(error_of("roles now") == "roles takes nothing");
+    BOOST_TEST(error_of("load oar-net") == "want load CGROUP SECONDS");
+    BOOST_TEST(error_of("load .. 10") == "bad cgroup name");
+    BOOST_TEST(error_of("load oar-net 0") == "SECONDS is 1 to 3600");
+    BOOST_TEST(error_of("load oar-net 3601") == "SECONDS is 1 to 3600");
+    BOOST_TEST(error_of("load oar-net 5s") == "SECONDS is 1 to 3600");
     BOOST_TEST(error_of("kill helm\tkill") == "not printable ASCII");
     BOOST_TEST(error_of(std::string(200, 'a')) == "line too long");
 }
@@ -131,6 +150,27 @@ BOOST_AUTO_TEST_CASE(a_hog_joins_the_services_cgroup) {
     BOOST_REQUIRE(::kill(pid, SIGKILL) == 0);
     int status = 0;
     BOOST_REQUIRE(::waitpid(pid, &status, 0) == pid);
+}
+
+BOOST_AUTO_TEST_CASE(load_spins_in_the_cgroup_until_its_time_is_up) {
+    Card card;
+    BOOST_TEST(harbor::run_agent_command(harbor::AgentLoad{.cgroup = "oar-blk", .seconds = 1},
+                                         card.paths) == "error no cgroup oar-blk");
+    // One CPU, so one spinner, which writes its pid where the kernel's
+    // cgroup.procs would be and ends at its alarm.
+    std::ofstream{card.paths.cgroup_root / "oar-net" / "cpuset.cpus.effective"} << "0\n";
+    const auto reply =
+        harbor::run_agent_command(harbor::AgentLoad{.cgroup = "oar-net", .seconds = 1}, card.paths);
+    BOOST_TEST(reply == "ok load 1 of 1 cpus for 1 s");
+    int status = 0;
+    const pid_t pid = ::waitpid(-1, &status, 0);
+    BOOST_REQUIRE(pid > 0);
+    BOOST_TEST(WIFSIGNALED(status));
+    BOOST_TEST(WTERMSIG(status) == SIGALRM);
+    std::ifstream in{card.paths.cgroup_root / "oar-net" / "cgroup.procs"};
+    std::string text;
+    std::getline(in, text);
+    BOOST_TEST(text == std::to_string(pid));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -3,12 +3,14 @@
 
 #include "harbor/card_agent.hpp"
 
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
@@ -123,7 +125,64 @@ auto pids_in(const std::filesystem::path& cgroup) -> std::vector<pid_t> {
     }
 }
 
+[[noreturn]] auto spin(const std::filesystem::path& cgroup, unsigned cpu, std::uint32_t seconds)
+    -> void {
+    {
+        std::ofstream procs{cgroup / "cgroup.procs"};
+        procs << ::getpid() << '\n';
+        procs.flush();
+        if (!procs) {
+            std::_Exit(1);
+        }
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    (void)::sched_setaffinity(0, sizeof set, &set);
+    (void)std::signal(SIGALRM, SIG_DFL);
+    ::alarm(seconds);  // its default action ends the spinner
+    volatile std::uint64_t n = 0;
+    for (;;) {
+        n = n + 1;
+    }
+}
+
+constexpr unsigned max_cpu = 1023;
+
 }  // namespace
+
+auto parse_cpu_list(std::string_view text) -> std::expected<std::vector<unsigned>, std::string> {
+    while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) {
+        text.remove_suffix(1);
+    }
+    if (text.empty()) {
+        return std::unexpected("empty CPU list");
+    }
+    std::vector<unsigned> out;
+    auto number = [](std::string_view s) -> std::optional<unsigned> {
+        unsigned v = 0;
+        const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+        if (ec != std::errc{} || end != s.data() + s.size() || s.empty() || v > max_cpu) {
+            return std::nullopt;
+        }
+        return v;
+    };
+    while (!text.empty()) {
+        const auto comma = std::min(text.find(','), text.size());
+        const auto part = text.substr(0, comma);
+        text.remove_prefix(std::min(comma + 1, text.size()));
+        const auto dash = part.find('-');
+        const auto first = number(part.substr(0, dash));
+        const auto last = dash == std::string_view::npos ? first : number(part.substr(dash + 1));
+        if (!first || !last || *last < *first) {
+            return std::unexpected("bad CPU list entry " + std::string{part});
+        }
+        for (unsigned cpu = *first; cpu <= *last; ++cpu) {
+            out.push_back(cpu);
+        }
+    }
+    return out;
+}
 
 auto parse_agent_command(std::string_view line) -> std::expected<AgentCommand, std::string> {
     if (line.ends_with('\r')) {
@@ -167,6 +226,21 @@ auto parse_agent_command(std::string_view line) -> std::expected<AgentCommand, s
         }
         return AgentHog{.service = std::string{w[1]}};
     }
+    if (w[0] == "load") {
+        if (w.size() != 3) {
+            return std::unexpected("want load CGROUP SECONDS");
+        }
+        if (!valid_service(w[1])) {
+            return std::unexpected("bad cgroup name");
+        }
+        std::uint32_t seconds = 0;
+        const auto [end, ec] = std::from_chars(w[2].data(), w[2].data() + w[2].size(), seconds);
+        if (ec != std::errc{} || end != w[2].data() + w[2].size() || seconds == 0 ||
+            seconds > max_load_seconds) {
+            return std::unexpected("SECONDS is 1 to 3600");
+        }
+        return AgentLoad{.cgroup = std::string{w[1]}, .seconds = seconds};
+    }
     return std::unexpected("unknown command");
 }
 
@@ -195,6 +269,29 @@ auto run_agent_command(const AgentCommand& command, const AgentPaths& paths) -> 
             }
         }
         return "ok signalled " + std::to_string(sent) + " of " + std::to_string(pids.size());
+    }
+    if (const auto* l = std::get_if<AgentLoad>(&command)) {
+        const auto cgroup = paths.cgroup_root / l->cgroup;
+        auto text = read_text(cgroup / "cpuset.cpus.effective");
+        if (!text) {
+            return "error no cgroup " + l->cgroup;
+        }
+        auto cpus = parse_cpu_list(*text);
+        if (!cpus) {
+            return "error " + l->cgroup + ": " + cpus.error();
+        }
+        std::size_t started = 0;
+        for (const auto cpu : *cpus) {
+            const pid_t pid = ::fork();
+            if (pid == 0) {
+                spin(cgroup, cpu, l->seconds);
+            }
+            if (pid > 0) {
+                ++started;
+            }
+        }
+        return "ok load " + std::to_string(started) + " of " + std::to_string(cpus->size()) +
+               " cpus for " + std::to_string(l->seconds) + " s";
     }
     const auto& h = std::get<AgentHog>(command);
     auto cgroup = cgroup_of(h.service, paths);

@@ -596,8 +596,13 @@ The parts split cleanly:
   address (the NVMe/TCP target `dpu-profiles` task 8 builds for
   BlueField-2 guests), and SNAP's emulated controller uses it. This works
   with any SNAP release without loading code into SNAP. Loading the AK
-  bdev into SNAP-4's SPDK directly would save the loopback hop; whether
-  SNAP-4 supports that is open question 1.
+  bdev into SNAP-4's SPDK directly would save the loopback hop. SNAP-4
+  supports custom bdev modules (open question 1), but they are built
+  against SNAP's SPDK fork for each release, so that stays an option to
+  measure. `docs/storage-vm-dpu-binding.md` (task 16) has the RPC
+  sequence, the identify data each path gives, and the gaps: firmware
+  revision, NGUID and write protection are not settable through SNAP's
+  RPCs.
 - **bluefield3.** Volumes are SNAP-4 NVMe functions on this back end
   (`dpu-profiles` Requirement 7.3), with the same identify data, so the
   guest sees the same device as from a storage VM.
@@ -710,9 +715,13 @@ emulate), and the 20-byte shape names none. helm passes it to
 
 ## Open questions
 
-1. Can SNAP-4 load a custom SPDK bdev module (the AK bdev) instead of
-   using the loopback NVMe/TCP binding? Checked against the DOCA SNAP-4
-   service guide when a BlueField-3 is in budget.
+1. ~~Can SNAP-4 load a custom SPDK bdev module (the AK bdev) instead of
+   using the loopback NVMe/TCP binding?~~ Yes, on paper (2026-12-27, the
+   SNAP-4 service guide's "Custom Bdev Modules" appendix): a shared
+   library built against SNAP's `spdk.nvda` headers and loaded with
+   `SNAP_LD_PRELOAD`. The loopback binding stays the default
+   (`docs/storage-vm-dpu-binding.md`); this is checked on a card when a
+   BlueField-3 is in budget.
 2. ~~BlueField-2 NVMe front end, or NVMe/TCP and iSCSI only?~~ Both
    (Clark, 2026-12-03): guests can still use NVMe/TCP and iSCSI
    themselves; the front end is a per-server option beside them.

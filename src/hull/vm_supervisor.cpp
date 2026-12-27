@@ -44,6 +44,9 @@ auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
     if (!vmm) {
         ++_stats.launch_failures;
         (void)_allocator->release(cmd.vm_id);
+        _failure = std::string{"create: launching the VMM failed: "} +
+                   to_string(vmm.error().error) +
+                   (vmm.error().detail.empty() ? "" : " " + vmm.error().detail);
         return mb::Status::internal_error;
     }
     std::vector<MemoryZone> zones;
@@ -62,6 +65,7 @@ auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
         vmm->reset();  // kills and reaps the VMM, frees its cgroup and UID
         remove_tenant_memory(zones);
         (void)_allocator->release(cmd.vm_id);
+        _failure = "create: vm.create " + describe(r.error());
         return mb::Status::internal_error;
     }
     _vms.emplace(cmd.vm_id, Vm{.vmm = std::move(*vmm),
@@ -221,6 +225,7 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
     };
     if (pci ? !vm.vmm->grant_group(entry->iommu_group) : !vm.vmm->grant_socket(socket_of(*entry))) {
         revoke();
+        _failure = "attach " + id + ": granting it to the VM's UID failed";
         return mb::Status::internal_error;
     }
     auto added = pci ? api.add_device(id, pci_device_path("/sys", entry->bdf))
@@ -232,6 +237,7 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
         const bool ambiguous = added.error().error != VmmApiError::refused;
         if (!ambiguous || lists_device(api, id) != std::optional<bool>{true}) {
             revoke();
+            _failure = "attach " + id + ": add-device " + describe(added.error());
             return mb::Status::internal_error;
         }
     }
@@ -247,6 +253,7 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
                 std::erase(vm.devices, ref);
                 revoke();
             }
+            _failure = "attach " + id + ": boot " + describe(booted.error());
             return mb::Status::internal_error;
         }
         vm.state = mb::VmRunState::running;

@@ -25,6 +25,8 @@ auto fail(VmmApiError e, int err = 0, unsigned status = 0) -> std::unexpected<Vm
     return std::unexpected(VmmApiFailure{.error = e, .http_status = status, .sys_errno = err});
 }
 
+constexpr std::size_t max_failure_detail = 400;
+
 auto as_text(std::span<const std::byte> bytes) -> std::string_view {
     return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
 }
@@ -110,6 +112,20 @@ auto to_string(VmmApiError e) noexcept -> const char* {
             return "bad_body";
     }
     return "unknown";
+}
+
+auto describe(const VmmApiFailure& f) -> std::string {
+    std::string out = to_string(f.error);
+    if (f.error == VmmApiError::refused) {
+        out += " (HTTP " + std::to_string(f.http_status);
+        if (!f.detail.empty()) {
+            out += ": " + f.detail;
+        }
+        out += ")";
+    } else if (f.sys_errno != 0) {
+        out += std::string{" ("} + std::strerror(f.sys_errno) + ")";
+    }
+    return out;
 }
 
 auto parse_reply(std::span<const std::byte> bytes, bool peer_closed, HttpReply& out)
@@ -374,7 +390,15 @@ auto ChApiClient::call(std::string_view method, std::string_view endpoint, std::
         }
     }
     if (reply.status != 200 && reply.status != 204) {
-        return fail(VmmApiError::refused, 0, reply.status);
+        auto f = fail(VmmApiError::refused, 0, reply.status);
+        // The VMM's reason, printable and short enough for one log line.
+        for (const char c : reply.body) {
+            if (f.error().detail.size() == max_failure_detail) {
+                break;
+            }
+            f.error().detail.push_back(c >= ' ' && c <= '~' ? c : ' ');
+        }
+        return f;
     }
     return reply;
 }

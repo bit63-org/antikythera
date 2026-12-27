@@ -43,6 +43,7 @@ public:
 
 private:
     [[nodiscard]] auto target_function(std::uint64_t vm_id) const -> helm::mailbox::Status;
+    auto dispatch(const helm::mailbox::Body& body) -> CommandOutcome;
 
     VmSupervisor* _supervisor;
 };

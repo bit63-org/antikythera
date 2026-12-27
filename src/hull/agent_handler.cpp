@@ -3,9 +3,11 @@
 
 #include "hull/agent_handler.hpp"
 
-#include "helm/oar_protocol.hpp"
-
+#include <cstdio>
+#include <print>
 #include <variant>
+
+#include "helm/oar_protocol.hpp"
 
 namespace ak::hull {
 
@@ -28,6 +30,16 @@ auto AgentHandler::target_function(std::uint64_t vm_id) const -> mb::Status {
 }
 
 auto AgentHandler::handle(const mb::Message& /*msg*/, const mb::Body& body) -> CommandOutcome {
+    auto outcome = dispatch(body);
+    // internal_error tells helm and the controller nothing more; the
+    // console (or journal) gets the step that failed and the VMM's reason.
+    if (const auto why = _supervisor->take_failure(); !why.empty()) {
+        std::println(stderr, "hull-agent: {}", why);
+    }
+    return outcome;
+}
+
+auto AgentHandler::dispatch(const mb::Body& body) -> CommandOutcome {
     return std::visit(
         Overloaded{
             [&](const mb::CreateVm& c) { return just(_supervisor->create(c)); },

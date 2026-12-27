@@ -649,6 +649,9 @@ BOOST_AUTO_TEST_CASE(attach_failures_undo_the_grant,
     api.fail_add = VmmApiError::refused;
     BOOST_TEST((h.supervisor.attach(1, Harness::nic) == mb::Status::internal_error));
     BOOST_TEST(calls(h, 1).back() == "revoke 11");
+    // The reason is kept for the agent's log, once.
+    BOOST_TEST(h.supervisor.take_failure().starts_with("attach ak-s3-nic-f1: add-device refused"));
+    BOOST_TEST(h.supervisor.take_failure().empty());
 
     // A timeout after which the VMM does list the device: it is attached.
     api.fail_add = VmmApiError::timed_out;
@@ -659,6 +662,7 @@ BOOST_AUTO_TEST_CASE(attach_failures_undo_the_grant,
     api.fail_boot = true;
     BOOST_TEST((h.supervisor.attach(1, Harness::blk) == mb::Status::internal_error));
     BOOST_TEST(calls(h, 1).back() == "revoke 12");
+    BOOST_TEST(h.supervisor.take_failure().starts_with("attach ak-s4-blk-f0: boot "));
     BOOST_TEST((api.devices == std::vector<std::string>{"ak-s3-nic-f1"}));
     BOOST_TEST((mb::decode_vm_status_payload(h.supervisor.status({.vm_id = 1}).payload)->state ==
                 mb::VmRunState::created));

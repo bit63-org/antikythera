@@ -538,7 +538,8 @@ BOOST_AUTO_TEST_CASE(client_reports_refusals_and_garbage,
     const auto path = socket_path("bad");
     OneShotServer server{
         path, 2, [n = 0](const std::string&) mutable -> std::string {
-            return n++ == 0 ? "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
+            return n++ == 0 ? "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 10\r\n\r\n"
+                              "no\tmemory\n"
                             : "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{\"a\":";
         }};
     ChApiClient client{path, std::chrono::seconds{5}};
@@ -546,6 +547,9 @@ BOOST_AUTO_TEST_CASE(client_reports_refusals_and_garbage,
     BOOST_TEST_REQUIRE(!refused.has_value());
     BOOST_TEST((refused.error().error == VmmApiError::refused));
     BOOST_TEST(refused.error().http_status == 500U);
+    // The VMM's reason, with control characters made spaces.
+    BOOST_TEST(refused.error().detail == "no memory ");
+    BOOST_TEST(describe(refused.error()) == "refused (HTTP 500: no memory )");
     const auto garbage = client.info();
     BOOST_TEST_REQUIRE(!garbage.has_value());
     BOOST_TEST((garbage.error().error == VmmApiError::bad_body));

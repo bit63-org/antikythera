@@ -90,6 +90,11 @@ public:
 
     [[nodiscard]] auto engine() noexcept -> VolumeEngine& { return *_engine; }
     [[nodiscard]] auto bdev() noexcept -> spdk_bdev*;
+    // A network volume grown by its controller: the engine, then the bdev
+    // (SPDK tells the NVMe-oF target, which raises a namespace attribute
+    // changed event, so the guest sees the size online). On the bdev's
+    // thread; waits for the worker. Never shrinks.
+    [[nodiscard]] auto grow(std::uint64_t num_blocks) -> bool;
 
     // The SPDK side (the bdev struct and its callbacks); ak_bdev.cpp only.
     struct Impl;

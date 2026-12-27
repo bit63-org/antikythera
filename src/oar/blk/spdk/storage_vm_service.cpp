@@ -102,11 +102,30 @@ auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) ->
         unload_all();
         return std::unexpected(std::string{"backend worker or endpoints"});
     }
-    s->_role = StorageRole::create(
-        {.functions = s->_config.functions, .function_dir = {}, .endpoints = s->_endpoints.get()},
-        std::move(stores), *s->_worker, run);
+    std::optional<tls::Config> storage_tls;
+    if (s->_config.identity != nullptr) {
+        storage_tls = s->_config.identity->config(tls::Role::client);
+    }
+    s->_role = StorageRole::create({.functions = s->_config.functions,
+                                    .function_dir = {},
+                                    .endpoints = s->_endpoints.get(),
+                                    .server_id = s->_config.server_id,
+                                    .verify_config = s->_config.verify_config,
+                                    .storage_tls = std::move(storage_tls),
+                                    .initiator = {},
+                                    .khold_initiator = {}},
+                                   std::move(stores), *s->_worker, run);
     if (!s->_role) {
         return std::unexpected(std::string{"storage role"});
+    }
+    if (s->_config.identity != nullptr) {
+        StorageRole* role = s->_role.get();
+        s->_enrollment.emplace(*s->_config.identity, helm::oar::Role::blk, tls::Role::client,
+                               [role](const tls::Config& cfg) {
+                                   role->set_storage_tls(cfg);
+                                   return true;
+                               });
+        role->set_enrollment(*s->_enrollment);
     }
     return s;
 }

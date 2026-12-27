@@ -824,14 +824,14 @@ if(AK_HAS_SPDK)
     oar/blk/spdk/storage_vm_service.cpp)
   add_library(ak::oar_blk_spdk_role ALIAS ak_oar_blk_spdk_role)
   target_link_libraries(ak_oar_blk_spdk_role
-    PUBLIC ak::oar_blk_spdk ak::helm
+    PUBLIC ak::oar_blk_spdk ak::oar_blk_network ak::helm
     PRIVATE ak::warnings ak::hardening)
   target_compile_options(ak_oar_blk_spdk_role PRIVATE -Wno-pedantic)
   # The storage VM's program (task 9): SPDK's app with the role on helm's
   # sideband.
   add_executable(ak-storage-vm oar/blk/spdk/storage_vm_main.cpp)
   target_link_libraries(ak-storage-vm
-    PRIVATE ak::oar_blk_spdk_role ak::warnings ak::hardening)
+    PRIVATE ak::oar_blk_spdk_role ak::hull ak::warnings ak::hardening)
   target_compile_options(ak-storage-vm PRIVATE -Wno-pedantic)
   install(TARGETS ak-storage-vm RUNTIME DESTINATION bin)
 endif()

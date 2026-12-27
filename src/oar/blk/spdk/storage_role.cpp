@@ -118,7 +118,9 @@ StorageRole::StorageRole(StorageRoleConfig config, std::vector<std::unique_ptr<V
     : _config{std::move(config)},
       _stores{std::move(stores)},
       _worker{worker},
-      _run{std::move(run)} {}
+      _run{std::move(run)},
+      _network{_config.server_id, _config.verify_config},
+      _reports{_config.server_id} {}
 
 StorageRole::~StorageRole() {
     _run([this](std::move_only_function<void()> done) {
@@ -200,6 +202,48 @@ auto StorageRole::function_inventory() -> std::expected<oar::Inventory, oar::Sta
     return inv;
 }
 
+auto StorageRole::expose(std::uint16_t fn, Function f, const AkBdevParams& params,
+                         std::unique_ptr<BlockBackend> backend, Exposure where,
+                         std::move_only_function<void(Status)> finish) -> void {
+    auto ak = AkBdev::create(params, std::move(backend), _worker);
+    if (!ak) {
+        finish(Status::failed);
+        return;
+    }
+    f.bdev = params.name;
+    f.ak = *ak;
+    if (where.virtio) {
+        where.virtio_params.bdev_name = params.name;
+        auto v = VirtioController::create(where.virtio_params);
+        if (!v) {
+            AkBdev::destroy(params.name,
+                            [fin = std::move(finish)](int) mutable { fin(Status::failed); });
+            return;
+        }
+        f.virtio = std::move(*v);
+        _functions.emplace(fn, std::move(f));
+        finish(Status::ok);
+        return;
+    }
+    const auto volume = f.volume;
+    VolumeController::create(
+        {.volume_id = volume_id_text(volume),
+         .bdev_name = params.name,
+         .listen = std::move(where.listen.trid),
+         .listen_options = std::move(where.listen.options)},
+        [this, fn, f = std::move(f),
+         finish = std::move(finish)](VolumeController::Created c) mutable {
+            if (!c) {
+                AkBdev::destroy(f.bdev,
+                                [fin = std::move(finish)](int) mutable { fin(Status::failed); });
+                return;
+            }
+            f.controller = std::move(*c);
+            _functions.emplace(fn, std::move(f));
+            finish(Status::ok);
+        });
+}
+
 auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::Status {
     if (request.fn >= _config.functions) {
         return Status::unknown_function;
@@ -208,25 +252,26 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
     if (request.type != helm::FunctionType::blk_fn || cfg == nullptr) {
         return Status::wrong_type;
     }
-    // NVMe, or virtio-blk with endpoints (see the header); network
-    // volumes are task 11's.
+    // NVMe, or virtio-blk with endpoints (see the header).
     const auto interface = cfg->guest_interface();
     const bool virtio = interface == proto::GuestBlockInterface::virtio_blk;
-    if ((interface != proto::GuestBlockInterface::nvme && !virtio) || cfg->network() ||
+    if ((interface != proto::GuestBlockInterface::nvme && !virtio) ||
         (virtio && _config.endpoints == nullptr)) {
         return Status::unsupported;
     }
     const auto fn = request.fn;
     const auto vm = request.vm_id;
     const auto volume = cfg->volume_id;
-    StorageVmEndpoints::Listen listen;
-    VirtioParams virtio_params;
+    Exposure where{.virtio = virtio, .listen = {}, .virtio_params = {}};
     if (virtio) {
-        virtio_params = _config.endpoints->virtio_listen(fn);
+        where.virtio_params = _config.endpoints->virtio_listen(fn);
     } else if (_config.endpoints != nullptr) {
-        listen = _config.endpoints->listen(fn);
+        where.listen = _config.endpoints->listen(fn);
     } else {
-        listen.trid = "trtype:VFIOUSER traddr:" + function_listener(_config, fn).native();
+        where.listen.trid = "trtype:VFIOUSER traddr:" + function_listener(_config, fn).native();
+    }
+    if (cfg->network()) {
+        return prepare_network(fn, request, *cfg, std::move(where));
     }
     return call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
         if (_functions.contains(fn) || attached(volume)) {
@@ -238,8 +283,7 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
             finish(Status::failed);
             return;
         }
-        store->open(volume, [this, fn, vm, volume, virtio, listen = std::move(listen),
-                             virtio_params = std::move(virtio_params),
+        store->open(volume, [this, fn, vm, volume, where = std::move(where),
                              finish = std::move(finish)](auto opened) mutable {
             if (!opened) {
                 finish(opened.error().kind == LvolFailure::Kind::busy ? Status::busy
@@ -259,55 +303,74 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
                     [f = std::move(finish)]() mutable { f(Status::failed); });
                 return;
             }
-            const std::string name = "ak-" + volume_id_text(volume);
-            auto ak = AkBdev::create(
-                {.name = name,
-                 .volume = {.block_size = m.logical_block_size,
-                            .num_blocks = m.capacity_sectors * sector_size / m.logical_block_size,
-                            .trim = true}},
-                std::move(*opened), _worker);
-            if (!ak) {
-                finish(Status::failed);
-                return;
-            }
-            if (virtio) {
-                virtio_params.bdev_name = name;
-                auto v = VirtioController::create(virtio_params);
-                if (!v) {
-                    AkBdev::destroy(name,
-                                    [f = std::move(finish)](int) mutable { f(Status::failed); });
-                    return;
-                }
-                _functions.emplace(fn, Function{.vm = vm,
-                                                .volume = volume,
-                                                .bdev = name,
-                                                .ak = *ak,
-                                                .controller = nullptr,
-                                                .virtio = std::move(*v)});
-                finish(Status::ok);
-                return;
-            }
-            VolumeController::create(
-                {.volume_id = volume_id_text(volume),
-                 .bdev_name = name,
-                 .listen = std::move(listen.trid),
-                 .listen_options = std::move(listen.options)},
-                [this, fn, vm, volume, name, ak = *ak,
-                 finish = std::move(finish)](VolumeController::Created c) mutable {
-                    if (!c) {
-                        AkBdev::destroy(
-                            name, [f = std::move(finish)](int) mutable { f(Status::failed); });
-                        return;
-                    }
-                    _functions.emplace(fn, Function{.vm = vm,
-                                                    .volume = volume,
-                                                    .bdev = name,
-                                                    .ak = ak,
-                                                    .controller = std::move(*c),
-                                                    .virtio = nullptr});
-                    finish(Status::ok);
-                });
+            const AkBdevParams params{
+                .name = "ak-" + volume_id_text(volume),
+                .volume = {.block_size = m.logical_block_size,
+                           .num_blocks = m.capacity_sectors * sector_size / m.logical_block_size,
+                           .trim = true},
+                .uuid = {},
+                .read_only = false};
+            Function f{.vm = vm,
+                       .volume = volume,
+                       .bdev = {},
+                       .ak = nullptr,
+                       .controller = nullptr,
+                       .virtio = nullptr,
+                       .network = nullptr,
+                       .hold = nullptr,
+                       .khold = nullptr,
+                       .attachment_id = 0,
+                       .generation = 0};
+            expose(fn, std::move(f), params, std::move(*opened), std::move(where),
+                   std::move(finish));
         });
+    });
+}
+
+auto StorageRole::prepare_network(std::uint16_t fn, const oar::PrepareFunction& request,
+                                  const oar::BlkConfig& cfg, Exposure where) -> oar::Status {
+    if (!_network.enabled()) {
+        return Status::unsupported;
+    }
+    return call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
+        if (_functions.contains(fn) || attached(cfg.volume_id)) {
+            finish(Status::busy);
+            return;
+        }
+        if (!_config.storage_tls) {
+            finish(Status::failed);  // not enrolled yet: no certificate to present
+            return;
+        }
+        // The owner check is the controller's here: it signed the config
+        // listing this attachment, and helm unwraps the key for its VM.
+        auto att = _network.open_attachment(cfg.volume_id, cfg.attachment_id, cfg.generation,
+                                            *_config.storage_tls, _config.initiator,
+                                            _config.khold_initiator);
+        if (!att) {
+            finish(att.error());
+            return;
+        }
+        const AkBdevParams params{.name = "ak-" + volume_id_text(cfg.volume_id),
+                                  // A hold volume's requests wait on the network like a khold
+                                  // volume's; only khold frees space.
+                                  .volume = {.block_size = att->block_size,
+                                             .num_blocks = att->capacity_blocks,
+                                             .trim = att->trim},
+                                  .uuid = {},
+                                  .read_only = att->read_only};
+        Function f{.vm = request.vm_id,
+                   .volume = cfg.volume_id,
+                   .bdev = {},
+                   .ak = nullptr,
+                   .controller = nullptr,
+                   .virtio = nullptr,
+                   .network = att->volume,
+                   .hold = att->network,
+                   .khold = att->khold,
+                   .attachment_id = cfg.attachment_id,
+                   .generation = cfg.generation};
+        expose(fn, std::move(f), params, std::move(att->backend), std::move(where),
+               std::move(finish));
     });
 }
 
@@ -360,6 +423,113 @@ auto StorageRole::drop_key(const oar::DropKey& request) -> oar::Status {
         }
         it->second.ak->engine().drop_key();
         finish(Status::ok);
+    });
+}
+
+auto StorageRole::function_of(helm::VolumeId volume) -> Function* {
+    for (auto& [fn, f] : _functions) {
+        if (f.volume == volume) {
+            return &f;
+        }
+    }
+    return nullptr;
+}
+
+auto StorageRole::follow(helm::VolumeId volume, std::uint64_t blocks,
+                         std::move_only_function<bool(Function&)> route) -> bool {
+    Function* f = function_of(volume);
+    if (f == nullptr || f->network == nullptr) {
+        return true;  // nothing live to follow
+    }
+    // The route on the worker, which owns the backend; then the size, on
+    // this thread, which owns the bdev. A fenced attachment keeps its size.
+    bool routed = false;
+    if (!f->ak->engine().with_backend([&](BlockBackend&) { routed = route(*f); }) || !routed) {
+        return false;
+    }
+    bool fenced = false;
+    static_cast<void>(
+        f->ak->engine().with_backend([&](BlockBackend&) { fenced = f->network->fenced(); }));
+    return fenced || f->ak->grow(blocks);
+}
+
+auto StorageRole::replica_config(std::span<const std::byte> frame) -> oar::Status {
+    return call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
+        auto c = _network.check_config(frame);
+        if (!c) {
+            finish(c.error());
+            return;
+        }
+        const proto::ReplicaConfig& rc = *c;
+        if (!follow(rc.volume_id, rc.capacity_blocks, [&rc](Function& f) {
+                return f.hold != nullptr && f.hold->set_route(rc).has_value();
+            })) {
+            finish(Status::failed);
+            return;
+        }
+        _network.keep(std::move(*c));
+        finish(Status::ok);
+    });
+}
+
+auto StorageRole::volume_layout(std::span<const std::byte> frame) -> oar::Status {
+    return call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
+        auto l = _network.check_layout(frame);
+        if (!l) {
+            finish(l.error());
+            return;
+        }
+        const proto::VolumeLayout& vl = *l;
+        if (!follow(vl.volume_id, vl.capacity_blocks, [&vl](Function& f) {
+                return f.khold != nullptr && f.khold->set_layout(vl).has_value();
+            })) {
+            finish(Status::failed);
+            return;
+        }
+        _network.keep(std::move(*l));
+        finish(Status::ok);
+    });
+}
+
+auto StorageRole::cert_request() -> std::expected<oar::CertAnswer, oar::Status> {
+    if (_enrollment == nullptr) {
+        return std::unexpected(Status::unsupported);
+    }
+    return _enrollment->answer();
+}
+
+auto StorageRole::role_certificate(std::span<const std::byte> chain) -> oar::Status {
+    return _enrollment == nullptr ? Status::unsupported : _enrollment->install(chain);
+}
+
+auto StorageRole::set_storage_tls(const tls::Config& config) -> void {
+    _run([this, &config](std::move_only_function<void()> done) {
+        _config.storage_tls = config;
+        for (auto& [fn, f] : _functions) {
+            if (f.network != nullptr) {
+                static_cast<void>(f.ak->engine().with_backend(
+                    [&f, &config](BlockBackend&) { f.network->set_tls(config); }));
+            }
+        }
+        done();
+    });
+}
+
+auto StorageRole::hold_reports(const oar::ReportRequest& request)
+    -> std::expected<oar::ReportChunk, oar::Status> {
+    using Answer = std::expected<oar::ReportChunk, oar::Status>;
+    return call<Answer>(_run, [&](std::move_only_function<void(Answer)> finish) {
+        // The faults since the last read first, so this read carries them.
+        for (auto& [fn, f] : _functions) {
+            if (f.network == nullptr) {
+                continue;
+            }
+            std::vector<FaultEvent> faults;
+            static_cast<void>(f.ak->engine().with_backend(
+                [&f, &faults](BlockBackend&) { faults = f.network->take_faults(); }));
+            _reports.faults(f.attachment_id, f.volume, f.generation, faults);
+        }
+        finish(_reports.serve(request));
     });
 }
 

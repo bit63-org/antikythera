@@ -31,10 +31,13 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "helm/oar_link.hpp"
+#include "helm/role_enrollment.hpp"
+#include "tls/role_identity.hpp"
 #include "oar/blk/spdk/storage_role.hpp"
 #include "oar/blk/spdk/storage_transport.hpp"
 #include "oar/blk/spdk/storage_vm_endpoints.hpp"
@@ -54,6 +57,13 @@ struct StorageVmServiceConfig {
     std::vector<std::string> found_drives;
     StorageVmEndpointsConfig endpoints{};
     helm::LinkConfig link{};
+    // Network volumes (task 10): this server, the controller-key check
+    // (none: no network volumes) and the storage identity, which must
+    // outlive the service. The service enrolls it through helm and hands
+    // each certificate it installs to the role.
+    std::uint64_t server_id{0};
+    VerifyConfig verify_config;
+    tls::RoleIdentity* identity{nullptr};
 };
 
 class StorageVmService {
@@ -88,6 +98,7 @@ private:
     std::unique_ptr<BackendWorker> _worker;
     std::unique_ptr<StorageVmEndpoints> _endpoints;
     std::unique_ptr<StorageRole> _role;
+    std::optional<helm::RoleEnrollment> _enrollment;
     std::uint64_t _connections{0};
 };
 

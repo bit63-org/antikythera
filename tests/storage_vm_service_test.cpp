@@ -101,7 +101,10 @@ struct Dirs {
                           .notify_fd = -1,
                           .vsock = false,
                           .socket_dir = root / "sock"},
-            .link = {.address = role_address, .mtu = ak::helm::mctp::baseline_mtu, .timeout = {}}};
+            .link = {.address = role_address, .mtu = ak::helm::mctp::baseline_mtu, .timeout = {}},
+            .server_id = 0,
+            .verify_config = {},
+            .identity = nullptr};
     }
 };
 

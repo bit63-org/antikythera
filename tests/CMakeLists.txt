@@ -527,7 +527,8 @@ if(AK_HAS_SPDK)
               LIBS ak::oar_blk_spdk)
   target_compile_options(virtio_controller_test PRIVATE -Wno-pedantic)
   # Task 9: the storage VM's oar-blk role as helm drives it.
-  ak_add_test(storage_role_test SOURCES storage_role_test.cpp LIBS ak::oar_blk_spdk_role)
+  ak_add_test(storage_role_test SOURCES storage_role_test.cpp
+              LIBS ak::oar_blk_spdk_role ak::hold_server)
   target_compile_options(storage_role_test PRIVATE -Wno-pedantic)
   # dpu-profiles task 8: a volume's iSCSI target as a guest's initiator
   # sees it (the test's own minimal initiator, CHAP over loopback).

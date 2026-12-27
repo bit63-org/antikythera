@@ -9,6 +9,8 @@
 //                 --eid E --helm-eid E [--drive BDEV ...] [--format-drive BDEV ...]
 //                 [--queues N] [--cpus MASK] [--pci-root DIR]
 //                 [--sideband-unix PATH] [--no-notify]
+//                 [--server-id N --controller-key ID:HEX [--controller-key ID:HEX ...]
+//                  --storage-ca FILE --storage-key FILE --storage-cert FILE]
 //
 // --spdk-config is SPDK's JSON configuration: it attaches the drives
 // (bdev_nvme_attach_controller over the passed-through NVMe functions)
@@ -26,6 +28,15 @@
 // controller exists and dialled again, at the same descriptor number,
 // whenever it drops, so the controllers' notify fd stays valid.
 // --no-notify leaves interrupts as eventfds (tests only).
+//
+// Network volumes (task 10), as ak-oar-blk takes them, all or none:
+// --server-id is this server, the one the controller's ReplicaConfigs and
+// VolumeLayouts must name; each --controller-key a controller key ID and
+// its Ed25519 public key (64 hex digits) that signs them; --storage-ca
+// the storage CA every hold and khold certificate chains to; --storage-key
+// the role's ECDSA key (made on first start, 0600) and --storage-cert
+// where the certificate helm enrolls goes. Without them the role refuses
+// network attachments.
 //
 //   ak-storage-vm --boot [--cmdline FILE] [--pci-root DIR]
 //
@@ -66,13 +77,17 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <print>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
+#include "hull/cell_keys.hpp"
+#include "hull/host_setup.hpp"
 #include "oar/blk/spdk/storage_vm_service.hpp"
 #include "oar/blk/storage_vm_drives.hpp"
 #include "proto/storage_vm_boot.hpp"
@@ -109,6 +124,10 @@ struct Options {
     std::vector<std::string> format_drives;
     std::vector<std::string> found_drives;
     std::optional<std::uint64_t> addr, helm_addr, eid, helm_eid;
+    // Network volumes.
+    std::optional<std::uint64_t> server_id;
+    std::vector<ak::hull::ControllerKey> keys;
+    std::string storage_ca, storage_key, storage_cert;
 };
 
 constexpr std::string_view boot_reactor_mask = "0x2";  // vCPU 1
@@ -125,6 +144,8 @@ auto usage() -> int {
                  "--helm-eid E\n"
                  "       [--drive BDEV ...] [--format-drive BDEV ...] [--queues N] [--cpus MASK]\n"
                  "       [--pci-root DIR] [--sideband-unix PATH] [--no-notify]\n"
+                 "       [--server-id N --controller-key ID:HEX [...] --storage-ca FILE\n"
+                 "        --storage-key FILE --storage-cert FILE]\n"
                  "   or: {} --boot [--cmdline FILE] [--pci-root DIR]",
                  log_name, log_name);
     return exit_usage;
@@ -192,11 +213,39 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             o.eid = parse_u64(value, max_eid);
         } else if (arg == "--helm-eid") {
             o.helm_eid = parse_u64(value, max_eid);
+        } else if (arg == "--server-id") {
+            o.server_id = parse_u64(value, UINT64_MAX);
+            if (!o.server_id || *o.server_id == 0) {
+                return std::nullopt;
+            }
+        } else if (arg == "--controller-key") {
+            // One ID:HEX, in the format hull's compiled-in keys use.
+            auto keys = ak::hull::parse_controller_keys(value);
+            if (!keys || keys->size() != 1) {
+                return std::nullopt;
+            }
+            o.keys.push_back(keys->front());
+        } else if (arg == "--storage-ca") {
+            o.storage_ca = value;
+        } else if (arg == "--storage-key") {
+            o.storage_key = value;
+        } else if (arg == "--storage-cert") {
+            o.storage_cert = value;
         } else {
             return std::nullopt;
         }
     }
+    const bool any_network = o.server_id || !o.keys.empty() || !o.storage_ca.empty() ||
+                             !o.storage_key.empty() || !o.storage_cert.empty();
+    const bool all_network = o.server_id && !o.keys.empty() && !o.storage_ca.empty() &&
+                             !o.storage_key.empty() && !o.storage_cert.empty();
+    if (any_network && !all_network) {
+        return std::nullopt;
+    }
     if (o.boot) {
+        if (any_network) {
+            return std::nullopt;
+        }
         // Everything else comes from the image and hull's command line.
         const bool only_boot_options = o.functions == 0 && o.spdk_config.empty() && !o.addr &&
                                        !o.helm_addr && !o.eid && !o.helm_eid && o.drives.empty() &&
@@ -345,6 +394,42 @@ struct Context {
 
 Context* g_ctx = nullptr;
 
+struct NetworkVolumes {
+    ak::oar::blk::VerifyConfig verify;
+    std::optional<ak::tls::RoleIdentity> identity;
+};
+
+// The controller-key check and the storage identity; what failed.
+auto network_volumes(const Options& o) -> std::expected<NetworkVolumes, std::string> {
+    auto keys = ak::hull::make_controller_verifier(o.keys, std::nullopt);
+    if (!keys) {
+        return std::unexpected(std::string{"controller keys: "} +
+                               ak::hull::to_string(keys.error()));
+    }
+    const auto ca = slurp(o.storage_ca);
+    if (!ca) {
+        return std::unexpected(o.storage_ca + ": unreadable");
+    }
+    auto opened = ak::tls::RoleIdentity::open({.key_path = o.storage_key,
+                                               .cert_path = o.storage_cert,
+                                               .ca_pem = *ca,
+                                               .server_id = *o.server_id,
+                                               .common_name = "oar-blk",
+                                               .addresses = {}});
+    if (!opened) {
+        return std::unexpected(std::string{"storage identity: "} +
+                               ak::tls::to_string(opened.error()));
+    }
+    auto verifier = std::make_shared<ak::hull::SignatureVerifier>(std::move(*keys));
+    NetworkVolumes n;
+    n.verify = [verifier](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
+                          std::uint16_t key_id) {
+        return verifier->verify(msg, sig, key_id).has_value();
+    };
+    n.identity = std::move(*opened);
+    return n;
+}
+
 // The control thread: everything but SPDK's own reactor.
 auto control(Context& ctx, spdk_thread* app) -> void {
     const Options& o = ctx.opts;
@@ -355,6 +440,26 @@ auto control(Context& ctx, spdk_thread* app) -> void {
                      proto::storage_vm_notify_port);
         while (!ctx.stop.load() && (notify = dial_notify()) < 0) {
             std::this_thread::sleep_for(std::chrono::seconds{1});
+        }
+    }
+    // Network volumes: the controller keys and the storage identity.
+    ak::oar::blk::VerifyConfig verify;
+    std::optional<ak::tls::RoleIdentity> identity;
+    if (o.server_id && !ctx.stop.load()) {
+        auto network = network_volumes(o);
+        if (!network) {
+            std::println(stderr, "{}: network volumes: {}", log_name, network.error());
+            ctx.exit_code = EXIT_FAILURE;
+            ctx.stop.store(true);
+        } else {
+            verify = std::move(network->verify);
+            identity = std::move(network->identity);
+            if (!identity->ready()) {
+                std::println(stderr, "{}: no storage certificate yet: waiting for enrollment",
+                             log_name);
+            }
+            // A hold or khold that hangs up mid-write must not end the process.
+            static_cast<void>(std::signal(SIGPIPE, SIG_IGN));
         }
     }
     if (!ctx.stop.load()) {
@@ -371,7 +476,10 @@ auto control(Context& ctx, spdk_thread* app) -> void {
                                   .local_eid = static_cast<std::uint8_t>(*o.eid),
                                   .peer_eid = static_cast<std::uint8_t>(*o.helm_eid)},
                       .mtu = ak::helm::mctp::baseline_mtu,
-                      .timeout = {}}},
+                      .timeout = {}},
+             .server_id = o.server_id.value_or(0),
+             .verify_config = std::move(verify),
+             .identity = identity ? &*identity : nullptr},
             app);
         const int listener = service ? listen_sideband(o.sideband_unix) : -1;
         if (service) {

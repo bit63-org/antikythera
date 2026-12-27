@@ -197,7 +197,14 @@ queues config writes. It never reads a queue entry or a data buffer.
   a drive. Delete is crypto-erase in helm, header overwrite, then lvol
   delete with unmap.
 - **khold and hold** use oar-blk's initiators over the storage VM's
-  network function, so khold sees only ciphertext.
+  network function, so khold sees only ciphertext. As built, the
+  network-volume half of harbor's BlkRole (`oar/blk/network_configs`:
+  signed ReplicaConfigs and VolumeLayouts kept per volume, the
+  attachment's backend, initiator faults as reports) is shared, so a
+  network volume behaves the same behind either role. A later config
+  re-routes the live attachment on its backend worker and grows the AK
+  bdev, which the NVMe-oF target reports to the guest as a namespace
+  attribute change.
 - **"Both"** means local and network volumes side by side on one server,
   each its own controller. A write-through local read cache in front of
   khold, and running a khold node in the storage VM on the same drives

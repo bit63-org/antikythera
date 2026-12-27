@@ -366,6 +366,10 @@ BOOST_AUTO_TEST_CASE(kvm_profile_parses_vsock_mailbox_and_slots) {
         kvm_base + "mailbox-vsock 1024\nslot 1 vsock:1025 0x08 0x10 8 9\nboot-cache /c.conf\n");
     BOOST_REQUIRE_MESSAGE(cached.has_value(), cached.error());
     BOOST_TEST(cached->boot_caches.size() == 1U);
+    // hull runs a kvm host's boards: a host with none still runs helm.
+    const auto boardless = helm::parse_helm_config(kvm_base + "mailbox-vsock 1024\n");
+    BOOST_REQUIRE_MESSAGE(boardless.has_value(), boardless.error());
+    BOOST_TEST(boardless->slots.empty());
 }
 
 BOOST_AUTO_TEST_CASE(kvm_profile_refuses_what_drives_a_host) {

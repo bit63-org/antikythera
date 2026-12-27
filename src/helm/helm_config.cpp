@@ -190,8 +190,11 @@ public:
         }
         // A BlueField-2 card may have no data-plane board of its own: the
         // split placement's control card, and any card until oar-net and
-        // oar-blk run there (dpu-profiles tasks 7 and 8).
-        if (_config.slots.empty() && _config.profile != proto::Profile::bluefield2) {
+        // oar-blk run there (dpu-profiles tasks 7 and 8). Nor may a kvm
+        // host: its boards are hull's (hull.conf), and a host with none,
+        // such as harbor's kvm smoke, still runs helm.
+        if (_config.slots.empty() && _config.profile != proto::Profile::bluefield2 &&
+            _config.profile != proto::Profile::kvm) {
             return std::unexpected("missing slot");
         }
         if (_config.store.has_value() != _seen.contains("store-anchor")) {

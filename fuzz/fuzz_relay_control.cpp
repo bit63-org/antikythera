@@ -21,13 +21,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         return 0;
     }
     const std::span all{reinterpret_cast<const std::byte*>(data), size};
-    const auto fds = std::to_integer<std::size_t>(all[0]) % (sr::max_control_fds + 2);
+    const auto fds = std::to_integer<std::size_t>(all[0]) % (sr::max_report_fds + 2);
     const auto packet = all.subspan(1);
     auto frame = sr::decode_control(packet, fds);
     if (!frame) {
         return 0;
     }
-    if (fds != sr::control_fd_count(frame->type) ||
+    if (fds != sr::control_fd_count(*frame) ||
         !std::ranges::equal(sr::encode_control(*frame), packet)) {
         std::abort();
     }

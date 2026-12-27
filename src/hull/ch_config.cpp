@@ -79,6 +79,12 @@ auto vm_config_json(const Allocation& allocation, const BootPayload& payload,
         }
         j += "]";
     }
+    if (extras.notify) {
+        const auto& n = *extras.notify;
+        j += ",\"notify\":[{\"id\":" + json::quote(n.id) + ",\"slots\":" + std::to_string(n.slots) +
+             ",\"pci_segment\":" + std::to_string(n.segment) +
+             ",\"pci_device_id\":" + std::to_string(n.device) + "}]";
+    }
     if (extras.tpm) {
         j += ",\"tpm\":{\"socket\":" + json::quote(extras.tpm->native()) + "}";
     }

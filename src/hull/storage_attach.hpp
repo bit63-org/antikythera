@@ -31,6 +31,13 @@
 //   storage VM lost    storage_down for every controller; the relay keeps
 //                      the tenants' sessions and replays them on the next
 //                      storage_up (docs/storage-vm-relay.md "Replay").
+//   irq_wire           the relay offers a controller's MSI-X irqfds: hull
+//                      wires each to the vector's slot of the storage VM's
+//                      notify device and answers irqs_wired, after which
+//                      the storage VM raises those vectors with a store
+//                      (direct interrupts, task 12). A controller that
+//                      detaches has its slots unwired; a storage VM that
+//                      goes takes its wiring with it.
 //   storage_lost       the relay dropped a stream (the storage VM's
 //                      controller hung up): hull connects again while the
 //                      storage VM is up.
@@ -58,6 +65,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -136,6 +144,8 @@ struct StorageAttachConfig {
     std::chrono::milliseconds connect_timeout{std::chrono::seconds{2}};
     std::chrono::milliseconds connect_retry{100};
     std::chrono::milliseconds connect_retry_max{std::chrono::seconds{2}};
+    // Offer the relay direct interrupts (the storage VM has a notify device).
+    bool direct_interrupts{true};
 };
 
 struct StorageAttachStats {
@@ -146,6 +156,8 @@ struct StorageAttachStats {
     std::uint64_t faults{0};  // relay fault reports
     std::uint64_t tenant_closes{0};
     std::uint64_t release_waits{0};  // detaches that waited for the storage VM to let go
+    std::uint64_t vectors_wired{0};  // MSI-X vectors wired to the notify device
+    std::uint64_t wire_failures{0};  // irq_wire offers that could not all be wired
 };
 
 class StorageAttach final : public StorageFunctions {
@@ -194,6 +206,7 @@ private:
         bool connected{false};  // the relay has its storage stream
         std::chrono::steady_clock::time_point next_try{};
         std::chrono::milliseconds backoff{0};
+        std::set<std::uint32_t> wired{};  // MSI-X vectors wired in the storage VM
     };
     struct Relay {
         std::uint8_t number{0};
@@ -219,6 +232,8 @@ private:
     auto storage_up(Relay& r, const std::filesystem::path& vsock) -> void;
     auto finish_release(Relay& r, VmId tenant) -> void;
     auto check_releases(Relay& r) -> void;
+    auto wire(Relay& r, const RelayReport& report) -> void;
+    auto unwire(Relay& r, std::uint16_t function, Controller& c) -> void;
 
     StorageAttachConfig _config;
     StorageVmSupervisor* _storage_vms;

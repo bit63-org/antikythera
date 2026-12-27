@@ -9,8 +9,10 @@ namespace ak::hull::storage_relay {
 
 namespace {
 
-constexpr std::size_t doorbell_field_size = 8;
+constexpr std::size_t controller_fields_size = 16;  // doorbell size, flags, 0
 constexpr std::size_t fault_body_size = 4;
+constexpr std::size_t irqs_wired_body_size = 8;
+constexpr std::size_t irq_wire_body_size = 8;
 constexpr std::uint8_t max_fault = static_cast<std::uint8_t>(Fault::replay_refused);
 
 auto known(std::uint16_t type) noexcept -> bool {
@@ -20,9 +22,11 @@ auto known(std::uint16_t type) noexcept -> bool {
         case ControlType::storage_up:
         case ControlType::storage_down:
         case ControlType::notify_listener:
+        case ControlType::irqs_wired:
         case ControlType::fault:
         case ControlType::tenant_closed:
         case ControlType::storage_lost:
+        case ControlType::irq_wire:
             return true;
     }
     return false;
@@ -48,13 +52,15 @@ auto to_string(ControlError e) noexcept -> const char* {
     return "unknown";
 }
 
-auto control_fd_count(ControlType type) noexcept -> std::size_t {
-    switch (type) {
+auto control_fd_count(const ControlFrame& frame) noexcept -> std::size_t {
+    switch (frame.type) {
         case ControlType::add_controller:
             return 2;
         case ControlType::storage_up:
         case ControlType::notify_listener:
             return 1;
+        case ControlType::irq_wire:
+            return frame.count;
         default:
             return 0;
     }
@@ -79,7 +85,8 @@ auto decode_control(std::span<const std::byte> packet, std::size_t fd_count)
         return std::unexpected(ControlError::reserved_set);
     }
     ControlFrame f{.type = static_cast<ControlType>(*type), .controller = *controller};
-    if (fd_count != control_fd_count(f.type)) {
+    // irq_wire's count is in its body, checked there.
+    if (f.type != ControlType::irq_wire && fd_count != control_fd_count(f)) {
         return std::unexpected(ControlError::bad_fds);
     }
     const auto body = r.rest();
@@ -87,18 +94,52 @@ auto decode_control(std::span<const std::byte> packet, std::size_t fd_count)
         case ControlType::add_controller: {
             wire::Reader b{body};
             auto doorbell = b.le64();
-            if (!doorbell) {
+            auto flags = b.le32();
+            auto zero = b.le32();
+            if (!doorbell || !flags || !zero) {
                 return std::unexpected(ControlError::truncated);
             }
-            if (*doorbell == 0 || *doorbell % page_size != 0) {
+            if (*doorbell == 0 || *doorbell % page_size != 0 ||
+                (*flags & ~controller_flag_direct) != 0 || *zero != 0) {
                 return std::unexpected(ControlError::bad_body);
             }
-            auto windows = decode_window_table(body.subspan(doorbell_field_size));
+            auto windows = decode_window_table(body.subspan(controller_fields_size));
             if (!windows) {
                 return std::unexpected(ControlError::bad_windows);
             }
             f.doorbell_size = *doorbell;
+            f.direct = (*flags & controller_flag_direct) != 0;
             f.windows = std::move(*windows);
+            return f;
+        }
+        case ControlType::irqs_wired: {
+            if (body.size() != irqs_wired_body_size) {
+                return std::unexpected(ControlError::bad_body);
+            }
+            wire::Reader b{body};
+            f.generation = b.le32().value_or(0);
+            const auto ok = b.u8().value_or(0xFF);
+            if (ok > 1 || body[5] != std::byte{0} || body[6] != std::byte{0} ||
+                body[7] != std::byte{0}) {
+                return std::unexpected(ControlError::bad_body);
+            }
+            f.ok = ok == 1;
+            return f;
+        }
+        case ControlType::irq_wire: {
+            if (body.size() != irq_wire_body_size) {
+                return std::unexpected(ControlError::bad_body);
+            }
+            wire::Reader b{body};
+            f.generation = b.le32().value_or(0);
+            f.start = b.le16().value_or(0);
+            f.count = b.le16().value_or(0);
+            if (f.count == 0 || std::uint32_t{f.start} + f.count > direct_vectors) {
+                return std::unexpected(ControlError::bad_body);
+            }
+            if (fd_count != f.count) {
+                return std::unexpected(ControlError::bad_fds);
+            }
             return f;
         }
         case ControlType::fault: {
@@ -132,13 +173,31 @@ auto encode_control(const ControlFrame& frame) -> std::vector<std::byte> {
     w.le16(static_cast<std::uint16_t>(frame.type));
     w.le16(0);
     w.le32(frame.controller);
-    if (frame.type == ControlType::add_controller) {
-        w.le64(frame.doorbell_size);
-        w.bytes(encode_window_table(frame.windows));
-    } else if (frame.type == ControlType::fault) {
-        w.u8(static_cast<std::uint8_t>(frame.fault));
-        w.u8(0);
-        w.le16(0);
+    switch (frame.type) {
+        case ControlType::add_controller:
+            w.le64(frame.doorbell_size);
+            w.le32(frame.direct ? controller_flag_direct : 0U);
+            w.le32(0);
+            w.bytes(encode_window_table(frame.windows));
+            break;
+        case ControlType::fault:
+            w.u8(static_cast<std::uint8_t>(frame.fault));
+            w.u8(0);
+            w.le16(0);
+            break;
+        case ControlType::irqs_wired:
+            w.le32(frame.generation);
+            w.u8(frame.ok ? 1 : 0);
+            w.u8(0);
+            w.le16(0);
+            break;
+        case ControlType::irq_wire:
+            w.le32(frame.generation);
+            w.le16(frame.start);
+            w.le16(frame.count);
+            break;
+        default:
+            break;
     }
     return out;
 }

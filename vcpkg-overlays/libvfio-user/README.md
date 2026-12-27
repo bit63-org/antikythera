@@ -49,7 +49,14 @@ upstream at tag `v0.8` (commit `37491ed9af828fc161238dacd82e83ea35a09f87`).
   (the relay keeps the tenant's eventfds), and triggering such a vector
   writes `{u16 1, u16 0, u32 controller, u32 slot}` to `fd` for the
   relay to turn into an irqfd write. Without the call nothing changes.
-  antikythera's `tests/vfu_storage_test.cpp` covers patches 0003-0005,
+- **Patch `0006`:** direct doorbells (storage-vm-nvme task 12).
+  `vfu_setup_irq_direct(ctx, doorbells, count)` gives a notify-mode
+  context one 4-byte register per vector, a slot of the hypervisor's
+  notify device that the host wired to the tenant's eventfd. A notify
+  slot with `VFU_IRQ_SLOT_DIRECT` (bit 31) set is signalled by a store
+  of 1 to its vector's register after a full barrier; without one the
+  bit is cleared and a frame goes as in 0005.
+  antikythera's `tests/vfu_storage_test.cpp` covers patches 0003-0006,
   0005 end to end with the relay's session.
 
 This is third-party content, so per the copyright-header rules the portfile

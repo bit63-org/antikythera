@@ -1,0 +1,148 @@
+irq: direct doorbells for notify slots
+
+Notify frames (0005) wake the host relay for every interrupt. With a
+hypervisor notify device (Cloud Hypervisor patch 0003 in hull), the
+host can wire a 4-byte register in the storage VM to the client's
+eventfd, so a store there injects the interrupt in the kernel. This
+lets a notify-mode context use such registers:
+
+- vfu_setup_irq_direct(ctx, doorbells, count) gives the context one
+  register per vector, mapped by the caller.
+- A slot with VFU_IRQ_SLOT_DIRECT (bit 31) set is signalled by a store
+  of 1 to doorbells[vector], after a full memory barrier so the
+  completion is visible first. Without a register for the vector, the
+  bit is cleared and a notify frame goes as before.
+- The relay sets the bit only after the host has wired the vector, and
+  clears it (a new DEVICE_SET_IRQS) before unwiring, so a store never
+  goes to a register that signals nothing.
+
+Not upstream.
+
+diff --git a/include/libvfio-user.h b/include/libvfio-user.h
+index c5085af..dcd1970 100644
+--- a/include/libvfio-user.h
++++ b/include/libvfio-user.h
+@@ -668,6 +668,35 @@ vfu_setup_irq_state_callback(vfu_ctx_t *vfu_ctx, enum vfu_dev_irq_type type,
+ int
+ vfu_setup_irq_notify(vfu_ctx_t *vfu_ctx, int fd, uint32_t controller);
+ 
++/**
++ * Bit 31 of a notify slot: signal the vector by a store to its direct
++ * doorbell instead of a notify frame.
++ */
++#define VFU_IRQ_SLOT_DIRECT (1U << 31)
++
++/**
++ * Direct doorbells for notify mode: @doorbells[v] is a 4-byte register
++ * (a slot of a hypervisor's notify device, wired to the client's eventfd
++ * for vector v by the host) that signals vector v when written.
++ *
++ * A vector whose notify slot has VFU_IRQ_SLOT_DIRECT set is triggered by
++ * a store of 1 to @doorbells[v], after a full memory barrier, when v is
++ * below @count; otherwise, or with no doorbells set, a notify frame is
++ * written for the slot with the bit cleared. The relay sets the bit only
++ * once the host has wired the vector, so a store never goes to an unwired
++ * doorbell.
++ *
++ * @vfu_ctx: the libvfio-user context
++ * @doorbells: the first register, mapped by the caller and kept mapped
++ *   while the context lives; NULL (with @count 0) turns them off
++ * @count: how many registers
++ *
++ * @returns 0 on success, -1 on error, sets errno.
++ */
++int
++vfu_setup_irq_direct(vfu_ctx_t *vfu_ctx, volatile uint32_t *doorbells,
++                     uint32_t count);
++
+ typedef enum {
+     VFU_MIGR_STATE_STOP,
+     VFU_MIGR_STATE_RUNNING,
+diff --git a/lib/irq.c b/lib/irq.c
+index 3b7ea1a..3ac16d6 100644
+--- a/lib/irq.c
++++ b/lib/irq.c
+@@ -149,6 +149,27 @@ irq_notify(vfu_ctx_t *vfu_ctx, uint32_t slot)
+     return ret;
+ }
+ 
++/*
++ * Signals vector @i through its slot: a store to its direct doorbell when
++ * the slot asks for one and there is one, else a notify frame.
++ */
++static int
++irq_slot_signal(vfu_ctx_t *vfu_ctx, uint32_t i)
++{
++    uint32_t slot = vfu_ctx->irq_slots[i];
++
++    if ((slot & VFU_IRQ_SLOT_DIRECT) != 0) {
++        if (vfu_ctx->irq_direct != NULL && i < vfu_ctx->irq_direct_count) {
++            /* The completion the guest will look for is out first. */
++            __atomic_thread_fence(__ATOMIC_SEQ_CST);
++            vfu_ctx->irq_direct[i] = 1;
++            return 0;
++        }
++        slot &= ~VFU_IRQ_SLOT_DIRECT;
++    }
++    return irq_notify(vfu_ctx, slot);
++}
++
+ /* Signals vector @i of the efds array: its eventfd, else its slot. */
+ static int
+ irq_signal(vfu_ctx_t *vfu_ctx, uint32_t i)
+@@ -160,7 +181,7 @@ irq_signal(vfu_ctx_t *vfu_ctx, uint32_t i)
+     }
+     if (vfu_ctx->irq_slots != NULL && vfu_ctx->irq_slots[i] != IRQ_SLOT_NONE &&
+         vfu_ctx->irq_notify_fd != -1) {
+-        return irq_notify(vfu_ctx, vfu_ctx->irq_slots[i]);
++        return irq_slot_signal(vfu_ctx, i);
+     }
+     return 0;
+ }
+@@ -596,7 +617,7 @@ vfu_irq_trigger(vfu_ctx_t *vfu_ctx, uint32_t subindex)
+         if (vfu_ctx->irq_slots != NULL &&
+             vfu_ctx->irq_slots[subindex] != IRQ_SLOT_NONE &&
+             vfu_ctx->irq_notify_fd != -1) {
+-            return irq_notify(vfu_ctx, vfu_ctx->irq_slots[subindex]);
++            return irq_slot_signal(vfu_ctx, subindex);
+         }
+         vfu_log(vfu_ctx, LOG_ERR, "no fd for interrupt %d", subindex);
+         return ERROR_INT(ENOENT);
+diff --git a/lib/libvfio-user.c b/lib/libvfio-user.c
+index 4946200..5326843 100644
+--- a/lib/libvfio-user.c
++++ b/lib/libvfio-user.c
+@@ -2465,6 +2465,20 @@ vfu_setup_irq_notify(vfu_ctx_t *vfu_ctx, int fd, uint32_t controller)
+     return 0;
+ }
+ 
++EXPORT int
++vfu_setup_irq_direct(vfu_ctx_t *vfu_ctx, volatile uint32_t *doorbells,
++                     uint32_t count)
++{
++    assert(vfu_ctx != NULL);
++
++    if ((doorbells == NULL) != (count == 0)) {
++        return ERROR_INT(EINVAL);
++    }
++    vfu_ctx->irq_direct = doorbells;
++    vfu_ctx->irq_direct_count = count;
++    return 0;
++}
++
+ EXPORT int
+ vfu_setup_device_nr_irqs(vfu_ctx_t *vfu_ctx, enum vfu_dev_irq_type type,
+                          uint32_t count)
+diff --git a/lib/private.h b/lib/private.h
+index 1f715a5..df59baa 100644
+--- a/lib/private.h
++++ b/lib/private.h
+@@ -182,6 +182,8 @@ struct vfu_ctx {
+     int                     irq_notify_fd;  /* -1: eventfds only */
+     uint32_t                irq_notify_controller;
+     uint32_t                *irq_slots;     /* max_ivs entries, or NULL */
++    volatile uint32_t       *irq_direct;    /* doorbell per vector, or NULL */
++    uint32_t                irq_direct_count;
+ 
+     int                     client_max_fds;
+     size_t                  client_max_data_xfer_size;

@@ -16,6 +16,7 @@ vcpkg_from_git(
         0003-tran-add-a-vsock-transport.patch
         0004-dma-map-regions-into-memory-windows.patch
         0005-irq-notify-records-in-place-of-eventfds.patch
+        0006-irq-direct-doorbells-for-notify-slots.patch
 )
 
 # cmocka is declared unconditionally by upstream's meson.build even though

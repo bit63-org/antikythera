@@ -166,6 +166,28 @@ StorageVmEndpoints::~StorageVmEndpoints() {
     for (auto& [_, m] : _mapped) {
         ::munmap(m.base, m.size);
     }
+    if (_notify.base != nullptr) {
+        ::munmap(_notify.base, _notify.size);
+    }
+}
+
+auto StorageVmEndpoints::notify_path() const -> fs::path {
+    const auto slot = proto::storage_vm_notify_device;
+    return _config.pci_root / pci_device_name(slot.segment, slot.device) / "resource0";
+}
+
+auto StorageVmEndpoints::notify_row(std::uint16_t function) -> volatile std::uint32_t* {
+    if (!_notify_tried) {
+        _notify_tried = true;
+        const auto m = map_file(notify_path(), true);
+        _notify = Mapping{.base = m.base, .size = m.size};
+    }
+    const auto row = std::size_t{function} * proto::storage_vm_notify_vectors;
+    if (_notify.base == nullptr ||
+        (row + proto::storage_vm_notify_vectors) * sizeof(std::uint32_t) > _notify.size) {
+        return nullptr;
+    }
+    return static_cast<volatile std::uint32_t*>(_notify.base) + row;
 }
 
 auto StorageVmEndpoints::doorbell_path(std::uint16_t function) const -> fs::path {
@@ -256,6 +278,13 @@ auto StorageVmEndpoints::on_attach(void* vfu_ctx, std::string_view traddr) -> vo
     // windows can go too.
     drop(h);
     h.vfu_ctx = vfu_ctx;
+#ifdef AK_HAS_VFU_DIRECT
+    if (auto* row = notify_row(*function);
+        row != nullptr && vfu_setup_irq_direct(static_cast<vfu_ctx_t*>(vfu_ctx), row,
+                                               proto::storage_vm_notify_vectors) == 0) {
+        ++_stats.direct_attaches;
+    }
+#endif
     // sysfs BAR files can only be mapped, not read.
     const auto table = map_file(records_path(), false);
     std::expected<std::vector<std::uint32_t>, proto::WindowRecordError> record =

@@ -17,6 +17,16 @@
 //     reported (Requirement 3.5).
 //   - DEVICE_SET_IRQS' eventfds stay here, numbered as notify slots; the
 //     storage VM gets the slot numbers in their place.
+//   - With direct interrupts (SessionConfig::direct, task 12), each MSI-X
+//     vector below direct_vectors is also offered to hull (Output
+//     irq_wires), which wires the tenant's irqfd to the vector's slot of
+//     the storage VM's notify device. Once hull says it has (irqs_wired),
+//     the storage VM is given the slot again with irq_slot_direct set,
+//     and from then on raises the vector with one store to its notify
+//     BAR, which KVM turns into the tenant's interrupt with no process
+//     waking up. Until then, and for every other vector, interrupts come
+//     as notify frames. A vector set again in the meantime is a new
+//     generation, so a late answer for its old irqfd upgrades nothing.
 //   - The doorbells' sparse-mmap is answered with hull's doorbell file:
 //     BAR0's for NVMe, BAR4's (the notification area) for virtio-blk,
 //     whichever the storage VM offers first, and only that one region per
@@ -40,6 +50,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
@@ -87,12 +98,22 @@ struct TenantMessage {
     std::vector<int> fds{};  // borrowed from the session's config
 };
 
+// A run of MSI-X vectors for hull to wire to the storage VM's notify
+// device (task 12): the irqfd of vector start + i is fds[i].
+struct IrqWire {
+    std::uint32_t generation{};
+    std::uint32_t start{};
+    std::vector<int> fds{};  // borrowed from the session
+    friend auto operator==(const IrqWire&, const IrqWire&) -> bool = default;
+};
+
 struct Output {
     std::vector<std::vector<std::byte>> to_storage{};
     std::vector<TenantMessage> to_tenant{};
     std::vector<Fault> faults{};
     bool drop_tenant{false};   // close the tenant's socket
     bool drop_storage{false};  // close the storage VM's connection (the session is away)
+    std::vector<IrqWire> irq_wires{};
 };
 
 struct SessionConfig {
@@ -100,7 +121,19 @@ struct SessionConfig {
     WindowTable windows{};
     int doorbell_fd{-1};            // hull's doorbell file for this controller
     std::uint64_t doorbell_size{};  // its size: the doorbell region's sparse areas must fit
+    // hull can wire this controller's MSI-X vectors to the storage VM's
+    // notify device: offer them (direct interrupts, task 12).
+    bool direct{false};
 };
+
+// The MSI-X vectors a controller may have wired directly: the storage VM
+// has this many notify slots per function (proto/storage_vm_layout.hpp).
+inline constexpr std::uint32_t direct_vectors = 64;
+// Set in a notify slot the storage VM is given: raise the vector with a
+// store to its notify doorbell (libvfio-user patch 0006,
+// VFU_IRQ_SLOT_DIRECT).
+inline constexpr std::uint32_t irq_slot_direct = 1U << 31U;
+inline constexpr std::uint32_t msix_index = 2;
 
 // NVMe controller registers in BAR0 (NVMe base specification 3.1.4).
 inline constexpr std::size_t nvme_cap = 0x00;
@@ -152,6 +185,9 @@ public:
     [[nodiscard]] auto storage_down() -> Output;
     // A storage VM's connection is open: replay, or forward a held VERSION.
     [[nodiscard]] auto storage_up() -> Output;
+    // hull's answer to the irq_wires of `generation`: wired (`ok`), or not,
+    // when those vectors stay on notify frames.
+    [[nodiscard]] auto irqs_wired(std::uint32_t generation, bool ok) -> Output;
 
     // The tenant's irqfd for a notify slot, or -1.
     [[nodiscard]] auto irq_fd(std::uint32_t slot) const noexcept -> int;
@@ -162,6 +198,8 @@ public:
         -> std::uint64_t;
     [[nodiscard]] auto mapping_count() const noexcept -> std::size_t { return _maps.size(); }
     [[nodiscard]] auto pending_count() const noexcept -> std::size_t { return _pending.size(); }
+    // MSI-X vectors the storage VM raises directly now.
+    [[nodiscard]] auto direct_count() const noexcept -> std::size_t { return _direct_on.size(); }
 
 private:
     struct Mapping {
@@ -204,6 +242,10 @@ private:
                bool doorbell = false) -> void;
     auto refuse(const Header& request, std::uint32_t error_no, Output& out) -> void;
     auto send_internal(Command cmd, std::vector<std::byte> body, Pending p, Output& out) -> void;
+    // Offers hull every MSI-X vector in [start, start + count) below
+    // direct_vectors that has an irqfd, as one new generation per run.
+    auto offer_direct(std::uint32_t start, std::uint32_t count, Output& out) -> void;
+    auto forget_direct(std::uint32_t start, std::uint32_t count) -> void;
 
     auto note_bar0(std::uint64_t offset, std::span<const std::byte> bytes, bool tenant_write)
         -> void;
@@ -231,6 +273,9 @@ private:
     std::optional<std::vector<std::byte>> _held_version;  // a VERSION before any storage VM
     std::deque<HeldMessage> _held;                        // tenant messages during replay
     std::uint16_t _next_internal_id{0x8000};
+    std::map<std::uint32_t, std::uint32_t> _wire_generation;  // MSI-X vector -> generation offered
+    std::set<std::uint32_t> _direct_on;  // MSI-X vectors the storage VM raises directly
+    std::uint32_t _next_generation{0};
 };
 
 }  // namespace ak::hull::storage_relay

@@ -142,11 +142,14 @@ upstream:
   zero and ignore writes.
 - **BAR moves and removal.** A BAR move re-registers every wired slot at
   the new address; freeing the BARs unwires them all.
-- **hull's part.** hull opens the tenant's `irqfd` eventfd for each MSI-X
-  vector of each controller (it already has them from the relay's
-  `DEVICE_SET_IRQS`) and passes it to the storage VM's Cloud Hypervisor
-  for that controller's slot; the storage VM's agent tells SPDK to write
-  the slot instead of sending a vsock notify record.
+- **hull's part (task 12b).** Every storage VM gets one device,
+  `ak-ntf`, with 64 slots per function. The relay offers hull the
+  tenant's irqfd for each MSI-X vector below 64 (it has them from the
+  tenant's `DEVICE_SET_IRQS`); hull wires slot `function * 64 + vector`
+  to it and answers, and only then does the relay tell the storage VM's
+  libvfio-user (patch 0006) to store to the slot instead of sending a
+  notify frame. docs/storage-vm-relay.md "Direct interrupts" has the
+  protocol.
 - **Path.** Storage VM store, VM exit to KVM, `ioeventfd` signals the
   eventfd, which is the tenant's `irqfd`, which injects the MSI into the
   tenant: no user-space process wakes up. The guest-visible device does

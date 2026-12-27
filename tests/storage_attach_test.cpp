@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -24,6 +25,7 @@
 #include <filesystem>
 #include <array>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -33,6 +35,7 @@
 
 #include "hull/storage_attach.hpp"
 #include "hull/storage_relay/relay.hpp"
+#include "hull/storage_relay/vfio_user_wire.hpp"
 #include "test_support.hpp"
 
 namespace fs = std::filesystem;
@@ -173,6 +176,18 @@ public:
         return true;
     }
     [[nodiscard]] auto set_memlock(std::uint64_t /*b*/) -> bool override { return true; }
+    // The notify device: slot -> the inode of the eventfd wired there.
+    [[nodiscard]] auto notify_set(std::uint32_t slot, int fd) -> bool override {
+        const std::scoped_lock lock{notify_mutex};
+        if (fd < 0) {
+            notify.erase(slot);
+            return true;
+        }
+        struct stat st{};
+        BOOST_TEST_REQUIRE(::fstat(fd, &st) == 0);
+        notify.insert_or_assign(slot, st.st_ino);
+        return true;
+    }
     [[nodiscard]] auto gid() const noexcept -> gid_t override { return ::getgid(); }
     [[nodiscard]] auto vsock_socket() const -> fs::path override { return _vsock; }
     auto revoke_all() -> void override {}
@@ -180,6 +195,8 @@ public:
     [[nodiscard]] auto wait() -> std::expected<int, int> override { return 0; }
 
     int windows{0};
+    std::mutex notify_mutex;
+    std::map<std::uint32_t, ino_t> notify;
 
 private:
     fs::path _vsock;
@@ -431,4 +448,76 @@ BOOST_AUTO_TEST_CASE(a_controller_is_retried_until_the_storage_vm_serves_it,
     BOOST_TEST(h.attach->stats().connects == 2U);
     BOOST_TEST(h.attach->disconnected(1) == 0U);
     h.attach->close(e, 0x20);
+}
+
+BOOST_AUTO_TEST_CASE(a_tenants_vectors_are_wired_to_the_notify_device,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    namespace sr = ak::hull::storage_relay;
+    Harness h;
+    h.up();
+    const auto e = entry(1, 1);
+    BOOST_TEST_REQUIRE(h.attach->open(e, 0x20, h.zones).has_value());
+
+    // The tenant's VMM: VERSION, then MSI-X vectors 0 and 1 with eventfds.
+    const Fd tenant{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, h.attach->socket(e).c_str(), sizeof(addr.sun_path) - 1);
+    BOOST_TEST_REQUIRE(
+        ::connect(tenant.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    const std::vector<std::byte> version{std::byte{0}, std::byte{0}, std::byte{2}, std::byte{0}};
+    const auto v =
+        sr::build_message(sr::Header{.msg_id = 1,
+                                     .cmd = static_cast<std::uint16_t>(sr::Command::version),
+                                     .flags = sr::flag_type_command},
+                          version);
+    BOOST_TEST_REQUIRE(::send(tenant.get(), v.data(), v.size(), MSG_NOSIGNAL) ==
+                       static_cast<ssize_t>(v.size()));
+    const sr::IrqSet set{
+        .flags = sr::irq_data_eventfd | sr::irq_action_trigger, .index = 2, .start = 0, .count = 2};
+    const auto irqs = sr::build_message(
+        sr::Header{.msg_id = 2,
+                   .cmd = static_cast<std::uint16_t>(sr::Command::device_set_irqs),
+                   .flags = sr::flag_type_command},
+        sr::encode_irq_set(set));
+    const std::array efds{Fd{::eventfd(0, EFD_CLOEXEC)}, Fd{::eventfd(0, EFD_CLOEXEC)}};
+    const std::array raw{efds[0].get(), efds[1].get()};
+    iovec iov{.iov_base = const_cast<std::byte*>(irqs.data()), .iov_len = irqs.size()};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(raw))> control{};
+    msg.msg_control = control.data();
+    msg.msg_controllen = control.size();
+    cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(raw));
+    std::memcpy(CMSG_DATA(c), raw.data(), sizeof(raw));
+    BOOST_TEST_REQUIRE(::sendmsg(tenant.get(), &msg, MSG_NOSIGNAL) ==
+                       static_cast<ssize_t>(irqs.size()));
+
+    // The relay offers both; hull wires them to function 1's row.
+    const auto wired = [&] {
+        const std::scoped_lock lock{h.vm_launcher.live->notify_mutex};
+        return h.vm_launcher.live->notify;
+    };
+    for (int i = 0; i < 200 && wired().size() < 2; ++i) {
+        h.attach->poll();
+        std::this_thread::sleep_for(10ms);
+    }
+    const auto ino = [](const Fd& fd) {
+        struct stat st{};
+        static_cast<void>(::fstat(fd.get(), &st));
+        return st.st_ino;
+    };
+    BOOST_TEST((wired() == std::map<std::uint32_t, ino_t>{
+                               {ak::proto::storage_vm_notify_slot(1, 0), ino(efds[0])},
+                               {ak::proto::storage_vm_notify_slot(1, 1), ino(efds[1])}}));
+    BOOST_TEST(h.attach->stats().vectors_wired == 2U);
+    BOOST_TEST(h.attach->stats().wire_failures == 0U);
+
+    // Detached: the slots are unwired.
+    h.attach->close(e, 0x20);
+    BOOST_TEST(wired().empty());
 }

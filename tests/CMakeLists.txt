@@ -499,6 +499,10 @@ if(AK_HAS_LIBVFIO_USER)
     if(AK_HAS_VFU_NOTIFY)
       target_compile_definitions(vfu_storage_test PRIVATE AK_HAS_VFU_NOTIFY=1)
     endif()
+    # Patch 0006: direct interrupt doorbells (task 12).
+    if(AK_HAS_VFU_DIRECT)
+      target_compile_definitions(vfu_storage_test PRIVATE AK_HAS_VFU_DIRECT=1)
+    endif()
   endif()
 endif()
 

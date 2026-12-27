@@ -96,6 +96,33 @@ notify connection: a process-wide lock keeps frames whole. Without the
 call libvfio-user behaves as upstream, where that message disables the
 vectors. Each interrupt is its own frame for now.
 
+## Direct interrupts (phase 2)
+
+A controller added with the direct flag (`add_controller` flags bit 0,
+which hull sets) also hands its MSI-X vectors below 64 to the notify
+device hull gives every storage VM (Cloud Hypervisor patch 0003, device
+`ak-ntf`, 64 slots per function, `proto/storage_vm_layout.hpp`):
+
+1. The tenant's `DEVICE_SET_IRQS` goes to the storage VM with phase 1
+   slots, as above. The relay then sends hull `irq_wire`: a generation,
+   the first vector and the irqfds.
+2. hull wires slot `function * 64 + vector` of the storage VM's notify
+   device to each irqfd (`vm.notify-set`) and answers `irqs_wired` with
+   the generation and whether all of them were wired.
+3. On a yes the relay sends the storage VM its own `DEVICE_SET_IRQS` for
+   those vectors whose generation still matches, each slot with bit 31
+   (`VFU_IRQ_SLOT_DIRECT`) set. libvfio-user patch 0006 then raises such
+   a vector with a store to `doorbells[vector]`, the row of the notify
+   BAR the storage VM gave the context (`vfu_setup_irq_direct`), and
+   KVM turns the store into the tenant's interrupt.
+
+A vector the tenant sets again goes back to phase 1 under a new
+generation; disabling the index forgets every offer; a storage VM that
+goes takes its wiring with it, and `storage_up` offers every vector
+again after the replay's phase 1 slots. A vector with bit 31 whose
+context has no doorbell for it still comes as a frame, with the bit
+cleared. hull unwires a controller's slots when it detaches.
+
 ## While the storage VM is away
 
 The relay shadows CAP, VS, CC, CSTS, AQA, ASQ and ACQ from the register
@@ -158,9 +185,11 @@ control socket as file descriptors (`control.hpp`):
 | `storage_up` (3) | hull → relay | fd: the stream hull connected to the storage VM's vfio-user port for the controller |
 | `storage_down` (4) | hull → relay | hull fenced the storage VM (one per controller) |
 | `notify_listener` (5) | hull → relay | fd: the listening socket the storage VM's notify connections reach |
+| `irqs_wired` (6) | hull → relay | the generation of an `irq_wire`, and whether it was wired |
 | `fault` (0x81) | relay → hull | the controller and the fault, to report as a host fault |
 | `tenant_closed` (0x82) | relay → hull | the tenant's VMM hung up |
 | `storage_lost` (0x83) | relay → hull | the relay dropped the storage VM's stream |
+| `irq_wire` (0x84) | relay → hull | a generation, the first MSI-X vector and a count (start + count at most 64); fds: the irqfds |
 
 Frames are `u16 type, u16 0, u32 controller`, then the body,
 little-endian. hull does the Cloud Hypervisor hybrid-vsock work (the

@@ -30,6 +30,14 @@
 // once none of its functions is held, so no window is revoked under a
 // controller still using it.
 //
+// Direct interrupts (task 12): if the storage VM has hull's notify device
+// (storage_vm_notify_device, BAR0 through sysfs `resource0`), each attach
+// gives the context function f's row of notify doorbells
+// (vfu_setup_irq_direct, libvfio-user patch 0006). A vector the relay
+// then sets with VFU_IRQ_SLOT_DIRECT is raised by one store there, which
+// hull has wired to the tenant's irqfd; every other vector still goes out
+// as a notify frame. Without the device, everything does.
+//
 // A virtio-blk function (virtio_controller.hpp) is served the same way:
 // virtio_listen(f) gives its endpoint's name, vsock port, BAR4 file (the
 // same doorbell page) and notify fd, and vfu_tgt's attach callback (SPDK
@@ -99,6 +107,7 @@ public:
     [[nodiscard]] auto doorbell_path(std::uint16_t function) const -> std::filesystem::path;
     [[nodiscard]] auto window_path(std::uint32_t window) const -> std::filesystem::path;
     [[nodiscard]] auto records_path() const -> std::filesystem::path;
+    [[nodiscard]] auto notify_path() const -> std::filesystem::path;
 
     // Drops the windows function f's context holds (the function was
     // cleaned and its controller destroyed), then zeroes f's held word in
@@ -111,6 +120,7 @@ public:
         std::uint64_t map_failures{0};      // windows that would not map or add
         std::uint64_t release_failures{0};  // releases that could not clear the held word
         std::size_t windows_mapped{0};      // windows mapped now
+        std::uint64_t direct_attaches{0};   // attaches given notify doorbells
     };
     [[nodiscard]] auto stats() const -> Stats;
     // The windows function f's context holds now.
@@ -135,11 +145,16 @@ private:
 
     auto drop(Holder& h) -> void;  // with _lock held
     auto map(std::uint32_t window) -> Mapping*;
+    // Function f's notify doorbells, or null without the device (with
+    // _lock held; the device is mapped at the first attach).
+    auto notify_row(std::uint16_t function) -> volatile std::uint32_t*;
 
     StorageVmEndpointsConfig _config;
     mutable std::mutex _lock;
     std::map<std::uint32_t, Mapping> _mapped;    // by window ID
     std::map<std::uint16_t, Holder> _functions;  // by function
+    Mapping _notify;                             // BAR0 of the notify device
+    bool _notify_tried{false};
     Stats _stats;
 };
 

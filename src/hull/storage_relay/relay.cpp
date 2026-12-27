@@ -205,6 +205,9 @@ auto Relay::on_control() -> bool {
             drop_storage(c, false);
             apply(c, c.session->storage_down());
             break;
+        case ControlType::irqs_wired:
+            apply(c, c.session->irqs_wired(frame->generation, frame->ok));
+            break;
         default:
             log("unexpected control frame");
             break;
@@ -220,7 +223,8 @@ auto Relay::add_controller(const ControlFrame& f, std::vector<Fd> fds) -> void {
     c.config = SessionConfig{.controller = f.controller,
                              .windows = f.windows,
                              .doorbell_fd = c.doorbell.get(),
-                             .doorbell_size = f.doorbell_size};
+                             .doorbell_size = f.doorbell_size,
+                             .direct = f.direct};
     c.session = std::make_unique<RelaySession>(c.config);
     auto [it, inserted] = _controllers.emplace(f.controller, std::move(c));
     (void)inserted;
@@ -244,6 +248,30 @@ auto Relay::report(ControlType type, std::uint32_t controller, Fault fault) -> v
     // rather than stalling every tenant.
     if (::send(_control.get(), bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
         log("could not report to hull");
+    }
+}
+
+auto Relay::report_wire(std::uint32_t controller, const IrqWire& wire) -> void {
+    const auto bytes = encode_control({.type = ControlType::irq_wire,
+                                       .controller = controller,
+                                       .generation = wire.generation,
+                                       .start = static_cast<std::uint16_t>(wire.start),
+                                       .count = static_cast<std::uint16_t>(wire.fds.size())});
+    iovec iov{.iov_base = const_cast<std::byte*>(bytes.data()), .iov_len = bytes.size()};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    std::vector<std::byte> control(CMSG_SPACE(wire.fds.size() * sizeof(int)));
+    msg.msg_control = control.data();
+    msg.msg_controllen = control.size();
+    cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(wire.fds.size() * sizeof(int));
+    std::memcpy(CMSG_DATA(c), wire.fds.data(), wire.fds.size() * sizeof(int));
+    // Unsent, the vectors simply stay on notify frames.
+    if (::sendmsg(_control.get(), &msg, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
+        log("could not offer interrupts to hull");
     }
 }
 
@@ -460,6 +488,9 @@ auto Relay::on_notify(int fd) -> void {
 auto Relay::apply(Controller& c, Output out) -> void {
     for (const auto fault : out.faults) {
         report(ControlType::fault, c.id, fault);
+    }
+    for (const auto& wire : out.irq_wires) {
+        report_wire(c.id, wire);
     }
     if (out.drop_storage) {
         drop_storage(c, true);

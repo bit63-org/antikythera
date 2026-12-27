@@ -419,19 +419,22 @@ struct Helm {
     FakeOar gpu_role;
     Clock::time_point t{};
     std::uint64_t seq{0};
+    std::vector<std::uint8_t> roles_lost;  // on_role_lost calls
     helm::CommandRouter router;
 
     explicit Helm(std::size_t max_queued = helm::RouterConfig{}.max_queued, bool with_blk = true,
                   helm::SequenceRecorder* recorder = nullptr)
-        : router{helm::RouterConfig{.last_seq = 0,
-                                    .sequence_recorder = recorder,
-                                    .command_timeout = command_timeout,
-                                    .release_timeout = release_timeout,
-                                    .clean_timeout = clean_timeout,
-                                    .server_id = server,
-                                    .max_queued = max_queued,
-                                    .outcome_history = helm::RouterConfig{}.outcome_history,
-                                    .clock = [this] { return t; }},
+        : router{helm::RouterConfig{
+                     .last_seq = 0,
+                     .sequence_recorder = recorder,
+                     .command_timeout = command_timeout,
+                     .release_timeout = release_timeout,
+                     .clean_timeout = clean_timeout,
+                     .server_id = server,
+                     .max_queued = max_queued,
+                     .outcome_history = helm::RouterConfig{}.outcome_history,
+                     .clock = [this] { return t; },
+                     .on_role_lost = [this](std::uint8_t slot) { roles_lost.push_back(slot); }},
                  pool,
                  keys,
                  host,
@@ -814,6 +817,64 @@ BOOST_AUTO_TEST_CASE(image_volumes_get_a_fresh_key_per_attachment,
     BOOST_TEST(h.router.inventory().volumes.empty());
     BOOST_TEST(h.router.stats().inconsistencies == 0U);
     BOOST_TEST(h.audit_text().find("ev=volume_key_destroyed") == std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(a_restarted_storage_role_gets_its_attachments_again,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // storage-vm-nvme task 11: hull replaced the storage VM, whose role
+    // starts with nothing prepared.
+    Helm h;
+    h.run(mb::CreateVm{.vm_id = vm_one, .vcpus = vcpus, .memory_mib = memory_mib});
+    h.run(mb::CreateVolume{.volume_id = vol_one, .owner_vm = vm_one, .size_gib = size_gib});
+    h.run(image_volume(vol_two, vm_one));
+    h.run(mb::AttachVolume{.volume_id = vol_one,
+                           .vm_id = vm_one,
+                           .device = blk(fn_one),
+                           .interface = mb::volume_interface_nvme});
+    h.run(mb::AttachVolume{.volume_id = vol_two, .vm_id = vm_one, .device = blk(fn_zero)});
+    BOOST_REQUIRE(h.blk_role.keys.size() == 2U);
+    const auto first_key = h.blk_role.key_bytes.at(0);
+    h.blk_role.prepared.clear();
+    h.blk_role.keys.clear();
+    h.blk_role.key_bytes.clear();
+    h.reports.all.clear();
+
+    // A loss on a slot helm has no role on is only reported.
+    h.router.on_host_slot(
+        host_slot(mb::HostFault{.code = mb::FaultCode::device_lost, .slot = 9, .detail = 0}));
+    BOOST_TEST(h.roles_lost.empty());
+    h.router.on_host_slot(host_slot(mb::HostFault{
+        .code = mb::FaultCode::device_lost, .slot = blk_slot, .detail = 2ULL << 32U}));
+    BOOST_REQUIRE(h.roles_lost.size() == 1U);
+    BOOST_TEST(h.roles_lost.at(0) == blk_slot);
+    BOOST_TEST(h.host_faults().size() == 2U);
+    h.reports.all.clear();
+
+    h.router.replay_attachments(blk_slot);
+    // The disk volume comes back as it was attached, with the same key.
+    BOOST_REQUIRE(h.blk_role.prepared.size() == 1U);
+    BOOST_TEST(h.blk_role.prepared.at(0).fn == fn_one);
+    BOOST_TEST((h.blk_role.prepared.at(0).config ==
+                oar::FunctionConfig{oar::BlkConfig{
+                    .volume_id = vol_one, .interface = proto::GuestBlockInterface::nvme}}));
+    BOOST_REQUIRE(h.blk_role.keys.size() == 1U);
+    BOOST_TEST(h.blk_role.keys.at(0).second == vol_one);
+    BOOST_TEST((h.blk_role.key_bytes.at(0) == first_key));
+    // The image volume's key lived only for its attachment: it is lost.
+    const auto faults = h.host_faults();
+    BOOST_REQUIRE(faults.size() == 1U);
+    BOOST_TEST(faults.at(0).slot == blk_slot);
+    BOOST_TEST(faults.at(0).detail == vol_two);
+    BOOST_TEST(h.router.stats().attachments_replayed == 1U);
+    BOOST_TEST(h.router.stats().attachments_lost == 1U);
+    BOOST_TEST((h.state(blk_slot, fn_one) == FunctionState::assigned));
+
+    // A role that refuses the prepare loses the attachment too.
+    h.blk_role.prepare_error = LinkError{};
+    h.reports.all.clear();
+    h.router.replay_attachments(blk_slot);
+    BOOST_TEST(h.host_faults().size() == 2U);
+    BOOST_TEST(h.router.stats().attachments_lost == 3U);
 }
 
 BOOST_AUTO_TEST_CASE(destroy_vm_deletes_its_image_volumes_unless_persisted,

@@ -378,14 +378,24 @@ oar-blk's block layer.
     2 fenced, 3 planned). StorageAttach retries a controller with no
     stream while its storage VM is up (100 ms doubling to 2 s), so a
     restarted storage VM's controllers are joined as helm prepares them
-    again; the VM stays `recovering` until all are. Left: the storage
-    VM serving a controller only once its key is back and helm
-    re-preparing and re-keying after a restart (11b); virtio-blk's
-    away answers and the migration paper check (11c); what triggers a
-    planned update (nothing stages a new storage VM image while hull
-    runs yet), and storage VM restarts in `helm_group_status` (its
-    boards list has no storage VM entry; that needs a report format
-    change on both sides).
+    again; the VM stays `recovering` until all are.
+  - Done (11b): the storage VM's role registers a function's AK bdev on
+    prepare but brings its controller (vfio-user socket or virtio-blk
+    endpoint) up only with the first key, and a failed bring-up drops
+    the key again (Requirement 7.3: no controller before its key).
+    helm keeps each committed ATTACH_VOLUME; hull's device_lost for a
+    slot with a role makes the daemon drop that sideband and dial it
+    every check, reporting nothing more, and once the new role answers
+    the router prepares every volume still attached through it again
+    (same config, network attachment included) and delivers its key.
+    An image volume cannot come back (its key lived only for the
+    attachment, so its overlay is unreadable): it, and any attachment
+    the new role refuses, is reported device_lost with the volume ID
+    for the controller to detach. Left: virtio-blk's away answers and
+    the migration paper check (11c); what triggers a planned update
+    (nothing stages a new storage VM image while hull runs yet), and
+    storage VM restarts in `helm_group_status` (its boards list has no
+    storage VM entry; that needs a report format change on both sides).
 
 - [ ] 12. Phase 2 interrupts
   - the notify BAR (task 2's patch) wired by hull to each tenant's

@@ -425,6 +425,18 @@ with no beat within 60 s of booting or for 15 s after. While a storage
 VM is up, hull retries each of its controllers that has no stream, so
 the relay joins them as helm prepares them again.
 
+As built (task 11b): a controller exists only once its key is back. The
+role registers the AK bdev on prepare and brings the controller up with
+the first key, so the relay's retries find nothing to join before then.
+helm keeps every committed ATTACH_VOLUME. hull's device_lost for a slot
+with a role makes it drop that sideband and dial again on each check;
+once the new role answers, helm prepares each volume still attached
+there and delivers its key, as on the attach's commit. An image volume
+is the exception: its key was made for the one attachment and is gone
+with the old storage VM, so helm reports it device_lost (detail = the
+volume ID) for the controller to detach rather than give the guest an
+overlay it cannot read.
+
 An image update is the same, started on purpose. SPDK's vfio-user
 transport also supports vfio-user live migration of controller state; a
 later task can save each controller's state from the old storage VM and

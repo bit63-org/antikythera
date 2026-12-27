@@ -269,7 +269,16 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
       _keys{&keys},
       _connect{std::move(connect)},
       _reports{std::move(reports)},
-      _router{_config.router, _pool, keys, host, *this, audit},
+      _router{[this] {
+                  auto router = _config.router;
+                  router.on_role_lost = [this](std::uint8_t slot) { on_role_lost(slot); };
+                  return router;
+              }(),
+              _pool,
+              keys,
+              host,
+              *this,
+              audit},
       _sequencer{sequencer_config(_config), backplane, *this},
       _keyring{[se = &keys.secure_element(), server = _config.router.server_id](
                    std::uint8_t slot, std::uint32_t epoch,
@@ -3075,13 +3084,32 @@ auto HelmDaemon::on_slot_faulted(SlotNumber slot) -> void {
         proto::HostFaultReport{.code = proto::FaultCode::device_lost, .slot = slot, .detail = 0});
 }
 
+auto HelmDaemon::on_role_lost(SlotNumber slot) -> void {
+    auto* state = slot_state(slot);
+    if (state == nullptr) {
+        return;
+    }
+    // hull has already reported the loss; attach() does not again while
+    // the slot is pending.
+    detach(*state);
+    state->pending = true;
+    state->replay = true;
+    const std::scoped_lock lock{_inbox_mutex};
+    ++_stats.roles_lost;
+}
+
 auto HelmDaemon::check() -> void {
     _sequencer.check();
     for (auto& [n, slot] : _slots) {
         // A slot attached late may hold functions that faulted while its
-        // sideband was unreachable; clean them now that it answers.
+        // sideband was unreachable; clean them now that it answers. A role
+        // hull replaced starts empty: what was attached through it is
+        // prepared and keyed again.
         if (slot->pending && _sequencer.health(n) == SlotHealth::ready && attach(*slot)) {
             _router.slot_power_cycled(n);
+            if (std::exchange(slot->replay, false)) {
+                _router.replay_attachments(n);
+            }
         }
         if (slot->keys_pending) {
             provision_tunnel(*slot);

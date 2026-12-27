@@ -518,6 +518,12 @@ struct RouterConfig {
     std::size_t outcome_history{256};
     // Empty: steady_clock::now.
     std::function<Clock::time_point()> clock;
+    // hull said the role serving a slot was lost (HOST_FAULT device_lost:
+    // a software board or storage VM exited or was fenced). Its
+    // replacement starts empty, so the daemon dials its sideband again and
+    // then calls replay_attachments (storage-vm-nvme task 11). Empty: no
+    // one is told.
+    std::function<void(std::uint8_t slot)> on_role_lost{};
 };
 
 struct RouterStats {
@@ -537,13 +543,15 @@ struct RouterStats {
     std::uint64_t conversions_completed{0};
     std::uint64_t conversions_failed{0};  // did not start, failed, or lost
     std::uint64_t standing_started{0};
-    std::uint64_t standing_failed{0};      // attempts that failed (each may be retried)
-    std::uint64_t standing_abandoned{0};   // never started: the controller took over
-    std::uint64_t agent_restarts{0};       // HOST_FAULT agent_restarted: hull's agent came up
-    std::uint64_t boot_releases{0};        // BOOT_RELEASED: hull is done with the boot function
-    std::uint64_t last_boot_release{0};    // the boot epoch the newest BOOT_RELEASED named
-    std::uint64_t cell_keys_installed{0};  // cell key frames hull took (ok on the last chunk)
-    std::uint64_t cell_keys_refused{0};    // refused, timed out or not posted: dropped
+    std::uint64_t standing_failed{0};       // attempts that failed (each may be retried)
+    std::uint64_t standing_abandoned{0};    // never started: the controller took over
+    std::uint64_t agent_restarts{0};        // HOST_FAULT agent_restarted: hull's agent came up
+    std::uint64_t boot_releases{0};         // BOOT_RELEASED: hull is done with the boot function
+    std::uint64_t last_boot_release{0};     // the boot epoch the newest BOOT_RELEASED named
+    std::uint64_t cell_keys_installed{0};   // cell key frames hull took (ok on the last chunk)
+    std::uint64_t cell_keys_refused{0};     // refused, timed out or not posted: dropped
+    std::uint64_t attachments_replayed{0};  // prepared and keyed again on a restarted role
+    std::uint64_t attachments_lost{0};      // could not be: reported device_lost
 };
 
 class CommandRouter {
@@ -562,6 +570,15 @@ public:
     // The slot was power-cycled: faulted functions on it are cleaned again
     // and, if that succeeds, returned to the pool (Requirement 3.4, 6.3).
     auto slot_power_cycled(std::uint8_t slot) -> void;
+    // The role serving the slot restarted with nothing prepared (after
+    // on_role_lost, once its sideband answers again): every volume still
+    // attached through it is prepared and keyed again, as on the attach's
+    // commit, so the guest's device comes back (storage-vm-nvme
+    // Requirement 7.3, task 11). An image volume cannot come back: its
+    // key lived only for that attachment and its overlay is unreadable
+    // without it, so it is reported device_lost (detail = the volume ID)
+    // for the controller to detach, as is any attachment the role refuses.
+    auto replay_attachments(std::uint8_t slot) -> void;
 
     // A controller envelope (shape and server already checked by the
     // ControllerSession).
@@ -878,7 +895,11 @@ private:
     std::map<FunctionId, Clock::time_point> _deadlines;  // releasing / GPU cleaning
     std::map<VmId, Vm> _vms;
     std::map<VolumeId, Volume> _volumes;
-    std::map<VolumeId, FunctionId> _attached;  // volume -> blk function serving it
+    struct Attachment {
+        FunctionId function;            // the blk function serving the volume
+        mailbox::AttachVolume command;  // as committed, for replay_attachments
+    };
+    std::map<VolumeId, Attachment> _attached;
     std::map<VolumeId, NetworkVolume> _network;
     std::map<VolumeId, Conversion> _converting;        // by local volume
     std::map<std::uint32_t, std::uint64_t> _networks;  // vni -> applied map version

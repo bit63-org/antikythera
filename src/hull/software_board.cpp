@@ -233,6 +233,9 @@ auto JailedBoardLauncher::launch(const BoardRule& rule)
     spec.argv = board_argv(rule, _config);
     spec.working_dir = dir;
     spec.paths = board_paths(rule, _config);
+    for (const auto& lib : _library_paths) {
+        spec.paths.push_back({.path = lib, .access = PathAccess::read_exec});
+    }
     spec.cgroup_fd = board->_cgroup ? board->_cgroup->fd() : -1;
     spec.stderr_fd = _config.stderr_fd;
     auto process = spawn_jailed(spec);

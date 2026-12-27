@@ -205,4 +205,12 @@ private:
 // lowered.
 [[nodiscard]] auto spawn_jailed(const JailSpec& spec) -> std::expected<JailedProcess, JailFailure>;
 
+// For a dynamic build in a jail, which Landlock otherwise keeps from its
+// libraries (execve opens the ELF interpreter with exec permission): the
+// interpreter and the library directories under `root` such a build loads
+// from (where card/lib.sh's copy_libs installs them), those that exist, as
+// absolute paths. Landlock refuses a rule for a missing path, so only these.
+[[nodiscard]] auto shared_library_paths(const std::filesystem::path& root = "/")
+    -> std::vector<std::filesystem::path>;
+
 }  // namespace ak::hull

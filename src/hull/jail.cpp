@@ -20,6 +20,7 @@
 #include <csignal>
 #include <cstring>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace ak::hull {
@@ -607,6 +608,24 @@ auto JailedProcess::wait() -> std::expected<int, int> {
 }
 
 // --- spawn_jailed ----------------------------------------------------------------
+
+auto shared_library_paths(const std::filesystem::path& root) -> std::vector<std::filesystem::path> {
+    // The ELF interpreter itself (its directory holds other things on
+    // arm64) and Debian's multiarch library directories, for the x86_64
+    // and the arm64 hull.
+    constexpr std::array<std::string_view, 6> candidates{
+        "/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu",  "/usr/lib/x86_64-linux-gnu",
+        "/lib/ld-linux-aarch64.so.1",  "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu"};
+    std::vector<std::filesystem::path> out;
+    for (const auto c : candidates) {
+        const auto under = root / std::filesystem::path{c}.relative_path();
+        std::error_code ec;
+        if (std::filesystem::exists(under, ec)) {
+            out.emplace_back(c);
+        }
+    }
+    return out;
+}
 
 auto spawn_jailed(const JailSpec& spec) -> std::expected<JailedProcess, JailFailure> {
     if (auto v = validate(spec); !v) {

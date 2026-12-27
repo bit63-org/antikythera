@@ -174,6 +174,16 @@ auto DevicePool::add(FunctionId id, FunctionType type) -> std::expected<Cleaning
     return cleaning_action(type);
 }
 
+auto DevicePool::adopt(FunctionId id, FunctionType type, VmId vm)
+    -> std::expected<void, PoolError> {
+    const auto [it, inserted] =
+        _functions.try_emplace(id, Entry{type, FunctionState::assigned, vm});
+    if (!inserted) {
+        return std::unexpected(PoolError::duplicate_function);
+    }
+    return {};
+}
+
 auto DevicePool::assign(FunctionId id, VmId vm) -> std::expected<void, PoolError> {
     auto entry = step(id, PoolEvent::assign);
     if (!entry) {

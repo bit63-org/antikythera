@@ -4,6 +4,7 @@
 #include "helm/mailbox.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -77,6 +78,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::host_power:
         case Type::helm_group:
         case Type::helm_disk_boot:
+        case Type::vm_census:
         case Type::response:
         case Type::vm_exited:
         case Type::device_released:
@@ -168,7 +170,7 @@ constexpr auto valid_status(std::uint16_t raw) noexcept -> bool {
 
 constexpr auto takes_payload(Type command) noexcept -> bool {
     return command == Type::list_vms || command == Type::vm_status ||
-           command == Type::helm_disk_boot;
+           command == Type::helm_disk_boot || command == Type::vm_census;
 }
 
 auto invalid() noexcept -> std::unexpected<BodyError> {
@@ -619,6 +621,14 @@ auto decode_helm_disk_boot(const Message& msg) noexcept -> std::expected<HelmDis
     return HelmDiskBoot{.op = static_cast<HelmDiskBootOp>(op), .slot = slot};
 }
 
+auto decode_vm_census(const Message& msg) noexcept -> std::expected<VmCensus, BodyError> {
+    auto r = check_shape(msg, Type::vm_census, vm_census_body_len);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    return VmCensus{.from_vm = *r->le64()};
+}
+
 // Widens expected<T> to expected<Body>.
 template<typename T>
 auto to_body(std::expected<T, BodyError> r) noexcept -> std::expected<Body, BodyError> {
@@ -640,7 +650,8 @@ auto is_command(Type t) noexcept -> bool {
 
 auto is_helm_command(Type t) noexcept -> bool {
     return t == Type::standing_chunk || t == Type::standing_start || t == Type::cell_key_chunk ||
-           t == Type::host_power || t == Type::helm_group || t == Type::helm_disk_boot;
+           t == Type::host_power || t == Type::helm_group || t == Type::helm_disk_boot ||
+           t == Type::vm_census;
 }
 
 auto to_string(DecodeError e) noexcept -> const char* {
@@ -856,6 +867,8 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
                 }));
         case Type::helm_disk_boot:
             return to_body(decode_helm_disk_boot(msg));
+        case Type::vm_census:
+            return to_body(decode_vm_census(msg));
         case Type::response:
             return to_body(decode_response(msg));
         case Type::vm_exited:
@@ -902,6 +915,7 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const HostPowerRelay&) { return Type::host_power; },
                           [](const HelmGroupRelay&) { return Type::helm_group; },
                           [](const HelmDiskBoot&) { return Type::helm_disk_boot; },
+                          [](const VmCensus&) { return Type::vm_census; },
                       },
                       body);
 }
@@ -1047,6 +1061,7 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                            w.u8(0);
                        }
                    },
+                   [&](const VmCensus& b) { w.le64(b.from_vm); },
                },
                body);
     return out;
@@ -1125,6 +1140,78 @@ auto decode_vm_list_payload(std::span<const std::byte> payload)
         return invalid();  // a cut list is always a full one
     }
     return out;
+}
+
+auto census_page(std::span<const CensusVm> vms, std::uint64_t from_vm) -> VmCensusPage {
+    VmCensusPage page;
+    for (const auto& vm : vms) {
+        if (vm.vm_id < from_vm) {
+            continue;
+        }
+        if (page.vms.size() == max_census_vms) {
+            page.more = true;
+            break;
+        }
+        page.vms.push_back(vm);
+    }
+    return page;
+}
+
+auto encode_vm_census_page(const VmCensusPage& page) -> std::vector<std::byte> {
+    const std::size_t count = std::min(page.vms.size(), max_census_vms);
+    std::vector<std::byte> out;
+    out.reserve(vm_census_fixed_size + (count * vm_census_entry_size));
+    wire::Writer w{out};
+    w.u8(static_cast<std::uint8_t>(count));
+    w.u8(page.more || count < page.vms.size() ? 1 : 0);
+    w.bytes(std::array<std::byte, 6>{});
+    for (std::size_t i = 0; i < count; ++i) {
+        w.le64(page.vms[i].vm_id);
+        w.le16(page.vms[i].vcpus);
+        w.le16(0);
+        w.le32(page.vms[i].hugepages);
+    }
+    return out;
+}
+
+auto decode_vm_census_page(std::span<const std::byte> payload, std::uint64_t from_vm)
+    -> std::expected<VmCensusPage, BodyError> {
+    if (payload.size() < vm_census_fixed_size) {
+        return std::unexpected(BodyError::wrong_length);
+    }
+    wire::Reader r{payload};
+    const std::uint8_t count = *r.u8();
+    const std::uint8_t more = *r.u8();
+    if (count > max_census_vms ||
+        payload.size() != vm_census_fixed_size + (std::size_t{count} * vm_census_entry_size)) {
+        return std::unexpected(BodyError::wrong_length);
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (*r.u8() != 0) {
+            return invalid();
+        }
+    }
+    // More to ask for needs a last ID to ask after.
+    if (more > 1 || (more == 1 && count == 0)) {
+        return invalid();
+    }
+    VmCensusPage page{.vms = {}, .more = more == 1};
+    page.vms.reserve(count);
+    for (std::uint8_t i = 0; i < count; ++i) {
+        const std::uint64_t id = *r.le64();
+        const std::uint16_t vcpus = *r.le16();
+        const std::uint16_t rsvd = *r.le16();
+        const std::uint32_t pages = *r.le32();
+        if (rsvd != 0 || id == 0 || id < from_vm ||
+            (!page.vms.empty() && id <= page.vms.back().vm_id)) {
+            return invalid();
+        }
+        page.vms.push_back({.vm_id = id, .vcpus = vcpus, .hugepages = pages});
+    }
+    if (page.more && page.vms.back().vm_id == std::numeric_limits<std::uint64_t>::max()) {
+        return invalid();
+    }
+    return page;
 }
 
 auto encode_helm_disk_boot_state(const HelmDiskBootState& s)

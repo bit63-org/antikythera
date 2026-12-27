@@ -175,6 +175,9 @@ public:
     // it.
     [[nodiscard]] auto take_failure() -> std::string { return std::exchange(_failure, {}); }
     [[nodiscard]] auto status(const helm::mailbox::VmStatus& cmd) const -> CommandOutcome;
+    // VM_CENSUS (bluefield2-control-card task 12): a page of every VM with
+    // its size, for a helm that restarted in place.
+    [[nodiscard]] auto census(const helm::mailbox::VmCensus& cmd) const -> CommandOutcome;
 
     // Handles every VMM that has exited since the last call: VM_EXITED, then
     // resets and releases. Returns how many it found.

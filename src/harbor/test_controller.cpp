@@ -2057,6 +2057,24 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
         }
         return std::optional<Action>{SendDecommission{.seq = *seq}};
     }
+    if (verb == "host-power") {
+        const bool force = args.size() == 2 && args[1] == "force";
+        if (args.empty() || args.size() > 2 || (args.size() == 2 && !force)) {
+            return std::unexpected("host-power: want on|off|cycle|hold [force]");
+        }
+        using A = proto::HostPowerAction;
+        std::optional<A> action;
+        for (const auto& [name, a] : {std::pair{"on", A::on}, std::pair{"off", A::off},
+                                      std::pair{"cycle", A::cycle}, std::pair{"hold", A::hold}}) {
+            if (args[0] == name) {
+                action = a;
+            }
+        }
+        if (!action) {
+            return std::unexpected("host-power: want on|off|cycle|hold [force]");
+        }
+        return std::optional<Action>{SendHostPower{.action = *action, .force = force}};
+    }
     if (verb == "wait-reconnect") {
         if (!args.empty()) {
             return std::unexpected("wait-reconnect takes nothing");
@@ -2796,6 +2814,32 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                 }
                 std::ranges::copy(*sig, frame->begin() + static_cast<std::ptrdiff_t>(signed_size));
                 return send(proto::RecordType::decommission, *frame);
+            } else if constexpr (std::is_same_v<T, SendHostPower>) {
+                // In the command sequence: helm claims it like an envelope.
+                const auto seq = _next_seq;
+                auto frame =
+                    proto::encode_host_power(proto::HostPower{.key_id = _options.key_id,
+                                                              .server_id = _options.server_id,
+                                                              .seq = seq,
+                                                              .action = a.action,
+                                                              .force = a.force,
+                                                              .signature = {}});
+                if (!frame) {
+                    return std::unexpected("host-power: could not encode the frame");
+                }
+                const auto signed_size = proto::host_lifecycle_signed_bytes(*frame).size();
+                auto sig = _signer.sign(std::span{*frame}.first(signed_size));
+                if (!sig) {
+                    return std::unexpected("host-power: could not sign the frame");
+                }
+                std::ranges::copy(*sig, frame->begin() + static_cast<std::ptrdiff_t>(signed_size));
+                if (auto ok = send(proto::RecordType::host_power, *frame); !ok) {
+                    return ok;
+                }
+                _last_command_seq = seq;
+                _last_command_sent = tls::Clock::now();
+                ++_next_seq;
+                return {};
             } else if constexpr (std::is_same_v<T, WaitReconnect>) {
                 if (_listener == nullptr) {
                     return std::unexpected("wait-reconnect: no listener");

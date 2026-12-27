@@ -76,6 +76,10 @@
 //   storage_access      0  fn u16 | 2  ports u8 (StoragePort bits) | 3  reserved u8:
 //                          the storage target ports a net role's NIC function
 //                          may reach (dpu-profiles task 8; 0 closes them)
+//   held_functions      0  from_fn u16 | 2  reserved u16: the functions a role
+//                          has prepared for a VM and not cleaned since, from
+//                          from_fn on (bluefield2-control-card task 12: helm
+//                          restarted in place adopts them instead of cleaning)
 //   target_access       0  fn u16 | 2  interface u8 | 3  reserved u8
 //                       4  name_len u8 | 5  user_len u8 | 6  secret_len u8
 //                       7  peer_user_len u8 | 8  peer_secret_len u8 | 9  reserved [7]
@@ -305,6 +309,12 @@
 //   copy_volume         2  state u8 (CopyVolumeState) | 3  failure u8 (CopyVolumeFailure)
 //                       4  reserved [6] | 10 total_bytes u64 | 18 done_bytes u64
 //                       26 written_bytes u64 (done, written <= total)
+//   held_functions      2  count u16 | 4  more u8 (0 or 1) | 5  reserved [5]
+//                       10 count x { fn u16 | type u8 (FunctionType) | reserved u8 |
+//                          reserved u32 | vm_id u64 (non-zero) }, at most
+//                          max_held_functions, strictly increasing fn, each at
+//                          or above the request's from_fn; more 1: ask again
+//                          from the last fn + 1
 //   group_usage         2  total u16 | 4  count u16 | 6  reserved u32
 //                       10 count x 96 (the proto group_usage report entry, slot 0):
 //                          nic_id u64 | vni u32 | flags u8 | reserved [3] | attachment u64
@@ -1522,6 +1532,46 @@ struct StorageAccessRequest {
     -> std::expected<std::vector<std::byte>, BodyError>;
 [[nodiscard]] auto decode_storage_access(std::span<const std::byte> body) noexcept
     -> std::expected<StorageAccessRequest, BodyError>;
+
+// Held functions (bluefield2-control-card task 12, Requirement 8.5): what
+// a role still serves for a VM. A helm that restarted in place knows no VM
+// and would clean every function its roles list, cutting each running
+// guest off; it asks instead, and adopts each held function whose VM hull
+// still runs. A role that predates the request answers unsupported, and
+// helm cleans as before.
+inline constexpr std::size_t held_functions_request_size = 4;
+inline constexpr std::size_t held_functions_head_size = 8;
+inline constexpr std::size_t held_function_size = 16;
+inline constexpr std::size_t max_held_functions = 250;
+static_assert(response_head_size + held_functions_head_size +
+                  (max_held_functions * held_function_size) <=
+              max_body_size);
+
+struct HeldFunction {
+    FunctionNumber fn{0};
+    FunctionType type{FunctionType::nic_vf};
+    VmId vm_id{0};
+    friend auto operator==(const HeldFunction&, const HeldFunction&) -> bool = default;
+};
+
+struct HeldFunctions {
+    std::vector<HeldFunction> functions;  // strictly increasing fn
+    bool more{false};                     // ask again from functions.back().fn + 1
+    friend auto operator==(const HeldFunctions&, const HeldFunctions&) -> bool = default;
+};
+
+[[nodiscard]] auto encode_held_functions_request(FunctionNumber from_fn) -> std::vector<std::byte>;
+[[nodiscard]] auto decode_held_functions_request(std::span<const std::byte> body) noexcept
+    -> std::expected<FunctionNumber, BodyError>;
+// `from_fn` is the request's: decode refuses an entry below it.
+[[nodiscard]] auto encode_held_functions(const HeldFunctions& held, FunctionNumber from_fn)
+    -> std::expected<std::vector<std::byte>, BodyError>;
+[[nodiscard]] auto decode_held_functions(std::span<const std::byte> body, FunctionNumber from_fn)
+    -> std::expected<HeldFunctions, BodyError>;
+// One page of `held` (strictly increasing fn) from from_fn on, as a role
+// answers.
+[[nodiscard]] auto page_held_functions(std::span<const HeldFunction> held, FunctionNumber from_fn)
+    -> HeldFunctions;
 
 // Target functions (.kiro/specs/storage-vm-nvme/ task 17, Requirement 14;
 // dpu-profiles task 8 on a card): a blk role that runs the storage target

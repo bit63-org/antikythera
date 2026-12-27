@@ -3770,3 +3770,25 @@ BOOST_AUTO_TEST_CASE(lookup_answers_that_place_nothing,
     BOOST_TEST(rc.lookups_asked == 4U);
     BOOST_TEST(s->asked() == 4U);
 }
+
+// bluefield2-control-card task 12: a helm restarted in place asks what
+// the role still serves, and keeps those functions instead of cleaning.
+BOOST_AUTO_TEST_CASE(the_role_says_which_functions_still_serve_a_vm,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    One f;
+    BOOST_TEST(f.role->held_functions().value().empty());
+    BOOST_REQUIRE((f.prepare(1, nic_b) == Status::ok));
+    BOOST_REQUIRE((f.prepare(0, nic_a) == Status::ok));
+    const auto held = f.role->held_functions().value();
+    BOOST_REQUIRE(held.size() == 2U);
+    BOOST_TEST(held[0].fn == 0U);  // in function order
+    BOOST_TEST(held[1].fn == 1U);
+    BOOST_TEST(held[0].vm_id == vm_one);
+    BOOST_TEST((held[0].type == ak::helm::FunctionType::nic_vf));
+    // Cleaned: no longer held.
+    BOOST_REQUIRE((f.role->clean_function(
+                       {.fn = 0, .action = ak::helm::CleaningAction::reset_nic_vf}) == Status::ok));
+    const auto after = f.role->held_functions().value();
+    BOOST_REQUIRE(after.size() == 1U);
+    BOOST_TEST(after[0].fn == 1U);
+}

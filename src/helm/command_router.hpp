@@ -567,6 +567,12 @@ struct RouterStats {
     std::uint64_t cell_keys_refused{0};     // refused, timed out or not posted: dropped
     std::uint64_t attachments_replayed{0};  // prepared and keyed again on a restarted role
     std::uint64_t attachments_lost{0};      // could not be: reported device_lost
+    // A helm restarted in place (bluefield2-control-card task 12):
+    std::uint64_t functions_adopted{0};  // held by a role for a VM: kept, not cleaned
+    std::uint64_t vms_adopted{0};        // hull's census confirmed the VM runs
+    std::uint64_t vms_gone{0};           // not in the census: forgotten, its functions cleaned
+    std::uint64_t censuses{0};           // VM_CENSUS rounds hull answered whole
+    std::uint64_t census_failures{0};    // refused, malformed or timed out
 };
 
 class CommandRouter {
@@ -581,7 +587,20 @@ public:
     // role, so volumes go to a storage slot) and adds every
     // function its inventory lists; each starts in `cleaning` and is
     // cleaned now (PowerSequencer calls this once the slot is link-ready).
-    auto add_slot(std::uint8_t slot, OarPort& port, const oar::Inventory& inventory) -> void;
+    //
+    // `held` is what the role says it still serves for a VM
+    // (oar held_functions; bluefield2-control-card task 12): helm restarted
+    // in place under running guests. Each such function new to the pool is
+    // adopted, assigned to its VM, instead of cleaned, and the VM is taken
+    // as running until hull's census (VM_CENSUS, sent next) says
+    // otherwise: a VM hull no longer runs is forgotten as host_reset
+    // forgets one, and its functions are cleaned.
+    auto add_slot(std::uint8_t slot, OarPort& port, const oar::Inventory& inventory,
+                  std::span<const oar::HeldFunction> held = {}) -> void;
+    // VMs adopted from a role and not yet confirmed by hull's census.
+    [[nodiscard]] auto unconfirmed_vms() const noexcept -> std::size_t {
+        return _unconfirmed.size();
+    }
     // The slot was power-cycled: faulted functions on it are cleaned again
     // and, if that succeeds, returned to the pool (Requirement 3.4, 6.3).
     auto slot_power_cycled(std::uint8_t slot) -> void;
@@ -893,6 +912,9 @@ private:
     auto power_relay_step() -> bool;
     auto on_power_response(mailbox::Status status) -> void;
     auto disk_boot_step() -> bool;
+    auto census_step() -> bool;
+    auto on_census_response(mailbox::Status status, std::span<const std::byte> payload) -> void;
+    auto end_census(const std::vector<mailbox::CensusVm>& running) -> void;
     auto on_disk_boot_response(mailbox::Status status, std::span<const std::byte> payload) -> void;
     auto on_cell_key_response(const InFlight& done, mailbox::Status status) -> void;
     auto queue_cell_keys() -> void;
@@ -949,6 +971,15 @@ private:
     std::map<std::uint32_t, std::uint64_t> _networks;  // vni -> applied map version
     std::optional<Standing> _standing;
     std::uint64_t _helm_seq{0};  // header seq of helm's own commands
+    // Adopted VMs awaiting hull's census, and the census in progress.
+    struct Census {
+        std::uint64_t from{0};
+        std::vector<mailbox::CensusVm> seen;
+        bool posted{false};
+    };
+    std::set<VmId> _unconfirmed;
+    std::optional<Census> _census;
+    bool _census_needed{false};  // adopted VMs to confirm once hull answers
     // Cell keys: every kept frame, those hull holds, those still to send,
     // and the transfer in progress.
     struct CellKeyTransfer {

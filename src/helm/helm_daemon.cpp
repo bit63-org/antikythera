@@ -3038,7 +3038,17 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
         _stream_status.add_slot(slot.number, slot.port);
     }
     replay_layouts(slot);  // blk roles: before an attach can need one
-    _router.add_slot(slot.number, slot.port, *inv);
+    // What the role still serves for a VM: kept, not cleaned, when helm
+    // restarted under running guests (task 12). A role that predates the
+    // request, or fails it, has its functions cleaned as before.
+    std::vector<oar::HeldFunction> held;
+    if (auto h = slot.link->held_functions(); h) {
+        held = std::move(*h);
+    }
+    if (!held.empty() && _config.on_functions_held) {
+        _config.on_functions_held(slot.number, held.size());
+    }
+    _router.add_slot(slot.number, slot.port, *inv, held);
     if (is_blk(slot)) {
         for (const auto frame : _router.network_configs()) {
             count_blk_refusal(slot.link->replica_config(frame));

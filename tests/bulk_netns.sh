@@ -180,7 +180,11 @@ control() {  # role verb [argument]
     id=$(($(<"$workdir/control_seq") + 1))
     echo "$id" >"$workdir/control_seq"
     local out=$workdir/r$1.out
-    echo "$verb $id" >"$workdir/r$role.ctl"
+    # Opening the fifo blocks until the role reads it: a role that has
+    # exited would hang the job until its timeout, with no logs.
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    timeout "$timeout_s" bash -c 'echo "$1" >"$2"' _ "$verb $id" "$workdir/r$role.ctl" ||
+        fail "role $role is not reading its control fifo for '$verb $id' (exited?)"
     local answer="^(done|refused|mode|unknown|sent|resent|bulk) $id( |$)"
     for ((i = 0; i < timeout_s * 10; ++i)); do
         if grep -Eq "$answer" "$out"; then

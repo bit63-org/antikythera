@@ -2672,6 +2672,113 @@ auto decode_storage_access(std::span<const std::byte> body) noexcept
     return StorageAccessRequest{.fn = fn, .ports = ports};
 }
 
+namespace {
+
+auto printable_field(std::string_view f) noexcept -> bool {
+    return f.size() <= max_target_access_field &&
+           std::ranges::all_of(f, [](char c) { return c >= 0x21 && c <= 0x7E; });
+}
+
+// The rules TargetAccess's comment gives, for both ends.
+auto check_target_access(const TargetAccess& a) noexcept -> std::expected<void, BodyError> {
+    if (!is_target_function(a.fn)) {
+        return std::unexpected(BodyError::type_mismatch);
+    }
+    const auto fields = {a.name, a.user, a.secret, a.peer_user, a.peer_secret};
+    if (!std::ranges::all_of(fields, printable_field)) {
+        return std::unexpected(BodyError::bad_secret);
+    }
+    if (a.name.empty() || a.secret.empty()) {
+        return std::unexpected(BodyError::bad_secret);
+    }
+    switch (a.interface) {
+        case proto::GuestBlockInterface::nvme_tcp:
+            if (!a.user.empty() || !a.peer_user.empty()) {
+                return std::unexpected(BodyError::bad_secret);
+            }
+            return {};
+        case proto::GuestBlockInterface::iscsi:
+            if (a.user.empty() || a.peer_user.empty() != a.peer_secret.empty()) {
+                return std::unexpected(BodyError::bad_secret);
+            }
+            return {};
+        default:
+            return std::unexpected(BodyError::unknown_enum);
+    }
+}
+
+}  // namespace
+
+auto encode_target_access(const TargetAccess& a)
+    -> std::expected<std::vector<std::byte>, BodyError> {
+    if (auto ok = check_target_access(a); !ok) {
+        return std::unexpected(ok.error());
+    }
+    const auto fields = {a.name, a.user, a.secret, a.peer_user, a.peer_secret};
+    std::vector<std::byte> out;
+    out.reserve(target_access_head_size + a.name.size() + a.user.size() + a.secret.size() +
+                a.peer_user.size() + a.peer_secret.size());
+    wire::Writer w{out};
+    w.le16(a.fn);
+    w.u8(std::to_underlying(a.interface));
+    w.u8(zero8);
+    for (const auto f : fields) {
+        w.u8(static_cast<std::uint8_t>(f.size()));
+    }
+    w.u8(zero8);
+    w.le16(zero16);
+    w.le32(zero32);
+    for (const auto f : fields) {
+        w.bytes(std::as_bytes(std::span{f}));
+    }
+    return out;
+}
+
+auto decode_target_access(std::span<const std::byte> body) noexcept
+    -> std::expected<TargetAccess, BodyError> {
+    if (body.size() < target_access_head_size) {
+        return std::unexpected(BodyError::truncated);
+    }
+    wire::Reader r{body};
+    TargetAccess a;
+    a.fn = r.le16().value_or(0);
+    const auto interface = r.u8().value_or(0);
+    const auto reserved8 = r.u8().value_or(1);
+    std::array<std::size_t, 5> lens{};
+    for (auto& l : lens) {
+        l = r.u8().value_or(0);
+    }
+    if (reserved8 != 0 || r.u8().value_or(1) != 0 || r.le16().value_or(1) != 0 ||
+        r.le32().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    std::size_t total = 0;
+    for (const auto l : lens) {
+        total += l;
+    }
+    if (r.remaining() < total) {
+        return std::unexpected(BodyError::truncated);
+    }
+    if (r.remaining() > total) {
+        return std::unexpected(BodyError::trailing_bytes);
+    }
+    std::array<std::string_view, 5> fields{};
+    for (std::size_t i = 0; i < lens.size(); ++i) {
+        const auto b = r.bytes(lens[i]).value_or(std::span<const std::byte>{});
+        fields[i] = std::string_view{reinterpret_cast<const char*>(b.data()), b.size()};
+    }
+    a.interface = static_cast<proto::GuestBlockInterface>(interface);
+    a.name = fields[0];
+    a.user = fields[1];
+    a.secret = fields[2];
+    a.peer_user = fields[3];
+    a.peer_secret = fields[4];
+    if (auto ok = check_target_access(a); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return a;
+}
+
 auto encode_sanitize_request(SanitizeOp op) -> std::vector<std::byte> {
     std::vector<std::byte> out(sanitize_request_size);
     out[0] = static_cast<std::byte>(op);

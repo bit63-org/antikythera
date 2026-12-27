@@ -868,6 +868,83 @@ BOOST_AUTO_TEST_CASE(eject_round_trip_and_rules) {
     }
 }
 
+// storage-vm-nvme task 17: who may log in to a target function.
+BOOST_AUTO_TEST_CASE(target_access_round_trip_and_rules) {
+    using I = ak::proto::GuestBlockInterface;
+    const oar::TargetAccess tcp{.fn = oar::target_function_bit | 3,
+                                .interface = I::nvme_tcp,
+                                .name = "nqn.2014-08.org.nvmexpress:uuid:guest",
+                                .secret = "DHHC-1:00:c2VjcmV0:",
+                                .peer_secret = "DHHC-1:00:Y3RybA==:"};
+    auto b = oar::encode_target_access(tcp);
+    BOOST_REQUIRE(b.has_value());
+    BOOST_TEST(b->size() == oar::target_access_head_size + tcp.name.size() + tcp.secret.size() +
+                                tcp.peer_secret.size());
+    BOOST_TEST((std::vector<std::byte>(b->begin(), b->begin() + 9) ==
+                ak::test::bytes_of(0x03, 0x80, 3, 0, tcp.name.size(), 0, tcp.secret.size(), 0,
+                                   tcp.peer_secret.size())));
+    BOOST_TEST((oar::decode_target_access(*b).value() == tcp));
+    BOOST_TEST(oar::is_target_function(tcp.fn));
+    BOOST_TEST(oar::target_index(tcp.fn) == 3U);
+    BOOST_TEST(!oar::is_target_function(3));
+
+    const oar::TargetAccess iscsi{.fn = oar::target_function_bit,
+                                  .interface = I::iscsi,
+                                  .name = "iqn.2026-12.org.example:guest",
+                                  .user = "guest",
+                                  .secret = "0123456789abcdef",
+                                  .peer_user = "target",
+                                  .peer_secret = "fedcba9876543210"};
+    b = oar::encode_target_access(iscsi);
+    BOOST_REQUIRE(b.has_value());
+    BOOST_TEST((oar::decode_target_access(*b).value() == iscsi));
+
+    const auto refused = [](oar::TargetAccess a) { return oar::encode_target_access(a).error(); };
+    auto a = tcp;
+    a.fn = 3;  // an emulated function
+    BOOST_TEST((refused(a) == oar::BodyError::type_mismatch));
+    a = tcp;
+    a.interface = I::nvme;
+    BOOST_TEST((refused(a) == oar::BodyError::unknown_enum));
+    a = tcp;
+    a.user = "guest";  // NVMe/TCP has no users
+    BOOST_TEST((refused(a) == oar::BodyError::bad_secret));
+    a = tcp;
+    a.secret = "";
+    BOOST_TEST((refused(a) == oar::BodyError::bad_secret));
+    a = tcp;
+    a.name = "with space";
+    BOOST_TEST((refused(a) == oar::BodyError::bad_secret));
+    const std::string long_name(256, 'a');
+    a = tcp;
+    a.name = long_name;
+    BOOST_TEST((refused(a) == oar::BodyError::bad_secret));
+    a = iscsi;
+    a.user = "";
+    BOOST_TEST((refused(a) == oar::BodyError::bad_secret));
+    a = iscsi;
+    a.peer_secret = "";  // mutual CHAP is both or neither
+    BOOST_TEST((refused(a) == oar::BodyError::bad_secret));
+    a.peer_user = "";
+    BOOST_TEST(oar::encode_target_access(a).has_value());
+
+    b = oar::encode_target_access(tcp);
+    BOOST_TEST(
+        (oar::decode_target_access(std::span{*b}.first(15)).error() == oar::BodyError::truncated));
+    BOOST_TEST((oar::decode_target_access(std::span{*b}.first(b->size() - 1)).error() ==
+                oar::BodyError::truncated));
+    auto longer = *b;
+    longer.push_back(std::byte{'x'});
+    BOOST_TEST((oar::decode_target_access(longer).error() == oar::BodyError::trailing_bytes));
+    for (const std::size_t at :
+         {std::size_t{3}, std::size_t{9}, std::size_t{10}, std::size_t{15}}) {
+        auto bad = *b;
+        bad[at] = std::byte{1};
+        BOOST_TEST((oar::decode_target_access(bad).error() == oar::BodyError::reserved_not_zero),
+                   "byte " << at);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(storage_access_round_trip_and_rules) {
     auto b = oar::encode_storage_access({.fn = 0x0102, .ports = 0x03});
     BOOST_REQUIRE(b.has_value());

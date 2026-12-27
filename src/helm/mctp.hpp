@@ -283,6 +283,9 @@ enum class VendorType : std::uint8_t {
     edge_mapping = 0x27,
     // dpu-profiles task 8: a NIC's storage target ports (net role).
     storage_access = 0x28,
+    // storage-vm-nvme task 17: who may log in to a blk role's target
+    // function (NVMe/TCP, iSCSI).
+    target_access = 0x29,
     vpc_stream = 0x30,
     vtep_credential = 0x31,
     credential_revocations = 0x32,

@@ -1930,6 +1930,15 @@ struct StorageNetRole final : OarHandler {
         return r.fn == 0 ? oar::Status::ok : oar::Status::unknown_function;
     }
     std::vector<oar::StorageAccessRequest> seen;
+    // A blk role's target functions (storage-vm-nvme task 17), copied as
+    // a role must: the request is wiped after the call.
+    auto target_access(const oar::TargetAccess& a) -> oar::Status override {
+        names.emplace_back(a.name);
+        secrets.emplace_back(a.secret);
+        return oar::target_index(a.fn) == 0 ? oar::Status::ok : oar::Status::unknown_function;
+    }
+    std::vector<std::string> names;
+    std::vector<std::string> secrets;
 };
 
 }  // namespace
@@ -1960,6 +1969,36 @@ BOOST_AUTO_TEST_CASE(storage_access_reaches_the_net_role) {
     const Server server{old_endpoint, old};
     BOOST_TEST((old_link.storage_access({.fn = 0, .ports = 0x01}).error().status ==
                 oar::Status::unsupported));
+}
+
+BOOST_AUTO_TEST_CASE(target_access_reaches_the_role) {
+    auto [helm_b, oar_b] = InProcessBinding::make_pair();
+    StorageNetRole role;
+    OarEndpoint endpoint{*oar_b, oar_config()};
+    OarLink link{*helm_b, config()};
+    const oar::TargetAccess access{.fn = oar::target_function_bit,
+                                   .interface = ak::proto::GuestBlockInterface::nvme_tcp,
+                                   .name = "nqn.2014-08.org.nvmexpress:uuid:guest",
+                                   .secret = "DHHC-1:00:c2VjcmV0:"};
+    {
+        const Server server{endpoint, role};
+        BOOST_TEST(link.target_access(access).has_value());
+        auto other = access;
+        other.fn = oar::target_function_bit | 1;
+        BOOST_TEST((link.target_access(other).error().status == oar::Status::unknown_function));
+        other.fn = 0;  // not a target function: never sent
+        BOOST_TEST((link.target_access(other).error().code == LinkErrc::bad_request));
+    }
+    BOOST_REQUIRE(role.names.size() == 2U);
+    BOOST_TEST(role.names[0] == access.name);
+    BOOST_TEST(role.secrets[0] == access.secret);
+
+    auto [helm_c, oar_c] = InProcessBinding::make_pair();
+    EjectingRole old;
+    OarEndpoint old_endpoint{*oar_c, oar_config()};
+    OarLink old_link{*helm_c, config()};
+    const Server server{old_endpoint, old};
+    BOOST_TEST((old_link.target_access(access).error().status == oar::Status::unsupported));
 }
 
 BOOST_AUTO_TEST_CASE(eject_requests_and_answers_cross) {

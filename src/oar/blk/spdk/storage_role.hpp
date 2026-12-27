@@ -37,6 +37,23 @@
 // `virtio_blk`, or none named (which means virtio-blk), is SPDK's
 // virtio-blk over vfio-user (virtio_controller.hpp), served only with
 // endpoints, since its listener is the storage VM's like the controller's.
+// Target functions (task 17, Requirement 14): with `targets` and a
+// `target_address`, functions target_function_bit | t (t below targets)
+// serve an attachment as an NVMe/TCP controller (nvme_tcp: TCP listener
+// on the address, port 4420, one host with its DH-HMAC-CHAP secret,
+// optionally bidirectional) or an iSCSI target (iscsi: LUN 0 behind the
+// role's one portal on the address, port 3260, one initiator with CHAP,
+// optionally mutual), both over the volume's AK bdev, so the owner check,
+// the key and every back end are an emulated function's. They are not in
+// the inventory (no device stands behind them) and need no endpoints or
+// memory windows (Requirement 14.6). prepare_function names the
+// interface, target_access gives who may log in (before the first key;
+// busy once up), deliver_key brings the target up and clean_function
+// takes it down with the secrets. A target function without
+// target_access refuses its key. The storage network gives the address
+// (oar-net routes 169.254.169.252 to the storage VM and lets a guest NIC
+// reach only these ports, helm's storage_access).
+//
 // Network volumes (task 10, Requirement 5.3): helm sends each volume's
 // ReplicaConfig (hold) or VolumeLayout (khold) naming this server, the
 // role checks its signature under a controller key and keeps the newest
@@ -92,6 +109,7 @@
 #include "oar/blk/lazy_image_backend.hpp"
 #include "oar/blk/network_configs.hpp"
 #include "oar/blk/spdk/ak_bdev.hpp"
+#include "oar/blk/spdk/iscsi_target.hpp"
 #include "oar/blk/spdk/lvol_backend.hpp"
 #include "oar/blk/spdk/storage_vm_endpoints.hpp"
 #include "oar/blk/spdk/virtio_controller.hpp"
@@ -132,9 +150,17 @@ struct StorageRoleConfig {
     // overlay always goes on the volume, so overlay limits are the
     // sources' and no directory is used.
     ImageSources images{};
+    // Target functions (see the header): how many, and the IPv4 address
+    // their listener and portal bind (the storage target address in the
+    // storage VM). None: nvme_tcp and iscsi are unsupported.
+    std::uint16_t targets{0};
+    std::string target_address{};
+    std::uint16_t nvme_tcp_port{4420};
+    std::uint16_t iscsi_port{3260};  // iscsi_target.hpp's iscsi_port
 };
 
 inline constexpr std::uint16_t max_storage_functions = 64;  // hull.conf's storage-vm functions
+inline constexpr std::uint16_t max_storage_targets = 256;
 
 // The listener of function `fn`: a directory under config.function_dir.
 [[nodiscard]] auto function_listener(const StorageRoleConfig& config, std::uint16_t fn)
@@ -172,6 +198,7 @@ public:
     auto role_certificate(std::span<const std::byte> chain) -> helm::oar::Status override;
     auto hold_reports(const helm::oar::ReportRequest& request)
         -> std::expected<helm::oar::ReportChunk, helm::oar::Status> override;
+    auto target_access(const helm::oar::TargetAccess& access) -> helm::oar::Status override;
 
     // Enrollment through `enrollment` (must outlive the role); its Apply
     // should call set_storage_tls.
@@ -191,6 +218,11 @@ private:
         bool virtio{false};
         StorageVmEndpoints::Listen listen;
         VirtioParams virtio_params;
+        // A target function's: nvme_tcp (listen is its TCP listener) or
+        // iscsi, and who may log in once target_access said.
+        std::optional<proto::GuestBlockInterface> target{};
+        std::optional<HostAccess> host{};
+        std::optional<IscsiInitiatorAccess> initiator{};
     };
     struct Function {
         helm::VmId vm{0};
@@ -199,6 +231,7 @@ private:
         AkBdev* ak{nullptr};
         std::unique_ptr<VolumeController> controller;  // nvme
         std::unique_ptr<VirtioController> virtio;      // virtio_blk
+        std::unique_ptr<IscsiTarget> iscsi{};          // a target function's iscsi
         // A network attachment: its backend (the engine's, touched on the
         // worker only), hold or khold, and what its reports name.
         AttachedVolume* network{nullptr};
@@ -219,6 +252,13 @@ private:
 
     StorageRole(StorageRoleConfig config, std::vector<std::unique_ptr<VolumeStore>> stores,
                 BackendWorker& worker, SpdkRun run);
+
+    // Wipes and drops a target's secrets.
+    static auto wipe_access(Exposure& where) noexcept -> void;
+    // An emulated function, or a target function this role serves.
+    [[nodiscard]] auto serves(std::uint16_t fn) const noexcept -> bool;
+    // On the app thread: the iSCSI target of target function `fn`.
+    auto bring_up_iscsi(std::uint16_t fn, Function& f) -> helm::oar::Status;
 
     // On the app thread: tear `f` down, then `done`.
     auto close(std::uint16_t fn, std::move_only_function<void()> done) -> void;
@@ -265,6 +305,9 @@ private:
     // Image volumes' workers by function (sideband thread); they outlive
     // every engine, since the destructor closes the functions first.
     std::map<std::uint16_t, std::unique_ptr<BackendWorker>> _image_workers;
+    // The iSCSI portal on target_address, from the first iscsi target on
+    // (app thread).
+    std::unique_ptr<IscsiPortal> _portal;
 };
 
 }  // namespace ak::oar::blk::spdk

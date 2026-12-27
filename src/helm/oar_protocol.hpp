@@ -76,6 +76,12 @@
 //   storage_access      0  fn u16 | 2  ports u8 (StoragePort bits) | 3  reserved u8:
 //                          the storage target ports a net role's NIC function
 //                          may reach (dpu-profiles task 8; 0 closes them)
+//   target_access       0  fn u16 | 2  interface u8 | 3  reserved u8
+//                       4  name_len u8 | 5  user_len u8 | 6  secret_len u8
+//                       7  peer_user_len u8 | 8  peer_secret_len u8 | 9  reserved [7]
+//                       16 name | user | secret | peer_user | peer_secret:
+//                          who may log in to a blk role's target function
+//                          (TargetAccess below; storage-vm-nvme task 17)
 //   instance_secrets    0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
 //                          InstanceSecrets frame (below), for the net role
 //   security_policy     0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
@@ -1516,6 +1522,55 @@ struct StorageAccessRequest {
     -> std::expected<std::vector<std::byte>, BodyError>;
 [[nodiscard]] auto decode_storage_access(std::span<const std::byte> body) noexcept
     -> std::expected<StorageAccessRequest, BodyError>;
+
+// Target functions (.kiro/specs/storage-vm-nvme/ task 17, Requirement 14;
+// dpu-profiles task 8 on a card): a blk role that runs the storage target
+// serves NVMe/TCP and iSCSI attachments as functions numbered with
+// target_function_bit set, beside its emulated functions and outside its
+// inventory, since no device stands behind them. helm picks a free one per
+// attachment and drives it as any blk function: prepare_function names
+// interface nvme_tcp or iscsi, target_access says who may log in,
+// deliver_key brings the target up (and, as for a controller, nothing
+// before it), clean_function takes it down. target_access comes before
+// the first key and may not change a target that is up (busy).
+inline constexpr FunctionNumber target_function_bit = 0x8000;
+[[nodiscard]] constexpr auto is_target_function(FunctionNumber fn) noexcept -> bool {
+    return (fn & target_function_bit) != 0;
+}
+[[nodiscard]] constexpr auto target_index(FunctionNumber fn) noexcept -> std::uint16_t {
+    return static_cast<std::uint16_t>(fn & ~target_function_bit);
+}
+
+// Who may log in to a target function, with the secrets helm drew for the
+// attachment (the guest gets the same through hull's launch parameters):
+//   nvme_tcp  name = the host NQN, secret = its DH-HMAC-CHAP secret
+//             (DHHC-1 form), peer_secret = the controller's for
+//             bidirectional authentication or empty; no users.
+//   iscsi     name = the initiator name, user/secret = the CHAP name and
+//             secret the initiator sends, peer_user/peer_secret = mutual
+//             CHAP's (both or neither).
+// Every field is 1 to 255 printable ASCII bytes (empty where it may be
+// left out). The views point into the encoder's caller or into the
+// received message, which both ends wipe (it carries secrets).
+inline constexpr std::size_t target_access_head_size = 16;
+inline constexpr std::size_t max_target_access_field = 255;
+
+struct TargetAccess {
+    FunctionNumber fn{target_function_bit};
+    proto::GuestBlockInterface interface{proto::GuestBlockInterface::nvme_tcp};
+    std::string_view name;
+    std::string_view user{};
+    std::string_view secret;
+    std::string_view peer_user{};
+    std::string_view peer_secret{};
+
+    friend auto operator==(const TargetAccess&, const TargetAccess&) -> bool = default;
+};
+
+[[nodiscard]] auto encode_target_access(const TargetAccess& a)
+    -> std::expected<std::vector<std::byte>, BodyError>;
+[[nodiscard]] auto decode_target_access(std::span<const std::byte> body) noexcept
+    -> std::expected<TargetAccess, BodyError>;
 
 // Media sanitize (.kiro/specs/server-provisioning/ Requirement 5.3): helm
 // asks each storage role to sanitize every drive it serves (NVMe Sanitize

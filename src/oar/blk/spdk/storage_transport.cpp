@@ -38,13 +38,11 @@ auto to_string(TransportFailure::Kind k) noexcept -> const char* {
     return "unknown";
 }
 
-auto add_vfio_user_transport(std::uint16_t queue_cap,
-                             std::move_only_function<void(TransportAdded)> done) -> void {
-    const std::string name{vfio_user_transport};
-    if (queue_cap == 0 || queue_cap > max_queue_cap) {
-        done(std::unexpected(TransportFailure{.kind = Kind::bad_queue_cap}));
-        return;
-    }
+namespace {
+
+// Creates transport `name` with `opts` and adds it to the target.
+auto add_transport(const std::string& name, std::uint16_t qpairs,
+                   std::move_only_function<void(TransportAdded)> done) -> void {
     auto* target = spdk_nvmf_get_tgt(nullptr);
     if (target == nullptr) {
         done(std::unexpected(TransportFailure{.kind = Kind::no_target}));
@@ -59,9 +57,9 @@ auto add_vfio_user_transport(std::uint16_t queue_cap,
         done(std::unexpected(TransportFailure{.kind = Kind::create_failed}));
         return;
     }
-    opts.max_qpairs_per_ctrlr = static_cast<std::uint16_t>(queue_cap + 1);
-    // No transport_specific: BAR0 stays mappable (the doorbell file), so
-    // SPDK keeps shadow doorbells off; see the header.
+    opts.max_qpairs_per_ctrlr = qpairs;
+    // No transport_specific: for vfio-user, BAR0 stays mappable (the
+    // doorbell file), so SPDK keeps shadow doorbells off; see the header.
     auto pending = std::make_unique<Pending>(Pending{.target = target, .done = std::move(done)});
     auto* raw = pending.get();
     const int rc = spdk_nvmf_transport_create_async(
@@ -92,6 +90,28 @@ auto add_vfio_user_transport(std::uint16_t queue_cap,
         return;
     }
     static_cast<void>(pending.release());  // the callback owns it now
+}
+
+}  // namespace
+
+auto add_vfio_user_transport(std::uint16_t queue_cap,
+                             std::move_only_function<void(TransportAdded)> done) -> void {
+    if (queue_cap == 0 || queue_cap > max_queue_cap) {
+        done(std::unexpected(TransportFailure{.kind = Kind::bad_queue_cap}));
+        return;
+    }
+    add_transport(std::string{vfio_user_transport}, static_cast<std::uint16_t>(queue_cap + 1),
+                  std::move(done));
+}
+
+auto add_tcp_transport(std::uint16_t queue_cap, std::move_only_function<void(TransportAdded)> done)
+    -> void {
+    if (queue_cap == 0 || queue_cap > max_queue_cap) {
+        done(std::unexpected(TransportFailure{.kind = Kind::bad_queue_cap}));
+        return;
+    }
+    add_transport(std::string{tcp_transport}, static_cast<std::uint16_t>(queue_cap + 1),
+                  std::move(done));
 }
 
 }  // namespace ak::oar::blk::spdk

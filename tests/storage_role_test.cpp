@@ -22,6 +22,10 @@
 #include <string>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <spdk/nvmf.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "helm/oar_protocol.hpp"
@@ -53,7 +57,8 @@ constexpr const char* config = R"({
        "params": {"name": "DriveB", "num_blocks": 32768, "block_size": 4096}}
     ]},
     {"subsystem": "nvmf", "config": [
-      {"method": "nvmf_create_transport", "params": {"trtype": "VFIOUSER"}}
+      {"method": "nvmf_create_transport", "params": {"trtype": "VFIOUSER"}},
+      {"method": "nvmf_create_transport", "params": {"trtype": "TCP"}}
     ]}
   ]
 })";
@@ -66,6 +71,39 @@ constexpr std::uint64_t capacity_sectors = 16U * 1024U * 2U;  // 16 MiB
 constexpr std::uint16_t functions = 4;
 constexpr std::uint16_t image_store_id = 4;
 constexpr std::string_view image_prefix = "images";
+
+// A loopback TCP port nothing listens on now.
+auto free_port() -> std::uint16_t {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        BOOST_FAIL("socket() failed");
+        return 0;
+    }
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(a);
+    const bool bound = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0 &&
+                       ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) == 0;
+    ::close(fd);
+    BOOST_REQUIRE(bound);
+    return ntohs(a.sin_port);
+}
+
+// Whether something listens on loopback `port`.
+auto listening(std::uint16_t port) -> bool {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(port);
+    const bool ok = ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+    ::close(fd);
+    return ok;
+}
 
 struct Global {
     std::unique_ptr<ak::test::SpdkApp> app = std::make_unique<ak::test::SpdkApp>(config);
@@ -112,9 +150,18 @@ struct Role {
     std::vector<std::byte> wrapped = std::vector<std::byte>(95, std::byte{0x5A});
     std::array<std::byte, ak::helm::volume_key_size> key{};
 
-    // With `tls`, network volumes too, as this (compute) server.
+    std::uint16_t tcp_port{0};
+    std::uint16_t iscsi_port{0};
+
+    // With `tls`, network volumes too, as this (compute) server; with
+    // `targets`, target functions on loopback.
     explicit Role(sb::StorageVmEndpoints* endpoints = nullptr,
-                  std::optional<ak::tls::Config> tls = std::nullopt, bool images = false) {
+                  std::optional<ak::tls::Config> tls = std::nullopt, bool images = false,
+                  std::uint16_t targets = 0) {
+        if (targets != 0) {
+            tcp_port = free_port();
+            iscsi_port = free_port();
+        }
         blk::ImageSources sources{};
         if (images) {
             std::filesystem::create_directories(dir / "cache");
@@ -145,7 +192,11 @@ struct Role {
              .storage_tls = std::move(tls),
              .initiator = {},
              .khold_initiator = {},
-             .images = std::move(sources)},
+             .images = std::move(sources),
+             .targets = targets,
+             .target_address = targets != 0 ? "127.0.0.1" : "",
+             .nvme_tcp_port = tcp_port,
+             .iscsi_port = iscsi_port},
             std::move(stores), *g->worker, runner());
         BOOST_REQUIRE(role);
         for (std::size_t i = 0; i < key.size(); ++i) {
@@ -578,4 +629,117 @@ BOOST_AUTO_TEST_CASE(an_image_volume_whose_image_is_gone) {
     // The failed prepare closed the volume again.
     BOOST_TEST((r.prepare(0, vol_img) == Status::failed));
     BOOST_TEST((r.role->delete_volume({.volume_id = vol_img}) == Status::ok));
+}
+
+// Task 17: target functions serve NVMe/TCP and iSCSI attachments on the
+// storage target address, keyed and authenticated per attachment. The
+// protocol a guest speaks to them is volume_controller_test's and
+// iscsi_target_test's; this is helm's sequence against the role.
+namespace {
+
+constexpr std::string_view host_nqn = "nqn.2026-12.org.example:guest-a";
+constexpr std::string_view dhchap = "DHHC-1:00:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWaeTKcl:";
+constexpr std::string_view iqn = "iqn.2026-12.org.bit63.kythira:guest-a";
+constexpr std::string_view chap = "5d0c7e2b9a41f3868c1e4b70a9d2f615";
+constexpr auto t0 = static_cast<std::uint16_t>(oar::target_function_bit | 0U);
+constexpr auto t1 = static_cast<std::uint16_t>(oar::target_function_bit | 1U);
+
+auto tcp_access(std::uint16_t fn) -> oar::TargetAccess {
+    return {.fn = fn,
+            .interface = ak::proto::GuestBlockInterface::nvme_tcp,
+            .name = host_nqn,
+            .secret = dhchap};
+}
+auto iscsi_access(std::uint16_t fn) -> oar::TargetAccess {
+    return {.fn = fn,
+            .interface = ak::proto::GuestBlockInterface::iscsi,
+            .name = iqn,
+            .user = "guest-a",
+            .secret = chap};
+}
+
+// The NVMe-oF subsystem of `volume`, if up, and whether `host` may connect.
+auto subsystem(std::uint64_t volume, std::string_view host) -> std::optional<bool> {
+    std::optional<bool> out;
+    g->app->run([&] {
+        auto* tgt = spdk_nvmf_get_tgt(nullptr);
+        const auto nqn = sb::volume_nqn(sb::volume_id_text(volume));
+        if (auto* sub = spdk_nvmf_tgt_find_subsystem(tgt, nqn.c_str()); sub != nullptr) {
+            out = spdk_nvmf_subsystem_host_allowed(sub, std::string{host}.c_str());
+        }
+    });
+    return out;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(target_functions_serve_nvme_tcp_and_iscsi) {
+    BOOST_TEST_REQUIRE(g->app->ok());
+    Role r{nullptr, std::nullopt, false, 2};
+    using I = ak::proto::GuestBlockInterface;
+    BOOST_TEST((r.create(vol_a) == Status::ok));
+    BOOST_TEST((r.create(vol_b) == Status::ok));
+
+    // NVMe/TCP: nobody may log in before target_access, so the key is refused.
+    BOOST_TEST((r.prepare(t0, vol_a, owner, I::nvme_tcp) == Status::ok));
+    BOOST_TEST((r.deliver(t0, vol_a) == Status::failed));
+    BOOST_TEST(!engine_of(vol_a));
+    BOOST_TEST(!subsystem(vol_a, host_nqn).has_value());
+    BOOST_TEST((r.role->target_access(iscsi_access(t0)) == Status::wrong_type));
+    BOOST_TEST((r.role->target_access(tcp_access(t0)) == Status::ok));
+    BOOST_TEST((r.deliver(t0, vol_a) == Status::ok));
+    BOOST_TEST(engine_of(vol_a));
+    BOOST_TEST((subsystem(vol_a, host_nqn) == std::optional{true}));
+    BOOST_TEST((subsystem(vol_a, "nqn.2026-12.org.example:guest-b") == std::optional{false}));
+    BOOST_TEST(listening(r.tcp_port));
+    // Up: who may log in is fixed.
+    BOOST_TEST((r.role->target_access(tcp_access(t0)) == Status::busy));
+
+    // iSCSI on the next target function, behind the role's portal.
+    BOOST_TEST(!listening(r.iscsi_port));
+    BOOST_TEST((r.prepare(t1, vol_b, owner, I::iscsi) == Status::ok));
+    BOOST_TEST((r.role->target_access(iscsi_access(t1)) == Status::ok));
+    BOOST_TEST((r.deliver(t1, vol_b) == Status::ok));
+    BOOST_TEST(listening(r.iscsi_port));
+
+    // The volume is attached once, through one interface (Requirement 14.1).
+    BOOST_TEST((r.prepare(0, vol_a) == Status::busy));
+
+    // Cleaning takes each target down with its key and secrets.
+    BOOST_TEST((r.clean(t0) == Status::ok));
+    BOOST_TEST(!subsystem(vol_a, host_nqn).has_value());
+    BOOST_TEST(!engine_of(vol_a));
+    BOOST_TEST((r.clean(t1) == Status::ok));
+    BOOST_TEST(!engine_of(vol_b));
+    BOOST_TEST((r.role->target_access(tcp_access(t0)) == Status::failed));  // not prepared
+    // And the volume is free for an emulated function again.
+    BOOST_TEST((r.prepare(0, vol_a) == Status::ok));
+    BOOST_TEST((r.clean(0) == Status::ok));
+}
+
+BOOST_AUTO_TEST_CASE(target_function_refusals) {
+    BOOST_TEST_REQUIRE(g->app->ok());
+    using I = ak::proto::GuestBlockInterface;
+    {
+        Role r{nullptr, std::nullopt, false, 2};
+        BOOST_TEST((r.create(vol_a) == Status::ok));
+        // Network interfaces only on target functions, and the reverse.
+        BOOST_TEST((r.prepare(0, vol_a, owner, I::nvme_tcp) == Status::unsupported));
+        BOOST_TEST((r.prepare(0, vol_a, owner, I::iscsi) == Status::unsupported));
+        BOOST_TEST((r.prepare(t0, vol_a, owner, I::nvme) == Status::unsupported));
+        BOOST_TEST((r.prepare(t0, vol_a, owner, std::nullopt) == Status::unsupported));
+        const auto t2 = static_cast<std::uint16_t>(oar::target_function_bit | 2U);
+        BOOST_TEST((r.prepare(t2, vol_a, owner, I::nvme_tcp) == Status::unknown_function));
+        BOOST_TEST((r.role->target_access(tcp_access(t2)) == Status::unknown_function));
+        BOOST_TEST((r.role->target_access(tcp_access(t0)) == Status::failed));  // not prepared
+        BOOST_TEST((r.prepare(t0, vol_a, other_vm, I::nvme_tcp) == Status::failed));
+        // Not in the inventory: no device stands behind them.
+        const auto inv = r.role->function_inventory().value();
+        BOOST_TEST(inv.functions.size() == std::size_t{functions});
+    }
+    // A role without the storage target has no target functions.
+    Role plain;
+    BOOST_TEST((plain.create(vol_a) == Status::ok));
+    BOOST_TEST((plain.prepare(t0, vol_a, owner, I::nvme_tcp) == Status::unknown_function));
+    BOOST_TEST((plain.role->target_access(tcp_access(t0)) == Status::unknown_function));
 }

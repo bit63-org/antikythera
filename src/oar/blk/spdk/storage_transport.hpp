@@ -57,4 +57,11 @@ using TransportAdded = std::expected<void, TransportFailure>;
 auto add_vfio_user_transport(std::uint16_t queue_cap,
                              std::move_only_function<void(TransportAdded)> done) -> void;
 
+// The NVMe/TCP transport for target functions (task 17, storage_role.hpp),
+// added once at start when the role has any: `queue_cap` I/O queues per
+// controller, as the vfio-user transport's.
+inline constexpr std::string_view tcp_transport = "TCP";
+auto add_tcp_transport(std::uint16_t queue_cap, std::move_only_function<void(TransportAdded)> done)
+    -> void;
+
 }  // namespace ak::oar::blk::spdk

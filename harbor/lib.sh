@@ -54,6 +54,7 @@ TESTDEV_VENDOR="1de5"
 TESTDEV_DEVICE="a001"
 
 log() { printf 'harbor: %s\n' "$*" >&2; }
+warn() { printf 'harbor: warning: %s\n' "$*" >&2; }
 
 # Print a script's header comment as its --help text: the comment block
 # after the shebang, minus the copyright and SPDX lines. Matched on

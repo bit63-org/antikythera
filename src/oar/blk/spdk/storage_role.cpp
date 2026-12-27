@@ -190,8 +190,10 @@ auto StorageRole::close(std::uint16_t fn, std::move_only_function<void()> done) 
     };
     if (f.virtio) {
         VirtioController::destroy(std::move(f.virtio), std::move(after));
-    } else {
+    } else if (f.controller) {
         VolumeController::destroy(std::move(f.controller), std::move(after));
+    } else {
+        after();  // never keyed: no controller was brought up
     }
 }
 
@@ -214,34 +216,46 @@ auto StorageRole::expose(std::uint16_t fn, Function f, const AkBdevParams& param
     }
     f.bdev = params.name;
     f.ak = *ak;
-    if (where.virtio) {
-        where.virtio_params.bdev_name = params.name;
-        auto v = VirtioController::create(where.virtio_params);
-        if (!v) {
-            AkBdev::destroy(params.name,
-                            [fin = std::move(finish)](int) mutable { fin(Status::failed); });
-            return;
-        }
-        f.virtio = std::move(*v);
-        _functions.emplace(fn, std::move(f));
+    f.where = std::move(where);
+    _functions.emplace(fn, std::move(f));
+    finish(Status::ok);
+}
+
+auto StorageRole::bring_up(std::uint16_t fn, std::move_only_function<void(Status)> finish) -> void {
+    const auto it = _functions.find(fn);
+    if (it == _functions.end()) {
+        finish(Status::busy);
+        return;
+    }
+    Function& f = it->second;
+    if (f.controller || f.virtio) {
         finish(Status::ok);
         return;
     }
-    const auto volume = f.volume;
+    if (f.where.virtio) {
+        auto params = f.where.virtio_params;
+        params.bdev_name = f.bdev;
+        auto v = VirtioController::create(params);
+        if (!v) {
+            finish(Status::failed);
+            return;
+        }
+        f.virtio = std::move(*v);
+        finish(Status::ok);
+        return;
+    }
     VolumeController::create(
-        {.volume_id = volume_id_text(volume),
-         .bdev_name = params.name,
-         .listen = std::move(where.listen.trid),
-         .listen_options = std::move(where.listen.options)},
-        [this, fn, f = std::move(f),
-         finish = std::move(finish)](VolumeController::Created c) mutable {
-            if (!c) {
-                AkBdev::destroy(f.bdev,
-                                [fin = std::move(finish)](int) mutable { fin(Status::failed); });
+        {.volume_id = volume_id_text(f.volume),
+         .bdev_name = f.bdev,
+         .listen = f.where.listen.trid,
+         .listen_options = f.where.listen.options},
+        [this, fn, finish = std::move(finish)](VolumeController::Created c) mutable {
+            const auto at = _functions.find(fn);
+            if (!c || at == _functions.end()) {
+                finish(Status::failed);
                 return;
             }
-            f.controller = std::move(*c);
-            _functions.emplace(fn, std::move(f));
+            at->second.controller = std::move(*c);
             finish(Status::ok);
         });
 }
@@ -501,7 +515,7 @@ auto StorageRole::deliver_key(const oar::DeliverKey& request) -> oar::Status {
         return ok.error() == KeyError::occupied ? Status::busy : Status::failed;
     }
     if (k->image == nullptr) {
-        return Status::ok;
+        return keyed_up(request.fn, engine);
     }
     // An image volume's backend re-encrypts image blocks under the same
     // key, decrypting an encrypted image's under K_img first; both hold
@@ -520,7 +534,23 @@ auto StorageRole::deliver_key(const oar::DeliverKey& request) -> oar::Status {
         static_cast<void>(engine.with_backend([image](BlockBackend&) { image->drop_keys(); }));
         return Status::failed;
     }
-    return Status::ok;
+    const auto up = keyed_up(request.fn, engine);
+    if (up != Status::ok) {
+        static_cast<void>(engine.with_backend([image](BlockBackend&) { image->drop_keys(); }));
+    }
+    return up;
+}
+
+auto StorageRole::keyed_up(std::uint16_t fn, VolumeEngine& engine) -> oar::Status {
+    // The key is in: the function's controller may serve (if it has none
+    // yet, it comes up now). Without one the key goes again.
+    const auto up = call<Status>(_run, [this, fn](std::move_only_function<void(Status)> finish) {
+        bring_up(fn, std::move(finish));
+    });
+    if (up != Status::ok) {
+        engine.drop_key();
+    }
+    return up;
 }
 
 auto StorageRole::drop_key(const oar::DropKey& request) -> oar::Status {

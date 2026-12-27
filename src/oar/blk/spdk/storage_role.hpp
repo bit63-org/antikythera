@@ -11,11 +11,14 @@
 //
 //   create_volume     a thin volume on the drive with the most free space,
 //                     its header holding the wrapped key helm sent
-//   prepare_function  open the volume for one VM (the header's owner),
-//                     register an AK bdev over it and bring up its NVMe
-//                     controller on the function's listener; the AK bdev
-//                     holds the guest's I/O until the key comes
-//   deliver_key       load the volume key into the AK bdev's engine
+//   prepare_function  open the volume for one VM (the header's owner) and
+//                     register an AK bdev over it
+//   deliver_key       load the volume key into the AK bdev's engine and,
+//                     the first time, bring up the function's NVMe
+//                     controller on its listener (task 11, Requirement
+//                     7.3): a controller exists only with its key, so a
+//                     restarted storage VM accepts no re-enable from the
+//                     relay before helm has keyed the function again
 //   drop_key          wipe it
 //   clean_function    wipe the key, stop the controller, drop the AK bdev
 //                     and close the volume: the function has no device
@@ -183,6 +186,12 @@ public:
     [[nodiscard]] auto volumes() -> std::vector<std::uint64_t>;
 
 private:
+    // Where a prepared function's controller listens.
+    struct Exposure {
+        bool virtio{false};
+        StorageVmEndpoints::Listen listen;
+        VirtioParams virtio_params;
+    };
     struct Function {
         helm::VmId vm{0};
         helm::VolumeId volume{0};
@@ -199,17 +208,13 @@ private:
         std::uint32_t generation{0};
         // An image volume's backend (the engine's, on its own worker).
         LazyImageBackend* image{nullptr};
+        // Where its controller will listen, until the first key brings it up.
+        Exposure where{};
     };
     // What a key step needs of a prepared function.
     struct Keyed {
         AkBdev* ak{nullptr};
         LazyImageBackend* image{nullptr};
-    };
-    // Where a prepared function's controller listens.
-    struct Exposure {
-        bool virtio{false};
-        StorageVmEndpoints::Listen listen;
-        VirtioParams virtio_params;
     };
 
     StorageRole(StorageRoleConfig config, std::vector<std::unique_ptr<VolumeStore>> stores,
@@ -221,8 +226,8 @@ private:
     [[nodiscard]] auto attached(helm::VolumeId volume) const -> bool;
     [[nodiscard]] auto function_of(helm::VolumeId volume) -> Function*;
     // On the app thread: registers the AK bdev for `f` over `backend` (its
-    // engine on `worker`), brings up its controller and keeps the
-    // function, then `finish`.
+    // engine on `worker`) and keeps the function, to be brought up at its
+    // first key, then `finish`.
     auto expose(std::uint16_t fn, Function f, const AkBdevParams& params,
                 std::unique_ptr<BlockBackend> backend, Exposure where, BackendWorker& worker,
                 std::move_only_function<void(helm::oar::Status)> finish) -> void;
@@ -230,6 +235,12 @@ private:
     // `volume` (its overlay), behind an AK bdev.
     auto prepare_image(std::uint16_t fn, helm::VmId vm, const VolumeMetadata& m,
                        std::unique_ptr<LvolBackend> volume, Exposure where) -> helm::oar::Status;
+    // On the app thread: function `fn`'s controller, if it has none yet.
+    auto bring_up(std::uint16_t fn, std::move_only_function<void(helm::oar::Status)> finish)
+        -> void;
+    // On the sideband thread, after a key reached `engine`: brings `fn`'s
+    // controller up, dropping the key again if it cannot.
+    [[nodiscard]] auto keyed_up(std::uint16_t fn, VolumeEngine& engine) -> helm::oar::Status;
     // The prepared function `fn` with `volume`, or nothing.
     [[nodiscard]] auto keyed(std::uint16_t fn, helm::VolumeId volume) -> std::optional<Keyed>;
     // Drops an image volume's keys and overlay on `fn`, if it has one.

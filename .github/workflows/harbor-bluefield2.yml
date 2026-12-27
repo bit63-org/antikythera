@@ -13,7 +13,8 @@
 # the data role (oar-net, which init runs) is killed and runs out of
 # memory, through harbor's fault agent in the card image; and hull-boot
 # runs the load test: controller-to-hull round trips over the mailbox
-# with the data roles' CPUs saturated.
+# with the data roles' CPUs saturated. card-update: the card's own image
+# update through a host power cycle, keep_image, then a decommission.
 #
 # - native: an x86-64 build of the card image under KVM, on pull requests
 #   that touch the card, harbor or the card's helm code;
@@ -148,6 +149,17 @@ jobs:
             --image-dir "$RUNNER_TEMP/bf2/image" --installer "$RUNNER_TEMP/bf2/installer/installer.efi" \
             --cert "$RUNNER_TEMP/bf2/db.crt" --pki "$RUNNER_TEMP/bf2/pki" --oob-bridge none
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" role-faults
+
+      # The card's own image update, applied at a host power cycle and
+      # promoted by keep_image, then the decommission. Prepared afresh.
+      - name: Card update
+        run: |
+          harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" prepare --arch "${{ matrix.arch }}" \
+            --image-dir "$RUNNER_TEMP/bf2/image" --installer "$RUNNER_TEMP/bf2/installer/installer.efi" \
+            --cert "$RUNNER_TEMP/bf2/db.crt" --pki "$RUNNER_TEMP/bf2/pki"
+          harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" card-update \
+            --update-dir "$RUNNER_TEMP/bf2/image-update" --pki "$RUNNER_TEMP/bf2/pki" \
+            --controller build/src/ak-test-controller
 
       # Prepared afresh: a blank eMMC, and a host with Secure Boot, a TPM
       # and the packet mailbox hull's image is built for. On x86_64 the

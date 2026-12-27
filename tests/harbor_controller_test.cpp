@@ -697,6 +697,27 @@ BOOST_AUTO_TEST_CASE(boot_images_parse) {
     BOOST_TEST(parse_error("boot-image 3 1").find("want ASSIGNMENT") != std::string::npos);
     BOOST_TEST(parse_error("boot-image 0 1 f").find("non-zero") != std::string::npos);
     BOOST_TEST(parse_error("boot-image 1 0 f").find("non-zero") != std::string::npos);
+    BOOST_TEST((b.kind == proto::HostImageKind::hull));
+    auto c = action("card-image 2 5 /tmp/card.img");
+    BOOST_TEST((std::get<harbor::SendBootImage>(c).kind == proto::HostImageKind::card));
+    BOOST_TEST(std::get<harbor::SendBootImage>(c).path == "/tmp/card.img");
+    BOOST_TEST(parse_error("card-image 0 1 f").find("card-image: assignment") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(lifecycle_lines_parse) {
+    auto p = std::get<harbor::SendPowerPolicy>(action("power-policy 4 0 /tmp/card.img"));
+    BOOST_TEST(p.policy_version == 4U);
+    BOOST_TEST(p.tier == 0U);
+    BOOST_TEST(p.keep == "/tmp/card.img");
+    BOOST_TEST(std::get<harbor::SendPowerPolicy>(action("power-policy 5 3")).keep.empty());
+    BOOST_TEST(std::get<harbor::SendDecommission>(action("decommission 2")).seq == 2U);
+    BOOST_TEST(std::holds_alternative<harbor::WaitReconnect>(action("wait-reconnect")));
+    BOOST_TEST(parse_error("power-policy 4").find("want VERSION TIER") != std::string::npos);
+    BOOST_TEST(parse_error("power-policy 0 1").find("non-zero") != std::string::npos);
+    BOOST_TEST(parse_error("power-policy 1 4").find("tier is 0 to 3") != std::string::npos);
+    BOOST_TEST(parse_error("decommission").find("want SEQ") != std::string::npos);
+    BOOST_TEST(parse_error("decommission 0").find("non-zero") != std::string::npos);
+    BOOST_TEST(parse_error("wait-reconnect now").find("takes nothing") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(mistakes_are_named) {
@@ -756,6 +777,16 @@ namespace {
 // the way hull will and reports the outcome; reports every mapping update
 // as applied. It runs on the link's thread, where Boost.Test assertions
 // are not safe, so it records problems for the test thread to check.
+auto to_hex(std::span<const std::byte> bytes) -> std::string {
+    static constexpr std::string_view digits = "0123456789abcdef";
+    std::string out;
+    for (const auto b : bytes) {
+        out += digits[std::to_integer<unsigned>(b) >> 4U];
+        out += digits[std::to_integer<unsigned>(b) & 0xFU];
+    }
+    return out;
+}
+
 struct FakeHelm final : helm::ControllerSink {
     hull::SignatureVerifier verify = verifier();
     helm::ControllerLink* link = nullptr;
@@ -787,6 +818,25 @@ struct FakeHelm final : helm::ControllerSink {
                                   .command = static_cast<std::uint16_t>(msg->header.type),
                                   .status = status,
                                   .payload = {}});
+    }
+    std::atomic<int> policies{0};
+    std::atomic<int> decommissions{0};
+    proto::ImageDigest kept{};  // written before policies is incremented
+    auto on_power_policy(const proto::PowerPolicy& p, std::span<const std::byte> frame)
+        -> void override {
+        if (!verify.verify(proto::power_policy_signed_bytes(frame), p.signature, p.key_id)) {
+            ++problems;
+        }
+        kept = p.keep_image;
+        ++policies;
+    }
+    auto on_decommission(const proto::Decommission& d, std::span<const std::byte> frame)
+        -> void override {
+        if (!verify.verify(proto::host_lifecycle_signed_bytes(frame), d.signature, d.key_id) ||
+            d.seq != 3U) {
+            ++problems;
+        }
+        ++decommissions;
     }
     auto on_map_update(const proto::MapUpdate& u, std::span<const std::byte> frame)
         -> void override {
@@ -885,6 +935,42 @@ BOOST_AUTO_TEST_CASE(drives_a_controller_link) {
     BOOST_TEST_REQUIRE(waited.has_value(), (waited ? std::string{} : waited.error()));
     toucher.join();
     std::filesystem::remove(go);
+
+    // power-policy signs a policy whose keep_image is the file's SHA-256
+    // (of "go\n"); decommission signs its order.
+    {
+        std::ofstream{go} << "go\n";
+    }
+    auto policy = controller->run(action("power-policy 1 0 " + go.string()));
+    BOOST_TEST_REQUIRE(policy.has_value(), (policy ? std::string{} : policy.error()));
+    std::filesystem::remove(go);
+    BOOST_TEST(!controller->run(action("power-policy 2 0 " + go.string())).has_value());
+    BOOST_REQUIRE(controller->run(action("decommission 3")).has_value());
+    for (int i = 0; i < 500 && (fake.policies.load() == 0 || fake.decommissions.load() == 0); ++i) {
+        std::this_thread::sleep_for(10ms);
+    }
+    BOOST_TEST(fake.policies.load() == 1);
+    BOOST_TEST(fake.decommissions.load() == 1);
+    // sha256("go\n")
+    BOOST_TEST(to_hex(fake.kept) ==
+               "c2fc355f2b52e01ea670dc8b27f1c8f3a268d68b4b399a0cf91544cb975792df");
+    BOOST_TEST(fake.problems.load() == 0);
+
+    // wait-reconnect: helm's link goes (its card rebooted) and a new one
+    // registers.
+    controller->set_listener(&*listener);
+    std::jthread restarter{[&] {
+        std::this_thread::sleep_for(200ms);
+        runner.request_stop();
+        runner.join();
+        runner = std::jthread{[&](const std::stop_token& st) { (*link)->run(st); }};
+    }};
+    auto again = controller->run(action("wait-reconnect"));
+    BOOST_TEST_REQUIRE(again.has_value(), (again ? std::string{} : again.error()));
+    restarter.join();
+    // Registered again: the sequence goes on from the controller's own.
+    BOOST_TEST(controller->next_seq() == 43U);
+    BOOST_TEST(controller->boot_id() == 0xB007U);
 
     // A wrong expectation fails with a message naming both statuses.
     auto wrong = controller->run(action("list-vms"));

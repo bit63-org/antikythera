@@ -126,9 +126,15 @@ because its answers decide details in them.
     the card must not reset. Locally under single-threaded TCG the
     median went from 57 ms idle to 507 ms loaded (max 831 ms). There all
     of the card's vCPUs share one host thread, so only the KVM run on a
-    harbor host says anything about the cpuset isolation itself. Open:
-    the enrollment window, guests with NICs and volumes, image update,
-    decommission, and the split placement's sideband cable.
+    harbor host says anything about the cpuset isolation itself. On the
+    bit63 harbor runner under KVM (2026-12-27) it went from 182 ms to 212
+    ms (max 468 ms). `card-update`: the controller assigns a second card
+    image (bf2/build.sh's OUT/image-update), helm writes slot B with
+    nothing restarted, a host power cycle boots it on trial, keep_image
+    makes it the primary (the next power cycle boots it again), and a
+    decommission clears helm's keys, media and identity. Open: the
+    enrollment window, guests with NICs and volumes, and the split
+    placement's sideband cable.
 
 - [ ] 12. Migration paths
   - harbor tests combined to split and split to combined, with guests

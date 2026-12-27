@@ -244,6 +244,7 @@ auto main(int argc, char** argv) -> int {
         std::cerr << ok.error() << "\n";
         return exit_failed;
     }
+    controller->set_listener(&*listener);
     std::cerr << "server " << *server_id << " registered; next command seq "
               << controller->next_seq() << "\n";
     for (const auto& [line, action] : actions) {
@@ -253,6 +254,10 @@ auto main(int argc, char** argv) -> int {
         }
         // Each expect's round trip, for harbor's load scenario (bluefield2
         // task 11: the controller link and mailbox within their timeouts).
+        if (std::holds_alternative<ak::harbor::WaitReconnect>(action)) {
+            std::cerr << "server " << *server_id << " registered again; next command seq "
+                      << controller->next_seq() << "\n";
+        }
         if (const auto& o = controller->last_outcome();
             o && std::holds_alternative<ak::harbor::ExpectOutcome>(action)) {
             std::cerr << "command " << o->seq << ": round trip " << o->round_trip.count()

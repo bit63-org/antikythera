@@ -1766,6 +1766,31 @@ auto validate(const mb::Body& body) -> std::expected<void, std::string> {
     return {};
 }
 
+// A file's SHA-256, or nullopt if it cannot be read.
+auto sha256_of_file(const std::string& path) -> std::optional<proto::ImageDigest> {
+    std::ifstream in{path, std::ios::binary};
+    if (!in) {
+        return std::nullopt;
+    }
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx{EVP_MD_CTX_new(), EVP_MD_CTX_free};
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) {
+        return std::nullopt;
+    }
+    std::array<char, 64 * 1024> buf{};
+    while (in.read(buf.data(), buf.size()) || in.gcount() > 0) {
+        if (EVP_DigestUpdate(ctx.get(), buf.data(), static_cast<std::size_t>(in.gcount())) != 1) {
+            return std::nullopt;
+        }
+    }
+    proto::ImageDigest out{};
+    unsigned len = 0;
+    if (EVP_DigestFinal_ex(ctx.get(), reinterpret_cast<unsigned char*>(out.data()), &len) != 1 ||
+        len != out.size()) {
+        return std::nullopt;
+    }
+    return out;
+}
+
 }  // namespace
 
 auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, std::string> {
@@ -1981,23 +2006,62 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
         a.path = std::string{args[3]};
         return std::optional<Action>{std::move(a)};
     }
-    if (verb == "boot-image") {
+    if (verb == "boot-image" || verb == "card-image") {
+        const auto kind =
+            verb == "boot-image" ? proto::HostImageKind::hull : proto::HostImageKind::card;
         if (args.size() != 3) {
-            return std::unexpected("boot-image: want ASSIGNMENT_VERSION IMAGE_VERSION FILE");
+            return std::unexpected(std::string{verb} +
+                                   ": want ASSIGNMENT_VERSION IMAGE_VERSION FILE");
         }
         auto assignment = number<std::uint64_t>(args[0], "assignment version");
         auto image = number<std::uint64_t>(args[1], "image version");
         if (!assignment || *assignment == 0) {
-            return std::unexpected(assignment ? "boot-image: assignment version must be non-zero"
-                                              : assignment.error());
+            return std::unexpected(assignment
+                                       ? std::string{verb} + ": assignment version must be non-zero"
+                                       : assignment.error());
         }
         if (!image || *image == 0) {
-            return std::unexpected(image ? "boot-image: image version must be non-zero"
+            return std::unexpected(image ? std::string{verb} + ": image version must be non-zero"
                                          : image.error());
         }
         return std::optional<Action>{SendBootImage{.assignment_version = *assignment,
                                                    .image_version = *image,
-                                                   .path = std::string{args[2]}}};
+                                                   .path = std::string{args[2]},
+                                                   .kind = kind}};
+    }
+    if (verb == "power-policy") {
+        if (args.size() != 2 && args.size() != 3) {
+            return std::unexpected("power-policy: want VERSION TIER [FILE]");
+        }
+        auto version = number<std::uint64_t>(args[0], "policy version");
+        auto tier = number<std::uint8_t>(args[1], "tier");
+        if (!version || *version == 0) {
+            return std::unexpected(version ? "power-policy: version must be non-zero"
+                                           : version.error());
+        }
+        if (!tier || *tier > proto::max_power_tier) {
+            return std::unexpected(tier ? "power-policy: tier is 0 to 3" : tier.error());
+        }
+        return std::optional<Action>{
+            SendPowerPolicy{.policy_version = *version,
+                            .tier = *tier,
+                            .keep = args.size() == 3 ? std::string{args[2]} : std::string{}}};
+    }
+    if (verb == "decommission") {
+        if (args.size() != 1) {
+            return std::unexpected("decommission: want SEQ");
+        }
+        auto seq = number<std::uint64_t>(args[0], "decommission seq");
+        if (!seq || *seq == 0) {
+            return std::unexpected(seq ? "decommission: seq must be non-zero" : seq.error());
+        }
+        return std::optional<Action>{SendDecommission{.seq = *seq}};
+    }
+    if (verb == "wait-reconnect") {
+        if (!args.empty()) {
+            return std::unexpected("wait-reconnect takes nothing");
+        }
+        return std::optional<Action>{WaitReconnect{}};
     }
     if (verb == "credential-revocations") {
         if (args.size() < 2) {
@@ -2682,7 +2746,7 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                                    .image = {.key_id = _options.key_id,
                                              .image_version = a.image_version,
                                              .size = image.size(),
-                                             .kind = proto::HostImageKind::hull,
+                                             .kind = a.kind,
                                              .digest = {},
                                              .signature = {}},
                                    .signature = {}};
@@ -2696,6 +2760,65 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                     return std::unexpected("boot-image: could not encode or sign " + a.path);
                 }
                 return send(proto::RecordType::boot_image, *frame);
+            } else if constexpr (std::is_same_v<T, SendPowerPolicy>) {
+                proto::PowerPolicy p{.server_id = _options.server_id,
+                                     .key_id = _options.key_id,
+                                     .policy_version = a.policy_version,
+                                     .tier = a.tier,
+                                     .tier_delay_s = proto::default_tier_delays_s.at(a.tier)};
+                if (!a.keep.empty()) {
+                    auto digest = sha256_of_file(a.keep);
+                    if (!digest) {
+                        return std::unexpected("power-policy: cannot read " + a.keep);
+                    }
+                    p.keep_image = *digest;
+                }
+                auto frame = proto::encode_power_policy(p);
+                if (!frame) {
+                    return std::unexpected("power-policy: could not encode the policy");
+                }
+                auto sig = _signer.sign(proto::power_policy_signed_bytes(*frame));
+                if (!sig) {
+                    return std::unexpected("power-policy: could not sign the policy");
+                }
+                std::ranges::copy(*sig, frame->begin() + proto::power_policy_signed_size);
+                return send(proto::RecordType::power_policy, *frame);
+            } else if constexpr (std::is_same_v<T, SendDecommission>) {
+                auto frame = proto::encode_decommission(proto::Decommission{
+                    .key_id = _options.key_id, .server_id = _options.server_id, .seq = a.seq});
+                if (!frame) {
+                    return std::unexpected("decommission: could not encode the frame");
+                }
+                const auto signed_size = proto::host_lifecycle_signed_bytes(*frame).size();
+                auto sig = _signer.sign(std::span{*frame}.first(signed_size));
+                if (!sig) {
+                    return std::unexpected("decommission: could not sign the frame");
+                }
+                std::ranges::copy(*sig, frame->begin() + static_cast<std::ptrdiff_t>(signed_size));
+                return send(proto::RecordType::decommission, *frame);
+            } else if constexpr (std::is_same_v<T, WaitReconnect>) {
+                if (_listener == nullptr) {
+                    return std::unexpected("wait-reconnect: no listener");
+                }
+                // Served until helm's side closes it: an error here is the
+                // drop being waited for.
+                const auto deadline = tls::Clock::now() + _options.timeout;
+                for (;;) {
+                    auto r = pump_until(
+                        [](const proto::Report&) { return false; },
+                        std::min(deadline, tls::Clock::now() + std::chrono::milliseconds{250}));
+                    if (!r) {
+                        break;
+                    }
+                    if (tls::Clock::now() >= deadline) {
+                        return std::unexpected("wait-reconnect: helm kept the link up");
+                    }
+                }
+                _stream.reset();
+                if (auto ok = accept(*_listener); !ok) {
+                    return std::unexpected("wait-reconnect: " + ok.error());
+                }
+                return {};
             } else if constexpr (std::is_same_v<T, ExpectOutcome>) {
                 if (_last_command_seq == 0) {
                     return std::unexpected("expect: no command sent yet");

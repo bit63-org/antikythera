@@ -141,6 +141,22 @@
 //                        with it as the controller key. The image itself
 //                        is for the boot layer to serve, under
 //                        v1/images/<sha256>/data (cold-start Requirement 2)
+//   card-image ASSIGNMENT_VERSION IMAGE_VERSION FILE
+//                        the same with kind card: FILE is a card image (an
+//                        AKCI container, ak-card-pack) for the card's
+//                        inactive eMMC slot (bluefield2-control-card
+//                        Requirement 4.4)
+//   power-policy VERSION TIER [FILE]
+//                        a signed power-on policy (link record 20) at TIER
+//                        with its default delays; with FILE, its SHA-256 as
+//                        keep_image, which promotes the hull or card image
+//                        helm booted (Requirement 4.7)
+//   decommission SEQ     the signed decommission (server-provisioning
+//                        Requirement 5): helm sanitizes, reports and forgets
+//                        its identity
+//   wait-reconnect       keeps the link served until helm drops it (its card
+//                        powered off or rebooted), then waits for helm to
+//                        connect and register again, within the timeout
 //   expect STATUS        the last command's outcome must be STATUS
 //                        (ok, accepted, bad_signature, stale_sequence, wrong_server,
 //                        busy, ...); its round trip, from the command's send
@@ -174,6 +190,8 @@
 
 #include "helm/mailbox.hpp"
 #include "proto/boot_image.hpp"
+#include "proto/host_lifecycle.hpp"
+#include "proto/power_policy.hpp"
 #include "proto/envelope.hpp"
 #include "proto/link.hpp"
 #include "proto/group_policy.hpp"
@@ -329,7 +347,17 @@ struct SendBootImage {
     std::uint64_t assignment_version{0};
     std::uint64_t image_version{0};
     std::string path;  // the image, read when the action runs
+    proto::HostImageKind kind{proto::HostImageKind::hull};
 };
+struct SendPowerPolicy {
+    std::uint64_t policy_version{0};
+    std::uint8_t tier{0};
+    std::string keep;  // the image to promote, hashed when the action runs; empty: none
+};
+struct SendDecommission {
+    std::uint64_t seq{0};
+};
+struct WaitReconnect {};
 struct ExpectOutcome {
     proto::CommandStatus status{proto::CommandStatus::ok};
 };
@@ -353,8 +381,8 @@ struct LastOutcome {
 using Action =
     std::variant<SendCommand, SendMapUpdate, SendGroupPolicy, SendTunnelPeers, SendVpcConfig,
                  SendGroupMembers, SendInstanceMetadata, SendSecurityPolicy, SendEdgeMapping,
-                 IssueCredential, SendRevocations, SendFrameNotice, SendBootImage, ExpectOutcome,
-                 WaitReport, SleepFor, WaitFile>;
+                 IssueCredential, SendRevocations, SendFrameNotice, SendBootImage, SendPowerPolicy,
+                 SendDecommission, ExpectOutcome, WaitReport, SleepFor, WaitFile, WaitReconnect>;
 
 // One script line: an action, nothing (blank or comment), or a message
 // saying what is wrong with it.
@@ -388,6 +416,9 @@ public:
     // Where frame-notice puts each frame before announcing it (task 12);
     // null (the default) announces only. `store` must outlive this.
     auto set_frame_store(FrameStore* store) noexcept -> void { _frame_store = store; }
+    // Where wait-reconnect accepts helm again; null (the default) makes it
+    // fail. `listener` must outlive this.
+    auto set_listener(tls::Listener* listener) noexcept -> void { _listener = listener; }
 
     // The sequence number the next command gets.
     [[nodiscard]] auto next_seq() const noexcept -> std::uint64_t { return _next_seq; }
@@ -424,6 +455,7 @@ private:
     std::uint64_t _next_seq{1};
     std::uint64_t _last_command_seq{0};
     tls::Clock::time_point _last_command_sent;
+    tls::Listener* _listener{nullptr};
     std::optional<LastOutcome> _last_outcome;
     std::optional<proto::Inventory> _inventory;
     std::vector<proto::Report> _backlog;  // reports read but not yet waited for

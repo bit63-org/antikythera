@@ -371,6 +371,15 @@ restart and the card must not reset. bf2/build.sh builds hull-init and
 hull-agent again in OUT/hull-build with harbor's controller key compiled
 in, because hull-agent takes commands only under a compiled-in key.
 
+`card-update` (needs bf2/build.sh's OUT/image-update) tests the card's
+own image update and its decommission. ak-test-controller assigns the
+second image (`card-image`), helm fetches it from the boot layer and
+writes the inactive slot with nothing restarted. Two host power cycles
+show slot B booted on trial and then, after `power-policy`'s keep_image,
+as the primary. A `decommission` ends it: helm reports it and clears its
+keys, media and identity. Each power cycle drops helm's controller link,
+and `wait-reconnect` waits for helm to register again.
+
 helm.conf carries the R640 firmware policy and `up` gives ak-bmc-sim a
 BIOS that meets it. `BF2_BMC_TIME_SCALE=0.05` shortens ak-bmc-sim's AC
 recovery delay.

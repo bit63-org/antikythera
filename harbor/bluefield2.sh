@@ -85,6 +85,14 @@
 #                 new sideband, and the host keeps running. Needs a card
 #                 image built with ak-oar-net (AK_VFIO_USER) and the agent,
 #                 and the card on QEMU's user network
+#   card-update --update-dir DIR --pki DIR --controller BIN
+#                 the card's own image update and its decommission (task
+#                 11): a test controller assigns DIR's card.img (harbor/
+#                 bf2/build.sh's OUT/image-update), helm writes the
+#                 inactive slot with nothing restarted, a host power cycle
+#                 boots it on trial, keep_image makes it the primary (the
+#                 next power cycle boots it again), then helm carries out
+#                 a decommission and forgets its identity
 #   down          power off and stop ak-bmc-sim
 #
 # The scenarios of tasks 11 and 12 drive these commands. What the card's
@@ -747,6 +755,139 @@ load_test() {
     log "load: data roles saturated, ${busy%% *} round trips, median $(cut -d' ' -f2 <<<"${busy}") ms, max $(cut -d' ' -f3 <<<"${busy}") ms, each within helm's command timeout, the controller link up throughout"
 }
 
+# The boot layer (bf2/boot_layer.py) serving each FILE under its SHA-256,
+# as kythira's image store would; helm reaches it at 10.0.2.102:80.
+start_boot_layer() {
+    local f digest i
+    rm -rf "${run}/boot-layer" "${run}/boot-layer.port"
+    for f in "$@"; do
+        digest="$(sha256sum "${f}" | cut -d' ' -f1)"
+        mkdir -p "${run}/boot-layer/images/v1/images/${digest}"
+        cp "${f}" "${run}/boot-layer/images/v1/images/${digest}/data"
+    done
+    python3 -I "${bf2}/boot_layer.py" --root "${run}/boot-layer" \
+        --port-file "${run}/boot-layer.port" --log "${run}/boot-layer.log" \
+        >>"${run}/boot-layer.stderr" 2>&1 &
+    printf '%s\n' "$!" >"${run}/boot-layer.pid"
+    for i in $(seq 1 100); do
+        [[ -f "${run}/boot-layer.port" ]] && return 0
+        sleep 0.1
+    done
+    die "the boot layer did not start (see ${run}/boot-layer.stderr)"
+}
+
+# ak-test-controller ($1) on run/controller.script, with $2's PKI, as
+# the controller helm's link reaches at 10.0.2.101 (run/controller.port).
+start_controller() {
+    local controller="$1" pki="$2" port i
+    port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+    printf '%s\n' "${port}" >"${run}/controller.port"
+    "${controller}" --listen "127.0.0.1:${port}" --ca "${pki}/ca.pem" \
+        --cert "${pki}/controller.pem" --key "${pki}/controller.key" \
+        --signing-key "${pki}/controller-ed25519.pem" --key-id 1 --server-id 7 \
+        --client-name server-7 --timeout "${boot_timeout_s}" --script "${run}/controller.script" \
+        >"${run}/controller.log" 2>&1 &
+    printf '%s\n' "$!" >"${run}/controller.pid"
+    for i in $(seq 1 100); do
+        grep -q "listening on" "${run}/controller.log" && return 0
+        sleep 0.1
+    done
+    die "ak-test-controller did not start (see ${run}/controller.log)"
+}
+
+# Power the host off and on through the BMC: the card loses slot power
+# with it and boots again (Requirement 4.6: the only way an image update
+# applies).
+power_cycle() {
+    cmd_power off
+    rm -f "${run}/card.mark" "${run}/host.mark"
+    cmd_power on
+}
+
+# Task 11's card image update and decommission. The controller assigns
+# OUT/image-update/card.img (kind card); helm fetches it from the boot
+# layer, writes the inactive slot and arms BootNext with nothing
+# restarted. A host power cycle boots it on trial. keep_image makes it
+# the primary, which the next power cycle shows by booting it again.
+# Then the decommission: helm reports it, clears its keys, media and
+# identity, and stops.
+cmd_card_update() {
+    local update_dir="" pki="" controller=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --update-dir) update_dir="$2"; shift 2 ;;
+            --pki) pki="$2"; shift 2 ;;
+            --controller) controller="$2"; shift 2 ;;
+            *) die "card-update: unknown argument: $1" ;;
+        esac
+    done
+    [[ -f "${update_dir}/card.img" ]] || die "--update-dir: harbor/bf2/build.sh's OUT/image-update"
+    [[ -f "${pki}/controller-ed25519.pem" && -f "${pki}/controller.pem" ]] ||
+        die "--pki: harbor/bf2/build.sh's OUT/pki"
+    [[ -x "${controller}" ]] || die "--controller: the build tree's ak-test-controller"
+    load_env
+    local image="${update_dir}/card.img" digest
+    digest="$(sha256sum "${image}" | cut -d' ' -f1)"
+    cmd_install
+    start_boot_layer "${image}"
+    printf '%s\n' "card-image 1 1 ${image}" wait-reconnect "power-policy 1 0 ${image}" \
+        wait-reconnect "decommission 1" "wait decommission_progress" >"${run}/controller.script"
+    start_controller "${controller}" "${pki}"
+
+    cmd_up
+    cmd_power on
+    wait_serving
+    wait_console card "PARTLABEL=ak-root-a" 60
+    local host_pid
+    host_pid="$(cat "${run}/host.pid")"
+    console_mark card
+    local i
+    for i in $(seq 1 600); do
+        grep -aq "ak-helm: card image: written to the inactive slot" "${run}/card-console.log" && break
+        grep -aq "ak-helm: card image: " "${run}/card-console.log" &&
+            die "helm: $(grep -a 'ak-helm: card image' "${run}/card-console.log" | tail -1)"
+        sleep 2
+    done
+    grep -aq "ak-helm: card image: written to the inactive slot" "${run}/card-console.log" ||
+        die "helm did not write the card image within 1200 s"
+    grep -q "GET /images/v1/images/${digest}/data" "${run}/boot-layer.log" ||
+        die "helm did not fetch the card image from the boot layer"
+    if [[ "$(cat "${run}/host.pid")" != "${host_pid}" ]] || ! vm_running host; then
+        die "writing the card image restarted the host"
+    fi
+    card_not_reset "writing the card image"
+    log "update: helm fetched ${digest:0:16} and wrote the inactive slot, nothing restarted"
+
+    power_cycle
+    wait_serving
+    wait_console card "PARTLABEL=ak-root-b" 60
+    grep -aq "PARTLABEL=ak-root-a" "${run}/card-console.log" &&
+        die "the card booted slot A after the power cycle"
+    wait_console card "ak-helm: card image: the running slot is the primary" 600
+    log "update: the power cycle booted slot B on trial, and keep_image made it the primary"
+
+    power_cycle
+    wait_serving
+    wait_console card "PARTLABEL=ak-root-b" 60
+    log "update: the next power cycle booted slot B again"
+
+    wait_console card "ak-helm: decommissioned: keys, media and identity cleared" 600
+    local pid status=0
+    pid="$(cat "${run}/controller.pid")"
+    wait "${pid}" || status=$?
+    rm -f "${run}/controller.pid"
+    [[ "${status}" -eq 0 ]] ||
+        die "the controller failed, status ${status}: $(tail -n 2 "${run}/controller.log")"
+    grep -q "kind=decommission_progress" "${run}/controller.log" ||
+        die "the controller got no decommission_progress report"
+    log "decommission: helm reported it and cleared its keys, media and identity"
+
+    stop_helper "${run}/boot-layer.pid"
+    rm -f "${run}/controller.port" "${run}/boot-layer.port"
+    cmd_down
+    log "card-update PASS"
+}
+
 cmd_hull_boot() {
     local hull_dir="" pki="" controller="" load=no i
     while [[ $# -gt 0 ]]; do
@@ -779,20 +920,11 @@ cmd_hull_boot() {
     # The boot layer, holding the image under the key helm asks for.
     local digest
     digest="$(sha256sum "${hull_dir}/hull.efi" | cut -d' ' -f1)"
-    rm -rf "${run}/boot-layer" "${run}/boot-layer.port"
-    mkdir -p "${run}/boot-layer/images/v1/images/${digest}"
-    cp "${hull_dir}/hull.efi" "${run}/boot-layer/images/v1/images/${digest}/data"
-    python3 -I "${bf2}/boot_layer.py" --root "${run}/boot-layer" \
-        --port-file "${run}/boot-layer.port" --log "${run}/boot-layer.log" \
-        >>"${run}/boot-layer.stderr" 2>&1 &
-    printf '%s\n' "$!" >"${run}/boot-layer.pid"
+    start_boot_layer "${hull_dir}/hull.efi"
 
     # The controller: it waits for helm to register, assigns the image,
     # then waits on a report that never comes (vm_exited: no tenant runs),
     # only to keep the link up until the scenario stops it.
-    local port
-    port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-    printf '%s\n' "${port}" >"${run}/controller.port"
     # With --load it then times vm-status (VM 1 is unknown to hull, so
     # helm relays each to hull over the mailbox and back), idle once
     # load.go appears and under load once load.on does, then ends.
@@ -807,19 +939,7 @@ cmd_hull_boot() {
             printf 'wait vm_exited\n'
         fi
     } >"${run}/controller.script"
-    "${controller}" --listen "127.0.0.1:${port}" --ca "${pki}/ca.pem" \
-        --cert "${pki}/controller.pem" --key "${pki}/controller.key" \
-        --signing-key "${pki}/controller-ed25519.pem" --key-id 1 --server-id 7 \
-        --client-name server-7 --timeout "${boot_timeout_s}" --script "${run}/controller.script" \
-        >"${run}/controller.log" 2>&1 &
-    printf '%s\n' "$!" >"${run}/controller.pid"
-    for i in $(seq 1 100); do
-        [[ -f "${run}/boot-layer.port" ]] && grep -q "listening on" "${run}/controller.log" && break
-        sleep 0.1
-    done
-    grep -q "listening on" "${run}/controller.log" ||
-        die "ak-test-controller did not start (see ${run}/controller.log)"
-    [[ -f "${run}/boot-layer.port" ]] || die "the boot layer did not start (see ${run}/boot-layer.stderr)"
+    start_controller "${controller}" "${pki}"
 
     cmd_up
     cmd_power on
@@ -892,6 +1012,7 @@ case "${command}" in
     smoke) cmd_smoke ;;
     faults) cmd_faults ;;
     hull-boot) cmd_hull_boot "$@" ;;
+    card-update) cmd_card_update "$@" ;;
     role-faults) cmd_role_faults ;;
     down) cmd_down ;;
     *) die "unknown command: ${command} (--help)" ;;

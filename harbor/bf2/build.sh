@@ -19,6 +19,9 @@
 #                         a helm.conf on the bluefield2 profile (below)
 #   OUT/installer/        card/build-installer.sh; the installer writes
 #                         /dev/vda, which is the card VM's eMMC
+#   OUT/image-update/     a second card image, the same but for the file
+#                         /etc/ak/harbor-image, so its digest differs: what
+#                         `harbor/bluefield2.sh card-update` assigns
 #   OUT/hull-build/       with --hull: hull-init and hull-agent with
 #                         harbor's controller key compiled in
 #   OUT/hull/             with --hull: the host's signed hull UKI
@@ -211,6 +214,16 @@ pack_args=()
 "${REPO_DIR}/card/build-installer.sh" --arch "${arch}" --bin-dir "${bin_dir}" --sysroot "${sysroot}" \
     --image-dir "${out}/image" --kernel "${out}/kernel-installer/${image}" --out "${out}/installer" \
     --key "${out}/db.key" --cert "${out}/db.crt" -- --disk /dev/vda
+# The update: the same image with a file of its own in the root, so its
+# root hash, UKIs and container digest all differ from the installed one.
+rm -rf "${out}/overlay-update"
+cp -a "${overlay}" "${out}/overlay-update"
+printf 'update\n' >"${out}/overlay-update/etc/ak/harbor-image"
+"${REPO_DIR}/card/build-image.sh" --arch "${arch}" --bin-dir "${bin_dir}" --sysroot "${sysroot}" \
+    --out "${out}/image-update" --kernel "${out}/kernel-card/${image}" --helm-conf "${out}/helm.conf" \
+    --init-extra "${out}/init-extra.conf" --overlay "${out}/overlay-update" \
+    --key "${out}/db.key" --cert "${out}/db.crt" "${pack_args[@]+"${pack_args[@]}"}" \
+    "${extra_bins[@]+"${extra_bins[@]}"}"
 # --- the host's hull image -------------------------------------------------
 # hull-init asks the card's helm for its provisioning frame over the
 # mailbox (server-id mailbox), which is the host's e1000e (prepare

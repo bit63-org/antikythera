@@ -94,6 +94,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "helm/mailbox.hpp"
@@ -168,6 +170,10 @@ public:
                               std::uint16_t timeout_s, helm::mailbox::DetachPolicy policy)
         -> helm::mailbox::Status;
     [[nodiscard]] auto list() const -> CommandOutcome;
+    // Why the last create or attach answered internal_error (the step
+    // and the VMM's reason), for the agent's log; take_failure() clears
+    // it.
+    [[nodiscard]] auto take_failure() -> std::string { return std::exchange(_failure, {}); }
     [[nodiscard]] auto status(const helm::mailbox::VmStatus& cmd) const -> CommandOutcome;
 
     // Handles every VMM that has exited since the last call: VM_EXITED, then
@@ -283,6 +289,7 @@ private:
     std::filesystem::path _user_dir{"/run/hull/boards"};
     StorageFunctions* _storage{nullptr};
     std::filesystem::path _mem_dir{default_memory_dir};
+    std::string _failure;
 };
 
 // The exit reason and status VM_EXITED reports for a VMM wait status: a

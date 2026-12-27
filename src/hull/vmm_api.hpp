@@ -52,7 +52,11 @@ struct VmmApiFailure {
     VmmApiError error{VmmApiError::io_failed};
     unsigned http_status{0};  // for refused
     int sys_errno{0};         // for connect_failed and io_failed
+    std::string detail{};     // for refused: the start of the reply body (the VMM's reason)
 };
+
+// "refused (HTTP 500: <detail>)" and the like, for a log line.
+[[nodiscard]] auto describe(const VmmApiFailure& f) -> std::string;
 
 // What vm.info says, reduced to what the agent acts on.
 enum class VmmState : std::uint8_t {

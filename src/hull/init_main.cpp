@@ -28,7 +28,8 @@
 // partition's device node is), --tpm (the TPM, default /dev/tpmrm0),
 // --run-dir and --agent; --provision-timeout-ms (default 30000) bounds the
 // wait for helm's answer with `server-id mailbox`; arguments after "--" go
-// to the agent unchanged.
+// to the agent unchanged, and so do --firmware, --kernel, --initramfs and
+// --vmm-stderr, which a UKI's command line can carry.
 
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -198,6 +199,12 @@ auto parse_args(int argc, char** argv) -> Options {
             // a "--" of their own, so a UKI command line cannot reach the
             // agent that way.
             o.agent_args.emplace_back("--firmware");
+            o.agent_args.push_back(value());
+        } else if (a == "--kernel" || a == "--initramfs") {
+            // Or a tenant kernel and initramfs (harbor), the same way.
+            // Their command line is the kernel's built-in one: --cmdline
+            // is init's own option.
+            o.agent_args.emplace_back(a);
             o.agent_args.push_back(value());
         } else if (a == "--vmm-stderr") {
             o.agent_args.emplace_back("--vmm-stderr");

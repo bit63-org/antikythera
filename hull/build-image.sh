@@ -9,7 +9,7 @@
 #   1. stage the root: hull-init as /init, hull-agent (and, when
 #      hull.conf has storage-vm lines, ak-storage-relay), Cloud Hypervisor
 #      (checked against the pinned v54.0 digest), the tenant guest
-#      firmware, the allow-list as /etc/hull/hull.conf and the shared
+#      firmware (or harbor's tenant kernel and initramfs), the allow-list as /etc/hull/hull.conf and the shared
 #      libraries the binaries need. No shell, no sshd, no package
 #      manager (Requirement 1.4): the build fails if one is staged;
 #   2. a reproducible cpio of it (hull/mkcpio.py), zstd-compressed;
@@ -24,10 +24,11 @@
 # the stub ignores any command line the boot loader passes, so this is
 # the whole of it. Arguments after the kernel's `--` reach hull-init,
 # which passes `--firmware` on to the agent: that is how the agent learns
-# where the guest firmware is.
+# where the guest firmware is (or `--kernel` and `--initramfs`).
 #
 # Usage: hull/build-image.sh --bin-dir DIR --kernel BZIMAGE --hull-conf FILE
-#            --guest-firmware FILE --out DIR
+#            (--guest-firmware FILE | --guest-kernel FILE [--guest-initramfs FILE])
+#            --out DIR
 #            (--key KEY --cert CERT | --unsigned)
 #            [--cloud-hypervisor FILE] [--cmdline-extra TEXT]
 #            [--console DEV] [--stub EFI_STUB] [--sysroot DIR] [--vmm-stderr]
@@ -38,6 +39,9 @@
 #   --hull-conf        the allow-list (src/hull/host_setup.hpp)
 #   --guest-firmware   the firmware Cloud Hypervisor boots tenants with,
 #                      passed to the agent as --firmware
+#   --guest-kernel     instead, a kernel tenants boot directly (harbor: a
+#                      PVH vmlinux, with its command line built in), with
+#                      --guest-initramfs as its initramfs
 #   --cloud-hypervisor default harbor/.prefix's (harbor/deps.sh ch)
 #   --unsigned         for tests only: Secure Boot refuses the image
 #   --vmm-stderr       the VMMs' errors, and each helm guest's serial, on
@@ -68,7 +72,7 @@ warn() { printf 'hull-image: warning: %s\n' "$*" >&2; }
 bin_dir=""
 kernel=""
 hull_conf=""
-guest_firmware=""
+guest_firmware="" guest_kernel="" guest_initramfs="" agent_payload=""
 out=""
 key=""
 cert=""
@@ -88,6 +92,8 @@ while [[ $# -gt 0 ]]; do
         --kernel) kernel="$2"; shift 2 ;;
         --hull-conf) hull_conf="$2"; shift 2 ;;
         --guest-firmware) guest_firmware="$2"; shift 2 ;;
+        --guest-kernel) guest_kernel="$2"; shift 2 ;;
+        --guest-initramfs) guest_initramfs="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
         --key) key="$2"; shift 2 ;;
         --cert) cert="$2"; shift 2 ;;
@@ -112,7 +118,15 @@ done
 [[ -n "${bin_dir}" && -d "${bin_dir}" ]] || die "--bin-dir DIR is required"
 [[ -f "${kernel}" ]] || die "--kernel BZIMAGE is required"
 [[ -f "${hull_conf}" ]] || die "--hull-conf FILE is required"
-[[ -f "${guest_firmware}" ]] || die "--guest-firmware FILE is required"
+if [[ -n "${guest_kernel}" ]]; then
+    [[ -z "${guest_firmware}" ]] || die "--guest-firmware and --guest-kernel are exclusive"
+    [[ -f "${guest_kernel}" ]] || die "--guest-kernel ${guest_kernel}: no such file"
+    [[ -z "${guest_initramfs}" || -f "${guest_initramfs}" ]] ||
+        die "--guest-initramfs ${guest_initramfs}: no such file"
+else
+    [[ -z "${guest_initramfs}" ]] || die "--guest-initramfs needs --guest-kernel"
+    [[ -f "${guest_firmware}" ]] || die "--guest-firmware FILE (or --guest-kernel) is required"
+fi
 [[ -n "${out}" ]] || die "--out DIR is required"
 if [[ "${unsigned}" -eq 0 ]]; then
     [[ -f "${key}" && -f "${cert}" ]] || die "--key and --cert are required (or --unsigned)"
@@ -153,7 +167,17 @@ ch_sum="$(sha256sum "${cloud_hypervisor}" | cut -d' ' -f1)"
 install -m 0755 "${cloud_hypervisor}" "${root}/usr/bin/cloud-hypervisor"
 readelf -l "${root}/usr/bin/cloud-hypervisor" | grep -q "program interpreter" &&
     die "${cloud_hypervisor} is not the static build"
-install -m 0644 "${guest_firmware}" "${root}/usr/lib/hull/guest-firmware"
+if [[ -n "${guest_kernel}" ]]; then
+    install -m 0644 "${guest_kernel}" "${root}/usr/lib/hull/guest-kernel"
+    agent_payload=" --kernel /usr/lib/hull/guest-kernel"
+    if [[ -n "${guest_initramfs}" ]]; then
+        install -m 0644 "${guest_initramfs}" "${root}/usr/lib/hull/guest-initramfs"
+        agent_payload+=" --initramfs /usr/lib/hull/guest-initramfs"
+    fi
+else
+    install -m 0644 "${guest_firmware}" "${root}/usr/lib/hull/guest-firmware"
+    agent_payload=" --firmware /usr/lib/hull/guest-firmware"
+fi
 install -m 0644 "${hull_conf}" "${root}/etc/hull/hull.conf"
 
 # Requirement 1.4, checked rather than trusted: nothing a shell, remote
@@ -177,7 +201,7 @@ log "initramfs ${cpio}.zst: $(stat -c %s "${cpio}.zst") bytes"
 # mount /dev/hugepages; the page count (hugepages=N) is per machine.
 cmdline="console=${console} panic=10 intel_iommu=on iommu.strict=1 pci=noats hugepagesz=1G"
 [[ -n "${cmdline_extra}" ]] && cmdline+=" ${cmdline_extra}"
-cmdline+=" -- --firmware /usr/lib/hull/guest-firmware"
+cmdline+=" --${agent_payload}"
 ((vmm_stderr)) && cmdline+=" --vmm-stderr"
 printf '%s' "${cmdline}" >"${out}/cmdline"
 os_release="${out}/os-release"

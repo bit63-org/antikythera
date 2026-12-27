@@ -23,7 +23,11 @@
 //       kind of function it carries (nic_vf, blk_fn, gpu_whole, gpu_vf),
 //       and the IDs those functions have. Every matching function below
 //       the port belongs to the slot, numbered 0, 1, ... in PCI address
-//       order;
+//       order. A slot may take several lines, one per port, all naming
+//       the same type and ID: its functions are then numbered across
+//       every port in PCI address order (a card whose functions each sit
+//       on a port of their own, as harbor's bluefield2 host gives them so
+//       each is alone in its IOMMU group);
 //   sriov port <bdf> pf <vendor>:<device> vfs <n>
 //       an SR-IOV board (Requirement 5.3): the one physical function with
 //       that ID below the port is bound to vfio-pci only so that init can
@@ -60,7 +64,9 @@
 //      mailbox that is missing or ambiguous;
 //   2. binds each of them to vfio-pci (driver_override, unbind from any
 //      other driver, drivers_probe) and checks the binding took;
-//   3. checks that each is alone in its IOMMU group, failing closed;
+//   3. checks that each is alone in its IOMMU group, failing closed (the
+//      PCI bridges above it may share the group: they do no DMA, and
+//      VFIO allows them too);
 //   4. writes the inventory (slot, type, function, address, group, reset
 //      method) to a file the agent reads, and execs the agent.
 //

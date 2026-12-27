@@ -47,7 +47,10 @@
 //               VM's UID, then vm.add-device: a cold-plug while the VM is
 //               `created`, a hot-plug once it runs. The first storage
 //               function attached to a created VM is its boot volume: the
-//               agent boots the VM right after (Requirement 6.2). ok once
+//               agent boots the VM right after (Requirement 6.2). With a
+//               kernel payload (--kernel, harbor's tenants) there is no
+//               boot volume, so the first function of any kind boots it
+//               and the rest hot-plug. ok once
 //               the VMM has the function open. A failure undoes the grant
 //               (and the add, if the boot failed).
 //   DETACH_DEVICE / DETACH_VOLUME

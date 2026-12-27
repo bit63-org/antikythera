@@ -68,6 +68,14 @@
 #                 hull-init must measure the provisioning frame it asks
 #                 helm for into PCR 15 before using it. Needs prepare
 #                 --host-cert, --host-tpm and --host-mailbox e1000e
+#   role-faults   task 11's faults inside the card, through the fault
+#                 agent in harbor's card image (src/harbor/card_agent.hpp):
+#                 helm crashes, the data role (oar-net) is killed, and it
+#                 runs out of its cgroup's memory. Each time ak-card-init
+#                 restarts only that service, helm opens the data role's
+#                 new sideband, and the host keeps running. Needs a card
+#                 image built with ak-oar-net (AK_VFIO_USER) and the agent,
+#                 and the card on QEMU's user network
 #   down          power off and stop ak-bmc-sim
 #
 # The scenarios of tasks 11 and 12 drive these commands. What the card's
@@ -214,7 +222,12 @@ cmd_prepare() {
     # The install media: the signed installer at the removable-media path,
     # which UEFI boots when no boot entry names a disk.
     rm -f "${run}/install.img"
-    truncate -s 64M "${run}/install.img"
+    # Room for the installer, which carries the whole card image (a debug
+    # build's data roles make it large), and FAT's own overhead.
+    local media_mib
+    media_mib=$(( $(stat -c %s "${installer}") * 5 / 4 / 1048576 + 32 ))
+    ((media_mib >= 64)) || media_mib=64
+    truncate -s "${media_mib}M" "${run}/install.img"
     mkfs.fat -F 32 -n AK-INSTALL "${run}/install.img" >/dev/null
     MTOOLS_SKIP_CHECK=1 mmd -i "${run}/install.img" ::/EFI ::/EFI/BOOT
     MTOOLS_SKIP_CHECK=1 mcopy -i "${run}/install.img" "${installer}" "::/EFI/BOOT/${boot_name}"
@@ -601,6 +614,77 @@ cmd_faults() {
     log "faults PASS"
 }
 
+# One command to the card's fault agent; dies unless it answers ok.
+agent() {
+    local reply
+    reply="$(python3 -I -c '
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
+s.sendall(sys.argv[2].encode() + b"\n")
+print(s.makefile().readline().strip())
+' "$(cat "${run}/agent.port")" "$*")" || die "agent: no answer to '$*'"
+    [[ "${reply}" == ok* ]] || die "agent: '$*': ${reply}"
+    log "agent: $*: ${reply}"
+}
+
+# The card's console since its mark shows no new kernel: the card VM
+# was not reset (a restarted service is not a card reboot).
+card_not_reset() {
+    ! console_since card | grep -aq "Linux version" || die "the card rebooted: $1"
+}
+
+cmd_role_faults() {
+    load_env
+    [[ -z "${BF2_OOB_BRIDGE}" ]] || die "role-faults: the agent is reached through QEMU's user network (prepare --oob-bridge none)"
+    python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' \
+        >"${run}/agent.port"
+    cmd_install
+    cmd_up
+    cmd_power on
+    wait_serving
+    wait_console card "ak-helm: boot: 1 slot\(s\) ready" 600
+    log "card: helm linked to the data role ak-card-init runs"
+    local host_pid
+    host_pid="$(cat "${run}/host.pid")"
+
+    # 1. helm crashes: init restarts helm alone, and it serves again.
+    console_mark card
+    agent kill helm segv
+    wait_console card "ak-card-init: restarting helm in" 120
+    wait_console card "http-boot: serving on pf0hpf" 600
+    wait_console card "ak-helm: boot: 1 slot\(s\) ready" 600
+    card_not_reset "after helm crashed"
+    log "helm crash: restarted alone, serving again"
+
+    # 2. The data role killed: init restarts it, helm opens its new
+    # sideband; helm itself is untouched.
+    console_mark card
+    agent kill oar-net kill
+    wait_console card "ak-card-init: restarting oar-net in" 120
+    wait_console card "ak-helm: slot 1: recovered" 300
+    ! console_since card | grep -aq "restarting helm" || die "helm restarted with the data role"
+    card_not_reset "after the data role was killed"
+    log "data role killed: restarted alone, helm reopened its sideband"
+
+    # 3. The data role over its memory limit: the cgroup is killed whole
+    # (memory.oom.group), oar-net with the hog, and restarted alone.
+    console_mark card
+    agent hog oar-net
+    wait_console card "ak-card-init: restarting oar-net in" 300
+    wait_console card "ak-helm: slot 1: recovered" 300
+    ! console_since card | grep -aq "restarting helm" || die "helm restarted with the data role"
+    card_not_reset "after the data role ran out of memory"
+    log "data role out of memory: killed whole, restarted alone"
+
+    if [[ "$(cat "${run}/host.pid")" != "${host_pid}" ]] || ! vm_running host; then
+        die "the host VM did not keep running through the card's faults"
+    fi
+    log "host: kept running throughout"
+    cmd_down
+    rm -f "${run}/agent.port"
+    log "role-faults PASS"
+}
+
 # Stop a helper started by hull-boot, by its pid file $1.
 stop_helper() {
     [[ -f "$1" ]] && kill "$(cat "$1")" 2>/dev/null
@@ -726,6 +810,7 @@ case "${command}" in
     smoke) cmd_smoke ;;
     faults) cmd_faults ;;
     hull-boot) cmd_hull_boot "$@" ;;
+    role-faults) cmd_role_faults ;;
     down) cmd_down ;;
     *) die "unknown command: ${command} (--help)" ;;
 esac

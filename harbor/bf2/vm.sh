@@ -150,7 +150,12 @@ card_args() {
         [[ -f "${run}/bmc.port" ]] && bmc_port="$(cat "${run}/bmc.port")"
         [[ -f "${run}/controller.port" ]] && ctrl_port="$(cat "${run}/controller.port")"
         [[ -f "${run}/boot-layer.port" ]] && layer_port="$(cat "${run}/boot-layer.port")"
-        printf '%s\n' -netdev "user,id=oob,guestfwd=tcp:10.0.2.100:443-cmd:${fwd} ${bmc_port},guestfwd=tcp:10.0.2.101:7443-cmd:${fwd} ${ctrl_port},guestfwd=tcp:10.0.2.102:80-cmd:${fwd} ${layer_port}"
+        # And the other way: the card's fault agent (harbor's image only)
+        # on L0's agent.port.
+        local agent=""
+        [[ -f "${run}/agent.port" ]] &&
+            agent=",hostfwd=tcp:127.0.0.1:$(cat "${run}/agent.port")-10.0.2.15:7600"
+        printf '%s\n' -netdev "user,id=oob,guestfwd=tcp:10.0.2.100:443-cmd:${fwd} ${bmc_port},guestfwd=tcp:10.0.2.101:7443-cmd:${fwd} ${ctrl_port},guestfwd=tcp:10.0.2.102:80-cmd:${fwd} ${layer_port}${agent}"
     fi
     # Second in boot order: with both slots refused, the card's UEFI falls
     # back to HTTP Boot over this port (Requirement 5.4).

@@ -24,7 +24,7 @@
 #            [--sysroot DIR] [--helm-conf FILE] [--vendor-dir DIR]
 #            [--kernel IMAGE] [--stub EFI_STUB] [--key KEY --cert CERT |
 #            --unsigned] [--debug [--busybox PATH]] [--root-only]
-#            [--init-extra FILE] [--overlay DIR]
+#            [--init-extra FILE] [--overlay DIR] [--extra-bin FILE ...]
 #   --bin-dir  the build tree's src/ (ak-helm, ak-card-init, ak-card-pack
 #              for --arch; ak-card-pack runs here, so with a cross build
 #              give --pack from a native tree)
@@ -40,6 +40,9 @@
 #   --overlay  a directory copied over the root before it is sealed:
 #              harbor's card VM puts its throwaway certificates and card
 #              facts there; a production image has none
+#   --extra-bin  a program installed as /usr/bin/NAME with its libraries,
+#              repeatable: harbor's card VM adds its fault agent
+#              (ak-harbor-card-agent); a production image has none
 
 set -euo pipefail
 
@@ -70,6 +73,7 @@ root_only=0
 pack=""
 init_extra=""
 overlay=""
+extra_bins=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -90,6 +94,7 @@ while [[ $# -gt 0 ]]; do
         --pack) pack="$2"; shift 2 ;;
         --init-extra) init_extra="$2"; shift 2 ;;
         --overlay) overlay="$2"; shift 2 ;;
+        --extra-bin) extra_bins+=("$2"); shift 2 ;;
         -h | --help)
             # Print the comment block after the copyright notice, matched
             # by content rather than by line numbers.
@@ -141,6 +146,10 @@ for role in ak-oar-net ak-oar-blk; do
     else
         warn "${role} not built (AK_VFIO_USER=OFF?): left out of the image"
     fi
+done
+for extra in "${extra_bins[@]+"${extra_bins[@]}"}"; do
+    [[ -f "${extra}" ]] || die "--extra-bin ${extra}: no such file"
+    install_bin "${extra}" "/usr/bin/$(basename "${extra}")"
 done
 if [[ -n "${helm_conf}" ]]; then
     install -m 0644 "${helm_conf}" "${root}/etc/ak/helm.conf"

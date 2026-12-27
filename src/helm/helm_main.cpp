@@ -472,6 +472,20 @@ auto run(const helm::HelmConfig& cfg) -> int {
         std::println(stderr, "{}: slot {}: {}", log_name, unsigned{slot},
                      recovered ? "recovered, its sideband reopened" : "faulted");
     };
+    daemon_config.on_card_image =
+        [](const std::expected<helm::CardUpdateResult, helm::PolicyVerdict>& r) {
+            if (r) {
+                std::println(stderr, "{}: card image: {}", log_name, helm::to_string(*r));
+            } else {
+                std::println(stderr, "{}: card image assignment refused: {}", log_name,
+                             helm::to_string(r.error()));
+            }
+        };
+    daemon_config.on_card_kept = [](bool primary) {
+        std::println(stderr, "{}: card image: {}", log_name,
+                     primary ? "the running slot is the primary"
+                             : "keep_image came after the trial; the next boot falls back");
+    };
     if (verifier && cfg.cell_id) {
         daemon_config.on_cell_key = [v = verifier.get()](std::span<const std::byte> frame) {
             v->install_cell_key(frame);

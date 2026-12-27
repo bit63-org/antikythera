@@ -3504,9 +3504,13 @@ BOOST_AUTO_TEST_CASE(card_images_go_to_the_inactive_slot_and_keep_image_promotes
             -> std::expected<std::vector<std::byte>, ak::objstore::FetchError> { return img; }};
     helm::BootImageKeeper cards{server, nullptr, &verifier, &verifier, proto::HostImageKind::card};
     helm::PowerPolicyKeeper policies{server, nullptr, &verifier};
+    std::vector<std::expected<helm::CardUpdateResult, helm::PolicyVerdict>> logged;
+    std::vector<bool> kept;
     const auto adjust = [&](helm::DaemonConfig& c) {
         c.card_images = &cards;
         c.card_updater = &updater;
+        c.on_card_image = [&](const auto& result) { logged.push_back(result); };
+        c.on_card_kept = [&](bool primary) { kept.push_back(primary); };
     };
     Rig r{link_timeout, nullptr, false,   false,   &policies, nullptr,
           {},           nullptr, nullptr, nullptr, adjust};
@@ -3525,6 +3529,13 @@ BOOST_AUTO_TEST_CASE(card_images_go_to_the_inactive_slot_and_keep_image_promotes
     BOOST_TEST((storage.written.front().first == proto::CardSlot::b));
     BOOST_TEST((efi.vars.at("BootNext") == number(1)));
     BOOST_TEST(r.backplane.host);  // nothing restarted (Requirement 4.6)
+    BOOST_TEST_REQUIRE(logged.size() == 1U);
+    BOOST_TEST((logged.front() == helm::CardUpdateResult::written));
+    // The same assignment again is stale: refused before the updater.
+    r.daemon.on_boot_image(assigned, frame);
+    r.daemon.run_once(0ms);
+    BOOST_TEST_REQUIRE(logged.size() == 2U);
+    BOOST_TEST(!logged.back().has_value());
 
     // The card boots slot B at the next host power cycle; the controller
     // sees it and sends keep_image with its digest.
@@ -3541,6 +3552,7 @@ BOOST_AUTO_TEST_CASE(card_images_go_to_the_inactive_slot_and_keep_image_promotes
     BOOST_TEST(r.daemon.stats().card_promotions == 1U);
     BOOST_TEST(
         (efi.vars.at("BootOrder") == helm::encode_boot_order(std::vector<std::uint16_t>{1, 0})));
+    BOOST_TEST((kept == std::vector<bool>{true}));
 }
 
 // helm-kvm-guests task 5b: on a kvm host helm asks hull for the helm

@@ -395,6 +395,12 @@ struct DaemonConfig {
     // Called on the loop thread when the sequencer recovers or faults a
     // slot after boot (`recovered` false: faulted), for helm's log.
     std::function<void(SlotNumber, bool recovered)> on_slot_change;
+    // Called on the loop thread for each card image assignment (boot_image
+    // kind card): the assignment's verdict when it was not kept, else what
+    // card_updater did with it; and for a keep_image that named the
+    // card's running slot, whether it is now the primary. For helm's log.
+    std::function<void(const std::expected<CardUpdateResult, PolicyVerdict>&)> on_card_image;
+    std::function<void(bool primary)> on_card_kept;
     // The boot cache's state (cold-start Requirement 8.2), read on the loop
     // thread at construction and before every publish; boot_cache() hands
     // the newest to other threads. Empty: no boot_cache reports.

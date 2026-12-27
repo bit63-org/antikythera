@@ -467,6 +467,35 @@ oar-blk's block layer.
   - the task 13 scenarios on reliant's nested KVM with a Linux and a
     Windows guest; fio across a storage VM restart with no I/O errors
   - _Requirements: 7.4, 13.1-13.3_
+  - 14a run (12-27, Clark's go in the build thread): the `kvm storage
+    VM smoke` passes on reliant's runner with #347. Storage VM 1 boots
+    under Cloud Hypervisor, SPDK takes L1's NVMe drive, the relay
+    starts, the storage VM reaches hull's notify port, oar-blk serves
+    (the blank drive stays unassigned, as designed) and its heartbeat
+    reaches hull. Fixes that run needed: hull-init binds storage VM
+    drives and NICs to vfio-pci; the relay's and software boards'
+    Landlock jails open the shared library paths of a dynamic build;
+    storage VM launch and relay failures are logged.
+  - Left, and needed before the task 12 latency comparison can run: a
+    tenant attached through the relay doing timed I/O. AK #346
+    (bluefield2-control-card task 11, `hull-boot --guests`) already
+    runs two tenants on hull in harbor, and the kvm scenario can reuse
+    its pieces: the test controller's script verbs (`create-vm`,
+    `attach-device`, and the `create-volume` / `attach-volume` verbs it
+    already parses), hull booting a tenant from a kernel payload
+    (`hull/build-image.sh --guest-kernel/--guest-initramfs`), and the
+    tiny signed guest program `ak-harbor-tenant`. Still to build, each
+    new to nested KVM: `harbor/kvm.sh` starting the test controller
+    (helm.conf already names it at 10.0.2.2:7443) with the PKI and a
+    script; helm assigning and formatting the storage VM's blank drive
+    and preparing a function on it for `create-volume` /
+    `attach-volume`; an NVMe timing mode in `ak-harbor-tenant`; hull
+    attaching the tenant through the relay; then the run with
+    `StorageAttachConfig::direct_interrupts` off (phase 1) and on
+    (phase 2). A relay-only bench without a guest would leave out guest
+    interrupt injection, which is what the comparison measures. Linux
+    and Windows guests and fio across a restart follow from the same
+    scenario.
 
 - [ ] 15. reliant direct run (deferred: needs a PCIe NVMe adapter and
   drive fitted to reliant, then Clark's typed go)

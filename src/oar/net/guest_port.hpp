@@ -204,7 +204,7 @@ struct GuestPortSpec {
 // Brings the representor up for a guest port: IPv6 off where the kernel
 // has it (no link-local address, so nothing of the kernel's own answers a
 // guest), MTU set to the guest MTU so a full-size frame fits, and the link
-// up.
+// up and promiscuous (a stand-in NIC would filter on its own MAC).
 [[nodiscard]] auto prepare_representor(const std::string& interface, std::uint16_t mtu,
                                        const std::filesystem::path& procfs = "/proc")
     -> std::expected<void, std::string>;

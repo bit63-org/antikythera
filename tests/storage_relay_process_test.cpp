@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <vector>
@@ -457,4 +458,30 @@ BOOST_AUTO_TEST_CASE(jail_spec, *boost::unit_test::timeout(unit_timeout_seconds)
     BOOST_TEST(spec.paths.size() == 2U);
     BOOST_TEST(spec.env.empty());
     BOOST_TEST(spec.argv.back() == "/run/hull/relay/0/control.sock");
+    // A dynamic build's libraries, readable and executable.
+    const auto with_libs = sr::relay_jail_spec(
+        {.ids = {.uid = 5000, .gid = 5000},
+         .executable = "/usr/sbin/ak-storage-relay",
+         .control_socket = "/run/hull/relay/0/control.sock",
+         .library_paths = {"/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu"}});
+    BOOST_TEST(ak::hull::validate(with_libs).has_value());
+    BOOST_TEST_REQUIRE(with_libs.paths.size() == 4U);
+    BOOST_TEST((with_libs.paths[3].path == "/lib/x86_64-linux-gnu"));
+    BOOST_TEST((with_libs.paths[3].access == ak::hull::PathAccess::read_exec));
+}
+
+// Only the interpreter and library directories that exist under the root.
+BOOST_AUTO_TEST_CASE(library_paths_that_exist, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ("relay_libs_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "lib64");
+    std::ofstream{root / "lib64" / "ld-linux-x86-64.so.2"} << "";
+    fs::create_directories(root / "lib" / "x86_64-linux-gnu");
+    const auto paths = sr::shared_library_paths(root);
+    BOOST_TEST_REQUIRE(paths.size() == 2U);
+    BOOST_TEST((paths[0] == "/lib64/ld-linux-x86-64.so.2"));
+    BOOST_TEST((paths[1] == "/lib/x86_64-linux-gnu"));
+    BOOST_TEST(sr::shared_library_paths(root / "missing").empty());
+    fs::remove_all(root);
 }

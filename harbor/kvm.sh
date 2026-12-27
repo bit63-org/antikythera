@@ -448,6 +448,11 @@ cmd_down() {
 smoke_exit() {
     local rc=$?
     if ((rc != 0)) && [[ -f "${run}/console.log" ]]; then
+        # hull's own lines first, from the whole console: a guest's boot
+        # log can push the one that says why out of the tail.
+        log "L1 console, every hull and storage relay line:"
+        tr -d '\r' <"${run}/console.log" |
+            grep -aoE "(hull-init|hull-agent|ak-storage-relay): .*" | head -n 200 || true
         log "L1 console, last 300 lines:"
         tr -d '\r' <"${run}/console.log" | grep -av "Could not get VFIO IRQ info" | tail -n 300
     fi

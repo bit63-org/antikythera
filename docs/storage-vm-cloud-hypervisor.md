@@ -109,28 +109,39 @@ Needs `/dev/kvm`. Boots the host's own kernel with a busybox initramfs
    same checks;
 3. a 3 MiB window and a duplicate id are refused;
 4. `remove-device` takes a window out, the guest sees it ejected, the VM
-   config drops it, and the same id and file go in again.
+   config drops it, and the same id and file go in again;
+5. the notify device given at boot (`--notify slots=8,id=ntf`) has a
+   4 KiB BAR; after `ch-remote notify-set id=ntf,slot=3,fd=N` a guest
+   store to slot 3 signals the eventfd passed with it; a store to an
+   unwired slot, or to slot 3 once unwired again, signals nothing; slot 8
+   and an unknown id are refused. The host asks the guest to ring a slot
+   through a word at offset 16 of a window.
 
 CI runs both scripts in the `storage-vm-cloud-hypervisor` workflow on a
 hosted runner. Patch 0002 needs a VFIO device and an IOMMU, which a hosted
 runner has not got; it is exercised when the storage VM's drives run in
 harbor (task 14) and on reliant (task 15).
 
-## Phase 2: the notify BAR (written down, not built)
+## Phase 2: the notify device (patch 0003)
 
 Requirement 4.5 moves interrupts out of the relay: a store by the storage
-VM signals the tenant's `irqfd` inside KVM. The patch, for upstream:
+VM signals the tenant's `irqfd` inside KVM. Patch 0003 (task 12a), for
+upstream:
 
-- **Device.** `--notify id=<id>,slots=<n>` adds a PCI function with one
-  BAR of `n` 4-byte slots (rounded up to a page). The BAR is MMIO with no
-  backing memory; every slot is an `ioeventfd`.
-- **Wiring.** `PUT /api/v1/vm.notify-set {id, slot, fd}` (the fd passed
-  over the API socket with `SCM_RIGHTS`, as `add-net` does for taps)
-  registers `KVM_IOEVENTFD` on the slot's guest address, 4 bytes, no data
-  match, with the supplied eventfd. `fd = -1` deassigns it. Slots with no
-  fd read as zero and ignore writes (Cloud Hypervisor's default MMIO
-  handling).
-- **Remove.** Deassigns every slot, then ejects like any PCI device.
+- **Device.** `--notify slots=<n>[,id=..,pci_segment=..,pci_device_id=..]`
+  (cold-plugged, behind the `ivshmem` feature) adds a PCI function,
+  1af4:1120 (a placeholder ID), with one 64-bit non-prefetchable BAR of
+  `n` 4-byte slots, rounded up to a power of two of at least a page, and
+  no memory behind it. At most 2^18 slots.
+- **Wiring.** `PUT /api/v1/vm.notify-set {"id", "slot"}` with an eventfd
+  passed over the API socket (`SCM_RIGHTS`, as `add-net` does for taps)
+  registers `KVM_IOEVENTFD` on the slot's guest address, any length, no
+  data match. A request with no fd unwires the slot; a new fd replaces
+  the old one, which is unregistered and closed. `ch-remote notify-set
+  id=..,slot=..[,fd=..]` sends an fd it holds. Unwired slots read as
+  zero and ignore writes.
+- **BAR moves and removal.** A BAR move re-registers every wired slot at
+  the new address; freeing the BARs unwires them all.
 - **hull's part.** hull opens the tenant's `irqfd` eventfd for each MSI-X
   vector of each controller (it already has them from the relay's
   `DEVICE_SET_IRQS`) and passes it to the storage VM's Cloud Hypervisor

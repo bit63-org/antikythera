@@ -16,8 +16,16 @@
 #   GUEST: WINDOW <bdf> size=<BAR2 bytes> value=<u64 at offset 0>
 #
 # A function that disappears prints "GUEST: GONE <bdf>", and every change
-# of the set prints "GUEST: COUNT <n>". Runs until the host shuts the VM
-# down.
+# of the set prints "GUEST: COUNT <n>".
+#
+# The notify device (1af4:1120, task 12) is reported once as
+#
+#   GUEST: NOTIFY <bdf> size=<BAR0 bytes>
+#
+# and the host rings its slots through the windows: a non-zero u64 at
+# offset 16 of a window asks the guest to store to slot (value - 1), after
+# which the guest clears the word and prints "GUEST: RANG <slot>". Runs
+# until the host shuts the VM down.
 
 /bin/busybox --install -s /bin
 export PATH=/bin
@@ -48,6 +56,31 @@ report() {
     say "WINDOW ${bdf} size=${size} value=${value}"
 }
 
+notify_start=""
+for d in /sys/bus/pci/devices/*; do
+    if [ "$(cat "${d}/vendor")" = "0x1af4" ] && [ "$(cat "${d}/device")" = "0x1120" ]; then
+        # shellcheck disable=SC2046  # split the line into start end flags
+        set -- $(sed -n 1p "${d}/resource")
+        notify_start="$1"
+        say "NOTIFY $(basename "${d}") size=$(($2 - $1 + 1))"
+    fi
+done
+
+# Rings the slot a window's offset-16 word asks for, if it asks.
+ring() {
+    # shellcheck disable=SC2046  # split the line into start end flags
+    set -- $(sed -n 3p "/sys/bus/pci/devices/$1/resource")
+    word=$(($1 + 16))
+    value=$(($(devmem "${word}" 64)))
+    [ "${value}" -eq 0 ] && return
+    slot=$((value - 1))
+    if [ -n "${notify_start}" ]; then
+        devmem $((notify_start + 4 * slot)) 32 1
+    fi
+    devmem "${word}" 64 0
+    say "RANG ${slot}"
+}
+
 known=""
 first=1
 say "READY"
@@ -72,5 +105,8 @@ while true; do
         first=0
     fi
     known="${now}"
+    for bdf in ${known}; do
+        ring "${bdf}"
+    done
     sleep 0.2
 done

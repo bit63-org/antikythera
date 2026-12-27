@@ -46,8 +46,8 @@ CH_TARGET="x86_64-unknown-linux-musl"
 CH_AK_DIR="${PREFIX}/cloud-hypervisor-${CH_PIN_VERSION}-ak"
 # What that build gives, byte for byte, on Ubuntu 24.04 (musl-tools 1.2.4).
 # A patch change moves both: build.sh prints the new values to put here.
-CH_AK_BIN_SHA256="5e314cba61baf14f0a06f7652afdf1ad31ba88917f750064a7e0379e28ebc11c"  # cloud-hypervisor
-CH_AK_REMOTE_SHA256="dbb01e62d92af080a77015ed3a8d23672861017450dcbc323e34118c69decd7e"  # ch-remote
+CH_AK_BIN_SHA256="78945a7bd4607a3e9dec0aa24931bfe26097f5bd5fc497ddb053660f3d885290"  # cloud-hypervisor
+CH_AK_REMOTE_SHA256="f9cd080eaa4c04631e62be771c1b345805d57b9a49bf03dccd4417bd469905f7"  # ch-remote
 
 # vfio-user test device identity (src/oar/testdev/main.cpp).
 TESTDEV_VENDOR="1de5"

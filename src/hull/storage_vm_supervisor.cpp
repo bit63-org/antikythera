@@ -96,12 +96,17 @@ auto load_storage_vm_image(const fs::path& image, const SignatureVerifier& image
     return load_host_image(proto::HostImageKind::storage_vm, image, image_keys);
 }
 
-auto storage_vm_payload(const StorageVmRule& rule) -> BootPayload {
+auto storage_vm_payload(const StorageVmRule& rule, std::optional<std::uint64_t> server_id)
+    -> BootPayload {
     return BootPayload{.firmware = {},
                        .kernel = rule.image,
-                       .cmdline = proto::format_storage_vm_cmdline(
-                           {.number = rule.number, .slot = rule.slot, .functions = rule.functions},
-                           rule.memory_mib),
+                       .cmdline = proto::format_storage_vm_cmdline({.number = rule.number,
+                                                                    .slot = rule.slot,
+                                                                    .functions = rule.functions,
+                                                                    .queues = std::nullopt,
+                                                                    .server_id = server_id,
+                                                                    .ips = rule.net.ips},
+                                                                   rule.memory_mib),
                        .initramfs = {}};
 }
 

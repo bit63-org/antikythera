@@ -7,7 +7,10 @@
 #define BOOST_TEST_MODULE proto_storage_vm_boot_test
 #include <boost/test/unit_test.hpp>
 
+#include <optional>
 #include <string>
+
+#include <sys/socket.h>
 
 #include "proto/storage_vm_boot.hpp"
 #include "test_support.hpp"
@@ -25,7 +28,12 @@ auto error_of(const std::string& line) -> std::string {
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(round_trips, *boost::unit_test::timeout(unit_timeout_seconds)) {
-    const proto::StorageVmBoot boot{.number = 8, .slot = 111, .functions = 64, .queues = 4};
+    const proto::StorageVmBoot boot{.number = 8,
+                                    .slot = 111,
+                                    .functions = 64,
+                                    .queues = 4,
+                                    .server_id = std::nullopt,
+                                    .ips = {}};
     const auto line = proto::format_storage_vm_cmdline(boot, 8192);
     BOOST_TEST(line == "ak.storage_vm=8 ak.slot=111 ak.functions=64 ak.queues=4 hugepages=2048");
     // The image's own line comes first; the kernel's tokens are ignored.
@@ -70,4 +78,57 @@ BOOST_AUTO_TEST_CASE(sideband_addresses_are_a_boards,
     BOOST_TEST(a.helm_eid == 8);
     // The highest slot still fits a bus address (at most 0x7F).
     BOOST_TEST(proto::storage_vm_sideband_address(proto::max_storage_vm_slot).addr == 0x7F);
+}
+
+// Task 10: the storage network's settings, from hull.conf through hull.
+BOOST_AUTO_TEST_CASE(network_settings_round_trip,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    auto v4 = proto::parse_storage_vm_ip("10.20.0.7/24");
+    auto v6 = proto::parse_storage_vm_ip("fd00:5::7/64");
+    BOOST_REQUIRE(v4 && v6);
+    BOOST_TEST(v4->family == AF_INET);
+    BOOST_TEST(v6->prefix == 64);
+    BOOST_REQUIRE(proto::set_storage_vm_gateway(*v4, "10.20.0.1"));
+    BOOST_TEST(!proto::set_storage_vm_gateway(*v6, "10.20.0.1"));  // wrong family
+    const proto::StorageVmBoot boot{.number = 1,
+                                    .slot = 3,
+                                    .functions = 8,
+                                    .queues = std::nullopt,
+                                    .server_id = 18446744073709551615ULL,
+                                    .ips = {*v4, *v6}};
+    const auto line = proto::format_storage_vm_cmdline(boot, 4096);
+    BOOST_TEST(line ==
+               "ak.storage_vm=1 ak.slot=3 ak.functions=8 ak.server_id=18446744073709551615 "
+               "ak.ip=10.20.0.7/24 ak.ip=fd00:5::7/64 ak.gw=10.20.0.1 hugepages=1024");
+    const auto r = proto::parse_storage_vm_cmdline(line);
+    BOOST_REQUIRE(r.has_value());
+    BOOST_TEST((*r == boot));
+    // A gateway may come before its address.
+    const auto early = proto::parse_storage_vm_cmdline(
+        "ak.gw=fd00:5::1 ak.storage_vm=1 ak.slot=3 ak.functions=8 "
+        "ak.ip=fd00:5::7/64");
+    BOOST_REQUIRE(early.has_value());
+    BOOST_TEST(early->ips.at(0).gateway.has_value());
+}
+
+BOOST_AUTO_TEST_CASE(refuses_bad_network_settings,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const std::string ok = "ak.storage_vm=1 ak.slot=4 ak.functions=2 ";
+    BOOST_TEST(error_of(ok + "ak.server_id=0") == "ak.server_id is a decimal number, not 0");
+    BOOST_TEST(error_of(ok + "ak.server_id=0x10") == "ak.server_id is a decimal number, not 0");
+    BOOST_TEST(error_of(ok + "ak.server_id=18446744073709551616") ==
+               "ak.server_id is a decimal number, not 0");
+    BOOST_TEST(error_of(ok + "ak.server_id=1 ak.server_id=2") ==
+               "ak.server_id: unknown or repeated");
+    BOOST_TEST(error_of(ok + "ak.ip=10.0.0.1") == "ak.ip=10.0.0.1: not ADDR/LEN");
+    BOOST_TEST(error_of(ok + "ak.ip=10.0.0.1/33") == "ak.ip=10.0.0.1/33: not ADDR/LEN");
+    BOOST_TEST(error_of(ok + "ak.ip=10.0.0.1/0") == "ak.ip=10.0.0.1/0: not ADDR/LEN");
+    BOOST_TEST(error_of(ok + "ak.ip=10.0.0.1/024") == "ak.ip=10.0.0.1/024: not ADDR/LEN");
+    BOOST_TEST(error_of(ok + "ak.ip=host/24") == "ak.ip=host/24: not ADDR/LEN");
+    BOOST_TEST(error_of(ok + "ak.ip=10.0.0.1/24 ak.ip=10.0.0.2/24") == "ak.ip: one per family");
+    BOOST_TEST(error_of(ok + "ak.gw=10.0.0.9") == "ak.gw without an ak.ip of its family");
+    BOOST_TEST(error_of(ok + "ak.ip=fd00::1/64 ak.gw=10.0.0.9") ==
+               "ak.gw without an ak.ip of its family");
+    BOOST_TEST(error_of(ok + "ak.ip=10.0.0.1/24 ak.gw=10.0.0.9 ak.gw=10.0.0.8") ==
+               "ak.gw=10.0.0.8: bad or repeated");
 }

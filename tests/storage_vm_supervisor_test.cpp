@@ -123,6 +123,20 @@ BOOST_AUTO_TEST_CASE(the_image_boots_with_its_command_line,
     BOOST_TEST(boot->number == 2);
     BOOST_TEST(boot->slot == 9);
     BOOST_TEST(boot->functions == 16);
+    BOOST_TEST(!boot->server_id.has_value());
+
+    // With this server's ID and the storage network's address (task 10).
+    auto ip = proto::parse_storage_vm_ip("10.0.0.5/24");
+    BOOST_REQUIRE(ip && proto::set_storage_vm_gateway(*ip, "10.0.0.1"));
+    rule.net.ips = {*ip};
+    const auto net = ak::hull::storage_vm_payload(rule, 77);
+    BOOST_TEST(net.cmdline ==
+               "ak.storage_vm=2 ak.slot=9 ak.functions=16 ak.server_id=77 "
+               "ak.ip=10.0.0.5/24 ak.gw=10.0.0.1 hugepages=1024");
+    const auto back = proto::parse_storage_vm_cmdline(net.cmdline);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST(back->server_id.value_or(0) == 77U);
+    BOOST_TEST((back->ips == rule.net.ips));
 }
 
 BOOST_AUTO_TEST_CASE(numbers, *boost::unit_test::timeout(unit_timeout_seconds)) {

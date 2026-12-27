@@ -83,9 +83,12 @@ namespace ak::hull {
 
 // How storage VM `rule` boots from its verified image: the image as the
 // kernel and, on its command line, what the image cannot know
-// (proto/storage_vm_boot.hpp: its number, slot and functions, and 2 MiB
-// pages for half its memory).
-[[nodiscard]] auto storage_vm_payload(const StorageVmRule& rule) -> BootPayload;
+// (proto/storage_vm_boot.hpp: its number, slot and functions, 2 MiB pages
+// for half its memory, and for network volumes this server's ID and the
+// storage network's addresses from its storage-vm-net line).
+[[nodiscard]] auto storage_vm_payload(const StorageVmRule& rule,
+                                      std::optional<std::uint64_t> server_id = std::nullopt)
+    -> BootPayload;
 
 // --- Numbers ----------------------------------------------------------------------
 

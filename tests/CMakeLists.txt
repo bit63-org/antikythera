@@ -79,6 +79,7 @@ ak_add_test(virtio_blk_async_test    SOURCES virtio_blk_async_test.cpp    LIBS a
 ak_add_test(volume_engine_test       SOURCES volume_engine_test.cpp       LIBS ak::oar_blk)
 ak_add_test(drive_health_test        SOURCES drive_health_test.cpp        LIBS ak::oar_blk)
 ak_add_test(storage_vm_drives_test   SOURCES storage_vm_drives_test.cpp   LIBS ak::oar_blk)
+ak_add_test(storage_vm_net_test      SOURCES storage_vm_net_test.cpp      LIBS ak::oar_blk)
 ak_add_test(file_backend_test        SOURCES file_backend_test.cpp        LIBS ak::oar_blk)
 ak_add_test(net_role_test            SOURCES net_role_test.cpp            LIBS ak::oar_net_role ak::hull OpenSSL::Crypto)
 ak_add_test(guest_port_test          SOURCES guest_port_test.cpp          LIBS ak::oar_net_role ak::hull OpenSSL::Crypto)

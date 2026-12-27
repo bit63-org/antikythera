@@ -287,6 +287,20 @@ The storage VM needs one network function for khold and hold:
 
 The storage VM's TCP stack is its own kernel's; hull still has none.
 
+As built (task 10b): hull.conf's `storage-vm-net` line takes the
+function's addresses (`address A/LEN [gateway G]`, at most one per
+family), and hull passes them with this server's ID on the storage VM's
+command line (`ak.ip`, `ak.gw`, `ak.server_id`). `ak-storage-vm --boot`
+brings up the VM's one Ethernet interface over rtnetlink with them;
+without an IPv6 address the kernel autoconfigures one from router
+advertisements. What network volumes trust is per deployment, not per
+host, so it is compiled into the image as hull's controller keys are
+into hull-agent: the controller keys (`AK_STORAGE_VM_CONTROLLER_KEYS`,
+default hull's) and the storage CA (`AK_STORAGE_CA_FILE`). An image
+built without them takes no network volumes and says so. The storage
+key is made under /run at each boot and enrolled again through helm,
+since nothing in the storage VM persists.
+
 ## helm integration
 
 - The storage VM's oar-blk speaks helm's oar-blk sideband (`SocketBinding`)

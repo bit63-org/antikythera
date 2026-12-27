@@ -68,13 +68,19 @@ truncate -s 256M "${run}/drive.raw"
 # What hull would pass for `storage-vm 1 cpus ... memory 2048 slot 4
 # functions 2` (hugepages: half of the memory, in 2 MiB pages; SPDK's
 # iSCSI and NVMe-oF pools need most of 1 GiB at start-up).
-cmdline="ak.storage_vm=1 ak.slot=4 ak.functions=2 hugepages=512"
+# With the storage network's settings (task 10): the NIC comes up with
+# them, and this image, built without controller keys or a storage CA,
+# says it takes no network volumes.
+cmdline="ak.storage_vm=1 ak.slot=4 ak.functions=2 ak.server_id=7 ak.ip=10.0.2.15/24"
+cmdline+=" ak.gw=10.0.2.2 hugepages=512"
 accel=(-accel tcg)
 [[ -w /dev/kvm ]] && accel=(-accel kvm -accel tcg)
 qemu-system-x86_64 -machine q35 "${accel[@]}" -cpu max -m 2048 -smp 3 -display none \
     -no-reboot -monitor none -kernel "${image}" -append "${cmdline}" \
     -drive "file=${run}/drive.raw,if=none,id=drive0,format=raw" \
-    -device nvme,serial=akdrive0,drive=drive0 -serial "file:${console}" &
+    -device nvme,serial=akdrive0,drive=drive0 \
+    -netdev user,id=net0,restrict=on -device virtio-net-pci,netdev=net0 \
+    -serial "file:${console}" &
 qemu_pid=$!
 
 # Each line, in order; a panic or ak-storage-vm refusing its line fails at
@@ -83,13 +89,15 @@ expect=(
     "ak-card-init: started storage-vm"
     "ak-storage-vm: drive 0000:00:"
     "ak-storage-vm: storage VM 1, slot 4, 2 function(s), 1 drive(s)"
+    "ak-storage-vm: storage network on eth0 10.0.2.15/24"
+    "ak-storage-vm: this image has no controller keys or storage CA: no network volumes"
     "ak-storage-vm: bdev nvme0n1: "
     "ak-storage-vm: dialling hull's notify port 2049"
 )
 deadline=$((SECONDS + limit))
 for want in "${expect[@]}"; do
     until grep -qF "${want}" "${console}"; do
-        if grep -qE "Kernel panic|ak-card-init: .*(cannot|killed)|ak-storage-vm: (usage|/proc/cmdline)" \
+        if grep -qE "Kernel panic|ak-card-init: .*(cannot|killed)|ak-storage-vm: (usage|/proc/cmdline|storage network:)" \
             "${console}"; then
             cat "${console}" >&2
             die "the storage VM failed before: ${want}"

@@ -58,9 +58,14 @@
 //       a whole NVMe drive passed through to storage VM n (one line per
 //       drive; each alone in its IOMMU group, checked at boot);
 //   storage-vm-net <n> pci <bdf> | storage-vm-net <n> oar-net vlan <1-4094>
+//                  [address <ADDR/LEN> [gateway <ADDR>]] ...
 //       storage VM n's one network function for khold and hold: a NIC
 //       port or VF passed through, or a VLAN on oar-net's uplink (the
-//       default shape: an infrastructure NIC helm programs);
+//       default shape: an infrastructure NIC helm programs); at most one
+//       IPv4 and one IPv6 `address`, each `gateway` after the address of
+//       its family (task 10: hull hands them to the storage VM on its
+//       command line; without an IPv6 address the storage VM's kernel
+//       autoconfigures one from router advertisements);
 //   tpm-proxy <absolute device path> nv-range 0x<first>-0x<last>
 //       the host TPM helm keeps its keys in through hull's filtering proxy
 //       (task 6), and the NV indices helm may use. Without it helm's keys
@@ -84,6 +89,7 @@
 #include <vector>
 
 #include "hull/cpu_topology.hpp"
+#include "proto/storage_vm_boot.hpp"
 #include "hull/device_inventory.hpp"
 #include "hull/resource_allocator.hpp"
 #include "proto/report.hpp"
@@ -174,8 +180,9 @@ enum class StorageNetKind : std::uint8_t {
 
 struct StorageNetRule {
     StorageNetKind kind{StorageNetKind::oar_net_vlan};
-    std::string bdf;        // pci
-    std::uint16_t vlan{0};  // oar_net_vlan
+    std::string bdf;                        // pci
+    std::uint16_t vlan{0};                  // oar_net_vlan
+    std::vector<proto::StorageVmIp> ips{};  // at most one per family
     friend auto operator==(const StorageNetRule&, const StorageNetRule&) -> bool = default;
 };
 

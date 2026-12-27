@@ -232,6 +232,9 @@ public:
     // The storage target ports a net role's NIC function may reach
     // (dpu-profiles task 8).
     auto storage_access(const oar::StorageAccessRequest& request) -> std::expected<void, LinkError>;
+    // Who may log in to a blk role's target function (storage-vm-nvme
+    // task 17). The body carries secrets: it is wiped once sent.
+    auto target_access(const oar::TargetAccess& access) -> std::expected<void, LinkError>;
     // Takes up to `max` whole reports the hold role queued (encoded
     // proto::Reports, not yet decoded), oldest first; each is acknowledged
     // with the next request. A chunk that does not continue its report is
@@ -533,6 +536,12 @@ public:
     // A NIC's storage target ports, which only a network role with a
     // storage target serves.
     virtual auto storage_access(const oar::StorageAccessRequest& /*request*/) -> oar::Status {
+        return oar::Status::unsupported;
+    }
+    // Who may log in to a target function, which only a blk role with
+    // the storage target serves. The views point into the request, which
+    // is wiped after the call: copy what is kept.
+    virtual auto target_access(const oar::TargetAccess& /*access*/) -> oar::Status {
         return oar::Status::unsupported;
     }
     virtual auto hold_reports(const oar::ReportRequest& /*request*/)

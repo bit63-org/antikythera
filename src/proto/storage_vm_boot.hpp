@@ -77,6 +77,22 @@ struct StorageVmIp {
     friend auto operator==(const StorageVmIp&, const StorageVmIp&) -> bool = default;
 };
 
+// The storage target (task 17, Requirement 14.3): the address a guest
+// reaches its NVMe/TCP and iSCSI attachments at, the same on every server
+// (oar/net/vswitch.hpp's storage_target_ipv4 / _ipv6, which oar-net routes
+// to the storage VM). The storage VM holds it on its storage interface,
+// as a host address beside hull's.
+inline constexpr StorageVmIp storage_target_ip{
+    .family = AF_INET, .addr = {169, 254, 169, 252}, .prefix = 32, .gateway = {}};
+inline constexpr StorageVmIp storage_target_ip6{
+    .family = AF_INET6,
+    .addr = {0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x52},
+    .prefix = 128,
+    .gateway = {}};
+inline constexpr std::string_view storage_target_ip_text = "169.254.169.252";
+// Target functions a storage VM offers (oar::target_function_bit | t).
+inline constexpr std::uint16_t storage_vm_targets = 64;
+
 struct StorageVmBoot {
     std::uint8_t number{0};
     std::uint8_t slot{0};

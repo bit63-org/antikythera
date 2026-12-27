@@ -89,6 +89,31 @@ auto run_on(spdk_thread* thread) -> SpdkRun {
     };
 }
 
+namespace {
+
+auto wipe(std::string& s) noexcept -> void {
+    volatile char* p = s.data();
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        p[i] = 0;
+    }
+    s.clear();
+}
+
+}  // namespace
+
+auto StorageRole::wipe_access(Exposure& where) noexcept -> void {
+    if (where.host) {
+        wipe(where.host->secret);
+        wipe(where.host->ctrlr_secret);
+        where.host.reset();
+    }
+    if (where.initiator) {
+        wipe(where.initiator->chap_secret);
+        wipe(where.initiator->mutual_secret);
+        where.initiator.reset();
+    }
+}
+
 auto volume_id_text(std::uint64_t volume_id) -> std::string {
     return std::format("vol-{:017x}", volume_id);
 }
@@ -100,6 +125,8 @@ auto function_listener(const StorageRoleConfig& config, std::uint16_t fn) -> std
 auto StorageRole::create(StorageRoleConfig config, std::vector<std::unique_ptr<VolumeStore>> stores,
                          BackendWorker& worker, SpdkRun run) -> std::unique_ptr<StorageRole> {
     if (config.functions == 0 || config.functions > max_storage_functions ||
+        config.targets > max_storage_targets ||
+        (config.targets != 0 && config.target_address.empty()) ||
         (config.endpoints == nullptr && config.function_dir.empty()) || !run) {
         return nullptr;
     }
@@ -141,12 +168,19 @@ StorageRole::~StorageRole() {
                     VolumeStore::unload(std::move(store), [t](int) { next(t); });
                     return;
                 }
+                // The portal's listener last, on this thread.
+                t->self->_portal.reset();
                 auto d = std::move(t->done);
                 d();
             }
         };
         Teardown::next(std::make_shared<Teardown>(Teardown{.self = this, .done = std::move(done)}));
     });
+}
+
+auto StorageRole::serves(std::uint16_t fn) const noexcept -> bool {
+    return oar::is_target_function(fn) ? oar::target_index(fn) < _config.targets
+                                       : fn < _config.functions;
 }
 
 auto StorageRole::store_of(helm::VolumeId volume) -> VolumeStore* {
@@ -174,9 +208,11 @@ auto StorageRole::close(std::uint16_t fn, std::move_only_function<void()> done) 
     // engine wipes the key and destroys the backend on the worker), then
     // wait for that close to reach the store, so the volume can be opened
     // or erased at once.
+    // A target's secrets go with it.
+    wipe_access(f.where);
     auto after = [this, fn, name = std::move(f.bdev), volume = f.volume,
                   d = std::move(done)]() mutable {
-        if (_config.endpoints != nullptr) {
+        if (_config.endpoints != nullptr && !oar::is_target_function(fn)) {
             _config.endpoints->release(fn);
         }
         AkBdev::destroy(name, [this, volume, d2 = std::move(d)](int) mutable {
@@ -190,6 +226,8 @@ auto StorageRole::close(std::uint16_t fn, std::move_only_function<void()> done) 
     };
     if (f.virtio) {
         VirtioController::destroy(std::move(f.virtio), std::move(after));
+    } else if (f.iscsi) {
+        IscsiTarget::destroy(std::move(f.iscsi), std::move(after));
     } else if (f.controller) {
         VolumeController::destroy(std::move(f.controller), std::move(after));
     } else {
@@ -228,8 +266,16 @@ auto StorageRole::bring_up(std::uint16_t fn, std::move_only_function<void(Status
         return;
     }
     Function& f = it->second;
-    if (f.controller || f.virtio) {
+    if (f.controller || f.virtio || f.iscsi) {
         finish(Status::ok);
+        return;
+    }
+    if (f.where.target == proto::GuestBlockInterface::iscsi) {
+        finish(bring_up_iscsi(fn, f));
+        return;
+    }
+    if (f.where.target && !f.where.host) {
+        finish(Status::failed);  // no target_access yet: nobody may log in
         return;
     }
     if (f.where.virtio) {
@@ -248,6 +294,7 @@ auto StorageRole::bring_up(std::uint16_t fn, std::move_only_function<void(Status
         {.volume_id = volume_id_text(f.volume),
          .bdev_name = f.bdev,
          .listen = f.where.listen.trid,
+         .host = f.where.host,
          .listen_options = f.where.listen.options},
         [this, fn, finish = std::move(finish)](VolumeController::Created c) mutable {
             const auto at = _functions.find(fn);
@@ -260,18 +307,47 @@ auto StorageRole::bring_up(std::uint16_t fn, std::move_only_function<void(Status
         });
 }
 
+auto StorageRole::bring_up_iscsi(std::uint16_t fn, Function& f) -> Status {
+    if (!f.where.initiator) {
+        return Status::failed;  // no target_access yet
+    }
+    if (!_portal) {
+        auto p = IscsiPortal::create(
+            {.tag = 1, .host = _config.target_address, .port = _config.iscsi_port});
+        if (!p) {
+            return Status::failed;
+        }
+        _portal = std::move(*p);
+    }
+    auto t = IscsiTarget::create({.volume_id = volume_id_text(f.volume),
+                                  .bdev_name = f.bdev,
+                                  .portal_tag = _portal->tag(),
+                                  .tag = static_cast<int>(oar::target_index(fn)) + 1,
+                                  .initiator = *f.where.initiator});
+    if (!t) {
+        return Status::failed;
+    }
+    f.iscsi = std::move(*t);
+    return Status::ok;
+}
+
 auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::Status {
-    if (request.fn >= _config.functions) {
+    if (!serves(request.fn)) {
         return Status::unknown_function;
     }
     const auto* cfg = std::get_if<oar::BlkConfig>(&request.config);
     if (request.type != helm::FunctionType::blk_fn || cfg == nullptr) {
         return Status::wrong_type;
     }
-    // NVMe, or virtio-blk with endpoints (see the header).
+    // NVMe, or virtio-blk with endpoints, on an emulated function; NVMe/TCP
+    // or iSCSI on a target function (see the header).
     const auto interface = cfg->guest_interface();
     const bool virtio = interface == proto::GuestBlockInterface::virtio_blk;
-    if ((interface != proto::GuestBlockInterface::nvme && !virtio) ||
+    const bool target = oar::is_target_function(request.fn);
+    const bool network_interface = interface == proto::GuestBlockInterface::nvme_tcp ||
+                                   interface == proto::GuestBlockInterface::iscsi;
+    if (target != network_interface ||
+        (!target && interface != proto::GuestBlockInterface::nvme && !virtio) ||
         (virtio && _config.endpoints == nullptr)) {
         return Status::unsupported;
     }
@@ -279,7 +355,13 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
     const auto vm = request.vm_id;
     const auto volume = cfg->volume_id;
     Exposure where{.virtio = virtio, .listen = {}, .virtio_params = {}};
-    if (virtio) {
+    if (target) {
+        where.target = interface;
+        if (interface == proto::GuestBlockInterface::nvme_tcp) {
+            where.listen.trid = std::format("trtype:TCP adrfam:IPv4 traddr:{} trsvcid:{}",
+                                            _config.target_address, _config.nvme_tcp_port);
+        }
+    } else if (virtio) {
         where.virtio_params = _config.endpoints->virtio_listen(fn);
     } else if (_config.endpoints != nullptr) {
         where.listen = _config.endpoints->listen(fn);
@@ -469,7 +551,7 @@ auto StorageRole::prepare_network(std::uint16_t fn, const oar::PrepareFunction& 
 }
 
 auto StorageRole::clean_function(const oar::CleanFunction& request) -> oar::Status {
-    if (request.fn >= _config.functions) {
+    if (!serves(request.fn)) {
         return Status::unknown_function;
     }
     if (request.action != helm::CleaningAction::drop_volume_key) {
@@ -497,7 +579,7 @@ auto StorageRole::drop_image_keys(std::uint16_t fn) -> void {
 }
 
 auto StorageRole::deliver_key(const oar::DeliverKey& request) -> oar::Status {
-    if (request.fn >= _config.functions) {
+    if (!serves(request.fn)) {
         return Status::unknown_function;
     }
     const auto k = keyed(request.fn, request.volume_id);
@@ -554,7 +636,7 @@ auto StorageRole::keyed_up(std::uint16_t fn, VolumeEngine& engine) -> oar::Statu
 }
 
 auto StorageRole::drop_key(const oar::DropKey& request) -> oar::Status {
-    if (request.fn >= _config.functions) {
+    if (!serves(request.fn)) {
         return Status::unknown_function;
     }
     const auto k = keyed(request.fn, request.volume_id);
@@ -568,6 +650,54 @@ auto StorageRole::drop_key(const oar::DropKey& request) -> oar::Status {
         static_cast<void>(engine.with_backend([image](BlockBackend&) { image->drop_keys(); }));
     }
     return Status::ok;
+}
+
+auto StorageRole::target_access(const oar::TargetAccess& access) -> oar::Status {
+    if (!serves(access.fn)) {
+        return Status::unknown_function;
+    }
+    // Copied now: the request is wiped after this returns.
+    std::optional<HostAccess> host;
+    std::optional<IscsiInitiatorAccess> initiator;
+    if (access.interface == proto::GuestBlockInterface::nvme_tcp) {
+        host = HostAccess{.host_nqn = std::string{access.name},
+                          .secret = std::string{access.secret},
+                          .ctrlr_secret = std::string{access.peer_secret}};
+    } else {
+        initiator = IscsiInitiatorAccess{.initiator_name = std::string{access.name},
+                                         .chap_user = std::string{access.user},
+                                         .chap_secret = std::string{access.secret},
+                                         .mutual_user = std::string{access.peer_user},
+                                         .mutual_secret = std::string{access.peer_secret}};
+    }
+    const auto fn = access.fn;
+    const auto interface = access.interface;
+    const auto status = call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
+        const auto it = _functions.find(fn);
+        if (it == _functions.end()) {
+            finish(Status::failed);  // not prepared
+            return;
+        }
+        Function& f = it->second;
+        if (f.where.target != interface) {
+            finish(Status::wrong_type);
+            return;
+        }
+        if (f.controller || f.iscsi) {
+            finish(Status::busy);  // up: who may log in is fixed
+            return;
+        }
+        wipe_access(f.where);
+        f.where.host = std::move(host);
+        f.where.initiator = std::move(initiator);
+        finish(Status::ok);
+    });
+    // What was not moved in (a refusal) is wiped here.
+    Exposure left{};
+    left.host = std::move(host);
+    left.initiator = std::move(initiator);
+    wipe_access(left);
+    return status;
 }
 
 auto StorageRole::function_of(helm::VolumeId volume) -> Function* {

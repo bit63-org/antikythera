@@ -283,6 +283,23 @@ bdev per volume; the controller picks one per attachment:
   metadata, or the firmware's iSCSI configuration for boot), and drops it
   at detach. A guest that learns another attachment's address still has
   neither its NIC rule nor its secret.
+- **Target functions (as built, task 17a).** An NVMe/TCP or iSCSI
+  attachment is a *target function* of the blk role, numbered with
+  `target_function_bit` (0x8000) set and kept out of the inventory, since
+  no device stands behind it. helm drives it as it drives any blk
+  function, so keys and cleaning work as they do for an emulated
+  function. `prepare_function` names `nvme_tcp` or `iscsi`. The OarLink
+  request `target_access` (vendor type 0x29: fn, interface, then name,
+  CHAP user, secret, peer user, peer secret, each up to 255 printable
+  bytes; the body is wiped at both ends) says who may log in.
+  `deliver_key` brings the target up, and a target without access
+  refuses its key. `clean_function` takes it down and wipes the
+  secrets. The storage VM holds 169.254.169.252 (and fd00:ec2::252) on
+  its storage interface and offers 64 target functions there: NVMe/TCP
+  on port 4420 through SPDK's TCP transport, iSCSI on port 3260 through
+  one portal. A target function needs no endpoints and no memory window
+  (Requirement 14.6). The same message serves a BlueField-2 card's blk
+  role (`dpu-profiles` task 8).
 - **Isolation.** A tenant whose attachments are all network interfaces
   gets no memory window, so the storage VM never sees its RAM; only its
   block traffic. That is a stronger choice than emulated NVMe for a

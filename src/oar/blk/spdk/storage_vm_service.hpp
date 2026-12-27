@@ -67,6 +67,11 @@ struct StorageVmServiceConfig {
     // Image volumes (task 10): the stores and chunk cache, which must
     // outlive the service (no cache: none).
     ImageSources images{};
+    // Target functions (task 17): how many, and the address they listen
+    // on (the storage target, on the storage interface). With any, the
+    // NVMe/TCP transport is added beside vfio-user's.
+    std::uint16_t targets{0};
+    std::string target_address{};
 };
 
 class StorageVmService {

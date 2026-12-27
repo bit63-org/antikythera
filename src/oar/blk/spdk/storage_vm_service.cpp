@@ -52,6 +52,14 @@ auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) ->
         return std::unexpected(
             std::format("vfio-user transport: {} ({})", to_string(t.error().kind), t.error().rc));
     }
+    if (config.targets != 0) {
+        if (auto t = await<TransportAdded>(
+                run, [cap](auto finish) { add_tcp_transport(cap, std::move(finish)); });
+            !t && t.error().kind != TransportFailure::Kind::exists) {
+            return std::unexpected(
+                std::format("TCP transport: {} ({})", to_string(t.error().kind), t.error().rc));
+        }
+    }
     std::vector<std::unique_ptr<VolumeStore>> stores;
     // Unload what was loaded if a later step fails.
     const auto unload_all = [&run, &stores] {
@@ -114,7 +122,9 @@ auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) ->
                                     .storage_tls = std::move(storage_tls),
                                     .initiator = {},
                                     .khold_initiator = {},
-                                    .images = s->_config.images},
+                                    .images = s->_config.images,
+                                    .targets = s->_config.targets,
+                                    .target_address = s->_config.target_address},
                                    std::move(stores), *s->_worker, run);
     if (!s->_role) {
         return std::unexpected(std::string{"storage role"});

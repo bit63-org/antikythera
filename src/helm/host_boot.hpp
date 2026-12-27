@@ -78,15 +78,36 @@ inline constexpr std::string_view card_image_object = "helm.card-image";
 // The helm guest image assignment on a kvm host (helm-kvm-guests task
 // 10), written with the hull image to the helm disk's inactive slot.
 inline constexpr std::string_view helm_guest_image_object = "helm.helm-guest-image";
+// The storage VM image assignment (storage-vm-nvme task 6), written to
+// the same slot.
+inline constexpr std::string_view storage_vm_image_object = "helm.storage-vm-image";
+
+// Where a keeper of `kind` keeps its assignment: one object per kind, so
+// the host's, the card's, the helm guest's and the storage VM's never
+// overwrite each other.
+[[nodiscard]] constexpr auto image_assignment_object(proto::HostImageKind kind) noexcept
+    -> std::string_view {
+    switch (kind) {
+        case proto::HostImageKind::card:
+            return card_image_object;
+        case proto::HostImageKind::helm_guest:
+            return helm_guest_image_object;
+        case proto::HostImageKind::storage_vm:
+            return storage_vm_image_object;
+        default:
+            return boot_image_object;
+    }
+}
 inline constexpr std::chrono::milliseconds default_image_fetch_limit{std::chrono::seconds{30}};
 
 class BootImageKeeper {
 public:
     // `store` may be null (the assignment then lives in memory only). A
     // null verifier refuses every record. None is owned. A keeper holds
-    // assignments of one kind: hull (the host's, boot_image_object) or
-    // card (the BlueField card's own image, card_image_object); records
-    // of the other kind are refused with wrong_kind.
+    // assignments of one kind: hull (the host's, boot_image_object),
+    // card (the BlueField card's own image, card_image_object), helm_guest
+    // or storage_vm (a kvm host's helm disk slot); records of another
+    // kind are refused with wrong_kind.
     BootImageKeeper(std::uint64_t server_id, SealedStore* store,
                     const RecordVerifier* controller_keys, const RecordVerifier* image_keys,
                     proto::HostImageKind kind = proto::HostImageKind::hull) noexcept
@@ -95,7 +116,7 @@ public:
           _controller{controller_keys},
           _images{image_keys},
           _kind{kind},
-          _object{kind == proto::HostImageKind::card ? card_image_object : boot_image_object} {}
+          _object{image_assignment_object(kind)} {}
 
     [[nodiscard]] auto kind() const noexcept -> proto::HostImageKind { return _kind; }
 

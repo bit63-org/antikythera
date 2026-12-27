@@ -27,6 +27,16 @@ static_assert(mailbox::volume_interface_virtio_blk ==
               std::to_underlying(proto::GuestBlockInterface::virtio_blk));
 static_assert(mailbox::volume_interface_nvme ==
               std::to_underlying(proto::GuestBlockInterface::nvme));
+static_assert(mailbox::volume_interface_nvme_tcp ==
+              std::to_underlying(proto::GuestBlockInterface::nvme_tcp));
+static_assert(mailbox::volume_interface_iscsi ==
+              std::to_underlying(proto::GuestBlockInterface::iscsi));
+
+// NVMe/TCP or iSCSI: the guest's own initiator, at a target function.
+auto network_interface(const mailbox::AttachVolume& a) -> bool {
+    return a.interface == mailbox::volume_interface_nvme_tcp ||
+           a.interface == mailbox::volume_interface_iscsi;
+}
 
 constexpr std::size_t slot_type_offset = 0x06;
 
@@ -121,6 +131,10 @@ auto OarLinkPort::clean_function(const oar::CleanFunction& request)
 auto OarLinkPort::replica_config(std::span<const std::byte> frame)
     -> std::expected<void, LinkError> {
     return _link->replica_config(frame);
+}
+
+auto OarLinkPort::target_access(const oar::TargetAccess& access) -> std::expected<void, LinkError> {
+    return _link->target_access(access);
 }
 
 auto OarLinkPort::eject(const oar::Eject& request) -> std::expected<oar::EjectState, LinkError> {
@@ -296,6 +310,12 @@ auto CommandRouter::replay_attachments(std::uint8_t slot) -> void {
                                      .type = FunctionType::blk_fn,
                                      .vm_id = a.vm_id,
                                      .config = config})) {
+            lost();
+            continue;
+        }
+        // A target function's guest logs in again with the logins it has.
+        if (const auto& target = entry.second.target;
+            target && !port->target_access(target->access(a.device.function))) {
             lost();
             continue;
         }
@@ -1244,6 +1264,9 @@ auto CommandRouter::prepare(std::uint64_t seq, const mailbox::Body& body, Undo& 
         if (is_converting(a->volume_id)) {
             return std::unexpected(Status::conflict);
         }
+        if (auto ok = check_target_pairing(*a); !ok) {
+            return ok;
+        }
         const auto owner = volume_owner(a->volume_id);
         if (!owner && _network.contains(a->volume_id)) {
             return prepare_network_attach(*a, undo);
@@ -1277,8 +1300,9 @@ auto CommandRouter::prepare(std::uint64_t seq, const mailbox::Body& body, Undo& 
             return std::unexpected(link_status(ok.error()));
         }
         // The key goes on commit, after the VMM has opened (and reset) the
-        // function. Its cleaning, should the attach fail, closes the volume.
-        return {};
+        // function. Its cleaning, should the attach fail, closes the volume
+        // (and a target's logins with it).
+        return prepare_target(*a, *port, undo);
     }
 
     if (const auto* d = std::get_if<mailbox::DetachVolume>(&body)) {
@@ -1592,10 +1616,14 @@ auto CommandRouter::commit(std::uint64_t seq, const mailbox::Body& body, const U
         _vms[c->vm_id] = Vm{.vcpus = c->vcpus, .memory_mib = c->memory_mib};
     } else if (const auto* d = std::get_if<mailbox::DestroyVm>(&body)) {
         for (const auto id : _pool->held_by(d->vm_id)) {
-            if (_pool->find(id)->state == FunctionState::assigned) {
-                (void)release(id, d->vm_id);
+            if (_pool->find(id)->state == FunctionState::assigned && release(id, d->vm_id) &&
+                oar::is_target_function(function_number_of(id))) {
+                target_released(id);
             }
         }
+        const bool had_target = std::ranges::any_of(_attached, [&](const auto& entry) {
+            return entry.second.target && entry.second.command.vm_id == d->vm_id;
+        });
         std::erase_if(_attached,
                       [&](const auto& entry) { return volume_owner(entry.first) == d->vm_id; });
         std::vector<VolumeId> detached;
@@ -1608,6 +1636,9 @@ auto CommandRouter::commit(std::uint64_t seq, const mailbox::Body& body, const U
         }
         for (const auto volume : detached) {
             drop_unattached(volume);
+        }
+        if (had_target) {
+            update_storage_ports(d->vm_id);
         }
         if (!d->persist_volumes) {
             // Plain image volumes have no key to erase: only their
@@ -1660,8 +1691,9 @@ auto CommandRouter::commit(std::uint64_t seq, const mailbox::Body& body, const U
         erase_volume(dv->volume_id);
         _volumes.erase(dv->volume_id);
     } else if (const auto* av = std::get_if<mailbox::AttachVolume>(&body)) {
-        _attached.insert_or_assign(av->volume_id,
-                                   Attachment{.function = function_id(av->device), .command = *av});
+        _attached.insert_or_assign(
+            av->volume_id,
+            Attachment{.function = function_id(av->device), .command = *av, .target = undo.target});
         if (const auto net = _network.find(av->volume_id);
             net != _network.end() && !volume_owner(av->volume_id)) {
             if (const auto att = network_attachment(av->volume_id)) {
@@ -1671,15 +1703,25 @@ auto CommandRouter::commit(std::uint64_t seq, const mailbox::Body& body, const U
             }
         }
         deliver_volume_key(seq, *av);
+        if (undo.target) {
+            update_storage_ports(av->vm_id);
+        }
     } else if (const auto* xv = std::get_if<mailbox::DetachVolume>(&body)) {
         if (!release(function_id(xv->device), xv->vm_id, std::chrono::seconds{xv->timeout_s})) {
             ++_stats.inconsistencies;
+        } else if (oar::is_target_function(xv->device.function)) {
+            target_released(function_id(xv->device));
         }
-        _attached.erase(xv->volume_id);
+        const auto gone = _attached.find(xv->volume_id);
+        const bool target = gone != _attached.end() && gone->second.target;
+        _attached.erase(xv->volume_id);  // and with it helm's copy of the logins
         if (const auto net = _network.find(xv->volume_id); net != _network.end()) {
             forget_attachment(net->second);
         }
         drop_unattached(xv->volume_id);
+        if (target) {
+            update_storage_ports(xv->vm_id);
+        }
     } else if (const auto* r = std::get_if<mailbox::RewrapVolume>(&body)) {
         if (_keys->rewrap(r->volume_id, r->to_vm)) {
             audit(AuditRecord::of(AuditEvent::volume_key_rewrapped)
@@ -1859,7 +1901,61 @@ auto CommandRouter::prepare_network_attach(const mailbox::AttachVolume& attach, 
     if (!ok) {
         return std::unexpected(link_status(ok.error()));
     }
+    return prepare_target(attach, *port, undo);
+}
+
+auto CommandRouter::check_target_pairing(const mailbox::AttachVolume& attach)
+    -> std::expected<void, mailbox::Status> {
+    if (oar::is_target_function(attach.device.function) != network_interface(attach)) {
+        return std::unexpected(mailbox::Status::unsupported);
+    }
     return {};
+}
+
+auto CommandRouter::prepare_target(const mailbox::AttachVolume& attach, OarPort& port, Undo& undo)
+    -> std::expected<void, mailbox::Status> {
+    if (!network_interface(attach)) {
+        return {};
+    }
+    auto drawn = TargetCredentials::draw(static_cast<proto::GuestBlockInterface>(attach.interface),
+                                         attach.vm_id);
+    if (!drawn) {
+        return std::unexpected(mailbox::Status::internal_error);
+    }
+    auto target = std::make_shared<const TargetCredentials>(std::move(*drawn));
+    if (auto ok = port.target_access(target->access(attach.device.function)); !ok) {
+        return std::unexpected(link_status(ok.error()));
+    }
+    undo.target = std::move(target);
+    return {};
+}
+
+auto CommandRouter::target_released(FunctionId id) -> void {
+    // No device stands behind a target function, so hull plugged nothing
+    // and sends no DEVICE_RELEASED: released means cleaned now, which
+    // takes the target down with its key and logins.
+    _deadlines.erase(id);
+    if (pool_event(id, PoolEvent::device_released)) {
+        start_cleaning(id);
+    }
+}
+
+auto CommandRouter::update_storage_ports(VmId vm) -> void {
+    if (!_config.on_storage_ports) {
+        return;
+    }
+    std::uint8_t ports = 0;
+    for (const auto& [volume, a] : _attached) {
+        if (a.target && a.command.vm_id == vm) {
+            ports |= oar::storage_port_of(a.target->interface());
+        }
+    }
+    _config.on_storage_ports(vm, ports);
+}
+
+auto CommandRouter::target_credentials(VolumeId volume) const -> const TargetCredentials* {
+    const auto it = _attached.find(volume);
+    return it == _attached.end() ? nullptr : it->second.target.get();
 }
 
 auto CommandRouter::drop_unattached(VolumeId volume) -> void {

@@ -218,6 +218,27 @@ struct FakeOar final : helm::OarPort {
         configs.emplace_back(frame.begin(), frame.end());
         return {};
     }
+    // target_access: every request, copied (its views point at helm's).
+    struct Access {
+        oar::FunctionNumber fn{0};
+        proto::GuestBlockInterface interface{proto::GuestBlockInterface::nvme_tcp};
+        std::string name, user, secret, peer_user, peer_secret;
+    };
+    std::vector<Access> accesses;
+    std::optional<LinkError> access_error;
+    auto target_access(const oar::TargetAccess& a) -> std::expected<void, LinkError> override {
+        accesses.push_back({.fn = a.fn,
+                            .interface = a.interface,
+                            .name = std::string{a.name},
+                            .user = std::string{a.user},
+                            .secret = std::string{a.secret},
+                            .peer_user = std::string{a.peer_user},
+                            .peer_secret = std::string{a.peer_secret}});
+        if (access_error) {
+            return std::unexpected(*access_error);
+        }
+        return {};
+    }
     auto eject(const oar::Eject& r) -> std::expected<oar::EjectState, LinkError> override {
         ejects.push_back(r);
         if (eject_error) {
@@ -419,7 +440,8 @@ struct Helm {
     FakeOar gpu_role;
     Clock::time_point t{};
     std::uint64_t seq{0};
-    std::vector<std::uint8_t> roles_lost;  // on_role_lost calls
+    std::vector<std::uint8_t> roles_lost;                      // on_role_lost calls
+    std::vector<std::pair<VmId, std::uint8_t>> storage_ports;  // on_storage_ports calls
     helm::CommandRouter router;
 
     explicit Helm(std::size_t max_queued = helm::RouterConfig{}.max_queued, bool with_blk = true,
@@ -434,7 +456,11 @@ struct Helm {
                      .max_queued = max_queued,
                      .outcome_history = helm::RouterConfig{}.outcome_history,
                      .clock = [this] { return t; },
-                     .on_role_lost = [this](std::uint8_t slot) { roles_lost.push_back(slot); }},
+                     .on_role_lost = [this](std::uint8_t slot) { roles_lost.push_back(slot); },
+                     .on_storage_ports =
+                         [this](VmId vm, std::uint8_t ports) {
+                             storage_ports.emplace_back(vm, ports);
+                         }},
                  pool,
                  keys,
                  host,
@@ -875,6 +901,130 @@ BOOST_AUTO_TEST_CASE(a_restarted_storage_role_gets_its_attachments_again,
     h.router.replay_attachments(blk_slot);
     BOOST_TEST(h.host_faults().size() == 2U);
     BOOST_TEST(h.router.stats().attachments_lost == 3U);
+}
+
+BOOST_AUTO_TEST_CASE(network_interfaces_attach_at_target_functions,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // storage-vm-nvme task 17: the storage role lists target functions
+    // after its emulated ones; NVMe/TCP and iSCSI attach there, with
+    // logins helm draws, and open the storage port to the VM's NICs.
+    Helm h;
+    constexpr auto t0 = static_cast<std::uint16_t>(oar::target_function_bit | 0U);
+    constexpr auto t1 = static_cast<std::uint16_t>(oar::target_function_bit | 1U);
+    auto inv = inventory(oar::Role::blk, FunctionType::blk_fn);
+    inv.functions.push_back({.fn = t0, .type = FunctionType::blk_fn});
+    inv.functions.push_back({.fn = t1, .type = FunctionType::blk_fn});
+    h.router.add_slot(blk_slot, h.blk_role, inv);
+    BOOST_TEST((h.state(blk_slot, t0) == FunctionState::free));
+    h.run(mb::CreateVm{.vm_id = vm_one, .vcpus = vcpus, .memory_mib = memory_mib});
+    h.run(mb::CreateVolume{.volume_id = vol_one, .owner_vm = vm_one, .size_gib = size_gib});
+    h.run(mb::CreateVolume{.volume_id = vol_two, .owner_vm = vm_one, .size_gib = size_gib});
+    h.blk_role.prepared.clear();
+
+    // Network interfaces only at target functions, and the reverse.
+    const auto refused = [&](mb::AttachVolume a) {
+        h.send(a);
+        return status_of(h.reports.last_outcome());
+    };
+    BOOST_TEST((refused({.volume_id = vol_one,
+                         .vm_id = vm_one,
+                         .device = blk(fn_one),
+                         .interface = mb::volume_interface_nvme_tcp}) == mb::Status::unsupported));
+    BOOST_TEST((refused({.volume_id = vol_one, .vm_id = vm_one, .device = blk(t0)}) ==
+                mb::Status::unsupported));
+    BOOST_TEST((refused({.volume_id = vol_one,
+                         .vm_id = vm_one,
+                         .device = blk(t0),
+                         .interface = mb::volume_interface_nvme}) == mb::Status::unsupported));
+    BOOST_TEST(h.blk_role.prepared.empty());
+    BOOST_TEST(h.blk_role.accesses.empty());
+
+    // NVMe/TCP: the host NQN and DH-HMAC-CHAP secrets reach the role
+    // after the prepare and before the key.
+    const mb::AttachVolume tcp{.volume_id = vol_one,
+                               .vm_id = vm_one,
+                               .device = blk(t0),
+                               .interface = mb::volume_interface_nvme_tcp};
+    const auto tcp_seq = h.send(tcp);
+    BOOST_REQUIRE(h.blk_role.prepared.size() == 1U);
+    BOOST_TEST((h.blk_role.prepared.at(0).config ==
+                oar::FunctionConfig{oar::BlkConfig{
+                    .volume_id = vol_one, .interface = proto::GuestBlockInterface::nvme_tcp}}));
+    BOOST_REQUIRE(h.blk_role.accesses.size() == 1U);
+    BOOST_TEST(h.blk_role.keys.empty());
+    const auto a = h.blk_role.accesses.at(0);
+    BOOST_TEST(a.fn == t0);
+    BOOST_TEST((a.interface == proto::GuestBlockInterface::nvme_tcp));
+    BOOST_TEST(a.name == helm::host_nqn(vm_one));
+    BOOST_TEST(a.user.empty());
+    BOOST_TEST(a.secret.starts_with("DHHC-1:00:"));
+    BOOST_TEST(a.peer_secret.starts_with("DHHC-1:00:"));
+    BOOST_TEST(a.secret != a.peer_secret);
+    BOOST_TEST(h.storage_ports.empty());  // not before the commit
+    BOOST_TEST(h.router.target_credentials(vol_one) == nullptr);
+    h.answer(tcp_seq, tcp);
+    BOOST_REQUIRE(h.blk_role.keys.size() == 1U);
+    BOOST_TEST(h.blk_role.keys.at(0).first == t0);
+    BOOST_TEST((h.storage_ports == std::vector<std::pair<VmId, std::uint8_t>>{
+                                       {vm_one, std::to_underlying(oar::StoragePort::nvme_tcp)}}));
+    // The guest's copy is the role's.
+    const auto* creds = h.router.target_credentials(vol_one);
+    BOOST_REQUIRE(creds != nullptr);
+    BOOST_TEST(creds->secret() == a.secret);
+    BOOST_TEST(creds->peer_secret() == a.peer_secret);
+
+    // iSCSI on the second: mutual CHAP, and both ports open.
+    h.run(mb::AttachVolume{.volume_id = vol_two,
+                           .vm_id = vm_one,
+                           .device = blk(t1),
+                           .interface = mb::volume_interface_iscsi});
+    BOOST_REQUIRE(h.blk_role.accesses.size() == 2U);
+    const auto b = h.blk_role.accesses.at(1);
+    BOOST_TEST((b.interface == proto::GuestBlockInterface::iscsi));
+    BOOST_TEST(b.name == helm::initiator_name(vm_one));
+    BOOST_TEST(b.user == b.name);
+    BOOST_TEST(b.secret.size() == 16U);
+    BOOST_TEST(b.peer_user == std::string{helm::target_chap_name});
+    BOOST_TEST(b.peer_secret.size() == 16U);
+    BOOST_TEST(b.secret != b.peer_secret);
+    BOOST_TEST(h.storage_ports.back().second == 0x03U);
+
+    // A role restart: the guest logs in again with the logins it has.
+    h.blk_role.accesses.clear();
+    h.router.replay_attachments(blk_slot);
+    BOOST_REQUIRE(h.blk_role.accesses.size() == 2U);
+    BOOST_TEST(h.blk_role.accesses.at(0).secret == a.secret);
+    BOOST_TEST(h.router.stats().attachments_replayed == 2U);
+
+    // Detaching the NVMe/TCP volume leaves iSCSI's port alone.
+    // hull plugged nothing, so no DEVICE_RELEASED comes: the function is
+    // cleaned (the target taken down) at once.
+    h.blk_role.cleaned.clear();
+    h.run(mb::DetachVolume{.volume_id = vol_one,
+                           .vm_id = vm_one,
+                           .device = blk(t0),
+                           .timeout_s = detach_timeout_s,
+                           .policy = mb::DetachPolicy::force});
+    BOOST_TEST(h.router.target_credentials(vol_one) == nullptr);
+    BOOST_TEST(h.storage_ports.back().second == std::to_underlying(oar::StoragePort::iscsi));
+    BOOST_REQUIRE(h.blk_role.cleaned.size() == 1U);
+    BOOST_TEST(h.blk_role.cleaned.at(0).fn == t0);
+    BOOST_TEST((h.state(blk_slot, t0) == FunctionState::free));
+
+    // A role that refuses the logins fails the attach and cleans the function.
+    h.blk_role.access_error = LinkError{};
+    h.blk_role.cleaned.clear();
+    BOOST_TEST((refused(tcp) != mb::Status::ok));
+    BOOST_TEST(!h.blk_role.cleaned.empty());
+    BOOST_TEST((h.state(blk_slot, t0) == FunctionState::free));
+    h.blk_role.access_error.reset();
+
+    // Destroying the VM closes the target to its NICs and cleans the
+    // target function.
+    h.run(mb::DestroyVm{.vm_id = vm_one, .persist_volumes = true});
+    BOOST_TEST((h.storage_ports.back() == std::pair<VmId, std::uint8_t>{vm_one, 0}));
+    BOOST_TEST(h.router.target_credentials(vol_two) == nullptr);
+    BOOST_TEST((h.state(blk_slot, t1) == FunctionState::free));
 }
 
 BOOST_AUTO_TEST_CASE(virtio_blk_on_a_restarted_storage_vm_is_lost,

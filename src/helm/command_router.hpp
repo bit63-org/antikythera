@@ -263,6 +263,7 @@
 #include <expected>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -274,6 +275,7 @@
 #include "helm/mailbox.hpp"
 #include "helm/oar_link.hpp"
 #include "helm/oar_protocol.hpp"
+#include "helm/target_credentials.hpp"
 #include "proto/envelope.hpp"
 #include "proto/replica_config.hpp"
 #include "proto/report.hpp"
@@ -386,6 +388,13 @@ public:
         return std::unexpected(
             LinkError{.code = LinkErrc::refused, .status = oar::Status::unsupported});
     }
+    // Who may log in to a target function (NVMe/TCP or iSCSI), to the
+    // storage role, before its key.
+    virtual auto target_access(const oar::TargetAccess& /*access*/)
+        -> std::expected<void, LinkError> {
+        return std::unexpected(
+            LinkError{.code = LinkErrc::refused, .status = oar::Status::unsupported});
+    }
     // Cooperative detach, to the storage role.
     virtual auto eject(const oar::Eject& /*request*/) -> std::expected<oar::EjectState, LinkError> {
         return std::unexpected(
@@ -428,6 +437,7 @@ public:
     auto stream_status() -> std::expected<proto::StreamStatus, LinkError> override;
     auto replica_config(std::span<const std::byte> frame)
         -> std::expected<void, LinkError> override;
+    auto target_access(const oar::TargetAccess& access) -> std::expected<void, LinkError> override;
     auto eject(const oar::Eject& request) -> std::expected<oar::EjectState, LinkError> override;
     auto copy_volume(const oar::CopyVolume& request, std::optional<ScopedKey> local_key,
                      std::optional<ScopedKey> network_key)
@@ -524,6 +534,11 @@ struct RouterConfig {
     // then calls replay_attachments (storage-vm-nvme task 11). Empty: no
     // one is told.
     std::function<void(std::uint8_t slot)> on_role_lost{};
+    // The storage ports (oar::StoragePort bits) a VM's NICs need for its
+    // NVMe/TCP and iSCSI attachments, whenever they change: the daemon
+    // sends them to the network roles (HelmDaemon::set_storage_ports).
+    // Empty: no one is told.
+    std::function<void(VmId vm, std::uint8_t ports)> on_storage_ports{};
 };
 
 struct RouterStats {
@@ -584,6 +599,11 @@ public:
     // driver cannot recover a device that lost its ring state the way an
     // NVMe driver resets a controller (task 11c).
     auto replay_attachments(std::uint8_t slot) -> void;
+
+    // The logins helm drew for a committed NVMe/TCP or iSCSI attachment of
+    // `volume` (task 17), for the guest's launch parameters; null for any
+    // other volume. Valid until the volume is detached.
+    [[nodiscard]] auto target_credentials(VolumeId volume) const -> const TargetCredentials*;
 
     // A controller envelope (shape and server already checked by the
     // ControllerSession).
@@ -686,6 +706,8 @@ private:
         std::optional<VmId> created_vm_key;
         std::optional<VolumeId> created_volume_key;
         std::optional<StoredVolume> stored_volume;  // created on the storage role
+        // An NVMe/TCP or iSCSI attachment's logins, given to the role.
+        std::shared_ptr<const TargetCredentials> target;
     };
 
     struct InFlight {
@@ -832,6 +854,19 @@ private:
         -> std::expected<proto::VolumeAttachment, mailbox::Status>;
     auto prepare_network_attach(const mailbox::AttachVolume& attach, Undo& undo)
         -> std::expected<void, mailbox::Status>;
+    // NVMe/TCP and iSCSI (task 17): target functions serve those
+    // interfaces and nothing else, refused (malformed) otherwise.
+    [[nodiscard]] static auto check_target_pairing(const mailbox::AttachVolume& attach)
+        -> std::expected<void, mailbox::Status>;
+    // After prepare_function: draws a target function's logins and gives
+    // them to the role (target_access), kept in `undo` for the commit.
+    // Nothing for an emulated function.
+    auto prepare_target(const mailbox::AttachVolume& attach, OarPort& port, Undo& undo)
+        -> std::expected<void, mailbox::Status>;
+    // A released target function, which hull sends no DEVICE_RELEASED for.
+    auto target_released(FunctionId id) -> void;
+    // Tells on_storage_ports what `vm`'s attachments now need.
+    auto update_storage_ports(VmId vm) -> void;
     // Detached: the key goes (the controller retires the generation).
     auto forget_attachment(NetworkVolume& net) -> void;
     // Forgets a detached network volume whose config no longer lists this server.
@@ -903,6 +938,9 @@ private:
     struct Attachment {
         FunctionId function;            // the blk function serving the volume
         mailbox::AttachVolume command;  // as committed, for replay_attachments
+        // A target function's logins (NVMe/TCP or iSCSI), for the guest
+        // and for a replay; null for an emulated function.
+        std::shared_ptr<const TargetCredentials> target;
     };
     std::map<VolumeId, Attachment> _attached;
     std::set<std::uint8_t> _storage_vm_slots;  // hull named a storage VM's loss here

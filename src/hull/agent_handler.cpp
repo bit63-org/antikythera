@@ -3,6 +3,8 @@
 
 #include "hull/agent_handler.hpp"
 
+#include "helm/oar_protocol.hpp"
+
 #include <variant>
 
 namespace ak::hull {
@@ -21,6 +23,10 @@ auto just(mb::Status s) -> CommandOutcome {
 
 }  // namespace
 
+auto AgentHandler::target_function(std::uint64_t vm_id) const -> mb::Status {
+    return _supervisor->contains(vm_id) ? mb::Status::ok : mb::Status::unknown_vm;
+}
+
 auto AgentHandler::handle(const mb::Message& /*msg*/, const mb::Body& body) -> CommandOutcome {
     return std::visit(
         Overloaded{
@@ -29,11 +35,19 @@ auto AgentHandler::handle(const mb::Message& /*msg*/, const mb::Body& body) -> C
             [&](const mb::ListVms&) { return _supervisor->list(); },
             [&](const mb::VmStatus& c) { return _supervisor->status(c); },
             [&](const mb::AttachDevice& c) { return just(_supervisor->attach(c.vm_id, c.device)); },
-            [&](const mb::AttachVolume& c) { return just(_supervisor->attach(c.vm_id, c.device)); },
+            [&](const mb::AttachVolume& c) {
+                if (helm::oar::is_target_function(c.device.function)) {
+                    return just(target_function(c.vm_id));
+                }
+                return just(_supervisor->attach(c.vm_id, c.device));
+            },
             [&](const mb::DetachDevice& c) {
                 return just(_supervisor->detach(c.vm_id, c.device, c.timeout_s, c.policy));
             },
             [&](const mb::DetachVolume& c) {
+                if (helm::oar::is_target_function(c.device.function)) {
+                    return just(target_function(c.vm_id));
+                }
                 return just(_supervisor->detach(c.vm_id, c.device, c.timeout_s, c.policy));
             },
             [](const mb::CreateVolume&) { return just(mb::Status::ok); },

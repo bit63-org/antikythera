@@ -240,6 +240,14 @@ auto StorageRole::function_inventory() -> std::expected<oar::Inventory, oar::Sta
     for (std::uint16_t f = 0; f < _config.functions; ++f) {
         inv.functions.push_back({.fn = f, .type = helm::FunctionType::blk_fn});
     }
+    // Target functions follow (their numbers are all higher), so helm's
+    // pool tracks, assigns and cleans them as it does any blk function.
+    // No device stands behind one: the controller never plugs it.
+    for (std::uint16_t t = 0; t < _config.targets; ++t) {
+        inv.functions.push_back(
+            {.fn = static_cast<oar::FunctionNumber>(oar::target_function_bit | t),
+             .type = helm::FunctionType::blk_fn});
+    }
     return inv;
 }
 

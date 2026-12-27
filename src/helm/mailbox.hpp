@@ -363,14 +363,19 @@ struct DeleteVolume {
 
 // ATTACH_VOLUME: volume_id u64 | vm_id u64 | device (4)  (20 bytes)
 //   [| interface u8 | rsvd [3]]  (24 bytes)
-// device.type must be blk_fn. interface (storage-vm-nvme Requirement 6.2)
-// is the proto::GuestBlockInterface the guest sees: 1 virtio_blk or
-// 2 nvme, the two a function can emulate (NVMe/TCP and iSCSI are the
-// guest's own initiators, never attached). The 20-byte shape, from a
-// sender that predates it, names none: 0, which is virtio_blk.
+// device.type must be blk_fn. interface (storage-vm-nvme Requirements 6.2
+// and 14) is the proto::GuestBlockInterface the guest sees: 1 virtio_blk
+// or 2 nvme, which a function emulates, or 3 nvme_tcp or 4 iscsi, which
+// the guest's own initiator reaches over its NIC at a target function
+// (device.function has oar::target_function_bit; helm checks the pairing,
+// draws the login names and secrets, and opens the storage port to the
+// VM's NICs). The 20-byte shape, from a sender that predates it, names
+// none: 0, which is virtio_blk.
 inline constexpr std::uint8_t volume_interface_none = 0;
 inline constexpr std::uint8_t volume_interface_virtio_blk = 1;
 inline constexpr std::uint8_t volume_interface_nvme = 2;
+inline constexpr std::uint8_t volume_interface_nvme_tcp = 3;
+inline constexpr std::uint8_t volume_interface_iscsi = 4;
 
 struct AttachVolume {
     std::uint64_t volume_id{0};

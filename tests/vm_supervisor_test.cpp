@@ -512,6 +512,22 @@ BOOST_AUTO_TEST_CASE(handler_dispatches_every_command,
                 mb::Status::ok));
     BOOST_TEST((status(mb::AttachVolume{.volume_id = 3, .vm_id = 1, .device = Harness::blk}) ==
                 mb::Status::ok));
+    // A target function (NVMe/TCP, iSCSI) has no device: nothing is
+    // plugged, and a known VM is all it takes.
+    const mb::DeviceRef target{
+        .slot = Harness::blk.slot, .type = mb::DeviceType::blk_fn, .function = 0x8003};
+    BOOST_TEST(
+        (status(mb::AttachVolume{.volume_id = 4,
+                                 .vm_id = 1,
+                                 .device = target,
+                                 .interface = mb::volume_interface_iscsi}) == mb::Status::ok));
+    BOOST_TEST((status(mb::AttachVolume{.volume_id = 4,
+                                        .vm_id = 9,
+                                        .device = target,
+                                        .interface = mb::volume_interface_iscsi}) ==
+                mb::Status::unknown_vm));
+    BOOST_TEST(
+        (status(mb::DetachVolume{.volume_id = 4, .vm_id = 1, .device = target}) == mb::Status::ok));
     BOOST_TEST(
         (status(mb::DetachDevice{.vm_id = 1,
                                  .device = Harness::nic,

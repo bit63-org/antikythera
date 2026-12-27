@@ -13,9 +13,11 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -349,4 +351,39 @@ BOOST_AUTO_TEST_CASE(a_storage_vm_exit_ends_its_relays_until_it_is_back,
     auto again = ak::helm::VsockLink::connect_unix(h.sideband_path());
     BOOST_TEST_REQUIRE(again.has_value());
     BOOST_TEST(h.step_until([&] { return h.host.relays() == 1; }));
+}
+
+// Task 11: beats on "<vsock>_2051" keep the storage VM up; its going down
+// is a device_lost fault naming its slot.
+BOOST_AUTO_TEST_CASE(heartbeats_reach_the_supervisor_and_a_loss_is_a_fault,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    BOOST_TEST_REQUIRE(h.step_until([&] { return h.host.vsock(2).has_value(); }));
+    const auto port = ak::hull::hybrid_vsock_port_path(h.vsock, 2051);
+    BOOST_TEST_REQUIRE(fs::exists(port));
+    // The storage VM dials it, as its heartbeat thread does, and beats.
+    Fd beat{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::ranges::copy(port.native(), addr.sun_path);
+    BOOST_TEST_REQUIRE(::connect(beat.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
+                       0);
+    const char one = 1;
+    BOOST_TEST_REQUIRE(::send(beat.get(), &one, 1, MSG_NOSIGNAL) == 1);
+    BOOST_TEST(h.step_until([&] { return h.vms.stats().heartbeats == 1U; }));
+    BOOST_TEST(h.host.stats().heartbeat_connections == 1U);
+    BOOST_TEST(h.host.take_faults().empty());
+    // Hung up: a redial is taken again.
+    beat = Fd{};
+    h.host.step();
+    BOOST_TEST(h.host.stats().heartbeat_failures == 0U);
+
+    h.vm_launcher.live->exit();
+    BOOST_TEST_REQUIRE(h.step_until([&] { return !h.host.vsock(2).has_value(); }));
+    const auto faults = h.host.take_faults();
+    BOOST_TEST_REQUIRE(faults.size() == 1U);
+    BOOST_TEST((faults[0].code == ak::helm::mailbox::FaultCode::device_lost));
+    BOOST_TEST(faults[0].slot == 10);
+    BOOST_TEST((faults[0].detail >> 32U) == 1U);  // exited
+    BOOST_TEST(h.host.take_faults().empty());
 }

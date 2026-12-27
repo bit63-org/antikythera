@@ -20,6 +20,15 @@
 //     a standby reaches no storage VM. A connection made while the
 //     storage VM is down is closed at once; helm dials again, as after a
 //     board restart. The storage VM going down ends its relays.
+//   - Heartbeats (task 11): while storage VM n is up hull listens on its
+//     "<vsock>_2051" for the storage VM's heartbeat connection and gives
+//     each beat to the supervisor, which fences a VM that stops.
+//   - Faults: each time a storage VM goes down (exit, fence or planned
+//     restart) take_faults() has a HOST_FAULT device_lost naming its
+//     hull.conf slot, detail = reason << 32 | the VMM's wait status, for
+//     the agent to send helm (Requirement 7.6). A restarted VM is
+//     `recovering` until every controller the relay holds for it has its
+//     stream again (helm has prepared and keyed them all).
 //
 // Not thread-safe: the agent's loop owns it.
 
@@ -31,6 +40,7 @@
 #include <optional>
 #include <vector>
 
+#include "helm/mailbox.hpp"
 #include "helm/vsock_link.hpp"
 #include "hull/sideband_relay.hpp"
 #include "hull/storage_attach.hpp"
@@ -61,6 +71,8 @@ struct StorageVmHostStats {
     std::uint64_t sideband_failures{0};  // the storage VM was down or did not answer
     std::uint64_t listen_failures{0};
     std::uint64_t claim_failures{0};  // the storage VM's vsock socket could not be taken
+    std::uint64_t heartbeat_connections{0};
+    std::uint64_t heartbeat_failures{0};  // its listener could not be made
 };
 
 class StorageVmHost {
@@ -89,6 +101,9 @@ public:
     // release_poll_interval while StorageAttach has functions releasing.
     [[nodiscard]] auto timeout(std::chrono::milliseconds idle) const -> std::chrono::milliseconds;
 
+    // What to tell helm: one device_lost per storage VM that went down.
+    [[nodiscard]] auto take_faults() -> std::vector<helm::mailbox::HostFault>;
+
     // Storage VM `number`'s vsock socket while it is up.
     [[nodiscard]] auto vsock(std::uint8_t number) const -> std::optional<std::filesystem::path>;
     [[nodiscard]] auto relays() const noexcept -> std::size_t;
@@ -101,13 +116,23 @@ private:
         std::vector<std::unique_ptr<SidebandRelay>> relays;
     };
 
+    // A storage VM's heartbeat listener and its one connection.
+    struct Heartbeat {
+        Fd listener;
+        Fd connection;
+    };
+
     auto accept(Sideband& s) -> void;
+    auto listen_heartbeat(std::uint8_t number, const std::filesystem::path& vsock) -> void;
+    auto read_heartbeats() -> void;
 
     StorageVmHostConfig _config;
     StorageVmSupervisor* _vms;
     StorageAttach* _attach;
     std::map<std::uint8_t, std::filesystem::path> _up;  // vsock socket by number
     std::vector<Sideband> _sidebands;                   // for the active guest only
+    std::map<std::uint8_t, Heartbeat> _heartbeats;      // while up
+    std::vector<helm::mailbox::HostFault> _faults;
     StorageVmHostStats _stats;
 };
 

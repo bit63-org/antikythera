@@ -34,6 +34,13 @@
 //   `recovering` with its windows re-added once it has booted, and helm
 //   re-prepares its functions and keys. hull reports the exit as a host
 //   fault; the agent does that from take_events().
+// - Heartbeat (task 11, Requirement 7.1). A booted storage VM must beat
+//   (note_heartbeat, from its heartbeat connection) within
+//   heartbeat_grace of booting and then at least once every
+//   heartbeat_misses heartbeat intervals; one that does not is fenced:
+//   killed, reaped and restarted as after an exit. restart() is the
+//   planned form (an image update): reaped at once and launched again
+//   without the retry wait, from the image file as it is then.
 //
 // What this does not do yet: the relay process per storage VM and the
 // attach of its controllers, and hull-init wiring.
@@ -243,6 +250,12 @@ struct StorageVmPlan {
 struct StorageVmSupervisorConfig {
     std::vector<StorageVmPlan> vms;
     std::chrono::milliseconds retry{std::chrono::seconds{1}};
+    // Heartbeats: the first is due heartbeat_grace after boot (SPDK and
+    // the drives come up first), then one per interval; this many missed
+    // in a row fence the VM.
+    std::chrono::milliseconds heartbeat_interval{proto::storage_vm_heartbeat_interval_ms};
+    std::uint32_t heartbeat_misses{3};
+    std::chrono::milliseconds heartbeat_grace{std::chrono::seconds{60}};
 };
 
 // What the agent acts on.
@@ -251,15 +264,27 @@ struct StorageVmUp {
     bool restarted{false};  // false the first time this boot
     std::filesystem::path vsock_socket;
 };
+// Why a storage VM went down.
+enum class StorageVmLostReason : std::uint8_t {
+    exited = 1,   // its VMM exited (or was killed by something else)
+    fenced = 2,   // it missed its heartbeats: hull killed it
+    planned = 3,  // restart(): an update, or an operator's restart
+};
 struct StorageVmLost {
     std::uint8_t number{0};
+    std::uint8_t slot{0};  // its hull.conf slot, which helm's faults name
+    StorageVmLostReason reason{StorageVmLostReason::exited};
+    int wait_status{0};  // the VMM's, or -errno if it could not be reaped
 };
 using StorageVmEvent = std::variant<StorageVmUp, StorageVmLost>;
 
 struct StorageVmStats {
     std::uint64_t launched{0};
     std::uint64_t launch_failures{0};
-    std::uint64_t exits{0};
+    std::uint64_t exits{0};  // every reap: exits, fences and planned restarts
+    std::uint64_t fences{0};
+    std::uint64_t planned_restarts{0};
+    std::uint64_t heartbeats{0};
     std::uint64_t window_failures{0};
 };
 
@@ -307,8 +332,15 @@ public:
     [[nodiscard]] auto state(std::uint8_t number) const -> std::optional<proto::StorageVmState>;
     // helm has re-prepared what the storage VM serves after a restart.
     auto note_recovered(std::uint8_t number) -> void;
+    // Storage VM `number` beat. Ignored unless it is booted.
+    auto note_heartbeat(std::uint8_t number) -> void;
+    // A planned restart: a running VM is stopped now and launched again
+    // on the next poll(). False for an unknown number or one that is down.
+    auto restart(std::uint8_t number) -> bool;
 
     [[nodiscard]] auto exit_fds() const -> std::vector<int>;
+    // The soonest retry or heartbeat deadline: when poll() is next due
+    // without an fd waking it.
     [[nodiscard]] auto retry_deadline() const -> std::optional<Clock::time_point>;
     [[nodiscard]] auto take_events() -> std::vector<StorageVmEvent>;
     [[nodiscard]] auto stats() const noexcept -> const StorageVmStats& { return _stats; }
@@ -332,12 +364,13 @@ private:
         bool ever_up{false};
         bool recovering{false};
         std::optional<Clock::time_point> retry_at;  // when down
+        Clock::time_point beat_due{};               // when booted: fenced past this
         std::map<VmId, Window> windows;
     };
 
     auto find(std::uint8_t number) -> Vm*;
     [[nodiscard]] auto find(std::uint8_t number) const -> const Vm*;
-    auto reap(Vm& v) -> void;
+    auto reap(Vm& v, StorageVmLostReason reason) -> void;
     auto add_windows(Vm& v) -> void;
     // Adds those of `w`'s windows the running VM lacks, all or none.
     auto add(Vm& v, Window& w) -> bool;
@@ -350,6 +383,9 @@ private:
     std::vector<Vm> _vms;
     StorageVmLauncher* _launcher;
     std::chrono::milliseconds _retry;
+    std::chrono::milliseconds _heartbeat_interval;
+    std::uint32_t _heartbeat_misses;
+    std::chrono::milliseconds _heartbeat_grace;
     std::deque<StorageVmEvent> _events;
     StorageVmStats _stats;
     std::function<Clock::time_point()> _now{[] { return Clock::now(); }};

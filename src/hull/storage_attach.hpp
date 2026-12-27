@@ -34,6 +34,12 @@
 //   storage_lost       the relay dropped a stream (the storage VM's
 //                      controller hung up): hull connects again while the
 //                      storage VM is up.
+//   reconnecting       a controller with no stream while its storage VM
+//                      is up (a restarted storage VM has no controller
+//                      until helm prepares the function again and
+//                      delivers its key) is retried from poll(), backing
+//                      off from connect_retry to connect_retry_max;
+//                      next_connect() is when the agent's loop is due.
 //
 // A tenant uses one storage VM: a function on a second one is refused
 // (conflict), since each window pins the tenant's whole RAM there.
@@ -48,6 +54,7 @@
 #include <deque>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -127,6 +134,8 @@ struct StorageAttachConfig {
     std::filesystem::path run_dir{"/run/hull/storage"};  // relay-<n>/ per storage VM
     std::filesystem::path doorbell_dir{default_doorbell_dir};
     std::chrono::milliseconds connect_timeout{std::chrono::seconds{2}};
+    std::chrono::milliseconds connect_retry{100};
+    std::chrono::milliseconds connect_retry_max{std::chrono::seconds{2}};
 };
 
 struct StorageAttachStats {
@@ -168,6 +177,13 @@ public:
     // Functions detached whose windows the storage VM still holds. While
     // any are, the agent should call poll() on a short timer.
     [[nodiscard]] auto releasing() const -> std::size_t;
+    // Controllers of storage VM `number` with no stream to it.
+    [[nodiscard]] auto disconnected(std::uint8_t number) const -> std::size_t;
+    // When poll() should next retry a controller's connection, if any waits.
+    [[nodiscard]] auto next_connect() const -> std::optional<std::chrono::steady_clock::time_point>;
+    auto set_clock(std::function<std::chrono::steady_clock::time_point()> now) -> void {
+        _now = std::move(now);
+    }
     [[nodiscard]] auto stats() const noexcept -> const StorageAttachStats& { return _stats; }
 
 private:
@@ -175,6 +191,9 @@ private:
         VmId tenant{0};
         storage_relay::WindowTable windows;
         Fd doorbell;
+        bool connected{false};  // the relay has its storage stream
+        std::chrono::steady_clock::time_point next_try{};
+        std::chrono::milliseconds backoff{0};
     };
     struct Relay {
         std::uint8_t number{0};
@@ -207,6 +226,8 @@ private:
     std::vector<Relay> _relays;
     std::map<VmId, std::uint8_t> _tenant_vm;  // the storage VM each tenant uses
     StorageAttachStats _stats;
+    std::function<std::chrono::steady_clock::time_point()> _now{
+        [] { return std::chrono::steady_clock::now(); }};
 };
 
 }  // namespace ak::hull

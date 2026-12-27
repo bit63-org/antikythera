@@ -83,6 +83,8 @@ public:
         const std::scoped_lock lock{_mutex};
         return _lines;
     }
+    // While set, a CONNECT is refused: no controller listens there.
+    std::atomic<bool> refuse{false};
 
 private:
     auto serve() -> void {
@@ -97,6 +99,9 @@ private:
             char c = 0;
             while (::recv(peer.get(), &c, 1, 0) == 1 && c != '\n') {
                 line.push_back(c);
+            }
+            if (refuse.load()) {
+                continue;  // hung up with no answer
             }
             static_cast<void>(::send(peer.get(), "OK 1\n", 5, MSG_NOSIGNAL));
             const std::scoped_lock lock{_mutex};
@@ -385,5 +390,45 @@ BOOST_AUTO_TEST_CASE(a_controller_waits_for_a_storage_vm_that_is_down,
     BOOST_TEST(fs::exists(ak::hull::hybrid_vsock_port_path(h.vsock, 2049)));
     h.attach->poll();
     BOOST_TEST(h.attach->stats().relay_failures == 0U);
+    h.attach->close(e, 0x20);
+}
+
+// Task 11: after a restart the storage VM has no controller until helm
+// prepares the function again; hull keeps trying, backing off.
+BOOST_AUTO_TEST_CASE(a_controller_is_retried_until_the_storage_vm_serves_it,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    auto now = std::chrono::steady_clock::time_point{} + std::chrono::hours{1};
+    h.attach->set_clock([&now] { return now; });
+    h.up();
+    h.storage_vm.refuse = true;
+    const auto e = entry(1, 0);
+    BOOST_TEST_REQUIRE(h.attach->open(e, 0x20, h.zones).has_value());
+    BOOST_TEST(h.attach->stats().connect_failures == 1U);
+    BOOST_TEST(h.attach->disconnected(1) == 1U);
+    BOOST_TEST((h.attach->next_connect() == std::optional{now + 100ms}));
+    // Not before its time...
+    h.attach->poll();
+    BOOST_TEST(h.attach->stats().connect_failures == 1U);
+    // ...then again, waiting twice as long after each failure.
+    now += 100ms;
+    h.attach->poll();
+    BOOST_TEST(h.attach->stats().connect_failures == 2U);
+    BOOST_TEST((h.attach->next_connect() == std::optional{now + 200ms}));
+    h.storage_vm.refuse = false;
+    now += 200ms;
+    h.attach->poll();
+    BOOST_TEST(h.attach->stats().connects == 1U);
+    BOOST_TEST(h.attach->disconnected(1) == 0U);
+    BOOST_TEST(!h.attach->next_connect().has_value());
+    // A storage VM that goes leaves it disconnected, with nothing to try
+    // until it is back.
+    h.attach->on_event(ak::hull::StorageVmLost{.number = 1});
+    BOOST_TEST(h.attach->disconnected(1) == 1U);
+    BOOST_TEST(!h.attach->next_connect().has_value());
+    h.attach->on_event(
+        ak::hull::StorageVmUp{.number = 1, .restarted = true, .vsock_socket = h.vsock});
+    BOOST_TEST(h.attach->stats().connects == 2U);
+    BOOST_TEST(h.attach->disconnected(1) == 0U);
     h.attach->close(e, 0x20);
 }

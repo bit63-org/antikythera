@@ -3,10 +3,13 @@
 
 #include "hull/storage_vm_host.hpp"
 
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <string>
 #include <utility>
 #include <variant>
@@ -90,7 +93,65 @@ auto StorageVmHost::accept(Sideband& s) -> void {
     }
 }
 
+auto StorageVmHost::listen_heartbeat(std::uint8_t number, const fs::path& vsock) -> void {
+    auto listener = hybrid_vsock_listen(vsock, proto::storage_vm_heartbeat_port);
+    // The storage VM's VMM connects as its own UID: shared with its group,
+    // as the notify port is; the run directory keeps others out.
+    const auto gid = _vms->memory_gid(number);
+    const auto path = hybrid_vsock_port_path(vsock, proto::storage_vm_heartbeat_port);
+    if (!listener || !gid || ::chown(path.c_str(), static_cast<uid_t>(-1), *gid) != 0 ||
+        ::chmod(path.c_str(), 0660) != 0) {
+        // No beat can arrive: the supervisor fences the VM at its grace,
+        // and the next boot tries again.
+        ++_stats.heartbeat_failures;
+        return;
+    }
+    _heartbeats[number] = Heartbeat{.listener = std::move(*listener), .connection = Fd{}};
+}
+
+auto StorageVmHost::read_heartbeats() -> void {
+    for (auto& [number, h] : _heartbeats) {
+        // A new connection replaces the last (the storage VM redialled).
+        for (;;) {
+            const int fd =
+                ::accept4(h.listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (fd < 0) {
+                break;
+            }
+            h.connection = Fd{fd};
+            ++_stats.heartbeat_connections;
+        }
+        if (h.connection.get() < 0) {
+            continue;
+        }
+        std::array<std::byte, 64> buf{};
+        bool beat = false;
+        for (;;) {
+            const auto n = ::read(h.connection.get(), buf.data(), buf.size());
+            if (n > 0) {
+                beat = true;
+                continue;
+            }
+            if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+                h.connection = Fd{};  // hung up: it dials again, or misses its beats
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (beat) {
+            _vms->note_heartbeat(number);
+        }
+    }
+}
+
+auto StorageVmHost::take_faults() -> std::vector<helm::mailbox::HostFault> {
+    return std::exchange(_faults, {});
+}
+
 auto StorageVmHost::step() -> void {
+    read_heartbeats();
     (void)_vms->poll();
     for (const auto& e : _vms->take_events()) {
         if (const auto* up = std::get_if<StorageVmUp>(&e)) {
@@ -98,9 +159,17 @@ auto StorageVmHost::step() -> void {
                 ++_stats.claim_failures;  // its controllers' connects fail and say so
             }
             _up[up->number] = up->vsock_socket;
+            listen_heartbeat(up->number, up->vsock_socket);
         } else {
-            const auto number = std::get<StorageVmLost>(e).number;
+            const auto& lost = std::get<StorageVmLost>(e);
+            const auto number = lost.number;
             _up.erase(number);
+            _heartbeats.erase(number);
+            _faults.push_back(helm::mailbox::HostFault{
+                .code = helm::mailbox::FaultCode::device_lost,
+                .slot = lost.slot,
+                .detail = (std::uint64_t{static_cast<std::uint8_t>(lost.reason)} << 32U) |
+                          static_cast<std::uint32_t>(lost.wait_status)});
             for (auto& s : _sidebands) {
                 if (s.number == number) {
                     s.relays.clear();  // nothing of the old storage VM's stays joined
@@ -110,6 +179,13 @@ auto StorageVmHost::step() -> void {
         _attach->on_event(e);
     }
     _attach->poll();
+    // Recovered once every controller it serves has its stream back.
+    for (const auto& [number, _] : _up) {
+        if (_vms->state(number) == proto::StorageVmState::recovering &&
+            _attach->disconnected(number) == 0) {
+            _vms->note_recovered(number);
+        }
+    }
     for (auto& s : _sidebands) {
         accept(s);
         std::erase_if(s.relays, [](const std::unique_ptr<SidebandRelay>& r) { return !r->pump(); });
@@ -120,6 +196,10 @@ auto StorageVmHost::fds() const -> std::vector<int> {
     auto fds = _vms->exit_fds();
     const auto more = _attach->fds();
     fds.insert(fds.end(), more.begin(), more.end());
+    for (const auto& [_, h] : _heartbeats) {
+        fds.push_back(h.listener.get());
+        fds.push_back(h.connection.get());
+    }
     for (const auto& s : _sidebands) {
         if (s.listener) {
             fds.push_back(s.listener->fd());
@@ -139,7 +219,10 @@ auto StorageVmHost::timeout(std::chrono::milliseconds idle) const -> std::chrono
     if (_attach->releasing() > 0) {
         idle = std::min(idle, release_poll_interval);
     }
-    const auto at = _vms->retry_deadline();
+    auto at = _vms->retry_deadline();
+    if (const auto c = _attach->next_connect(); c && (!at || *c < *at)) {
+        at = c;
+    }
     if (!at) {
         return idle;
     }

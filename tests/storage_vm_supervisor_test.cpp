@@ -408,7 +408,7 @@ auto one(const char* file, std::uint64_t size) -> std::vector<MemoryZone> {
 
 struct Harness {
     Harness()
-        : supervisor{{.vms = {{.rule = {.number = 1, .cpus = {6, 7, 8}},
+        : supervisor{{.vms = {{.rule = {.number = 1, .cpus = {6, 7, 8}, .slot = 4},
                                .functions = {{.device_id = "ak-sv1-drive-0",
                                               .bdf = "0000:00:05.0",
                                               .iommu_group = 40},
@@ -612,6 +612,80 @@ BOOST_AUTO_TEST_CASE(an_exit_is_reaped_and_restarted_with_its_windows,
     BOOST_TEST(h.supervisor.window_holders(1, tenant_a) == 1U);
     h.supervisor.note_recovered(1);
     BOOST_TEST((h.supervisor.state(1) == std::optional{State::running}));
+}
+
+// Task 11: a storage VM that stops beating is fenced and restarted.
+BOOST_AUTO_TEST_CASE(a_silent_storage_vm_is_fenced,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    using std::chrono::seconds;
+    Harness h;
+    static_cast<void>(h.supervisor.poll());
+    h.supervisor.note_heartbeat(1);  // not booted yet: ignored
+    BOOST_TEST(h.supervisor.stats().heartbeats == 0U);
+    h.boot(1);
+    static_cast<void>(h.supervisor.take_events());
+    // The first beat may take the 60 s grace.
+    BOOST_TEST_REQUIRE(h.supervisor.retry_deadline().has_value());
+    BOOST_TEST((*h.supervisor.retry_deadline() > h.now + seconds{59}));
+    h.now += seconds{59};
+    static_cast<void>(h.supervisor.poll());
+    BOOST_TEST(h.supervisor.state(1).has_value());
+    h.supervisor.note_heartbeat(1);
+    // Then one every 5 s keeps it up...
+    for (int i = 0; i < 10; ++i) {
+        h.now += seconds{5};
+        static_cast<void>(h.supervisor.poll());
+        h.supervisor.note_heartbeat(1);
+    }
+    BOOST_TEST(h.supervisor.stats().fences == 0U);
+    BOOST_TEST(h.supervisor.state(1).has_value());
+    // ...and three missed fence it: killed, reaped, a fault to report.
+    h.now += seconds{15};
+    static_cast<void>(h.supervisor.poll());
+    BOOST_TEST(h.supervisor.state(1).has_value());  // at the limit, not past it
+    h.now += seconds{1};
+    BOOST_TEST(h.supervisor.poll());
+    BOOST_TEST(!h.supervisor.state(1).has_value());
+    BOOST_TEST(h.supervisor.stats().fences == 1U);
+    auto events = h.supervisor.take_events();
+    BOOST_TEST_REQUIRE(events.size() == 1U);
+    const auto& lost = std::get<StorageVmLost>(events[0]);
+    BOOST_TEST(lost.number == 1);
+    BOOST_TEST(lost.slot == 4);
+    BOOST_TEST((lost.reason == ak::hull::StorageVmLostReason::fenced));
+    // Restarted after the retry, with a fresh grace.
+    h.now += seconds{1};
+    static_cast<void>(h.supervisor.poll());
+    h.boot(1);
+    BOOST_TEST((h.supervisor.state(1) == std::optional{State::recovering}));
+    h.now += seconds{30};
+    static_cast<void>(h.supervisor.poll());
+    BOOST_TEST(h.supervisor.state(1).has_value());
+    // Storage VM 2 never booted: nothing has answered, so nothing fenced it.
+    BOOST_TEST(h.supervisor.stats().fences == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_planned_restart_relaunches_at_once,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    BOOST_TEST(!h.supervisor.restart(1));  // not launched yet
+    static_cast<void>(h.supervisor.poll());
+    h.boot(1);
+    BOOST_TEST(h.supervisor.open_window(1, tenant_a, one("/f", gib)).has_value());
+    static_cast<void>(h.supervisor.take_events());
+    const auto launches = h.launcher.launches.size();
+    BOOST_TEST(h.supervisor.restart(1));
+    BOOST_TEST(h.supervisor.stats().planned_restarts == 1U);
+    auto events = h.supervisor.take_events();
+    BOOST_TEST_REQUIRE(events.size() == 1U);
+    BOOST_TEST(
+        (std::get<StorageVmLost>(events[0]).reason == ak::hull::StorageVmLostReason::planned));
+    // No retry wait: the next poll launches it again, windows kept.
+    static_cast<void>(h.supervisor.poll());
+    BOOST_TEST(h.launcher.launches.size() == launches + 1);
+    h.boot(1);
+    BOOST_TEST((h.launcher.logs.at(1)->calls == std::vector<std::string>{"add 1 /f 1073741824"}));
+    BOOST_TEST(!h.supervisor.restart(9));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

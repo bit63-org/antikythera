@@ -189,6 +189,10 @@ auto StorageAttach::start(Relay& r) -> bool {
 }
 
 auto StorageAttach::stop(Relay& r) -> void {
+    for (auto& [_, c] : r.controllers) {
+        c.connected = false;
+        c.backoff = std::chrono::milliseconds{0};
+    }
     r.host.reset();
     r.process.reset();
     r.notify = Fd{};
@@ -253,22 +257,60 @@ auto StorageAttach::add(Relay& r, std::uint16_t function, const Controller& c) -
 }
 
 auto StorageAttach::connect(Relay& r, std::uint16_t function) -> void {
-    if (!r.vsock || !r.host) {
+    const auto it = r.controllers.find(function);
+    if (!r.vsock || !r.host || it == r.controllers.end()) {
         return;
     }
+    Controller& c = it->second;
+    c.connected = false;
+    // Until it works: from connect_retry, doubling to connect_retry_max.
+    const auto failed = [&] {
+        c.backoff = c.backoff.count() == 0 ? _config.connect_retry
+                                           : std::min(c.backoff * 2, _config.connect_retry_max);
+        c.next_try = _now() + c.backoff;
+    };
     auto stream = hybrid_vsock_connect(*r.vsock, storage_vm_controller_port(function),
                                        _config.connect_timeout);
     if (!stream) {
-        // The storage VM has no controller there yet (helm prepares it):
-        // the relay holds the tenant until a later storage_up.
+        // The storage VM has no controller there yet (helm prepares it,
+        // or prepares it again after a restart, and delivers the key):
+        // the relay holds the tenant, and poll() tries again.
         ++_stats.connect_failures;
+        failed();
         return;
     }
     if (!r.host->storage_up(function, stream->get())) {
         ++_stats.relay_failures;
+        failed();
         return;
     }
+    c.connected = true;
+    c.backoff = std::chrono::milliseconds{0};
     ++_stats.connects;
+}
+
+auto StorageAttach::disconnected(std::uint8_t number) const -> std::size_t {
+    const Relay* r = find(number);
+    if (r == nullptr) {
+        return 0;
+    }
+    return static_cast<std::size_t>(
+        std::ranges::count_if(r->controllers, [](const auto& kv) { return !kv.second.connected; }));
+}
+
+auto StorageAttach::next_connect() const -> std::optional<std::chrono::steady_clock::time_point> {
+    std::optional<std::chrono::steady_clock::time_point> soonest;
+    for (const auto& r : _relays) {
+        if (!r.vsock || !r.host) {
+            continue;
+        }
+        for (const auto& [_, c] : r.controllers) {
+            if (!c.connected && (!soonest || c.next_try < *soonest)) {
+                soonest = c.next_try;
+            }
+        }
+    }
+    return soonest;
 }
 
 auto StorageAttach::storage_up(Relay& r, const fs::path& vsock) -> void {
@@ -411,8 +453,10 @@ auto StorageAttach::on_event(const StorageVmEvent& event) -> void {
     r->vsock.reset();
     r->notify = Fd{};
     check_releases(*r);
-    if (r->host) {
-        for (const auto& [f, _] : r->controllers) {
+    for (auto& [f, c] : r->controllers) {
+        c.connected = false;
+        c.backoff = std::chrono::milliseconds{0};
+        if (r->host) {
             static_cast<void>(r->host->storage_down(f));
         }
     }
@@ -442,8 +486,11 @@ auto StorageAttach::poll() -> void {
                     ++_stats.tenant_closes;
                     break;
                 case sr::ControlType::storage_lost:
-                    if (r.controllers.contains(static_cast<std::uint16_t>(report.controller))) {
-                        connect(r, static_cast<std::uint16_t>(report.controller));
+                    if (const auto c =
+                            r.controllers.find(static_cast<std::uint16_t>(report.controller));
+                        c != r.controllers.end()) {
+                        c->second.backoff = std::chrono::milliseconds{0};
+                        connect(r, c->first);
                     }
                     break;
                 default:
@@ -452,6 +499,15 @@ auto StorageAttach::poll() -> void {
         }
         if (!alive) {
             stop(r);
+            continue;
+        }
+        if (r.vsock) {
+            const auto now = _now();
+            for (auto& [f, c] : r.controllers) {
+                if (!c.connected && now >= c.next_try) {
+                    connect(r, f);
+                }
+            }
         }
     }
 }

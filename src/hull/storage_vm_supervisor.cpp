@@ -337,7 +337,11 @@ auto JailedStorageVmLauncher::launch(const StorageVmRule& rule,
 
 StorageVmSupervisor::StorageVmSupervisor(StorageVmSupervisorConfig config,
                                          StorageVmLauncher& launcher)
-    : _launcher{&launcher}, _retry{config.retry} {
+    : _launcher{&launcher},
+      _retry{config.retry},
+      _heartbeat_interval{config.heartbeat_interval},
+      _heartbeat_misses{std::max<std::uint32_t>(config.heartbeat_misses, 1)},
+      _heartbeat_grace{config.heartbeat_grace} {
     for (auto& p : config.vms) {
         Vm v;
         v.plan = std::move(p);
@@ -363,9 +367,9 @@ auto StorageVmSupervisor::find(std::uint8_t number) const -> const Vm* {
     return nullptr;
 }
 
-auto StorageVmSupervisor::reap(Vm& v) -> void {
+auto StorageVmSupervisor::reap(Vm& v, StorageVmLostReason reason) -> void {
     v.vm->kill();
-    (void)v.vm->wait();
+    const auto waited = v.vm->wait();
     // Only now, with the VMM gone, may the drives' groups go back.
     v.vm->revoke_all();
     v.vm.reset();
@@ -374,9 +378,12 @@ auto StorageVmSupervisor::reap(Vm& v) -> void {
     for (auto& [_, w] : v.windows) {
         std::ranges::fill(w.in_vm, false);
     }
-    v.retry_at = _now() + _retry;
+    v.retry_at = reason == StorageVmLostReason::planned ? _now() : _now() + _retry;
     ++_stats.exits;
-    _events.emplace_back(StorageVmLost{.number = v.plan.rule.number});
+    _events.emplace_back(StorageVmLost{.number = v.plan.rule.number,
+                                       .slot = v.plan.rule.slot,
+                                       .reason = reason,
+                                       .wait_status = waited ? *waited : -waited.error()});
 }
 
 auto StorageVmSupervisor::memlock_for(const Vm& v, std::uint64_t extra) const -> std::uint64_t {
@@ -462,6 +469,7 @@ auto StorageVmSupervisor::poll() -> bool {
                 // An exit is seen by pidfd; a VM that is up answers info.
                 if (v.vm->booted()) {
                     v.booted = true;
+                    v.beat_due = now + _heartbeat_grace;
                     v.recovering = v.ever_up;
                     _events.emplace_back(StorageVmUp{.number = v.plan.rule.number,
                                                      .restarted = v.ever_up,
@@ -473,7 +481,11 @@ auto StorageVmSupervisor::poll() -> bool {
             }
             pollfd p{.fd = v.vm->pidfd(), .events = POLLIN, .revents = 0};
             if (::poll(&p, 1, 0) == 1 && (p.revents & POLLIN) != 0) {
-                reap(v);
+                reap(v, StorageVmLostReason::exited);
+                changed = true;
+            } else if (v.booted && now > v.beat_due) {
+                ++_stats.fences;
+                reap(v, StorageVmLostReason::fenced);
                 changed = true;
             }
             continue;
@@ -609,6 +621,25 @@ auto StorageVmSupervisor::note_recovered(std::uint8_t number) -> void {
     }
 }
 
+auto StorageVmSupervisor::note_heartbeat(std::uint8_t number) -> void {
+    Vm* v = find(number);
+    if (v == nullptr || !v->vm || !v->booted) {
+        return;
+    }
+    ++_stats.heartbeats;
+    v->beat_due = _now() + _heartbeat_interval * _heartbeat_misses;
+}
+
+auto StorageVmSupervisor::restart(std::uint8_t number) -> bool {
+    Vm* v = find(number);
+    if (v == nullptr || !v->vm) {
+        return false;
+    }
+    ++_stats.planned_restarts;
+    reap(*v, StorageVmLostReason::planned);
+    return true;
+}
+
 auto StorageVmSupervisor::exit_fds() const -> std::vector<int> {
     std::vector<int> out;
     for (const auto& v : _vms) {
@@ -622,8 +653,12 @@ auto StorageVmSupervisor::exit_fds() const -> std::vector<int> {
 auto StorageVmSupervisor::retry_deadline() const -> std::optional<Clock::time_point> {
     std::optional<Clock::time_point> soonest;
     for (const auto& v : _vms) {
-        if (!v.vm && v.retry_at && (!soonest || *v.retry_at < *soonest)) {
-            soonest = v.retry_at;
+        const auto at = !v.vm && v.retry_at ? v.retry_at
+                        : v.vm && v.booted
+                            ? std::optional{v.beat_due + std::chrono::milliseconds{1}}
+                            : std::nullopt;
+        if (at && (!soonest || *at < *soonest)) {
+            soonest = at;
         }
     }
     return soonest;

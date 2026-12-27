@@ -259,6 +259,15 @@ auto KvmHost::step() -> void {
     // answer is out.
     if (_storage != nullptr) {
         _storage->step();
+        // Each storage VM that went down is a host fault for helm
+        // (Requirement 7.6); one with no mailbox up is not told later.
+        for (const auto& f : _storage->take_faults()) {
+            ++_stats.storage_vm_restarts;
+            note("storage VM in slot " + std::to_string(f.slot) + " down, restarting");
+            if (_client) {
+                (void)_client->send_event(f);
+            }
+        }
     }
     _tenants->poll_exits();
     _tenants->poll_detaches();

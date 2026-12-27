@@ -1634,6 +1634,9 @@ auto HelmDaemon::handle(Item& item) -> void {
         if (kept && _config.card_updater != nullptr &&
             !proto::detail::all_zero(power->policy.keep_image)) {
             card_kept = _config.card_updater->keep(power->policy.keep_image, now());
+            if (card_kept && _config.on_card_kept) {
+                _config.on_card_kept(*card_kept);
+            }
         }
         // A kvm host's running helm disk slot next: its digests are a
         // hull UKI's and a helm guest image's.
@@ -1666,14 +1669,21 @@ auto HelmDaemon::handle(Item& item) -> void {
         // The card's own image: written to the inactive slot, booted at
         // the next host power cycle; nothing restarts now (Requirement
         // 4.6). The host's assignment is untouched.
-        bool ok = _config.card_images != nullptr && _config.card_updater != nullptr &&
-                  _config.card_images->offer(card->assignment, card->frame) == PolicyVerdict::kept;
+        const auto verdict = _config.card_images != nullptr && _config.card_updater != nullptr
+                                 ? _config.card_images->offer(card->assignment, card->frame)
+                                 : PolicyVerdict::none;
+        bool ok = verdict == PolicyVerdict::kept;
         if (ok) {
             const auto r = _config.card_updater->apply(
                 proto::boot_image_descriptor(card->frame),
                 objstore::ObjectStore::Clock::now() + _config.card_fetch_timeout);
             ok = r == CardUpdateResult::written || r == CardUpdateResult::rearmed ||
                  r == CardUpdateResult::current;
+            if (_config.on_card_image) {
+                _config.on_card_image(r);
+            }
+        } else if (_config.on_card_image) {
+            _config.on_card_image(std::unexpected(verdict));
         }
         const std::scoped_lock lock{_inbox_mutex};
         ++(ok ? _stats.card_images : _stats.card_images_refused);

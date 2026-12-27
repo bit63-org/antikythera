@@ -480,7 +480,8 @@ BOOST_AUTO_TEST_CASE(mistakes_name_their_line) {
     BOOST_TEST(contains(error_of(at_end("command-timeout-ms 5s")), "bad milliseconds"));
     BOOST_TEST(contains(error_of(at_end("host")), "host needs ARGV"));
     BOOST_TEST(contains(error_of(at_end("slot 1 /s 0x08 0x12 8 11 /bin/b")), "duplicate slot 1"));
-    BOOST_TEST(contains(error_of(at_end("slot 2 /s 0x08 0x12 8 11")), "slot needs"));
+    BOOST_TEST(contains(error_of(at_end("slot 2 /s 0x08 0x12 8")), "slot needs"));
+    BOOST_TEST(contains(error_of(at_end("slot 2 /s 0x08 0x12 8 11")), "init runs boards"));
     BOOST_TEST(contains(error_of(at_end("slot 256 /s 0x08 0x12 8 11 /bin/b")), "bad slot number"));
     BOOST_TEST(contains(error_of(at_end("slot 2 /s 0x80 0x12 8 11 /bin/b")), "bus addresses"));
     BOOST_TEST(contains(error_of(at_end("slot 2 /s 0x08 0x08 8 11 /bin/b")), "bus addresses"));
@@ -592,6 +593,15 @@ BOOST_AUTO_TEST_CASE(bmc_directives_parse) {
 
     const std::string redfish = "bmc-redfish 10.0.0.2:443\nbmc-ca /etc/ak/bmc.pem\n";
     BOOST_TEST(helm::parse_helm_config(base + bf2 + redfish).has_value());
+    // A board the card's init runs: a socket and no ARGV, on a card only.
+    const std::string init_board = "slot 2 /run/ak/oar-net.sock 0x08 0x11 8 10\n";
+    auto boards = helm::parse_helm_config(base + bf2 + redfish + init_board);
+    BOOST_REQUIRE_MESSAGE(boards.has_value(), (boards ? std::string{} : boards.error()));
+    BOOST_TEST(boards->slots.at(2).process.argv.empty());
+    BOOST_TEST(boards->slots.at(2).process.ready_path == "/run/ak/oar-net.sock");
+    BOOST_TEST(contains(error_of(base + init_board), "only profile bluefield2's init runs boards"));
+    BOOST_TEST(contains(error_of(base + bf2 + redfish + "slot 2 run/x.sock 0x08 0x11 8 10\n"),
+                        "slot SOCKET must be an absolute path"));
     BOOST_TEST(contains(error_of(base + bf2 + "bmc-redfish 10.0.0.2:443\n"),
                         "bmc-redfish without bmc-ca or bmc-pin"));
     BOOST_TEST(contains(error_of(base + bf2 + "bmc-redfish 10.0.0.2:443\nbmc-ipmi 10.0.0.2:623\n"),

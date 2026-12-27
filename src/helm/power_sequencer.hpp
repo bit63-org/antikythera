@@ -36,6 +36,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <sys/types.h>
 #include <vector>
 
@@ -162,14 +163,29 @@ struct ProcessSpec {
     std::filesystem::path ready_path;
 };
 
+// The inode of the listening unix socket bound to `path` in `text`, a
+// /proc/net/unix listing (`Num RefCount Protocol Flags Type St Inode
+// Path`, Flags with __SO_ACCEPTCON 0x10000), or nullopt if none listens.
+[[nodiscard]] auto listening_socket_inode(std::string_view text, const std::filesystem::path& path)
+    -> std::optional<std::uint64_t>;
+
 // harbor's Backplane: slot power is a board process, link-ready is that
 // process alive with its ready_path present, and releasing the host
 // launches the L1 QEMU. Power-off sends SIGTERM, waits up to `grace`, then
 // SIGKILLs, and always reaps the process.
+//
+// A slot with no argv but a ready_path is a board someone else runs (a
+// BlueField-2's ak-card-init, which restarts it): powering it on or off
+// changes nothing. It is link-ready while a socket listens on its
+// ready_path (/proc/net/unix: a dead role's socket file stays behind),
+// and a different listening socket than last time, a role restarted
+// between two checks, reads as one not-ready so the sequencer recovers
+// the slot and helm opens the new sideband.
 class ProcessBackplane final : public Backplane {
 public:
     ProcessBackplane(std::map<SlotNumber, ProcessSpec> slots, ProcessSpec host,
-                     std::chrono::milliseconds grace = std::chrono::seconds{5});
+                     std::chrono::milliseconds grace = std::chrono::seconds{5},
+                     std::filesystem::path proc_net_unix = "/proc/net/unix");
     ProcessBackplane(const ProcessBackplane&) = delete;
     auto operator=(const ProcessBackplane&) -> ProcessBackplane& = delete;
     ProcessBackplane(ProcessBackplane&&) = delete;
@@ -188,6 +204,7 @@ private:
     struct Running {
         ProcessSpec spec;
         pid_t pid{-1};
+        std::optional<std::uint64_t> listener;  // an external board's socket, last seen
     };
 
     auto start(Running& r) -> bool;
@@ -197,6 +214,7 @@ private:
     std::map<SlotNumber, Running> _slots;
     Running _host;
     std::chrono::milliseconds _grace;
+    std::filesystem::path _proc_net_unix;
 };
 
 }  // namespace ak::helm

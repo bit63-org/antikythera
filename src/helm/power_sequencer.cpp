@@ -8,8 +8,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -193,11 +198,61 @@ auto PowerSequencer::shutdown() -> void {
 // ---- ProcessBackplane ------------------------------------------------------
 
 ProcessBackplane::ProcessBackplane(std::map<SlotNumber, ProcessSpec> slots, ProcessSpec host,
-                                   std::chrono::milliseconds grace)
-    : _host{.spec = std::move(host), .pid = -1}, _grace{grace} {
+                                   std::chrono::milliseconds grace,
+                                   std::filesystem::path proc_net_unix)
+    : _host{.spec = std::move(host), .pid = -1, .listener = {}},
+      _grace{grace},
+      _proc_net_unix{std::move(proc_net_unix)} {
     for (auto& [slot, spec] : slots) {
-        _slots.emplace(slot, Running{.spec = std::move(spec), .pid = -1});
+        _slots.emplace(slot, Running{.spec = std::move(spec), .pid = -1, .listener = {}});
     }
+}
+
+auto listening_socket_inode(std::string_view text, const std::filesystem::path& path)
+    -> std::optional<std::uint64_t> {
+    constexpr std::uint32_t accept_con = 0x10000;  // __SO_ACCEPTCON: listening
+    const auto want = path.string();
+    std::optional<std::uint64_t> found;
+    bool header = true;
+    while (!text.empty()) {
+        const auto eol = std::min(text.find('\n'), text.size());
+        const auto line = text.substr(0, eol);
+        text.remove_prefix(std::min(eol + 1, text.size()));
+        if (std::exchange(header, false)) {
+            continue;
+        }
+        // Num: RefCount Protocol Flags Type St Inode [Path]
+        std::array<std::string_view, 8> f{};
+        std::size_t n = 0;
+        auto rest = line;
+        while (n < f.size() && !rest.empty()) {
+            const auto start = rest.find_first_not_of(' ');
+            if (start == std::string_view::npos) {
+                break;
+            }
+            rest.remove_prefix(start);
+            // The path is the rest of the line: it may hold spaces.
+            const auto end =
+                n + 1 == f.size() ? rest.size() : std::min(rest.find(' '), rest.size());
+            f[n++] = rest.substr(0, end);
+            rest.remove_prefix(end);
+        }
+        if (n != f.size() || f[7] != want) {
+            continue;
+        }
+        std::uint32_t flags = 0;
+        std::uint64_t inode = 0;
+        const auto [fp, fe] = std::from_chars(f[3].data(), f[3].data() + f[3].size(), flags, 16);
+        const auto [ip, ie] = std::from_chars(f[6].data(), f[6].data() + f[6].size(), inode);
+        if (fe != std::errc{} || fp != f[3].data() + f[3].size() || ie != std::errc{} ||
+            ip != f[6].data() + f[6].size()) {
+            continue;
+        }
+        if ((flags & accept_con) != 0) {
+            found = inode;
+        }
+    }
+    return found;
 }
 
 ProcessBackplane::~ProcessBackplane() {
@@ -207,7 +262,19 @@ ProcessBackplane::~ProcessBackplane() {
     }
 }
 
+namespace {
+
+// Run by the card's init, not by helm.
+auto external(const ProcessSpec& spec) -> bool {
+    return spec.argv.empty() && !spec.ready_path.empty();
+}
+
+}  // namespace
+
 auto ProcessBackplane::start(Running& r) -> bool {
+    if (external(r.spec)) {
+        return true;
+    }
     if (alive(r)) {
         return true;
     }
@@ -282,10 +349,24 @@ auto ProcessBackplane::set_slot_power(SlotNumber slot, bool on) -> bool {
 
 auto ProcessBackplane::link_ready(SlotNumber slot) -> bool {
     const auto it = _slots.find(slot);
+    std::error_code ec;
+    if (it != _slots.end() && external(it->second.spec)) {
+        auto& r = it->second;
+        std::ifstream in{_proc_net_unix, std::ios::binary};
+        const std::string text{std::istreambuf_iterator<char>{in},
+                               std::istreambuf_iterator<char>{}};
+        const auto inode = listening_socket_inode(text, r.spec.ready_path);
+        if (!inode) {
+            r.listener.reset();
+            return false;
+        }
+        const bool same = !r.listener || *r.listener == *inode;
+        r.listener = inode;
+        return same;
+    }
     if (it == _slots.end() || !alive(it->second)) {
         return false;
     }
-    std::error_code ec;
     return it->second.spec.ready_path.empty() ||
            std::filesystem::exists(it->second.spec.ready_path, ec);
 }

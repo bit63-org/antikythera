@@ -211,6 +211,11 @@
 //                               SOCK_SEQPACKET sideband socket it listens on
 //                               once ready, and both ends' 7-bit bus
 //                               addresses and MCTP EIDs (helm's first).
+//                               On profile bluefield2 ARGV may be left out:
+//                               the card's init (ak-card-init) runs the
+//                               board in its own cgroup and restarts it,
+//                               and the slot is link-ready while SOCKET
+//                               exists
 //                               On profile kvm SOCKET is vsock:PORT, the
 //                               vsock port hull joins to that board
 //                               (1025 + its place in hull.conf), and there

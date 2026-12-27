@@ -287,6 +287,9 @@ public:
         if (auto bmc = check_bmc(); !bmc) {
             return std::unexpected(bmc.error());
         }
+        if (auto boards = check_init_boards(); !boards) {
+            return std::unexpected(boards.error());
+        }
         if (_config.controller_name.empty()) {
             _config.controller_name = _config.controller_host;
         }
@@ -366,6 +369,19 @@ private:
         }
         if (!_config.card_device && !_config.card_facts) {
             return std::unexpected("profile bluefield2 without card-device or card-facts");
+        }
+        return {};
+    }
+
+    // A slot with no ARGV is a board ak-card-init runs in its own cgroup
+    // (bluefield2-control-card design "Budgets"): only a card has one.
+    [[nodiscard]] auto check_init_boards() const -> std::expected<void, std::string> {
+        for (const auto& [n, entry] : _config.slots) {
+            if (!entry.vsock_port && entry.process.argv.empty() &&
+                _config.profile != proto::Profile::bluefield2) {
+                return std::unexpected("slot " + std::to_string(n) +
+                                       " has no ARGV: only profile bluefield2's init runs boards");
+            }
         }
         return {};
     }
@@ -627,10 +643,12 @@ private:
     }
 
     auto slot(const std::vector<std::string_view>& w) -> std::expected<void, std::string> {
-        // kvm: the sideband is a vsock port and hull runs the board.
+        // kvm: the sideband is a vsock port and hull runs the board. A
+        // socket path with no ARGV is a board the card's init runs
+        // (bluefield2 only, checked once the profile is known).
         const bool vsock = w.size() >= 3 && w[2].starts_with(vsock_prefix);
-        if (w.size() < slot_fixed_words || (w.size() == slot_fixed_words && !vsock)) {
-            return fail("slot needs N SOCKET ADDR PEER_ADDR EID PEER_EID ARGV...");
+        if (w.size() < slot_fixed_words) {
+            return fail("slot needs N SOCKET ADDR PEER_ADDR EID PEER_EID [ARGV...]");
         }
         if (vsock && w.size() != slot_fixed_words) {
             return fail("a vsock slot takes no ARGV (hull runs the board)");
@@ -659,7 +677,9 @@ private:
             if (!port || *port == 0) {
                 return fail("bad sideband vsock port '" + std::string{w[2]} + "'");
             }
-        } else if (!w[slot_fixed_words].starts_with('/')) {
+        } else if (!w[2].starts_with('/')) {
+            return fail("slot SOCKET must be an absolute path or vsock:PORT");
+        } else if (w.size() > slot_fixed_words && !w[slot_fixed_words].starts_with('/')) {
             return fail("slot ARGV[0] must be an absolute path");
         }
         SlotEntry entry{.address = {.local_addr = *addr,

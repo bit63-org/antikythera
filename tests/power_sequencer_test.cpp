@@ -7,16 +7,20 @@
 #define BOOST_TEST_MODULE power_sequencer_test
 #include <boost/test/unit_test.hpp>
 
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <csignal>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -312,6 +316,66 @@ BOOST_AUTO_TEST_CASE(harbor_boots_board_processes_then_the_host,
     seq.shutdown();
     BOOST_TEST(!backplane.host_pid().has_value());
     BOOST_TEST(!backplane.slot_pid(slot_a).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(listening_sockets_are_found_in_proc_net_unix) {
+    const std::string text =
+        "Num       RefCount Protocol Flags    Type St Inode Path\n"
+        "0000000028617cac: 00000002 00000000 00010000 0005 01  2206 /run/oar-net.sock\n"
+        "000000001120a30c: 00000003 00000000 00000000 0005 03  2207 /run/oar-net.sock\n"
+        "000000001120a30d: 00000002 00000000 00010000 0001 01  3001 /run/a b.sock\n"
+        "000000001120a30e: 00000002 00000000 00000000 0001 01  3002 /run/stale.sock\n"
+        "garbage\n";
+    BOOST_TEST((ak::helm::listening_socket_inode(text, "/run/oar-net.sock") == 2206U));
+    BOOST_TEST((ak::helm::listening_socket_inode(text, "/run/a b.sock") == 3001U));
+    BOOST_TEST(!ak::helm::listening_socket_inode(text, "/run/stale.sock").has_value());
+    BOOST_TEST(!ak::helm::listening_socket_inode(text, "/run/none.sock").has_value());
+    BOOST_TEST(!ak::helm::listening_socket_inode("", "/run/oar-net.sock").has_value());
+}
+
+BOOST_AUTO_TEST_CASE(a_board_init_runs_is_ready_while_its_socket_listens,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    TempDir dir;
+    const auto ready = dir.path / "oar-net.sock";
+    std::map<SlotNumber, ProcessSpec> slots;
+    slots.emplace(slot_a, ProcessSpec{.argv = {}, .ready_path = ready});
+    ProcessBackplane backplane{std::move(slots), ProcessSpec{}, grace};
+    const auto listen_on = [&] {
+        std::filesystem::remove(ready);
+        const int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            throw std::runtime_error{"socket"};
+        }
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const auto p = ready.string();
+        BOOST_REQUIRE(p.size() < sizeof addr.sun_path);
+        std::memcpy(addr.sun_path, p.data(), p.size());
+        BOOST_REQUIRE(::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) == 0);
+        BOOST_REQUIRE(::listen(fd, 1) == 0);
+        return fd;
+    };
+    // Power is not helm's to give: on and off both succeed, change
+    // nothing, and leave the socket alone.
+    BOOST_TEST(backplane.set_slot_power(slot_a, true));
+    BOOST_TEST(!backplane.link_ready(slot_a));
+    const int first = listen_on();
+    BOOST_TEST(backplane.link_ready(slot_a));
+    BOOST_TEST(backplane.set_slot_power(slot_a, false));
+    BOOST_TEST(backplane.link_ready(slot_a));
+    BOOST_TEST(!backplane.slot_pid(slot_a).has_value());
+    // The role dies: its socket file stays, nobody listens.
+    ::close(first);
+    BOOST_TEST(std::filesystem::exists(ready));
+    BOOST_TEST(!backplane.link_ready(slot_a));
+    const int second = listen_on();
+    BOOST_TEST(backplane.link_ready(slot_a));
+    // Restarted between two checks: one not-ready, then ready again.
+    const int third = listen_on();
+    ::close(second);
+    BOOST_TEST(!backplane.link_ready(slot_a));
+    BOOST_TEST(backplane.link_ready(slot_a));
+    ::close(third);
 }
 
 BOOST_AUTO_TEST_CASE(a_stale_ready_file_does_not_count,

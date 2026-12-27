@@ -265,10 +265,16 @@ l1_args() {
         -device "intel-iommu,intremap=on,caching-mode=on,device-iotlb=off,aw-bits=48"
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=${KVM_FW_CODE}"
         -drive "if=pflash,format=raw,unit=1,file=${run}/vars.fd"
+        # iommu_platform=on (modern devices only, hence disable-legacy):
+        # hull passes both functions through to the helm guest by VFIO,
+        # so they DMA to IOVAs (the guest's physical addresses) that only
+        # the IOMMU maps to L1 memory. A QEMU virtio device bypasses the
+        # vIOMMU unless told otherwise; the helm guest's first read of
+        # its disk then never completes.
         -netdev "user,id=ctl"
-        -device "virtio-net-pci,netdev=ctl,mac=${control_mac},bus=pcie.0,addr=0x3"
+        -device "virtio-net-pci,netdev=ctl,mac=${control_mac},bus=pcie.0,addr=0x3,disable-legacy=on,iommu_platform=on"
         -drive "file=${run}/helm-disk.img,format=raw,if=none,id=helm"
-        -device "virtio-blk-pci,drive=helm,bus=pcie.0,addr=0x4"
+        -device "virtio-blk-pci,drive=helm,bus=pcie.0,addr=0x4,disable-legacy=on,iommu_platform=on"
         -display none -no-reboot -monitor none
         -serial "file:${run}/console.log"
     )

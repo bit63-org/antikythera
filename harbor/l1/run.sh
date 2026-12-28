@@ -218,6 +218,10 @@ if [[ -n "${rendered}" ]]; then
         [[ -S "${sock}" ]] || die "function socket ${sock} does not exist (is its board process running?)"
     done < <(grep -oE '"path":"[^"]+"' "${dir}/qemu.args" | cut -d'"' -f4)
     args+=("${devices[@]}")
+    # QMP for harbor/board.py, which hot-plugs a slot's functions again
+    # after helm power-cycles it (fault injection, task 10).
+    rm -f "${dir}/qmp.sock"
+    args+=(-qmp "unix:${dir}/qmp.sock,server=on,wait=off")
     # Foreground: helm is this process's parent and holds the host by
     # signalling it, so QEMU must be this process, not a daemon.
     for ((i = 0; i < ${#args[@]}; i++)); do

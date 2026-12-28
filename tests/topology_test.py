@@ -258,6 +258,29 @@ class RenderTest(unittest.TestCase):
         self.assertEqual({line.split("--port ")[1].split()[0] for line in nets}, {"6081"})
         self.assertIn("--server-id 42", nets[0])
 
+    def test_faults_put_every_board_under_the_slot_wrapper(self):
+        plain = topology.render(parse(SPLIT), "srv1", pathlib.Path("/tmp/r"), pathlib.Path("/b"), KEY,
+                                pathlib.Path("/r"), pathlib.Path("/d"))
+        self.assertFalse([n for n in plain if n.endswith(".devices")])
+        files = topology.render(parse(SPLIT), "srv1", pathlib.Path("/tmp/r"), pathlib.Path("/b"), KEY,
+                                pathlib.Path("/r"), pathlib.Path("/d"), faults=True)
+        slots = [line.split() for line in files["helm.conf"].splitlines() if line.startswith("slot ")]
+        self.assertEqual(len(slots), 2)
+        for w in slots:
+            name = pathlib.Path(w[2]).name.removesuffix("-sideband.sock")
+            # helm dials the wrapper's socket; the board listens on its own.
+            self.assertEqual(w[2], f"/tmp/r/{name}-sideband.sock")
+            board = w.index(str(HARBOR / "board.py"))
+            self.assertEqual(w[board + 1:board + 6], ["--name", name, "--dir", "/tmp/r", "--"])
+            self.assertEqual(w[w.index("--sideband") + 1], f"/tmp/r/{name}-board.sock")
+            # Still inside the server's namespace: dcnet exec comes first.
+            self.assertLess(w.index("exec"), board)
+        net0 = [json.loads(line) for line in files["net0.devices"].splitlines()]
+        self.assertEqual([d["id"] for d in net0], ["net0-f1", "net0-f0"])  # function 0 last
+        self.assertTrue(net0[1]["multifunction"])
+        self.assertEqual(net0[1]["socket"]["path"], "/tmp/r/net0-f0.sock")
+        self.assertEqual([json.loads(line)["id"] for line in files["net1.devices"].splitlines()], ["net1-f0"])
+
     def test_hull_conf(self):
         hull = self.render(SPLIT)["hull.conf"].splitlines()
         body = [line for line in hull if not line.startswith("#")]

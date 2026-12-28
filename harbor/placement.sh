@@ -23,11 +23,14 @@
 # slots off), check nothing it started is left running, and take the
 # datacenter network down. Exits non-zero on any failure (Requirement 6.1).
 #
-# Usage: harbor/placement.sh [--keep] [TOPOLOGY...]
+# Usage: harbor/placement.sh [--keep] [--faults] [TOPOLOGY...]
 #   TOPOLOGY  topology files (default: harbor/topologies/combined.topo,
 #             split.topo and two-server.topo, one after the other); the
 #             servers of one file run side by side
 #   --keep    leave the last file's servers running for inspection
+#   --faults  run every board under harbor/board.py and, once a file's
+#             checks pass, inject faults on each server (harbor/faults.sh,
+#             task 10: kill a board, drop a sideband, hang a reset)
 #
 # Needs: ak-helm, ak-oar-net, ak-oar-blk and hull-init built with
 # -DAK_VFIO_USER=ON in $AK_BUILD_DIR, harbor/check-host.sh passing (with
@@ -36,12 +39,16 @@
 set -euo pipefail
 # shellcheck source=harbor/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=harbor/faults.sh
+source "$(dirname "${BASH_SOURCE[0]}")/faults.sh"
 
 keep=0
+faults=0
 topologies=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --keep) keep=1; shift ;;
+        --faults) faults=1; shift ;;
         -h | --help) usage_from_header "${BASH_SOURCE[0]}"; exit 0 ;;
         -*) die "unknown argument: $1" ;;
         *) topologies+=("$1"); shift ;;
@@ -143,8 +150,11 @@ start_server() {
     pub="$(openssl pkey -in "${dir}/controller-ed25519.pem" -pubout -outform DER |
            tail -c 32 | od -An -tx1 | tr -d ' \n')"
 
+    local extra=()
+    [[ "${faults}" -eq 1 ]] && extra=(--faults)
     "${HARBOR_DIR}/topology.py" render "${topo}" --server "${server}" --dir "${dir}" \
-        --bin-dir "${bin_dir}" --controller-key "1:${pub}" --dcnet "${dcnet}" --dc-dir "${dc_dir}"
+        --bin-dir "${bin_dir}" --controller-key "1:${pub}" --dcnet "${dcnet}" --dc-dir "${dc_dir}" \
+        "${extra[@]}"
     if "${bin_dir}/ak-helm" --check "${dir}/helm.conf" >/dev/null 2>&1; then
         echo "PASS  ${server}: ak-helm --check accepts the rendered helm.conf"
     else
@@ -264,7 +274,7 @@ check_l0() {
 # check_l1 SERVER: the PCIe tree and hull's init.
 check_l1() {
     local server="$1" dir="${render_dirs[$1]}"
-    l1 "${server}" 'rm -rf topology && mkdir -p topology'
+    l1 "${server}" 'sudo rm -rf topology && mkdir -p topology'
     scp "${common_opts[@]}" -P "$(placement_value "${server}" ssh_port)" "${HARBOR_DIR}/l1/topology-check.sh" \
         "${dir}/expect" "${dir}/hull.conf" "${dir}/server-id" \
         "${bin_dir}/hull-init" harbor@127.0.0.1:topology/ >/dev/null
@@ -297,6 +307,14 @@ run_topology() {
     "${dcnet}" check --dir "${dc_dir}" || status=1
     for s in "${servers[@]}"; do
         check_l1 "${s}"
+    done
+    [[ "${faults}" -eq 1 ]] || return 0
+    if [[ "${status}" -ne 0 ]]; then
+        echo "FAIL  ${name}: no faults injected, the placement checks already failed"
+        return
+    fi
+    for s in "${servers[@]}"; do
+        faults_run "${s}"
     done
 }
 

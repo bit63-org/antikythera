@@ -331,6 +331,10 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME topology_test
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/topology_test.py -v)
   set_tests_properties(topology_test PROPERTIES TIMEOUT 60)
+  # harbor's slot wrapper for fault injection (harbor-virt-on-virt task 10).
+  add_test(NAME harbor_board_test
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/harbor_board_test.py -v)
+  set_tests_properties(harbor_board_test PROPERTIES TIMEOUT 120)
   # harbor's bluefield2 mode (bluefield2-control-card task 10): ak-bmc-sim
   # over TLS on loopback, and the two VMs' QEMU command lines.
   add_test(NAME bmc_sim_test

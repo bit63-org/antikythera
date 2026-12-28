@@ -5,9 +5,12 @@
 # Requirement 6.2, task 9): phase 1 (the emulated backplane), phase 2
 # (passthrough to an L2 guest, hot-plug and unplug), the placement run
 # (combined and split on one server, then two servers on the datacenter
-# bridge, task 7), and phases 3-5 (task 8: the lifecycle through helm and
-# hull, a volume, and two servers' tenants talking over br-dc). Each is its own single command that sets up, checks and
-# tears down (Requirement 6.1).
+# bridge, task 7), fault injection on the split placement (task 10: a
+# board killed, a sideband pulled, a reset that hangs once and one that
+# never ends), and phases 3-5 (task 8: the lifecycle through helm and
+# hull, a volume, and two servers' tenants talking over br-dc). Each is
+# its own single command that sets up, checks and tears down
+# (Requirement 6.1).
 #
 # Needs nested KVM, so a harbor host as a self-hosted runner labelled
 # `harbor`; skipped until the repository variable AK_HARBOR_RUNNER is
@@ -24,11 +27,14 @@ on:
       - "harbor/check-host.sh"
       - "harbor/dcnet.sh"
       - "harbor/deps.sh"
+      - "harbor/qemu-patches/**"
       - "harbor/lib.sh"
       - "harbor/l1/**"
       - "harbor/phase1.sh"
       - "harbor/phase2.sh"
       - "harbor/placement.sh"
+      - "harbor/board.py"
+      - "harbor/faults.sh"
       - "harbor/phase3.sh"
       - "harbor/phase4.sh"
       - "harbor/phase5.sh"
@@ -79,7 +85,7 @@ jobs:
       # against their pins again).
       - name: Pins
         id: pins
-        run: echo "key=$(grep -E '^(QEMU_PIN_|L1_IMAGE_NAME)' harbor/lib.sh | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: echo "key=$({ grep -E '^(QEMU_PIN_|L1_IMAGE_NAME)' harbor/lib.sh; cat harbor/qemu-patches/*.patch; } | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - name: Cache QEMU and the L1 image
         uses: actions/cache@v4
@@ -136,6 +142,10 @@ jobs:
         if: success() || failure()
         run: ${HARBOR_AS} harbor/placement.sh
 
+      - name: Faults (kill a board, drop a sideband, hang a reset)
+        if: success() || failure()
+        run: ${HARBOR_AS} harbor/placement.sh --faults harbor/topologies/split.topo
+
       - name: Phase 3 (lifecycle through helm and hull)
         if: success() || failure()
         run: ${HARBOR_AS} harbor/phase3.sh --keys "$RUNNER_TEMP/harbor-keys"
@@ -159,6 +169,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: harbor-phases-logs
+          include-hidden-files: true  # the run directory is harbor/.run
           path: |
             harbor/.run/**/*.log
             harbor/.run/**/qemu.cmdline

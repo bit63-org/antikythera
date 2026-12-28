@@ -36,7 +36,8 @@
 #              linux{aa64,x64}.efi.stub)
 #   --pack     ak-card-pack to run (default BIN_DIR/ak-card-pack)
 #   --init-extra  lines appended to card/init.conf, such as the `link` and
-#              `address` lines naming a machine's ports (harbor's card VM)
+#              `address` lines naming a machine's ports (harbor's card VM); a
+#              `roles PART` line there replaces card/init.conf's for PART
 #   --overlay  a directory copied over the root before it is sealed:
 #              harbor's card VM puts its throwaway certificates and card
 #              facts there; a production image has none
@@ -161,6 +162,11 @@ conf="${root}/etc/ak-card/init.conf"
 cp "${card_dir}/init.conf" "${conf}"
 if [[ -n "${init_extra}" ]]; then
     [[ -f "${init_extra}" ]] || die "--init-extra ${init_extra}: no such file"
+    # A `roles PART` line there replaces card/init.conf's line for PART
+    # (init takes one line per part).
+    while read -r word part _; do
+        [[ "${word}" == roles ]] && sed -i "/^roles ${part}\( \|\$\)/d" "${conf}"
+    done <"${init_extra}"
     cat "${init_extra}" >>"${conf}"
 fi
 

@@ -18,6 +18,12 @@
 #         without controller.port, BF2_CONTROLLER_PORT, default 7443),
 #         and one NIC per host-side function, each standing in for the
 #         function's representor
+#   data  the split placement's data card (task 12), once harbor/
+#         bluefield2.sh has installed it (RUN_DIR/data-card): the same card
+#         image on its own eMMC copy, its variables saying AkPlacement=data,
+#         the guest NIC functions (which then leave the card VM) and its
+#         end of the direct cable. It is slot-powered like the card: the
+#         card's start and stop start and stop it too
 #   host  the server's L1: q35 with an emulated IOMMU, OVMF, the host port
 #         first in boot order (helm's UEFI HTTP Boot), the mailbox function
 #         on a root port of its own so hull can bind it to vfio-pci, and the
@@ -31,7 +37,11 @@
 # is a QMP device_add on a spare root port of the host, connected to one of
 # the card's spare NICs, which listen from boot.
 #
-# Usage: harbor/bf2/vm.sh RUN_DIR card|host start|stop|restart|cmdline
+# The direct cable between the two cards is one more NIC pair, card p1 to
+# data p1 (run/dac.sock, the card's end listening), present on the card
+# whether or not a data card is installed.
+#
+# Usage: harbor/bf2/vm.sh RUN_DIR card|data|host start|stop|restart|cmdline
 #   RUN_DIR  written by `harbor/bluefield2.sh prepare` (its bf2.env)
 #   start    run QEMU in the background (no-op when it is running)
 #   stop     quit QEMU (no-op when it is not running)
@@ -50,7 +60,7 @@ run="$1" vm="$2" action="$3"
 [[ -f "${run}/bf2.env" ]] || die "${run}/bf2.env missing (harbor/bluefield2.sh prepare)"
 # shellcheck source=/dev/null
 source "${run}/bf2.env"
-[[ "${vm}" == card || "${vm}" == host ]] || die "unknown VM: ${vm}"
+[[ "${vm}" == card || "${vm}" == data || "${vm}" == host ]] || die "unknown VM: ${vm}"
 
 pidfile="${run}/${vm}.pid"
 qmp="${run}/${vm}.qmp"
@@ -67,6 +77,15 @@ functions() {
     local i
     for ((i = 0; i < BF2_GUEST_NICS; i++)); do printf 'guest%d\n' "${i}"; done
 }
+
+# With a data card installed the guest NICs are its functions, not the
+# card's.
+split() { [[ -f "${run}/data-card" ]]; }
+on_card() { if split; then [[ "$1" != guest* ]]; else true; fi; }
+
+# The direct cable's MAC, the same at both ends (harbor/bf2/build.sh's
+# init.conf names it p1 on either card).
+dac_mac=52:54:bf:00:fe:00
 
 # QEMU 9.2 renamed the stream netdev's reconnect (seconds) to reconnect-ms.
 reconnect_opt() {
@@ -102,7 +121,15 @@ accel_args() {
 }
 
 card_args() {
-    local accel="tcg" i=0 name
+    local accel="tcg" i=0 name disk="${run}/emmc.img" vars="${run}/card-vars.fd" qemu_name="ak-card"
+    local mem="${BF2_CARD_MEM}"
+    if [[ "${vm}" == data ]]; then
+        # Less memory than the card: no helm and no oar-blk run there
+        # (BF2_DATA_MEM, default 8G or the card's, whichever is less).
+        disk="${run}/data-emmc.img" vars="${run}/data-vars.fd" qemu_name="ak-data-card"
+        mem="${BF2_DATA_MEM:-8G}"
+        [[ "${BF2_CARD_MEM}" =~ ^[1-7]G$ ]] && mem="${BF2_CARD_MEM}"
+    fi
     [[ "${BF2_CARD_ACCEL}" == kvm ]] && accel="kvm"
     if [[ "${BF2_ARCH}" == x86_64 ]]; then
         printf '%s\n' "${BF2_CARD_QEMU}"
@@ -114,31 +141,39 @@ card_args() {
         accel_args "${accel}" "virt,gic-version=3"
         printf '%s\n' -cpu max
     fi
-    printf '%s\n' -name "ak-card" -smp "${BF2_CARD_CPUS}" -m "${BF2_CARD_MEM}" \
+    printf '%s\n' -name "${qemu_name}" -smp "${BF2_CARD_CPUS}" -m "${mem}" \
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=${BF2_FW_CODE}" \
-        -drive "if=pflash,format=raw,unit=1,file=${run}/card-vars.fd" \
+        -drive "if=pflash,format=raw,unit=1,file=${vars}" \
         -display none -serial "file:${console}" -no-user-config -nodefaults \
         -qmp "unix:${qmp},server=on,wait=off" -pidfile "${pidfile}" \
         -device virtio-rng-pci
     # The representors of NICs hot-plugged later: one spare NIC per spare
     # root port, listening from boot. A real card makes its representors in
     # software, so the card needs no PCI hot-plug; only the host does.
-    root_ports cp
+    [[ "${vm}" == card ]] && root_ports cp
     for ((i = 0; i < BF2_ROOT_PORTS; i++)); do
+        [[ "${vm}" == card ]] || break
         printf '%s\n' -netdev "stream,id=spare${i},server=on,addr.type=unix,addr.path=${run}/spare${i}.sock" \
             -device "virtio-net-pci,netdev=spare${i},id=spare${i},bus=cp${i},disable-legacy=on,mac=$(mac "$((2 + BF2_GUEST_NICS + i))" 0)"
     done
     i=0
     # The eMMC first, so the card's kernel names it /dev/vda whether or not
     # install media follows (the installer is built with --disk /dev/vda).
-    printf '%s\n' -drive "file=${run}/emmc.img,format=raw,if=none,id=emmc" \
+    printf '%s\n' -drive "file=${disk},format=raw,if=none,id=emmc" \
         -device "virtio-blk-pci,drive=emmc,bootindex=1"
     if [[ -n "${BF2_CARD_EXTRA_DISK:-}" ]]; then
         printf '%s\n' -drive "file=${BF2_CARD_EXTRA_DISK},format=raw,if=none,id=install" \
             -device "virtio-blk-pci,drive=install,bootindex=0"
     fi
     # The out-of-band port: harbor's datacenter bridge when there is one.
-    if [[ -n "${BF2_OOB_BRIDGE}" ]]; then
+    if [[ "${vm}" == data ]]; then
+        # The data card has no helm: nothing to forward but its fault
+        # agent (data-agent.port).
+        local agent=""
+        [[ -f "${run}/data-agent.port" ]] &&
+            agent=",hostfwd=tcp:127.0.0.1:$(cat "${run}/data-agent.port")-10.0.2.15:7600"
+        printf '%s\n' -netdev "user,id=oob${agent}"
+    elif [[ -n "${BF2_OOB_BRIDGE}" ]]; then
         printf '%s\n' -netdev "bridge,id=oob,br=${BF2_OOB_BRIDGE}"
     else
         # QEMU's user network: the card is 10.0.2.15 (init.conf), and the
@@ -160,10 +195,21 @@ card_args() {
     # Second in boot order: with both slots refused, the card's UEFI falls
     # back to HTTP Boot over this port (Requirement 5.4).
     printf '%s\n' -device "virtio-net-pci,netdev=oob,mac=52:54:bf:00:ff:00,bootindex=2"
+    # The direct cable: the card's end listens, the data card's reconnects.
+    if [[ "${vm}" == card ]]; then
+        printf '%s\n' -netdev "stream,id=dac,server=on,addr.type=unix,addr.path=${run}/dac.sock"
+    else
+        printf '%s\n' -netdev "stream,id=dac,server=off,$(reconnect_opt),addr.type=unix,addr.path=${run}/dac.sock"
+    fi
+    printf '%s\n' -device "virtio-net-pci,netdev=dac,id=dac,disable-legacy=on,mac=${dac_mac}"
+    # Each function's representor, numbered as on the host (the MACs the
+    # card's init.conf names), on whichever card serves it.
     while read -r name; do
-        printf '%s\n' -device "pcie-root-port,id=cf${i},chassis=$((64 + i)),slot=$((64 + i))" \
-            -netdev "stream,id=${name},server=on,addr.type=unix,addr.path=${run}/${name}.sock" \
-            -device "virtio-net-pci,netdev=${name},id=${name},bus=cf${i},disable-legacy=on,mac=$(mac "${i}" 0)"
+        if [[ "${vm}" == card ]] && on_card "${name}" || [[ "${vm}" == data && "${name}" == guest* ]]; then
+            printf '%s\n' -device "pcie-root-port,id=cf${i},chassis=$((64 + i)),slot=$((64 + i))" \
+                -netdev "stream,id=${name},server=on,addr.type=unix,addr.path=${run}/${name}.sock" \
+                -device "virtio-net-pci,netdev=${name},id=${name},bus=cf${i},disable-legacy=on,mac=$(mac "${i}" 0)"
+        fi
         i=$((i + 1))
     done < <(functions)
 }
@@ -252,7 +298,7 @@ host_args() {
 }
 
 args() {
-    if [[ "${vm}" == card ]]; then card_args; else host_args; fi
+    if [[ "${vm}" == host ]]; then host_args; else card_args; fi
 }
 
 running() { [[ -f "${pidfile}" ]] && kill -0 "$(cat "${pidfile}")" 2>/dev/null; }
@@ -262,14 +308,22 @@ qmp_cmd() { python3 -I "${here}/qmp.py" "${qmp}" "$@" >/dev/null; }
 case "${action}" in
     cmdline) args ;;
     start)
-        running && exit 0
-        [[ "${vm}" == host && "${BF2_HOST_TPM:-no}" == yes ]] && start_tpm
-        mapfile -t argv < <(args)
-        printf '%q ' "${argv[@]}" >"${run}/${vm}.cmdline"
-        "${argv[@]}" -daemonize
-        log "${vm} VM started (console ${console})"
+        if ! running; then
+            [[ "${vm}" == host && "${BF2_HOST_TPM:-no}" == yes ]] && start_tpm
+            mapfile -t argv < <(args)
+            printf '%q ' "${argv[@]}" >"${run}/${vm}.cmdline"
+            "${argv[@]}" -daemonize
+            log "${vm} VM started (console ${console})"
+        fi
+        # Slot-powered: the data card comes up with the card (after it, so
+        # the cable's listening end is there), never from install media.
+        if [[ "${vm}" == card ]] && split; then
+            BF2_CARD_EXTRA_DISK="" "${BASH_SOURCE[0]}" "${run}" data start
+        fi
         ;;
     stop)
+        # And goes down with it, whether or not it is still installed.
+        [[ "${vm}" == card ]] && "${BASH_SOURCE[0]}" "${run}" data stop
         running || exit 0
         qmp_cmd quit || kill "$(cat "${pidfile}")" 2>/dev/null || true
         for _ in $(seq 1 50); do running || break; sleep 0.1; done

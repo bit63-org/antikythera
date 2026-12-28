@@ -487,9 +487,8 @@ Task 9 built this in `helm/sideband_frame`, `helm/sideband_ethernet`,
   peer instead: `accept_peer` pins the data card's key, and helm's answer
   is the key it kept when the role first enrolled, so a moved or tapped
   cable opens no session. ak-helm keeps placements (`CardPlacementKeeper`,
-  writing `AkPlacement` through `card-efivars`); storing the pin and
-  binding a slot to the sideband are still to do, with task 12's split
-  placement in harbor.
+  writing `AkPlacement` through `card-efivars`); task 12 stores the pin
+  and binds a slot to the sideband (below).
 - Ordering: numbers from 1 per session; older is a replay and dropped;
   newer is a gap: the receiver draws a new nonce and both ends re-key.
   A hello with a new nonce re-keys too (a restarted peer), and an open end
@@ -502,6 +501,24 @@ Task 9 built this in `helm/sideband_frame`, `helm/sideband_ethernet`,
   card's part for its next boot. It applies to whichever card the record
   names, so a second card that runs helm until then (combined) turns
   itself into the data card. A record that names neither card is refused.
+- Task 12 wired it: helm.conf `split-sideband IFACE` and `sideband-key
+  PATH` make the control card (AkPlacement control at helm's start) open
+  every init-run slot's sideband on that port (`helm/sideband_port`,
+  which owns the AF_PACKET socket), and ak-oar-net's `--sideband
+  ether:IFNAME` is the data card's end. Pins: helm keeps the data role's
+  key as `helm.sideband-pin.N` in the sealed store, taken at its first
+  session; keeping a new card_placement forgets them in the same commit.
+  The data role pins helm's key in a file the same way. Each attach
+  waits up to a second for the session, inside helm's loop, so a data
+  card that is not up costs a second per check until it is.
+- Restart in place (Requirement 8.5, task 12): helm asks each role for
+  the functions it still serves (OarLink `held_functions`, 0x2A) before
+  it adds the slot, adopts those as assigned to their VMs instead of
+  cleaning them, and asks hull which VMs still run (mailbox `vm_census`,
+  0x0064, unsigned: helm asks, hull answers from its own state). Listed
+  VMs are confirmed with their size; others are forgotten as on a host
+  reset. A census that fails keeps the adopted VMs and is asked again
+  when hull's agent restarts, so a slow hull never cleans a live guest.
 - Not built: the data card has no helm, so its host restriction must run
   without one (a oneshot from helm's card checks) before the data roles
   serve the host; that is a follow-up for the data roles' card modes.

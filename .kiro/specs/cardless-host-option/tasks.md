@@ -30,4 +30,12 @@ Build after antikythera #363 and #353 merge (design "Sequencing").
   VM area under it, split its helm-side ends, the combination checks in
   hull-init, `configs/ci_storage_vm_only_defconfig` and its CI leg.
   Do it with tasks 2-5 if they are not built yet. _Requirements: 5, 4_
+- [ ] 7. `AK_DIRECT_DRIVES` (antikythera) and `ANTIKYTHERA_DIRECT_DRIVES`
+  (kythira), default n, with their refusals and CI coverage in
+  `ci_full_defconfig`. _Requirements: 6, 4_
+- [ ] 8. kythira EC2 acceptance policy: `accept_direct_drives` and
+  `accept_host_storage_vm` (default false) in the EC2 profile and admin
+  API, audited; storage modes from `hardware_identity`; refuse new
+  servers, cordon servers in use; pinned false by the build options;
+  unit tests. _Requirements: 7_
 

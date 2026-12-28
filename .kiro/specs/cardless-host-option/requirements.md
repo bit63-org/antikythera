@@ -112,6 +112,27 @@ match the antikythera build.
    `s3_storage` roles) and antikythera card hosts SHALL NOT be
    affected.
 
+### Requirement 4: CI and harbor build the code that is off by default
+
+**User Story:** As a maintainer, I want CI to keep building and testing
+the cardless code, so that defaulting it off does not let it rot.
+
+#### Acceptance Criteria
+
+1. Each repository SHALL have a defconfig with both options on, which
+   every CI job that builds or tests cardless or storage VM code uses,
+   and a defconfig with only the storage VM option on. Every other
+   job, and one build leg made for the purpose, SHALL use the default,
+   so that both settings compile and pass on every PR.
+2. Tests of cardless code SHALL be registered only when the option is
+   on. The option-off leg SHALL run a test showing that each refusal
+   in Requirement 2.3 and 3.2 happens.
+3. harbor's `kvm` mode, the storage VM and helm guest smoke tests, and
+   the kythira jobs that build antikythera service VM images SHALL
+   build with the option on, and say so in their logs.
+4. Release builds SHALL use the default unless an operator's defconfig
+   turns the option on.
+
 ### Requirement 5: An option for only the storage VM
 
 **User Story:** As the operator of BlueField-2 servers, I want to enable
@@ -141,23 +162,54 @@ option allowing only the storage oar as a VM should exist").
    rule that keeps tenants requiring card-held keys off such servers.
    It SHALL NOT need `ANTIKYTHERA_CARDLESS_HOSTS`.
 
-### Requirement 4: CI and harbor build the code that is off by default
+### Requirement 6: An option for direct-attached drives
 
-**User Story:** As a maintainer, I want CI to keep building and testing
-the cardless code, so that defaulting it off does not let it rot.
+**User Story:** As an operator, I want direct-attached drives
+(`storage-vm-nvme` Requirement 20) left out of my build unless I choose
+them (Clark, 2026-12-28: "it should also be something that can be
+disabled").
 
 #### Acceptance Criteria
 
-1. Each repository SHALL have a defconfig with both options on, which
-   every CI job that builds or tests cardless or storage VM code uses,
-   and a defconfig with only the storage VM option on. Every other
-   job, and one build leg made for the purpose, SHALL use the default,
-   so that both settings compile and pass on every PR.
-2. Tests of cardless code SHALL be registered only when the option is
-   on. The option-off leg SHALL run a test showing that each refusal
-   in Requirement 2.3 and 3.2 happens.
-3. harbor's `kvm` mode, the storage VM and helm guest smoke tests, and
-   the kythira jobs that build antikythera service VM images SHALL
-   build with the option on, and say so in their logs.
-4. Release builds SHALL use the default unless an operator's defconfig
-   turns the option on.
+1. `CONFIG_AK_DIRECT_DRIVES` SHALL default to `n` and be independent of
+   the other two options.
+2. With it off, hull's direct drive code SHALL NOT be built, and a
+   `direct-drive` line or a `CREATE_VM` naming an `nvme_drive` SHALL be
+   refused (the line with an error naming the option, the command as
+   `unsupported`).
+3. kythira's `CONFIG_ANTIKYTHERA_DIRECT_DRIVES` (default `n`) SHALL gate
+   EC2's instance-store placement and its use of direct drives.
+
+### Requirement 7: EC2 refuses hosts by storage mode
+
+**User Story:** As the operator of a kythira region, I want the EC2
+backend to refuse antikythera hosts that offer direct-attached drives, a
+storage oar in a host VM, or both, so that my fleet holds only hosts
+whose storage I accept (Clark, 2026-12-28).
+
+#### Acceptance Criteria
+
+1. The EC2 module SHALL have two operator settings in its profile,
+   `accept_direct_drives` and `accept_host_storage_vm`, each `false` by
+   default. They SHALL be changeable at run time through the EC2 admin
+   API, and every change SHALL be audited.
+2. A host's storage modes SHALL come from its `hardware_identity`: the
+   `direct_drive` bit of `block_interfaces`, and `storage_vms` above
+   zero or the `host_storage` card placement. Both come from the host's
+   signed, measured hull image, so a host cannot hide a mode its image
+   allows.
+3. When a host's hello or `hardware_identity` shows a mode the settings
+   refuse, the data layer SHALL refuse the server as it refuses an
+   unknown one: the fleet node closes the link, nothing is placed there,
+   and the server's EC2 status says `refused: direct_drives`,
+   `refused: host_storage_vm` or both. metal SHALL show that status.
+4. A server already in service that starts showing a refused mode (a new
+   image after a reboot), or whose mode a settings change makes refused,
+   SHALL be cordoned rather than cut off: no new placements, running
+   instances untouched, and the operator told. It leaves service only
+   by the normal drain.
+5. A kythira build with `ANTIKYTHERA_DIRECT_DRIVES` or
+   `ANTIKYTHERA_HOST_STORAGE_VM` off SHALL treat the matching setting as
+   `false` and refuse to set it, naming the build option.
+6. Unit tests SHALL cover each mode against each setting, the cordon of a
+   running server, and the audit record.

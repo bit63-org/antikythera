@@ -641,6 +641,80 @@ The parts split cleanly:
   guest's volume looks the same after: NVMe, the same serial number, the
   same block size.
 
+## The storage VM on a BlueField-2 server (Requirement 19)
+
+Added 2026-12-28 at Clark's request: helm and oar-net on the card, hull on
+the host, and oar-blk (the "storage oar") only in a storage VM on the
+host. This differs from task 18's NVMe front end, which keeps oar-blk and
+the keys on the card and adds a host VM in front. Here the card runs no
+oar-blk at all.
+
+```
+BlueField-2 card (Arm)                   host (x86, hull)
+ helm ── controller link                  hull-agent
+ oar-net ── uplinks, guest NICs            ├─ tenant VMs (CH)
+   │  eswitch: storage VLAN,               ├─ storage VM (CH): ak-storage-vm (SPDK, AK bdev)
+   │  guest storage address ──────────────►│    drives: host NVMe by VFIO
+   │                                       │    net: card's host function (storage VLAN)
+ host port ◄── Ethernet mailbox ──────────►│    vsock 2050 = oar-blk sideband
+           ◄── sideband frames (AKSB) ────►│  hull forwards, cannot read
+```
+
+- **Placement.** `CardPlacementKind::host_storage = 3`: helm runs no
+  oar-blk slot on the card and expects a storage VM's sideband per
+  `slot S host-storage-vm N` line of `helm.conf`. Like `split`, it is
+  signed by the controller, kept in helm's sealed store and applied at
+  the next card boot. A move into or out of it is a drain, decommission
+  and re-enrollment (Requirement 11.5), because a volume's keys would
+  otherwise move between the card and the host. `hardware_identity`
+  reports the placement, so kythira EC2 can see where keys live.
+- **hull on `bluefield2`.** hull's storage VM host (`hull/storage_vm_host`,
+  today `kvm` only) is split. Its relay, memory windows, drive and
+  network checks stay as they are. Its helm side becomes a small
+  interface with two ends: the vsock end of `kvm`, and a host-port end
+  for `bluefield2`. `storage-vm`, `storage-vm-drive` and `storage-vm-net`
+  are accepted under `profile bluefield2`. No helm guest, TPM proxy,
+  software board or service VM is involved.
+- **Sideband over the host port.** The split placement already carries
+  `SocketBinding` packets between two cards as authenticated Ethernet
+  frames (`helm/sideband_frame`, `sideband_ethernet`: ethertype 0x88B5
+  with its own magic beside the mailbox's, X25519 session keys pinned
+  from role enrollment). The storage VM's ak-storage-vm runs the same
+  session end itself, inside the VM. hull copies frames between the VM's
+  vsock port 2050 and the host port's AF_PACKET socket (the one its
+  Ethernet mailbox already opens), filtered to that ethertype and magic,
+  and only for the storage VM numbers in `hull.conf`. hull holds no
+  session key, so it can drop frames but cannot read or forge them. On
+  the card, helm's end binds the host port's representor instead of a
+  data card cable.
+- **Storage network.** The storage VM takes one of the host-side network
+  functions the card presents (a virtio-net emulated function, or a VF
+  on the fallback), named in `storage-vm-net` by its PCI address and
+  passed by VFIO. oar-net marks that function's representor as
+  infrastructure: storage VLAN in, the guest storage address
+  (169.254.169.252, fd00:ec2::252, ports 4420/3260) routed to it, and
+  never offered to a tenant. This is the same rule `kvm` uses for the
+  storage VM's virtio-net, with the representor in place of a vfio-user
+  port.
+- **Image.** A BlueField-2 host boots over UEFI HTTP Boot, which fetches
+  one object, and hull has no network stack to fetch a second. So the
+  storage VM image is built into a hull UKI variant: `hull-storage.efi`
+  is hull's UKI with `storage-vm.raw` and its descriptor in the
+  initramfs at the path the allow-list names. It is measured into PCR 11
+  with hull, and its signature is checked as on `kvm`. It is updated as a
+  hull image (kind `hull`, a second release line), so `boot_image` kind
+  `storage_vm` is not used on this placement. The cost is a bigger UKI,
+  and a storage VM update needs a host reboot.
+- **Keys and trust.** helm still unwraps volume keys in its secure
+  element, but delivers them over the sideband to the storage VM, so
+  keys in use are in host memory, as in the storage VM column of "Trust
+  and isolation". A compromised host still cannot reach the card's
+  secure element, controller link or oar-net. The `kvm` profile is not
+  involved: a compromised host does not get helm.
+- **Cores.** The card gives up its oar-blk cores (6-7 of 8 in the
+  bluefield2-control-card budget) to oar-net and helm. The host gives
+  the storage VM its three cores per VM (see "CPU and memory").
+
 ## harbor `storage-vm` mode
 
 ```
@@ -723,6 +797,9 @@ on 2026-12-25 against `main` and `helm-kvm-guests` task 1 (which took
 | Inventory function kinds | `vfio-user storage-vm <n>` |
 | `hull.conf` directives | `storage-vm`, `storage-vm-drive`, `storage-vm-net` |
 | oar-net storage target | 169.254.169.252 and fd00:ec2::252 (beside the metadata address; .253 and .123 stay free for the meanings AWS gives them), NVMe/TCP port 4420, iSCSI port 3260 |
+| `CardPlacementKind` (Requirement 19) | 3 `host_storage` |
+| helm.conf (Requirement 19) | `slot S host-storage-vm N` |
+| hull UKI variants | `hull-storage` (hull plus the storage VM image) |
 
 helm leaves `interface` unnamed until the controller chooses one per
 attachment, so a helm with this field still talks to an oar-blk without

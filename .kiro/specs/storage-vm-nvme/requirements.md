@@ -447,3 +447,49 @@ every server (Clark, 2026-12-03).
    memory window in the storage VM.
 7. The NVMe/TCP and iSCSI PDU parsers on the guest side SHALL be fuzzed
    with hostile PDUs from a guest in harbor.
+
+### Requirement 19: The storage VM in place of the card's oar-blk on a BlueField-2 server
+
+**User Story:** As the operator of a BlueField-2 server, I want helm and
+oar-net on the card and oar-blk in a storage VM on the host, so that the
+card's eight Arm cores go to the control plane and networking while the
+storage stack runs on host cores beside the host's own NVMe drives
+(Clark, 2026-12-28).
+
+#### Acceptance Criteria
+
+1. A `bluefield2` server SHALL be able to run with helm and oar-net on
+   the card, hull on the host, and oar-blk only in one or more storage
+   VMs that hull starts on the host. The card then runs no oar-blk.
+2. The choice SHALL be per server: a new `card_placement` kind
+   `host_storage` (link record 26, signed, applied at the next card
+   boot), and `storage-vm` lines in that host's `hull.conf`. A server
+   without both SHALL run as it does today.
+3. helm SHALL reach each storage VM's oar-blk over the host port, as the
+   same authenticated `SocketBinding` sideband frames that join a
+   control card to a data card (`bluefield2-control-card` Requirement
+   7.4). hull SHALL only forward those frames between the storage VM's
+   vsock port 2050 and the host port, and SHALL be unable to read or
+   forge them.
+4. The storage VM's storage network function SHALL be a host-side
+   network function of the card (a virtio-net emulated function, or the
+   VF fallback), which oar-net programs as an infrastructure function on
+   the storage VLAN and as the target of the guest storage address
+   (Requirement 14.3). It SHALL never be given to a tenant.
+5. Guests SHALL get emulated NVMe and virtio-blk through hull's relay and
+   memory windows, and NVMe/TCP and iSCSI from the storage VM's targets,
+   exactly as on a `kvm` server. Host NVMe drives SHALL be local
+   volumes in the storage VM (Requirement 6).
+6. The storage VM image SHALL reach a host that boots over UEFI HTTP Boot
+   without a second download: it SHALL be part of a hull UKI variant
+   (`hull-storage`), measured into PCR 11 with hull, and updated as a
+   hull image.
+7. The design SHALL record that volume keys in use then live in host
+   memory (in the storage VM), as on a `kvm` server, and not on the card.
+   The controller SHALL see the placement in `hardware_identity`, so
+   placement policy can keep tenants that require card-held keys off
+   such a server.
+8. This SHALL build only with the `AK_HOST_STORAGE_VM` option
+   (`cardless-host-option` Requirement 5), and SHALL NOT need
+   `AK_CARDLESS_HOSTS`.
+

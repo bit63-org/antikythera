@@ -26,6 +26,10 @@ how CI and harbor turn it on.
   itself (`Profile::kvm`), with no BlueField or backplane card.
 - **The option**: `CONFIG_AK_CARDLESS_HOSTS` in antikythera and
   `CONFIG_ANTIKYTHERA_CARDLESS_HOSTS` in kythira.
+- **The storage VM option**: `CONFIG_AK_HOST_STORAGE_VM` in antikythera
+  and `CONFIG_ANTIKYTHERA_HOST_STORAGE_VM` in kythira (Requirement 5):
+  only the storage oar (oar-blk in a storage VM on the host), on a card
+  host or a cardless one.
 
 ## Requirements
 
@@ -63,14 +67,15 @@ fleet.
 2. With the option off, the cardless code SHALL NOT be compiled or
    linked into any binary or image: hull's `kvm` profile, helm guest
    supervisor, software boards, sideband relay, TPM proxy, helm disk
-   boot, storage VM and service VM hosts; helm's `kvm` profile (vsock
+   boot and service VM host (the storage VM has its own option,
+   Requirement 5); helm's `kvm` profile (vsock
    mailbox and sidebands, helm disk, relayed boot control and host
-   power); the storage VM's SPDK service; ak-khold's service VM link;
+   power); ak-khold's service VM link;
    `ak-host-install`; and hull-host-agent Requirement 12 except the
    chunked `provision` codec, which also serves HTTP-booted
    BlueField-2 hosts.
 3. With the option off, a `hull.conf` or `helm.conf` that says `profile
-   kvm`, a `storage-vm` or `service-vm` line, or a provisioning frame
+   kvm` or a `service-vm` line, or a provisioning frame
    with a service VM layout SHALL be refused with an error that names
    the option, and the same build-time checks that reject any other bad
    configuration SHALL reject it.
@@ -107,6 +112,35 @@ match the antikythera build.
    `s3_storage` roles) and antikythera card hosts SHALL NOT be
    affected.
 
+### Requirement 5: An option for only the storage VM
+
+**User Story:** As the operator of BlueField-2 servers, I want to enable
+only the storage VM on the host, with helm and oar-net on the card, and
+nothing else of the cardless code (Clark, 2026-12-28: "A configuration
+option allowing only the storage oar as a VM should exist").
+
+#### Acceptance Criteria
+
+1. `CONFIG_AK_HOST_STORAGE_VM` SHALL default to `n` and be independent
+   of `CONFIG_AK_CARDLESS_HOSTS`: either can be on without the other.
+2. It SHALL gate the storage VM: hull's storage VM host, relay and
+   memory windows, `ak-storage-vm` and its image scripts, the
+   `hull-storage` UKI variant, the `host_storage` card placement in helm
+   (`storage-vm-nvme` Requirement 19) and their tests. The storage VM's
+   vsock-to-helm-guest end and its use on `kvm` hosts SHALL need both
+   options.
+3. With `AK_HOST_STORAGE_VM` on and `AK_CARDLESS_HOSTS` off, hull SHALL
+   accept `storage-vm` lines only under `profile bluefield2` (and
+   harbor's), and SHALL still refuse `profile kvm`, helm guests,
+   software boards, the TPM proxy and service VMs.
+4. With `AK_HOST_STORAGE_VM` off, `storage-vm` lines and a
+   `host_storage` placement SHALL be refused with an error naming the
+   option, and helm SHALL keep oar-blk on the card.
+5. kythira's `CONFIG_ANTIKYTHERA_HOST_STORAGE_VM` (default `n`) SHALL
+   gate EC2's choosing the `host_storage` placement and its placement
+   rule that keeps tenants requiring card-held keys off such servers.
+   It SHALL NOT need `ANTIKYTHERA_CARDLESS_HOSTS`.
+
 ### Requirement 4: CI and harbor build the code that is off by default
 
 **User Story:** As a maintainer, I want CI to keep building and testing
@@ -114,8 +148,9 @@ the cardless code, so that defaulting it off does not let it rot.
 
 #### Acceptance Criteria
 
-1. Each repository SHALL have a defconfig with the option on, which
-   every CI job that builds or tests cardless code uses. Every other
+1. Each repository SHALL have a defconfig with both options on, which
+   every CI job that builds or tests cardless or storage VM code uses,
+   and a defconfig with only the storage VM option on. Every other
    job, and one build leg made for the purpose, SHALL use the default,
    so that both settings compile and pass on every PR.
 2. Tests of cardless code SHALL be registered only when the option is

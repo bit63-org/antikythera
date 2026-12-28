@@ -48,7 +48,7 @@ header. Its template in `cmake/Kconfig.cmake` does.
 | Area | Sources |
 |---|---|
 | hull `kvm` host | `hull/kvm_config`, `kvm_host`, `helm_supervisor`, `software_board`, `sideband_relay`, `tpm_proxy`, `tpm_filter`, `helm_disk_boot`, `hull_power` |
-| storage VM | `hull/storage_vm_*`, `storage_relay*`, `storage_attach`; `oar/blk/spdk/storage_vm_*`; `hull/build-storage-vm.sh`, `storage-vm-smoke.sh` |
+| storage VM (under `AK_HOST_STORAGE_VM` instead, Requirement 5) | `hull/storage_vm_*`, `storage_relay*`, `storage_attach`; `oar/blk/spdk/storage_vm_*`; `hull/build-storage-vm.sh`, `storage-vm-smoke.sh` |
 | service VMs | `hull/service_vm_host`, `service_vm_supervisor`, `service_vm_commands`; `khold/service_vm_link` |
 | helm `kvm` | `helm/vsock_link`, `vsock_binding`, `helm_disk`, `helm_disk_boot`, the `kvm` branches of `helm_config` and `helm_main`, `RelayedBootControl`, the `host_power` relay |
 | installers and images | `ak-host-install` (`card/host_install_main`), `hull/build-helm-guest.sh`, `build-installer.sh`, `helm-guest-smoke.sh`, `install-smoke.sh`, the `helm-guest` and `host-installer` kernel variants |
@@ -89,6 +89,29 @@ storage host follow-up is built. Then the service VM host moves outside
 the gate and only its `kvm` pieces (TPM proxy vTPM, vsock sidebands)
 stay inside.
 
+## The storage VM option (Requirement 5)
+
+`AK_HOST_STORAGE_VM` sits beside `AK_CARDLESS_HOSTS` in "Host
+profiles". The storage VM row of the table above moves under it, and
+the two options combine like this:
+
+| `AK_HOST_STORAGE_VM` | `AK_CARDLESS_HOSTS` | Built |
+|---|---|---|
+| n | n | card hosts only (the default) |
+| y | n | card hosts, plus a storage VM on a `bluefield2` host in place of the card's oar-blk (`storage-vm-nvme` Requirement 19) |
+| n | y | cardless hosts with oar-blk as a software board, no storage VM |
+| y | y | everything on `main` today, plus Requirement 19 |
+
+`ak_storage_vm` (relay, windows, supervisor, `ak-storage-vm`) is linked
+when `AK_HOST_STORAGE_VM` is on. Its helm-side interface has two ends:
+the host-port end, built with `AK_HOST_STORAGE_VM`, and the vsock end
+to a helm guest, built only when both options are on, inside
+`ak_hull_kvm`. hull-init's `storage-vm` lines are accepted under
+`profile bluefield2` with the first option, and under `profile kvm` with
+both. kythira's `ANTIKYTHERA_HOST_STORAGE_VM` (depends on EC2) gates
+EC2 choosing `host_storage` and the placement rule for tenants that
+require card-held keys.
+
 ## What the kythira option gates (Requirement 3)
 
 One symbol for three modules, since a cardless host touches metal, EC2
@@ -120,8 +143,11 @@ METAL`, and each module reads it from `kythira/autoconf.hpp`.
 antikythera:
 
 - `ci.yml` build legs (gcc-14, clang-19), clang-tidy and the fuzz smoke
-  configure with `-DAK_KCONFIG=configs/ci_full_defconfig`, so every
-  test runs on every PR as today.
+  configure with `-DAK_KCONFIG=configs/ci_full_defconfig` (both options
+  on), so every test runs on every PR as today. A third leg uses
+  `configs/ci_storage_vm_only_defconfig` (only `AK_HOST_STORAGE_VM`) and
+  checks that `profile kvm` is refused while `storage-vm` under
+  `bluefield2` parses.
 - A new `build (default config)` leg configures with no defconfig. It
   builds everything that is left, runs the remaining tests, and runs
   `cardless_off_test`, which feeds each refused line, profile, image
@@ -159,9 +185,9 @@ the open threads need no change until this lands.
 - **A runtime flag** (refuse `profile kvm` unless `hull.conf` says
   `allow-cardless`). This is simpler, but it leaves the code linked.
   Clark asked for the code to be disabled.
-- **One option per area** (kvm, storage VM, service VMs). They are not
-  independent: the storage VM and service VMs run only on `kvm` hosts.
-  Three switches would give eight combinations to test for one real
-  choice.
+- **One option per area** (kvm, storage VM, service VMs). Service VMs
+  run only on `kvm` hosts, so they stay under `AK_CARDLESS_HOSTS`. The
+  storage VM got its own option once Clark asked for it on BlueField-2
+  hosts (Requirement 5): four combinations, three CI configurations.
 - **Default on, with a release defconfig off.** This contradicts "default
   to disabled".

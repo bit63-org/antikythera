@@ -25,3 +25,9 @@ Build after antikythera #363 and #353 merge (design "Sequencing").
   `ci_no_cardless_defconfig` with a module-off configure and the
   refusal test; `scripts/check-build-config.py` and the defconfig
   usage allow-list updated. _Requirements: 4_
+- [ ] 6. `AK_HOST_STORAGE_VM` (antikythera) and
+  `ANTIKYTHERA_HOST_STORAGE_VM` (kythira), default n: move the storage
+  VM area under it, split its helm-side ends, the combination checks in
+  hull-init, `configs/ci_storage_vm_only_defconfig` and its CI leg.
+  Do it with tasks 2-5 if they are not built yet. _Requirements: 5, 4_
+

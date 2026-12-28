@@ -90,10 +90,15 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
   to the profile's helm section, which hull passes each guest as an
   initrd file; the guest image builds without them.
   _Requirements: 4.4_
-- [ ] 7. HTTP Boot: PROVISION_CHUNK (STANDING_CHUNK rules) carrying the
+- [x] 7. HTTP Boot: PROVISION_CHUNK (STANDING_CHUNK rules) carrying the
   partition content after the provision answer; hull-init fetches,
   measures and checks it; HTTP-booted hosts can then have service VMs.
   _Requirements: 4.2_
+  - Built as hull-host-agent task 13's chunked provision answer (13a's
+    codec and 13d's hull-init fetch), one mechanism for both; see the
+    design's "As built (task 7)". Status 2 (unprovisioned) is decoded
+    only: helm's use of it and the agent's late frame stay in task 13.
+  - The harbor HTTP Boot case with a profile is task 10.
 - [ ] 8. Card: the card section in the card's `ak-provisioning`
   partition, read by `ak-card-init`; `--init-extra` only for harbor.
   _Requirements: 6.1_

@@ -415,6 +415,7 @@ auto HostBooter::prepare(const std::optional<proto::ImageDigest>& failed)
     out.digest = held->descriptor.digest;
     out.image_version = held->descriptor.image_version;
     out.provisioning = *provisioning;
+    out.profile = std::move(choice->profile);
     if (!_config.record.empty()) {
         // A record that cannot be kept only costs a restarted helm the
         // resume: it boots the host again, as before task 12.
@@ -448,6 +449,11 @@ auto HostBooter::resume() -> std::optional<HostBoot> {
         held->profile != boot->provisioning.profile_sha256) {
         return std::nullopt;
     }
+    auto profile = _images->read_profile(boot->slot);
+    if (!profile) {
+        return std::nullopt;
+    }
+    boot->profile = std::move(*profile);
     boot->resumed = true;
     return *boot;
 }

@@ -922,10 +922,11 @@ auto run(const helm::HelmConfig& cfg) -> int {
                 // nothing from the previous boot's hull is taken for this
                 // one's (dpu-profiles task 3).
                 if (ethernet_mailbox) {
-                    // An HTTP-booted hull-init asks for this boot's frame
-                    // on the link before it knows the epoch.
-                    if (auto frame = ak::proto::encode_provisioning(b->provisioning)) {
-                        ethernet_mailbox->set_provisioning(std::move(*frame));
+                    // An HTTP-booted hull-init asks for this boot's frame,
+                    // and the profile it names, on the link before it knows
+                    // the epoch (host-model-profiles task 7: in chunks).
+                    if (auto content = helm::provisioning_content(b->provisioning, b->profile)) {
+                        ethernet_mailbox->set_provisioning(std::move(*content));
                     }
                     const auto epoch = static_cast<std::uint32_t>(b->provisioning.boot_epoch);
                     if (b->resumed) {

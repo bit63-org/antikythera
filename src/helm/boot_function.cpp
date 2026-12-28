@@ -195,8 +195,6 @@ auto to_string(BootDiskError e) noexcept -> const char* {
             return "boot function write failed";
         case BootDiskError::bad_profile:
             return "model profile is not the one the frame names, or too large";
-        case BootDiskError::no_profile_carrier:
-            return "this boot path cannot carry a model profile";
     }
     return "unknown";
 }

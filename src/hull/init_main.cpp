@@ -269,13 +269,108 @@ auto ask_helm_for_provisioning(const std::string& bdf, const std::string& interf
     return std::move(*frame);
 }
 
+// Reads a virtio-net candidate's MAC for the mailbox table
+// (host-model-profiles task 3): bound to vfio-pci, opened, probed and
+// closed again, so the agent opens it afresh.
+auto mac_probe(const Options& opt) -> MacProbe {
+    return [&opt](const std::string& bdf)
+               -> std::expected<std::optional<std::array<std::byte, 6>>, std::string> {
+        if (auto b = bind_to_vfio(bdf, opt.sysfs); !b || !bound_to_vfio(bdf, opt.sysfs)) {
+            return std::unexpected("vfio-pci did not take it");
+        }
+        auto fn = VfioPciFunction::open(bdf, opt.sysfs.string(), opt.dev.string());
+        if (!fn) {
+            return std::unexpected(to_string(fn.error()));
+        }
+        auto mac = VirtioNetDriver::probe_mac(**fn);
+        if (!mac) {
+            return std::unexpected(std::string{"virtio-net: "} + to_string(mac.error()));
+        }
+        if (!*mac) {
+            return std::optional<std::array<std::byte, 6>>{};
+        }
+        std::array<std::byte, 6> out{};
+        std::ranges::transform(**mac, out.begin(), [](std::uint8_t b) { return std::byte{b}; });
+        return out;
+    };
+}
+
+// A `packet` mailbox is the host port under its own kernel driver
+// (dpu-profiles Requirement 2, fallback): bound to it, its interface
+// waited for and readied (no address, nothing but the mailbox).
+auto packet_mailbox_interface(const std::string& bdf, const Options& opt) -> std::string {
+    if (auto b = bind_to_kernel(bdf, opt.sysfs); !b) {
+        die(b.error().step + " " + b.error().detail + ": " + std::strerror(b.error().sys_errno));
+    }
+    // The driver makes its interface asynchronously after the probe.
+    auto name = netdev_of(bdf, opt.sysfs);
+    for (int i = 0; !name && i < 100; ++i) {
+        ::usleep(50'000);
+        name = netdev_of(bdf, opt.sysfs);
+    }
+    if (!name) {
+        die(name.error().step + ": " + name.error().detail);
+    }
+    if (auto p = ak::hull::prepare_packet_port(*name, opt.procfs); !p) {
+        die("mailbox " + *name + ": " + p.error().step + " " + p.error().detail +
+            (p.error().sys_errno != 0 ? std::string{": "} + std::strerror(p.error().sys_errno)
+                                      : std::string{}));
+    }
+    return std::move(*name);
+}
+
+// What helm answered over the mailbox: the ak-provisioning partition's
+// content (host-model-profiles task 7), split as the partition is, the
+// frame measured into PCR 15 before it is decoded and the profile only
+// returned, for the caller to check against the frame's digest.
+struct MeasuredContent {
+    ak::proto::Provisioning provisioning;
+    std::vector<std::byte> frame;
+    std::vector<std::byte> profile;  // empty unless the frame is version 4
+};
+
+auto measure_content(std::span<const std::byte> content, const Options& opt) -> MeasuredContent {
+    const auto parts = ak::helm::split_provisioning_content(content);
+    // Exactly the frame and the profile: anything after them was not
+    // asked for.
+    if (!parts || parts->frame.size() + parts->profile.size() != content.size()) {
+        die("helm's answer over the mailbox is not a provisioning frame and its profile (" +
+            std::to_string(content.size()) + " bytes)");
+    }
+    auto p = measure_provisioning(parts->frame, opt.tpm);
+    if (!p) {
+        die(p.error().step + ": " + p.error().detail +
+            (p.error().sys_errno != 0 ? std::string{": "} + std::strerror(p.error().sys_errno)
+                                      : std::string{}));
+    }
+    // For the boot log, as PCR 11: the frame's digest and what the extend
+    // left, so harbor (or an operator) can check that the frame hull read
+    // is the one the TPM measured.
+    if (const auto digest = sha256(parts->frame)) {
+        const auto pcr = read_pcr_sha256(opt.sysfs, provisioning_pcr);
+        std::printf("hull-init: provisioning sha256 %s, PCR %u sha256 %s\n",
+                    ak::proto::digest_hex(*digest).c_str(), unsigned{provisioning_pcr},
+                    pcr ? pcr->c_str() : "unreadable");
+        std::fflush(stdout);
+    }
+    if (p->mailbox != ak::proto::MailboxTransport::ethernet) {
+        die("helm's provisioning frame names a BAR0 mailbox, but it came over frames");
+    }
+    return {.provisioning = *p,
+            .frame = {parts->frame.begin(), parts->frame.end()},
+            .profile = {parts->profile.begin(), parts->profile.end()}};
+}
+
 // The allow-list and, when it came with one, the measured frame
-// (.kiro/specs/host-model-profiles/ task 2).
+// (.kiro/specs/host-model-profiles/ task 2), and the mailbox it was
+// fetched over (task 7: an HTTP-booted host).
 struct AllowList {
     HostConfig config;
     fs::path file;  // the hull.conf the agent reads on kvm
     std::optional<ak::proto::Provisioning> provisioning;
     std::vector<std::byte> frame;
+    std::optional<FoundMailbox> mailbox{};
+    std::string mailbox_interface{};  // a packet mailbox's, already readied
 };
 
 // From the image's own hull.conf, when this build allows one and the
@@ -291,21 +386,45 @@ auto load_allow_list(const Options& opt) -> AllowList {
             die(opt.config.string() + ":" + std::to_string(config.error().line) + ": " +
                 config.error().reason);
         }
-        return {.config = std::move(*config), .file = opt.config, .provisioning = {}, .frame = {}};
+        return {.config = std::move(*config),
+                .file = opt.config,
+                .provisioning = {},
+                .frame = {},
+                .mailbox = {},
+                .mailbox_interface = {}};
     }
     // The frame first: it is measured before anything reads it, and it
-    // names the profile. An HTTP-booted host has no partition; its frame
-    // and profile come over the mailbox (task 7), not built yet.
-    if (const auto part = find_partition(opt.sysfs, provisioning_partition); !part) {
-        die(part.error().step + ": " + part.error().detail +
-            ": no hull.conf in this image, and no ak-provisioning partition to read a model "
-            "profile from");
-    }
+    // names the profile. An HTTP-booted host has no partition: the same
+    // content comes from helm over the mailbox, in chunks (task 7), on the
+    // function the table's Ethernet row finds (only a BlueField-2
+    // HTTP-boots, and there is no frame yet to pick a row).
     std::vector<std::byte> frame;
     std::vector<std::byte> record;
-    auto p = read_measured_provisioning(opt.sysfs, opt.dev, opt.tpm, &frame, &record);
-    if (!p) {
-        die(p.error());
+    std::optional<ak::proto::Provisioning> p;
+    std::optional<FoundMailbox> mailbox;
+    std::string mailbox_interface;
+    if (find_partition(opt.sysfs, provisioning_partition)) {
+        auto read = read_measured_provisioning(opt.sysfs, opt.dev, opt.tpm, &frame, &record);
+        if (!read) {
+            die(read.error());
+        }
+        p = *read;
+    } else {
+        auto m = find_mailbox(ak::proto::MailboxTransport::ethernet, opt.sysfs, mac_probe(opt));
+        if (!m) {
+            die(m.error().step + ": " + m.error().detail +
+                " (no hull.conf in this image and no ak-provisioning partition: the model "
+                "profile must come over the mailbox)");
+        }
+        if (m->kind == MailboxKind::packet) {
+            mailbox_interface = packet_mailbox_interface(m->bdf, opt);
+        }
+        auto measured =
+            measure_content(ask_helm_for_provisioning(m->bdf, mailbox_interface, opt), opt);
+        p = measured.provisioning;
+        frame = std::move(measured.frame);
+        record = std::move(measured.profile);
+        mailbox = std::move(*m);
     }
     if (!p->profile_sha256) {
         die("the provisioning frame names no model profile, and this image has no hull.conf");
@@ -340,13 +459,13 @@ auto load_allow_list(const Options& opt) -> AllowList {
             ": its hull section has a mailbox line; a profile has none (hull-init finds the "
             "mailbox from the provisioning frame's transport)");
     }
-    // The frame came from the partition, so the profile must say so: a
-    // profile naming another source would have the agent run on a server
-    // ID hull did not read.
-    if (config->server_id_source != ServerIdSource::partition) {
-        die("model profile " + profile.model +
-            ": its hull section must say `server-id partition` (the frame came from the "
-            "ak-provisioning partition)");
+    // The profile must name where the frame came from: one naming another
+    // source would have the agent run on a server ID hull did not read.
+    const auto source = mailbox ? ServerIdSource::mailbox : ServerIdSource::partition;
+    if (config->server_id_source != source) {
+        die("model profile " + profile.model + ": its hull section must say `server-id " +
+            (mailbox ? "mailbox` (the frame came over the mailbox)"
+                     : "partition` (the frame came from the ak-provisioning partition)"));
     }
     fs::create_directories(opt.run_dir, ec);
     const auto file = opt.run_dir / "hull.conf";
@@ -360,8 +479,10 @@ auto load_allow_list(const Options& opt) -> AllowList {
     }
     return {.config = std::move(*config),
             .file = file,
-            .provisioning = std::move(*p),
-            .frame = std::move(frame)};
+            .provisioning = std::move(p),
+            .frame = std::move(frame),
+            .mailbox = std::move(mailbox),
+            .mailbox_interface = std::move(mailbox_interface)};
 }
 
 auto main(int argc, char** argv) -> int {
@@ -452,7 +573,11 @@ auto main(int argc, char** argv) -> int {
     // and only a BlueField-2 HTTP-boots, so its row is Ethernet.
     bool packet = config->mailbox_packet;
     std::string table_mailbox;
-    if (!config->mailbox && !config->kvm) {
+    if (allow_list.mailbox) {
+        // Found already, to fetch the profile over (task 7).
+        table_mailbox = allow_list.mailbox->bdf;
+        packet = allow_list.mailbox->kind == MailboxKind::packet;
+    } else if (!config->mailbox && !config->kvm) {
         std::optional<ak::proto::MailboxTransport> row;
         if (allow_list.provisioning) {
             row = allow_list.provisioning->mailbox;
@@ -463,27 +588,7 @@ auto main(int argc, char** argv) -> int {
             die("hull.conf has no mailbox line, and no frame read yet to pick the mailbox table's "
                 "row (use server-id partition with a model profile, or add a mailbox line)");
         }
-        const MacProbe probe = [&opt](const std::string& bdf)
-            -> std::expected<std::optional<std::array<std::byte, 6>>, std::string> {
-            if (auto b = bind_to_vfio(bdf, opt.sysfs); !b || !bound_to_vfio(bdf, opt.sysfs)) {
-                return std::unexpected("vfio-pci did not take it");
-            }
-            auto fn = VfioPciFunction::open(bdf, opt.sysfs.string(), opt.dev.string());
-            if (!fn) {
-                return std::unexpected(to_string(fn.error()));
-            }
-            auto mac = VirtioNetDriver::probe_mac(**fn);
-            if (!mac) {
-                return std::unexpected(std::string{"virtio-net: "} + to_string(mac.error()));
-            }
-            if (!*mac) {
-                return std::optional<std::array<std::byte, 6>>{};
-            }
-            std::array<std::byte, 6> out{};
-            std::ranges::transform(**mac, out.begin(), [](std::uint8_t b) { return std::byte{b}; });
-            return out;
-        };
-        auto m = find_mailbox(*row, opt.sysfs, probe);
+        auto m = find_mailbox(*row, opt.sysfs, mac_probe(opt));
         if (!m) {
             die(m.error().step + ": " + m.error().detail);
         }
@@ -553,28 +658,10 @@ auto main(int argc, char** argv) -> int {
         }
         f.iommu_group = *g;
     }
-    std::string mailbox_interface;
-    if (packet) {
-        if (auto b = bind_to_kernel(found->mailbox_bdf, opt.sysfs); !b) {
-            die(b.error().step + " " + b.error().detail + ": " +
-                std::strerror(b.error().sys_errno));
-        }
-        // The driver makes its interface asynchronously after the probe.
-        auto name = netdev_of(found->mailbox_bdf, opt.sysfs);
-        for (int i = 0; !name && i < 100; ++i) {
-            ::usleep(50'000);
-            name = netdev_of(found->mailbox_bdf, opt.sysfs);
-        }
-        if (!name) {
-            die(name.error().step + ": " + name.error().detail);
-        }
-        if (auto p = ak::hull::prepare_packet_port(*name, opt.procfs); !p) {
-            die("mailbox " + *name + ": " + p.error().step + " " + p.error().detail +
-                (p.error().sys_errno != 0 ? std::string{": "} + std::strerror(p.error().sys_errno)
-                                          : std::string{}));
-        }
-        mailbox_interface = std::move(*name);
-    } else if (!config->kvm) {
+    std::string mailbox_interface = allow_list.mailbox_interface;
+    if (packet && mailbox_interface.empty()) {
+        mailbox_interface = packet_mailbox_interface(found->mailbox_bdf, opt);
+    } else if (!packet && !config->kvm) {
         if (auto g = isolated_group(found->mailbox_bdf, opt.sysfs); !g) {
             die(g.error().detail);
         }
@@ -622,31 +709,18 @@ auto main(int argc, char** argv) -> int {
         boot_function = *fn;
     } else if (config->server_id_source == ServerIdSource::mailbox) {
         // HTTP Boot fetched only the UKI: ask helm on the link the agent
-        // will use, then measure the answer into the TPM before reading
-        // it, as for the partition (Clark's choice, 2026-12-25).
-        auto frame = ask_helm_for_provisioning(found->mailbox_bdf, mailbox_interface, opt);
-        auto p = measure_provisioning(frame, opt.tpm);
-        if (!p) {
-            die(p.error().step + ": " + p.error().detail +
-                (p.error().sys_errno != 0 ? std::string{": "} + std::strerror(p.error().sys_errno)
-                                          : std::string{}));
+        // will use, then measure the frame into the TPM before reading
+        // it, as for the partition (Clark's choice, 2026-12-25). With a
+        // model profile that was done already, to read the allow-list.
+        if (allow_list.provisioning) {
+            provisioning = allow_list.provisioning;
+            frame_bytes = allow_list.frame;
+        } else {
+            auto measured = measure_content(
+                ask_helm_for_provisioning(found->mailbox_bdf, mailbox_interface, opt), opt);
+            provisioning = measured.provisioning;
+            frame_bytes = std::move(measured.frame);
         }
-        // For the boot log, as PCR 11 above: the frame's digest and what
-        // the extend left, so harbor (or an operator) can check that the
-        // frame hull read is the one the TPM measured.
-        if (const auto digest = sha256(std::as_bytes(std::span{frame}))) {
-            const auto pcr = read_pcr_sha256(opt.sysfs, provisioning_pcr);
-            std::printf("hull-init: provisioning sha256 %s, PCR %u sha256 %s\n",
-                        ak::proto::digest_hex(*digest).c_str(), unsigned{provisioning_pcr},
-                        pcr ? pcr->c_str() : "unreadable");
-            std::fflush(stdout);
-        }
-        if (p->mailbox != ak::proto::MailboxTransport::ethernet) {
-            die("helm's provisioning frame names a BAR0 mailbox, but it came over frames");
-        }
-        provisioning = *p;
-        const auto measured = std::as_bytes(std::span{frame});
-        frame_bytes.assign(measured.begin(), measured.end());
     } else {
         const auto text = slurp(config->server_id_file);
         provisioning = provisioning_from_file(std::as_bytes(std::span{text}));

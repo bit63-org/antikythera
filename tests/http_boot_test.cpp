@@ -408,14 +408,14 @@ BOOST_AUTO_TEST_CASE(the_host_booter_arms_the_server) {
     BOOST_TEST(w2({}, p, {}).error() == helm::BootDiskError::empty_uki);
     BOOST_TEST(w2(uki, ak::proto::Provisioning{}, {}).error() ==
                helm::BootDiskError::bad_provisioning);
-    // host-model-profiles task 5: the provision answer cannot carry a
-    // profile until task 7's chunks.
+    // host-model-profiles task 7: the profile the frame names is served
+    // after it, and one it does not name is refused.
     auto named = p;
     named.profile_sha256 = ak::proto::ImageDigest{};
     named.profile_sha256->fill(std::byte{1});
     const std::vector<std::byte> profile(300, std::byte{2});
-    BOOST_TEST(w2(uki, named, profile).error() == helm::BootDiskError::no_profile_carrier);
-    BOOST_TEST(w2(uki, p, profile).error() == helm::BootDiskError::no_profile_carrier);
+    BOOST_TEST(w2(uki, named, profile).error() == helm::BootDiskError::bad_profile);
+    BOOST_TEST(w2(uki, p, profile).error() == helm::BootDiskError::bad_profile);
     BOOST_TEST(!fresh.serving());
 }
 

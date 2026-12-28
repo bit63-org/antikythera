@@ -15,6 +15,15 @@
 // Each request carries its own number from 1, resent every `resend` until
 // `timeout`. An empty answer (helm has not chosen this boot's image yet)
 // is waited out like no answer.
+//
+// What comes back is the content of a boot function's ak-provisioning
+// partition: the frame and, after a version 4 frame, the model profile
+// it names (.kiro/specs/host-model-profiles/ task 7), in chunks when it
+// is longer than one answer (mailbox_frame.hpp ProvisionAssembly). hull
+// asks for each chunk in turn, the next as soon as one arrives, so a
+// transfer costs one round trip per 64 bytes; `timeout` covers all of
+// it. The caller splits it (helm/model_profile.hpp
+// split_provisioning_content) and measures only the frame.
 
 #include <chrono>
 #include <cstddef>
@@ -30,7 +39,10 @@ namespace ak::hull {
 struct ProvisionFetchStats {
     std::uint32_t requests{0};
     std::uint32_t empty_answers{0};
-    std::uint32_t ignored{0};  // frames of other kinds, or that do not decode
+    std::uint32_t ignored{0};   // frames of other kinds, that do not decode, or not the chunk asked
+    std::uint32_t chunks{0};    // chunks taken
+    std::uint32_t restarts{0};  // transfers begun again (helm's content changed)
+    std::uint32_t unprovisioned{0};  // answers saying helm has no server ID yet
 };
 
 [[nodiscard]] auto fetch_provisioning(

@@ -163,6 +163,36 @@ short answer, and hull-init measures and checks it exactly as it would
 the partition. That also lets HTTP-booted hosts have service VMs (the
 gap `proto/provisioning.hpp` records today).
 
+### As built (task 7)
+
+The chunked transfer is the one hull-host-agent task 13 specifies for
+cardless hosts (AK #366), built here so both use one mechanism; it
+lives in `helm/mailbox_frame.hpp` rather than as a new frame kind:
+
+- The header's chunk/chunks words, zero/one on every other kind, carry
+  the chunk asked for (provision_request, which asks for one chunk) and
+  the chunk answered with the count (provision).
+- A provision body is 64 bytes: length u16, status u16 (the old reserved
+  word), then the bytes. Status 0 is the old answer: the whole content
+  when it fits, or empty for "not chosen yet", always chunk 0 of 1, so
+  a host from before chunks still reads it. Status 1 is one chunk of a
+  longer content: every chunk but the last is full. Status 2 is
+  "unprovisioned" (empty, 0 of 1); helm never sends it yet, the agent's
+  use of it is hull task 13c.
+- Content is at most 1 MiB (16384 chunks). helm answers a request from
+  the content it holds now (`provision_answer`) and does not answer a
+  chunk past the end. hull-init asks for chunk 0, then each next one in
+  turn (`ProvisionAssembly`): a repeat or an answer to a chunk it did not
+  ask for is ignored; a change in the count means helm's content
+  changed under the transfer, so it begins again from chunk 0.
+- What hull-init assembles is measured exactly as the partition is:
+  split into frame and profile, PCR 15 extended with the frame only, the
+  profile checked against the frame's digest.
+- helm keeps the chosen profile with the host's boot (HostBoot.profile,
+  read back from the image cache after a restart), and both HTTP Boot
+  writers serve frame + profile, so an HTTP-booted host can now take a
+  v3 or v4 frame of any length.
+
 ## kvm hosts
 
 hull runs the helm guests itself. Today each guest's image bakes its

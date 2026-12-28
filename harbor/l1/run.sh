@@ -109,8 +109,19 @@ key="${RUN_DIR}/id_ed25519"
 [[ -f "${key}" ]] || ssh-keygen -q -t ed25519 -N '' -C harbor -f "${key}"
 
 # The IOMMU has to be on, strict, with ATS off, in L1 exactly as in hull
-# (.kiro/specs/hull-host-agent/ Requirement 2.4). cloud-init writes the
-# kernel command line and reboots once.
+# (.kiro/specs/hull-host-agent/ Requirement 2.4). One 1 GiB page is
+# reserved at boot for hull's tenant RAM (l1/hull-setup.sh): reserving it
+# later fails, since a booted 4 GiB L1 has no free 1 GiB-aligned range
+# left. A rendered server also isolates its upper CPUs (all but one of
+# two, all but two of four or more): hull hands only isolated CPUs to
+# tenants, so without them every create-vm is insufficient_resources.
+# cloud-init writes the kernel command line and reboots once.
+isolate=""
+if [[ -n "${rendered}" && "${cpus}" -ge 2 ]]; then
+    first=$((cpus >= 4 ? 2 : 1))
+    isolate=" isolcpus=${first}"
+    [[ "${first}" -lt $((cpus - 1)) ]] && isolate+="-$((cpus - 1))"
+fi
 cat >"${dir}/user-data" <<EOF
 #cloud-config
 hostname: ${name}
@@ -124,7 +135,7 @@ packages: [pciutils, python3, busybox-static, cpio, zstd]
 write_files:
   - path: /etc/default/grub.d/90-antikythera.cfg
     content: |
-      GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT intel_iommu=on iommu.strict=1 pci=noats"
+      GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT intel_iommu=on iommu.strict=1 pci=noats hugepagesz=1G hugepages=1${isolate}"
 runcmd:
   - [update-grub]
 power_state:

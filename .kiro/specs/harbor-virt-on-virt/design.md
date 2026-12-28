@@ -210,6 +210,22 @@ each, every address answering from every other server, in both modes;
 `down` leaves no namespace or link behind. Hosted CI runs the same for
 every shipped topology (`ci.yml` harbor-host).
 
+## Phases 3 to 5 (task 8)
+
+Each phase is a test-controller script run against real helm and hull, so
+the checks are the controller's `expect` lines plus what L0 can see
+(Cloud Hypervisor processes in L1, `tcpdump` on `br-dc`).
+
+- **One controller per server.** helm takes one `controller` address;
+  giving each server its own `ak-test-controller` keeps the scripts
+  per-server and avoids teaching the test controller about fleets. Phase
+  5's map is the same on both, so each server learns the other's VTEP.
+- **Keys at build time.** hull-agent only obeys a key compiled in with
+  `AK_HULL_CONTROLLER_KEYS`, so `phase5.sh keys DIR` makes the key pair
+  first and prints the cmake argument; the job builds with it.
+- **Controller on L0's loopback.** helm runs on L0, so the controller link
+  never crosses `br-dc`; only board processes (the data plane) do.
+
 ## Scripts
 
 | Script | Purpose |
@@ -224,7 +240,9 @@ every shipped topology (`ci.yml` harbor-host).
 | `harbor/topology.py`, `harbor/topologies/` | topology files: parse, placement rules, render a server's helm.conf, QEMU devices, hull.conf and expected tree |
 | `harbor/placement.sh` | the placement run: the datacenter network, one `ak-helm` per server's render, the L0 and datacenter checks, then `l1/topology-check.sh` inside each L1 |
 | `harbor/dcnet.sh` | the datacenter network: `br-dc` and one namespace per server (`up`, `exec`, `check`, `status`, `down`, `probe`) |
-| `.github/workflows/harbor.yml` | phases 1 and 2 and the placement run on a self-hosted `harbor` runner (task 9) |
+| `harbor/servers.sh` | library for phases 3 to 5: PKI, one test controller and one `ak-helm` per server, L1, hull in L1 |
+| `harbor/l1/hull-setup.sh`, `l1/tenant-init.sh` | run inside L1: 1 GiB page, hull mounts and cgroup, tenant image, `hull-init` |
+| `.github/workflows/harbor.yml` | phases 1 to 5 and the placement run on a self-hosted `harbor` runner (task 9) |
 
 ## Risks to retire early
 

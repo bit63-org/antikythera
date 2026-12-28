@@ -297,10 +297,39 @@ namespaces their capabilities by default, so there run as root, or set
 `check-host.sh` say which applies. Addresses are added with `nodad`, so a
 VTEP can bind the moment `up` returns.
 
+## Phases 3 to 5: helm, hull and the test controller
+
+`phase3.sh`, `phase4.sh` and `phase5.sh` drive the real control plane on
+top of a placement (task 8). `servers.sh`, which all three source, brings
+the servers up: the datacenter network, a CA with one certificate for the
+controller and one per server, an `ak-test-controller` per server on
+`127.0.0.1:7440+N` running that phase's script, an `ak-helm` per server's
+render (its `controller` line names that controller), then L1. Inside each
+L1, `l1/hull-setup.sh` reserves one 1 GiB page, mounts `/run/hull/mem`,
+makes the `hull` cgroup, builds the tenant image (`l2-image.sh` with
+`virtio-net virtio-blk` and `l1/tenant-init.sh`, which runs
+`ak-harbor-tenant`) and starts `hull-init`; the phase waits for the agent's
+`hull-agent: server N` line and the controller's `server N registered`.
+
+| Script | Topology | What the controller script checks |
+|---|---|---|
+| `phase3.sh` | combined | `create-network`, `create-vm`, a booting NIC, a second NIC hot-plugged and detached, `destroy-vm` (then `unknown_vm`): one Cloud Hypervisor runs, then none |
+| `phase4.sh` | combined | `create-volume`, `attach-volume`, `detach-volume`, `delete-volume` on oar-blk |
+| `phase5.sh` | two-server | a VM on each server, NICs on one VNI, a shared map: the tenants ping each other and `tcpdump` on `br-dc` sees the echo both ways between the two VTEPs |
+
+hull-agent takes commands only under a key compiled in, so build it with
+the key the phases will use:
+
+```bash
+cmake -B build $(harbor/phase5.sh keys /tmp/harbor-keys) -DAK_VFIO_USER=ON
+cmake --build build --target ak-helm hull-agent ak-test-controller ak-harbor-tenant
+harbor/phase3.sh --keys /tmp/harbor-keys
+```
+
 ## The harbor runner job
 
-`.github/workflows/harbor.yml` runs phase 1, phase 2 and the placement run
-(combined, split, two servers) on a self-hosted runner labelled `harbor`,
+`.github/workflows/harbor.yml` runs phase 1, phase 2, the placement run
+(combined, split, two servers) and phases 3 to 5 on a self-hosted runner labelled `harbor`,
 once the repository variable `AK_HARBOR_RUNNER` is `true` (task 9). It
 caches the pinned QEMU and the L1 image between runs and keeps the run
 directory's logs as an artifact on failure. The parts that need no KVM

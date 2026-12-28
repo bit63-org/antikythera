@@ -688,8 +688,14 @@ auto control(Context& ctx, spdk_thread* app) -> void {
              .format_drives = o.format_drives,
              .found_drives = o.found_drives,
              .format_blank = o.format_blank,
-             .endpoints =
-                 {.pci_root = o.pci_root, .notify_fd = notify, .vsock = true, .socket_dir = {}},
+             .endpoints = {.pci_root = o.pci_root,
+                           .notify_fd = notify,
+                           .vsock = true,
+                           .socket_dir = {},
+                           .log =
+                               [](const std::string& line) {
+                                   std::println(stderr, "ak-storage-vm: {}", line);
+                               }},
              .link = {.address = {.local_addr = static_cast<std::uint8_t>(*o.addr),
                                   .peer_addr = static_cast<std::uint8_t>(*o.helm_addr),
                                   .local_eid = static_cast<std::uint8_t>(*o.eid),

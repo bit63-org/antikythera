@@ -702,8 +702,11 @@ BOOST_AUTO_TEST_CASE(storage_vm_controllers_map_only_their_windows) {
         std::ofstream{p}.close();
         std::filesystem::resize_file(p, size);
     };
-    auto e = sb::StorageVmEndpoints::create(
-        {.pci_root = root / "pci", .notify_fd = -1, .vsock = false, .socket_dir = root / "sock"});
+    auto e = sb::StorageVmEndpoints::create({.pci_root = root / "pci",
+                                             .notify_fd = -1,
+                                             .vsock = false,
+                                             .socket_dir = root / "sock",
+                                             .log = {}});
     BOOST_TEST_REQUIRE(e != nullptr);
     BOOST_TEST(sb::StorageVmEndpoints::create({}) == nullptr);  // one at a time
     BOOST_TEST(e->doorbell_path(1) == root / "pci" / "0003:00:02.0" / "resource2");

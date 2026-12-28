@@ -51,6 +51,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -75,6 +76,9 @@ struct StorageVmEndpointsConfig {
     // endpoint on "<socket_dir>/virtio/fn-<f>".
     bool vsock{true};
     std::filesystem::path socket_dir{};
+    // Each client's windows, or why one could not be added (the storage
+    // VM's console). Empty: nothing is said.
+    std::function<void(const std::string&)> log{};
 };
 
 // "SSSS:00:DD.0", the sysfs name of a storage VM slot.

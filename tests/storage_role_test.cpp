@@ -353,7 +353,7 @@ BOOST_AUTO_TEST_CASE(endpoints_place_the_listeners) {
     const auto root = std::filesystem::temp_directory_path() /
                       ("ak-storage-role-sv-" + std::to_string(::getpid()));
     auto e = sb::StorageVmEndpoints::create(
-        {.pci_root = root / "pci", .notify_fd = -1, .vsock = false, .socket_dir = root});
+        {.pci_root = root / "pci", .notify_fd = -1, .vsock = false, .socket_dir = root, .log = {}});
     BOOST_TEST_REQUIRE(e != nullptr);
     for (std::uint16_t f = 0; f < functions; ++f) {
         std::filesystem::create_directories(root / ("fn-" + std::to_string(f)));

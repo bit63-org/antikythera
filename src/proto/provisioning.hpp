@@ -77,9 +77,9 @@
 // it runs. No other version carries a layout, so every frame before
 // service VMs existed is the frame it was. The codec checks only the
 // layout's bytes (printable ASCII and '\n', ending in '\n'); what the
-// lines mean is hull's to check. The frame is too long for helm's
-// provision answer over the mailbox link (64 bytes), so an HTTP-booted
-// host cannot have service VMs yet.
+// lines mean is hull's to check. Over the mailbox link (an HTTP-booted
+// host) a frame longer than one 64-byte provision answer crosses in
+// chunks (helm/mailbox_frame.hpp; host-model-profiles task 7).
 //
 // hull reads the transport before it can talk to helm, so it comes from
 // here rather than from the mailbox; it is measured with the rest.

@@ -246,6 +246,10 @@ struct HostBoot {
     std::optional<ImageError> image_error;  // the last check or store failure seen
     // Taken by resume(): the boot an earlier helm made, not a new one.
     bool resumed{false};
+    // The model profile the frame names (empty: none), as written beside
+    // it; what an HTTP-booted hull-init fetches with the frame. Not in the
+    // boot record: resume() reads it back from the slot.
+    std::vector<std::byte> profile{};
 };
 
 struct HostBootConfig {

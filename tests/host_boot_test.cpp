@@ -347,6 +347,7 @@ BOOST_FIXTURE_TEST_CASE(an_assigned_profile_is_fetched_kept_and_written, Fixture
     BOOST_TEST((provisioning.profile_sha256 == digest_of(p)));
     BOOST_TEST((written_profile == p));
     BOOST_TEST((first.provisioning.profile_sha256 == digest_of(p)));
+    BOOST_TEST((first.profile == p));  // what an HTTP-booted hull fetches (task 7)
     BOOST_TEST(layer.gets == 2);
 
     // Kept: a power cycle boots it again with no fetch, and the stored

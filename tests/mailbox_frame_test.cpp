@@ -9,6 +9,8 @@
 #include <boost/test/unit_test.hpp>
 
 #include <cstddef>
+#include <algorithm>
+#include <span>
 #include <cstdint>
 #include <vector>
 
@@ -156,14 +158,116 @@ BOOST_AUTO_TEST_CASE(provision_frames_go_before_the_epoch) {
     BOOST_TEST((error(withepoch) == FrameError::reserved_not_zero));
     auto b = wire;
     b[mf::header_size] = std::byte{65};  // longer than the body holds
-    BOOST_TEST((error(b) == FrameError::reserved_not_zero));
+    BOOST_TEST((error(b) == FrameError::bad_provision));
     b = wire;
-    b[mf::header_size + 2] = std::byte{1};  // rsvd
-    BOOST_TEST((error(b) == FrameError::reserved_not_zero));
+    b[mf::header_size + 2] = std::byte{3};  // no such status
+    BOOST_TEST((error(b) == FrameError::bad_provision));
     b = wire;
     b.back() = std::byte{1};  // past the frame's length
     BOOST_TEST((error(b) == FrameError::reserved_not_zero));
     BOOST_TEST((error({wire.begin(), wire.end() - 1}) == FrameError::truncated));
+}
+
+// host-model-profiles task 7 (and hull-host-agent task 13): content
+// longer than one answer goes in 64-byte chunks, asked for in order.
+BOOST_AUTO_TEST_CASE(provision_chunks_follow_their_rules) {
+    // A request names its chunk; the answer carries it and the count.
+    const mf::Frame ask{.kind = FrameKind::provision_request, .doorbell = 2, .chunk = 7};
+    const auto asked = mf::encode(ask);
+    BOOST_TEST((asked[0x0E] == std::byte{7}));
+    BOOST_TEST((mf::decode(asked) == ask));
+    auto bad_ask = asked;
+    bad_ask[0x10] = std::byte{2};  // a request asks for one chunk
+    BOOST_TEST((error(bad_ask) == FrameError::bad_chunking));
+
+    std::vector<std::byte> content(150);
+    for (std::size_t i = 0; i < content.size(); ++i) {
+        content[i] = std::byte{static_cast<std::uint8_t>(i)};
+    }
+    const auto first = mf::provision_answer(content, 0, 5);
+    BOOST_REQUIRE(first.has_value());
+    BOOST_TEST(first->chunks == 3);
+    BOOST_TEST((first->status == mf::ProvisionStatus::chunk));
+    BOOST_TEST(first->provisioning.size() == 64U);
+    BOOST_TEST(first->doorbell == 5U);
+    BOOST_TEST((mf::decode(mf::encode(*first)) == *first));
+    const auto last = mf::provision_answer(content, 2, 6);
+    BOOST_REQUIRE(last.has_value());
+    BOOST_TEST(last->provisioning.size() == 22U);
+    BOOST_TEST((mf::decode(mf::encode(*last)) == *last));
+    BOOST_TEST(!mf::provision_answer(content, 3, 7).has_value());
+    // A short content goes whole, as before chunks.
+    const auto whole = mf::provision_answer(std::span{content}.first(40), 0, 1);
+    BOOST_REQUIRE(whole.has_value());
+    BOOST_TEST((whole->status == mf::ProvisionStatus::not_yet));
+    BOOST_TEST(whole->provisioning.size() == 40U);
+    BOOST_TEST(!mf::provision_answer(std::span{content}.first(40), 1, 1).has_value());
+    BOOST_TEST(mf::provision_answer({}, 0, 1)->provisioning.empty());
+    BOOST_TEST(!mf::provision_answer(std::vector<std::byte>(mf::max_provision_content + 1), 0, 1));
+
+    // Every chunk but the last is full; chunk inside chunks; status words.
+    auto w = mf::encode(*first);
+    w[mf::header_size] = std::byte{63};
+    BOOST_TEST((error(w) == FrameError::bad_provision));
+    w = mf::encode(*first);
+    w[0x0E] = std::byte{3};  // chunk 3 of 3
+    BOOST_TEST((error(w) == FrameError::bad_chunking));
+    w = mf::encode(*first);
+    w[0x10] = std::byte{0};
+    BOOST_TEST((error(w) == FrameError::bad_chunking));
+    w = mf::encode(*last);
+    w[mf::header_size + 2] = std::byte{0};  // not_yet, but not chunk 0 of 1
+    BOOST_TEST((error(w) == FrameError::bad_provision));
+    const mf::Frame unprovisioned{
+        .kind = FrameKind::provision, .doorbell = 1, .status = mf::ProvisionStatus::unprovisioned};
+    BOOST_TEST((mf::decode(mf::encode(unprovisioned)) == unprovisioned));
+    w = mf::encode(*whole);
+    w[mf::header_size + 2] = std::byte{2};  // unprovisioned with bytes
+    BOOST_TEST((error(w) == FrameError::bad_provision));
+    w = mf::encode(*whole);
+    w[mf::header_size + 2] = std::byte{1};
+    w[mf::header_size] = std::byte{0};  // a chunk of nothing
+    BOOST_TEST((error(w) == FrameError::bad_provision));
+    // Other kinds stay chunk 0 of 1.
+    w = mf::encode({.kind = FrameKind::hello});
+    w[0x0E] = std::byte{1};
+    BOOST_TEST((error(w) == FrameError::bad_chunking));
+}
+
+BOOST_AUTO_TEST_CASE(provision_chunks_are_put_back_together) {
+    using Step = mf::ProvisionAssembly::Step;
+    std::vector<std::byte> content(200);
+    for (std::size_t i = 0; i < content.size(); ++i) {
+        content[i] = std::byte{static_cast<std::uint8_t>(i * 3)};
+    }
+    const auto answer = [&](std::span<const std::byte> c, std::uint16_t n) {
+        auto f = mf::provision_answer(c, n, 1);
+        BOOST_REQUIRE(f.has_value());
+        return *f;
+    };
+    mf::ProvisionAssembly a;
+    BOOST_TEST((a.offer(answer({}, 0)) == Step::waiting));
+    BOOST_TEST((a.offer({.kind = FrameKind::provision,
+                         .status = mf::ProvisionStatus::unprovisioned}) == Step::unprovisioned));
+    BOOST_TEST((a.offer(answer(content, 1)) == Step::ignored));  // not the one asked for
+    BOOST_TEST((a.offer(answer(content, 0)) == Step::more));
+    BOOST_TEST(a.next_chunk() == 1);
+    BOOST_TEST((a.offer(answer(content, 0)) == Step::ignored));  // a repeat
+    BOOST_TEST((a.offer(answer(content, 1)) == Step::more));
+    // helm's content changed under the transfer: begun again.
+    const std::span shorter{std::span{content}.first(129)};
+    BOOST_TEST((a.offer(answer(shorter, 2)) == Step::restarted));
+    BOOST_TEST(a.next_chunk() == 0);
+    BOOST_TEST(a.content().empty());
+    for (std::uint16_t n = 0; n < 3; ++n) {
+        BOOST_TEST((a.offer(answer(shorter, n)) == (n == 2 ? Step::done : Step::more)));
+    }
+    BOOST_TEST(std::ranges::equal(a.content(), shorter));
+
+    // A whole short content in one answer.
+    mf::ProvisionAssembly b;
+    BOOST_TEST((b.offer(answer(std::span{content}.first(30), 0)) == Step::done));
+    BOOST_TEST(b.content().size() == 30U);
 }
 
 BOOST_AUTO_TEST_CASE(counts_compare_with_wraparound) {

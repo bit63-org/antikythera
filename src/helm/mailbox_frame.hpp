@@ -20,9 +20,11 @@
 //                        event: the sender's count of that kind, from 1;
 //                        ack: the value acknowledged; hello: 0;
 //                        heartbeat: helm's count of heartbeats, from 1
-//   0x0E  chunk     u16  0
+//   0x0E  chunk     u16  0, except provision_request (the chunk asked
+//                        for) and provision (the chunk carried)
 //   0x10  chunks    u16  1: a 256-byte slot fits one frame on any link
-//                        that carries Ethernet, so a slot is never split
+//                        that carries Ethernet, so a slot is never split;
+//                        provision: how many chunks the content has
 //   0x12  body
 //
 // Bodies by kind:
@@ -31,10 +33,9 @@
 //   hello                     none
 //   heartbeat                 none
 //   provision_request         none
-//   provision                 length u16 | rsvd u16 | bytes [64], the
-//                             provisioning frame in the first `length`
-//                             (0: helm has none for this boot yet), the
-//                             rest zero
+//   provision                 length u16 | status u16 | bytes [64]: the
+//                             first `length` bytes of chunk `chunk` of
+//                             the content, the rest zero (below)
 //
 // A heartbeat (helm-kvm-guests Requirement 10.3) goes from the active helm
 // guest to hull every 5 s, sent from helm's main loop so a hung helm whose
@@ -52,6 +53,27 @@
 // as it does for the boot function's partition. Neither is acked: hull
 // asks again until it has an answer.
 //
+// Chunks (.kiro/specs/host-model-profiles/ task 7, the mechanism
+// .kiro/specs/hull-host-agent/ task 13 uses too; design "Where a cardless
+// host's frame comes from"). The content is what a boot function's
+// ak-provisioning partition holds: the provisioning frame and, for a
+// version 4 frame, the model profile after it, up to
+// max_provision_content bytes. A version 3 frame's layout or a profile
+// does not fit 64 bytes, so the answer is split: hull asks for chunk n
+// (from 0, in order) and helm answers with chunk n of `chunks`, each 64
+// bytes but the last (1 to 64). Every answer of one transfer carries the
+// same `chunks`; one that does not starts it over. The status word:
+//
+//   0  not yet: length 0, chunk 0 of 1 (helm has no content for this boot
+//      yet; hull keeps asking). With length > 0 it is the whole content
+//      in one answer, as before chunks, which is how helm still answers a
+//      content of at most 64 bytes, so a hull or helm from before chunks
+//      agrees on every frame that fitted then.
+//   1  chunk `chunk` of `chunks`.
+//   2  unprovisioned: helm has no server ID for this host yet (a kvm host
+//      before enrollment, hull-host-agent task 13c); length 0, chunk 0 of
+//      1.
+//
 // Frames shorter than Ethernet's 46-byte minimum payload arrive padded, so
 // an ack or hello may be followed by zero bytes up to that length; any
 // other trailing byte is refused. Doorbells keep their BAR0 meaning, so a
@@ -63,6 +85,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -77,6 +100,10 @@ inline constexpr std::size_t header_size = 0x12;
 inline constexpr std::size_t ack_body_size = 4;
 inline constexpr std::size_t provision_capacity = 64;
 inline constexpr std::size_t provision_body_size = 4 + provision_capacity;
+// The ak-provisioning partition's size: no content is larger.
+inline constexpr std::size_t max_provision_content = std::size_t{1} << 20;
+inline constexpr std::size_t max_provision_chunks =
+    (max_provision_content + provision_capacity - 1) / provision_capacity;
 // Ethernet's minimum payload; shorter frames are padded up to it.
 inline constexpr std::size_t min_payload = 46;
 inline constexpr std::size_t data_frame_size = header_size + mailbox::slot_size;
@@ -108,6 +135,14 @@ enum class FrameKind : std::uint8_t {
     return k == FrameKind::provision_request || k == FrameKind::provision;
 }
 
+// A provision answer's status word (above). Values are part of the
+// frame: never renumber.
+enum class ProvisionStatus : std::uint16_t {
+    not_yet = 0,  // or, with bytes, the whole content in one answer
+    chunk = 1,
+    unprovisioned = 2,
+};
+
 struct Frame {
     FrameKind kind{FrameKind::command};
     std::uint32_t epoch{0};
@@ -115,6 +150,11 @@ struct Frame {
     FrameKind acked{FrameKind::command};    // ack only
     mailbox::Slot slot{};                   // command, response and event only
     std::vector<std::byte> provisioning{};  // provision only, at most provision_capacity
+    // provision_request: the chunk asked for. provision: the chunk carried
+    // and how many the content has. Every other kind: 0 of 1.
+    std::uint16_t chunk{0};
+    std::uint16_t chunks{1};
+    ProvisionStatus status{ProvisionStatus::not_yet};  // provision only
     friend auto operator==(const Frame&, const Frame&) -> bool = default;
 };
 
@@ -126,6 +166,7 @@ enum class FrameError : std::uint8_t {
     unknown_kind,
     bad_chunking,
     reserved_not_zero,
+    bad_provision,  // a provision answer whose status, length and chunk disagree
 };
 
 [[nodiscard]] constexpr auto to_string(FrameError e) noexcept -> const char* {
@@ -144,6 +185,8 @@ enum class FrameError : std::uint8_t {
             return "bad_chunking";
         case FrameError::reserved_not_zero:
             return "reserved_not_zero";
+        case FrameError::bad_provision:
+            return "bad_provision";
     }
     return "unknown";
 }
@@ -191,9 +234,15 @@ namespace detail {
     if (!known(f.kind)) {
         return std::unexpected(FrameError::unknown_kind);
     }
-    if (*chunk != 0 || *chunks != 1) {
+    // Only the provision kinds are chunked; a request asks for one chunk.
+    const bool chunked = f.kind == FrameKind::provision;
+    if (f.kind == FrameKind::provision_request ? *chunks != 1
+        : chunked                              ? (*chunks == 0 || *chunk >= *chunks)
+                                               : (*chunk != 0 || *chunks != 1)) {
         return std::unexpected(FrameError::bad_chunking);
     }
+    f.chunk = *chunk;
+    f.chunks = *chunks;
     f.epoch = *epoch;
     f.doorbell = *doorbell;
     const std::size_t body = detail::body_size(f.kind);
@@ -215,9 +264,32 @@ namespace detail {
     } else if (f.kind == FrameKind::provision) {
         wire::Reader b{rest.first(provision_body_size)};
         const auto length = *b.le16();
-        if (*b.le16() != 0 || length > provision_capacity) {
-            return std::unexpected(FrameError::reserved_not_zero);
+        const auto status = *b.le16();
+        if (length > provision_capacity) {
+            return std::unexpected(FrameError::bad_provision);
         }
+        const bool single = f.chunk == 0 && f.chunks == 1;
+        switch (status) {
+            case static_cast<std::uint16_t>(ProvisionStatus::not_yet):
+                if (!single) {
+                    return std::unexpected(FrameError::bad_provision);
+                }
+                break;
+            case static_cast<std::uint16_t>(ProvisionStatus::chunk):
+                // Every chunk but the last is full.
+                if (length == 0 || (f.chunk + 1U < f.chunks && length != provision_capacity)) {
+                    return std::unexpected(FrameError::bad_provision);
+                }
+                break;
+            case static_cast<std::uint16_t>(ProvisionStatus::unprovisioned):
+                if (!single || length != 0) {
+                    return std::unexpected(FrameError::bad_provision);
+                }
+                break;
+            default:
+                return std::unexpected(FrameError::bad_provision);
+        }
+        f.status = static_cast<ProvisionStatus>(status);
         const auto data = rest.subspan(4, provision_capacity);
         if (std::ranges::any_of(data.subspan(length),
                                 [](std::byte x) { return x != std::byte{0}; })) {
@@ -249,8 +321,9 @@ namespace detail {
     w.u8(static_cast<std::uint8_t>(f.kind));
     w.le32(pre_epoch(f.kind) ? 0 : f.epoch);
     w.le32(f.kind == FrameKind::hello ? 0 : f.doorbell);
-    w.le16(0);
-    w.le16(1);
+    const bool chunked = f.kind == FrameKind::provision_request || f.kind == FrameKind::provision;
+    w.le16(chunked ? f.chunk : 0);
+    w.le16(f.kind == FrameKind::provision ? f.chunks : 1);
     if (carries_slot(f.kind)) {
         w.bytes(f.slot);
     } else if (f.kind == FrameKind::ack) {
@@ -259,13 +332,107 @@ namespace detail {
     } else if (f.kind == FrameKind::provision) {
         const auto n = std::min(f.provisioning.size(), provision_capacity);
         w.le16(static_cast<std::uint16_t>(n));
-        w.le16(0);
+        w.le16(static_cast<std::uint16_t>(f.status));
         w.bytes(std::span{f.provisioning}.first(n));
         std::array<std::byte, provision_capacity> zeros{};
         w.bytes(std::span{zeros}.first(provision_capacity - n));
     }
     return out;
 }
+
+// helm's answer to a provision_request for chunk `chunk` of `content`
+// (empty: none yet), with the request's doorbell. A content of at most
+// provision_capacity bytes goes whole, as before chunks; nullopt for a
+// chunk past the end or a content too large to send.
+[[nodiscard]] inline auto provision_answer(std::span<const std::byte> content, std::uint16_t chunk,
+                                           std::uint32_t doorbell) -> std::optional<Frame> {
+    Frame f{.kind = FrameKind::provision, .doorbell = doorbell};
+    if (content.size() <= provision_capacity) {
+        if (chunk != 0) {
+            return std::nullopt;
+        }
+        f.provisioning.assign(content.begin(), content.end());
+        return f;  // not_yet, or the whole content in one answer
+    }
+    if (content.size() > max_provision_content) {
+        return std::nullopt;
+    }
+    const auto chunks = (content.size() + provision_capacity - 1) / provision_capacity;
+    if (chunk >= chunks) {
+        return std::nullopt;
+    }
+    const auto at = std::size_t{chunk} * provision_capacity;
+    const auto piece = content.subspan(at, std::min(provision_capacity, content.size() - at));
+    f.provisioning.assign(piece.begin(), piece.end());
+    f.chunk = chunk;
+    f.chunks = static_cast<std::uint16_t>(chunks);
+    f.status = ProvisionStatus::chunk;
+    return f;
+}
+
+// hull's side: the chunks of one content, put back together in order.
+class ProvisionAssembly {
+public:
+    enum class Step : std::uint8_t {
+        waiting,        // not yet: keep asking for chunk 0
+        unprovisioned,  // helm has no server ID for this host
+        more,           // took a chunk; ask for next_chunk()
+        restarted,      // a different `chunks`: begun again from chunk 0
+        ignored,        // not the chunk asked for (late or repeated)
+        done,           // content() is whole
+        too_large,      // more than max_provision_content: begun again
+    };
+
+    [[nodiscard]] auto next_chunk() const noexcept -> std::uint16_t { return _next; }
+    [[nodiscard]] auto content() const noexcept -> const std::vector<std::byte>& {
+        return _content;
+    }
+
+    // A decoded provision answer.
+    auto offer(const Frame& f) -> Step {
+        if (f.status == ProvisionStatus::unprovisioned) {
+            return Step::unprovisioned;
+        }
+        if (f.status == ProvisionStatus::not_yet) {
+            if (f.provisioning.empty()) {
+                return Step::waiting;
+            }
+            if (_next != 0) {
+                return Step::ignored;  // a late answer from before chunks were offered
+            }
+            _content = f.provisioning;
+            return Step::done;
+        }
+        if (_next != 0 && f.chunks != _chunks) {
+            restart();
+            if (f.chunk != 0) {
+                return Step::restarted;
+            }
+        }
+        if (f.chunk != _next) {
+            return Step::ignored;
+        }
+        if (std::size_t{f.chunks} > max_provision_chunks) {
+            restart();
+            return Step::too_large;
+        }
+        _chunks = f.chunks;
+        _content.insert(_content.end(), f.provisioning.begin(), f.provisioning.end());
+        ++_next;
+        return _next == _chunks ? Step::done : Step::more;
+    }
+
+private:
+    auto restart() -> void {
+        _content.clear();
+        _next = 0;
+        _chunks = 0;
+    }
+
+    std::vector<std::byte> _content;
+    std::uint16_t _next{0};
+    std::uint16_t _chunks{0};
+};
 
 // True if `later` is after `earlier` in u32 wrap-around order (within half
 // the space), as doorbells and counts compare.

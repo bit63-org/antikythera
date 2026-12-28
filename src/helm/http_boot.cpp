@@ -308,14 +308,10 @@ auto http_boot_writer(HttpBootServer& server) -> BootDiskWriter {
         if (uki.empty()) {
             return std::unexpected(BootDiskError::empty_uki);
         }
-        // The provision answer carries one 64-byte frame; the profile
-        // needs host-model-profiles task 7's chunks.
-        if (!profile.empty() || provisioning.profile_sha256) {
-            return std::unexpected(BootDiskError::no_profile_carrier);
-        }
-        const auto frame = proto::encode_provisioning(provisioning);
+        // The partition's content: the frame, then the profile it names.
+        const auto frame = provisioning_content(provisioning, profile);
         if (!frame) {
-            return std::unexpected(BootDiskError::bad_provisioning);
+            return std::unexpected(frame.error());
         }
         server.arm(uki, *frame);
         return {};
@@ -608,13 +604,10 @@ auto HttpBootRunner::writer() -> BootDiskWriter {
         if (uki.empty()) {
             return std::unexpected(BootDiskError::empty_uki);
         }
-        // As http_boot_writer: no profile until task 7.
-        if (!profile.empty() || provisioning.profile_sha256) {
-            return std::unexpected(BootDiskError::no_profile_carrier);
-        }
-        auto frame = proto::encode_provisioning(provisioning);
+        // As http_boot_writer: the partition's content.
+        auto frame = provisioning_content(provisioning, profile);
         if (!frame) {
-            return std::unexpected(BootDiskError::bad_provisioning);
+            return std::unexpected(frame.error());
         }
         const std::scoped_lock hold{_lock};
         _arm = Arm{.uki = {uki.begin(), uki.end()}, .provisioning = std::move(*frame)};

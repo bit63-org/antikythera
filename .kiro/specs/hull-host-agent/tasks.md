@@ -221,6 +221,10 @@
     yet, chunk, unprovisioned); the `PROVISIONED` event 0x0207; the
     `service_vm_layout` link record 36 with its signature and generation
     rules. Unit tests, signing vectors for the record, fuzz targets.
+    - The provision chunks and status word are BUILT by
+      host-model-profiles task 7 (`helm/mailbox_frame.hpp`
+      `provision_answer`, `ProvisionAssembly`); reuse them. Left here:
+      `PROVISIONED` and `service_vm_layout`.
   - [ ] 13b. helm: keep the newest verified `service_vm_layout` in the
     sealed store; on `kvm`, answer a frameless `provision_request` with
     `begin_host_boot()` and a v3 frame, chunked; spend no epoch for a
@@ -234,6 +238,8 @@
     asking every 5 s) and a late frame.
   - [ ] 13d. hull-init on an HTTP-booted BlueField-2: ask for chunks, so
     such a host can carry a layout (lifts the 64-byte limit of task 12a).
+    - BUILT by host-model-profiles task 7 (hull-init asks for chunks
+      and measures frame + profile); only the layout itself is left.
   - [ ] 13e. harbor case (Requirement 12.6) replacing case 12f's baked
     frame; runs need Clark's go. kythira's side is metal task 16c, which
     must send `service_vm_layout`; metal already takes PCR 15 from the

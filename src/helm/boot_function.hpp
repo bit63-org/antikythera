@@ -69,9 +69,6 @@ enum class BootDiskError : std::uint8_t {
     // A profile that the frame does not name, a frame naming one that is
     // not given, or the two too large for the partition.
     bad_profile,
-    // The boot path cannot carry a model profile (HTTP Boot until
-    // host-model-profiles task 7).
-    no_profile_carrier,
 };
 
 [[nodiscard]] auto to_string(BootDiskError e) noexcept -> const char*;

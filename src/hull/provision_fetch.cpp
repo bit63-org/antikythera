@@ -23,6 +23,7 @@ auto fetch_provisioning(helm::FrameLink& link, std::chrono::milliseconds timeout
     const auto deadline = Clock::now() + timeout;
     std::uint32_t sent = 0;
     auto next_send = Clock::now();
+    mf::ProvisionAssembly assembly;
     std::array<std::byte, mf::max_frame_size> buffer{};
     for (;;) {
         const auto t = Clock::now();
@@ -32,8 +33,9 @@ auto fetch_provisioning(helm::FrameLink& link, std::chrono::milliseconds timeout
         if (t >= next_send) {
             ++sent;
             ++s.requests;
-            (void)link.send(
-                mf::encode({.kind = mf::FrameKind::provision_request, .doorbell = sent}));
+            (void)link.send(mf::encode({.kind = mf::FrameKind::provision_request,
+                                        .doorbell = sent,
+                                        .chunk = assembly.next_chunk()}));
             next_send = t + resend;
         }
         const auto wait = std::min(next_send, deadline) - Clock::now();
@@ -59,11 +61,31 @@ auto fetch_provisioning(helm::FrameLink& link, std::chrono::milliseconds timeout
                 ++s.ignored;
                 continue;
             }
-            if (f->provisioning.empty()) {
-                ++s.empty_answers;
-                continue;
+            switch (assembly.offer(*f)) {
+                case mf::ProvisionAssembly::Step::waiting:
+                    ++s.empty_answers;
+                    break;
+                case mf::ProvisionAssembly::Step::unprovisioned:
+                    // An HTTP-booted host has a card that enrolled it:
+                    // waited out like an empty answer.
+                    ++s.unprovisioned;
+                    break;
+                case mf::ProvisionAssembly::Step::ignored:
+                    ++s.ignored;
+                    break;
+                case mf::ProvisionAssembly::Step::restarted:
+                case mf::ProvisionAssembly::Step::too_large:
+                    ++s.restarts;
+                    next_send = Clock::now();  // ask for chunk 0 at once
+                    break;
+                case mf::ProvisionAssembly::Step::more:
+                    ++s.chunks;
+                    next_send = Clock::now();  // the next chunk at once
+                    break;
+                case mf::ProvisionAssembly::Step::done:
+                    ++s.chunks;
+                    return assembly.content();
             }
-            return f->provisioning;
         }
     }
     return std::unexpected("no provisioning frame from helm in " + std::to_string(timeout.count()) +

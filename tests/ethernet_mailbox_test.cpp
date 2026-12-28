@@ -558,4 +558,29 @@ BOOST_AUTO_TEST_CASE(hull_init_gets_the_provisioning_frame_before_the_epoch) {
     BOOST_TEST(late.ignored >= 1U);
 }
 
+// host-model-profiles task 7: a frame with its model profile is longer
+// than one answer, so it crosses in chunks, each asked for in turn.
+BOOST_AUTO_TEST_CASE(hull_init_gets_a_frame_and_profile_in_chunks) {
+    PumpingLink link{hull_wire, helm};
+    std::vector<std::byte> content(5000);
+    for (std::size_t i = 0; i < content.size(); ++i) {
+        content[i] = std::byte{static_cast<std::uint8_t>((i * 7) + 1)};
+    }
+    helm.set_provisioning(content);
+    ak::hull::ProvisionFetchStats stats;
+    const auto got = ak::hull::fetch_provisioning(link, 2s, 5ms, &stats);
+    BOOST_REQUIRE_MESSAGE(got.has_value(), (got ? std::string{} : got.error()));
+    BOOST_TEST((*got == content));
+    BOOST_TEST(stats.chunks == 79U);  // 78 of 64 bytes and one of 8
+    BOOST_TEST(helm.stats().provision_requests >= 79U);
+    BOOST_TEST(helm.stats().provision_refused == 0U);
+
+    // A request past the end is not answered.
+    hull_wire.inbox.clear();
+    BOOST_REQUIRE(hull_wire.send(
+        mf::encode({.kind = mf::FrameKind::provision_request, .doorbell = 1, .chunk = 79})));
+    helm.pump();
+    BOOST_TEST(helm.stats().provision_refused == 1U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -986,6 +986,7 @@ public:
     std::vector<std::string> calls;
     std::optional<mb::Status> refuse;
     std::size_t zones_seen{0};
+    bool serves{true};
 
     auto open(const InventoryEntry& e, ak::hull::VmId vm, std::span<const ak::hull::MemoryZone> z)
         -> std::expected<void, mb::Status> override {
@@ -1001,6 +1002,9 @@ public:
     }
     [[nodiscard]] auto socket(const InventoryEntry& e) const -> std::filesystem::path override {
         return "/run/hull/storage/relay-1/fn-" + std::to_string(e.ref.function) + ".sock";
+    }
+    [[nodiscard]] auto serving(const InventoryEntry& /*e*/) const -> bool override {
+        return serves;
     }
 };
 
@@ -1066,6 +1070,103 @@ BOOST_AUTO_TEST_CASE(storage_vm_controllers_attach_through_the_relay,
     BOOST_TEST(!std::filesystem::exists(mem / "vm-1"));
     BOOST_TEST((supervisor.destroy({.vm_id = 2}) == mb::Status::ok));
     BOOST_TEST(!std::filesystem::exists(mem / "vm-2"));
+    std::filesystem::remove_all(mem);
+}
+
+// The storage VM brings a controller up only with its key, which helm
+// sends once the attach is answered: a boot (or hot-add) made in the
+// attach would wait on the relay for a controller that cannot come yet.
+// Run 7 of the latency comparison timed out exactly so.
+BOOST_AUTO_TEST_CASE(storage_functions_boot_once_their_controllers_serve,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto mem = std::filesystem::temp_directory_path() /
+                     ("vm_supervisor_wait_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(mem);
+    std::filesystem::create_directories(mem);
+    const auto topo = topology();
+    ResourceAllocator allocator{topo, std::vector<ak::hull::CpuId>{0, 1, 2, 3}, 8};
+    constexpr mb::DeviceRef first{.slot = 10, .type = mb::DeviceType::blk_fn, .function = 0};
+    constexpr mb::DeviceRef second{.slot = 10, .type = mb::DeviceType::blk_fn, .function = 1};
+    const auto entry = [](mb::DeviceRef ref) {
+        return InventoryEntry{.ref = ref,
+                              .bdf = {},
+                              .iommu_group = 0,
+                              .reset = ResetMethod::bus,
+                              .kind = ak::hull::FunctionKind::storage_vm,
+                              .board = ak::proto::SoftwareBoard::oar_blk,
+                              .board_function = ref.function,
+                              .storage_vm = 1};
+    };
+    DeviceInventory inventory{std::vector<InventoryEntry>{entry(first), entry(second)}};
+    FakeLauncher launcher;
+    FakeResetter resetter;
+    FakeStorage storage;
+    VmSupervisor supervisor{allocator,
+                            launcher,
+                            resetter,
+                            inventory,
+                            {.firmware = "/fw", .kernel = {}, .cmdline = {}, .initramfs = {}}};
+    supervisor.set_storage_functions(&storage, mem);
+    BOOST_TEST_REQUIRE(
+        (supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+
+    // Answered at once; the VMM records the function but does not boot.
+    storage.serves = false;
+    BOOST_TEST((supervisor.attach(1, first) == mb::Status::ok));
+    BOOST_TEST(
+        (launcher.logs[1].calls ==
+         std::vector<std::string>{"create", "grant /run/hull/storage/relay-1/fn-0.sock",
+                                  "user ak-s10-blk-f0 /run/hull/storage/relay-1/fn-0.sock"}));
+    BOOST_TEST(supervisor.has_pending_storage());
+    BOOST_TEST(supervisor.poll_storage() == 0U);
+    BOOST_TEST((mb::decode_vm_status_payload(supervisor.status({.vm_id = 1}).payload)->state ==
+                mb::VmRunState::created));
+
+    // Its controller serves: the VM boots.
+    storage.serves = true;
+    BOOST_TEST(supervisor.poll_storage() == 1U);
+    BOOST_TEST(!supervisor.has_pending_storage());
+    BOOST_TEST(launcher.logs[1].calls.back() == "boot");
+    BOOST_TEST((mb::decode_vm_status_payload(supervisor.status({.vm_id = 1}).payload)->state ==
+                mb::VmRunState::running));
+
+    // A running VM's is hot-added only once served.
+    storage.serves = false;
+    launcher.logs[1].calls.clear();
+    BOOST_TEST((supervisor.attach(1, second) == mb::Status::ok));
+    BOOST_TEST((launcher.logs[1].calls ==
+                std::vector<std::string>{"grant /run/hull/storage/relay-1/fn-1.sock"}));
+    BOOST_TEST(supervisor.poll_storage() == 0U);
+    // Detached before it was served: released without asking the VMM.
+    BOOST_TEST((supervisor.detach(1, second, 5, mb::DetachPolicy::force) == mb::Status::ok));
+    const auto released = supervisor.take_events();
+    BOOST_TEST_REQUIRE(released.size() == 1U);
+    BOOST_TEST((std::get<mb::DeviceReleased>(released[0]).device == second));
+    BOOST_TEST((std::ranges::find(storage.calls, "close 1 vm 1") != storage.calls.end()));
+    BOOST_TEST(!supervisor.has_pending_storage());
+
+    BOOST_TEST((supervisor.attach(1, second) == mb::Status::ok));
+    storage.serves = true;
+    BOOST_TEST(supervisor.poll_storage() == 1U);
+    BOOST_TEST(launcher.logs[1].calls.back() ==
+               "user ak-s10-blk-f1 /run/hull/storage/relay-1/fn-1.sock");
+    BOOST_TEST((supervisor.destroy({.vm_id = 1}) == mb::Status::ok));
+    (void)supervisor.take_events();
+
+    // A boot that fails once served ends the VM, with the reason kept.
+    BOOST_TEST_REQUIRE(
+        (supervisor.create({.vm_id = 2, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+    storage.serves = false;
+    BOOST_TEST((supervisor.attach(2, first) == mb::Status::ok));
+    launcher.live[2]->fake_api().fail_boot = true;
+    storage.serves = true;
+    BOOST_TEST(supervisor.poll_storage() == 0U);
+    BOOST_TEST(!supervisor.contains(2));
+    BOOST_TEST(supervisor.take_failure().starts_with("boot of VM 2: "));
+    const auto events = supervisor.take_events();
+    BOOST_TEST_REQUIRE(events.size() == 2U);
+    BOOST_TEST(std::holds_alternative<mb::VmExited>(events[0]));
+    BOOST_TEST((std::get<mb::DeviceReleased>(events[1]).device == first));
     std::filesystem::remove_all(mem);
 }
 

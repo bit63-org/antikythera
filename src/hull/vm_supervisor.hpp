@@ -130,6 +130,13 @@ public:
     virtual auto close(const InventoryEntry& entry, VmId vm_id) -> void = 0;
     [[nodiscard]] virtual auto socket(const InventoryEntry& entry) const
         -> std::filesystem::path = 0;
+    // Whether the relay has `entry`'s storage stream, so a VMM opening its
+    // socket is answered at once. Until then the relay holds the VMM's
+    // first message, and the storage VM brings a controller up only with
+    // its key (storage-vm-nvme Requirement 7.3), which helm delivers once
+    // the attach is answered: a boot or hot-add made before would wait on
+    // itself.
+    [[nodiscard]] virtual auto serving(const InventoryEntry& entry) const -> bool = 0;
 };
 
 struct SupervisorStats {
@@ -223,6 +230,17 @@ public:
     auto poll_replugs() -> std::size_t;
     [[nodiscard]] auto has_pending_replugs() const noexcept -> bool;
 
+    // A storage-VM function attached before its controller was serving
+    // (StorageFunctions::serving) is answered `ok` at once and finished
+    // here: a running VM's is hot-added, and a created VM that its attach
+    // would have booted boots once every storage function it holds is
+    // serving. A failed hot-add releases the function (DEVICE_RELEASED,
+    // so helm faults it); a failed boot ends the VM (VM_EXITED). Either
+    // leaves its reason for take_failure(). Returns how many functions
+    // and boots it finished.
+    auto poll_storage() -> std::size_t;
+    [[nodiscard]] auto has_pending_storage() const noexcept -> bool;
+
     using Clock = std::chrono::steady_clock;
     // For tests: the clock detach deadlines are measured on.
     auto set_clock(std::function<Clock::time_point()> now) -> void { _now = std::move(now); }
@@ -263,6 +281,10 @@ private:
         std::vector<PendingDetach> pending;
         std::vector<helm::mailbox::DeviceRef> replugs;  // removed, to add back
         std::vector<MemoryZone> zones;                  // its RAM files, if any
+        // Storage functions attached while their controller was not
+        // serving, to hot-add (running VM); and a boot waiting on them.
+        std::vector<helm::mailbox::DeviceRef> awaiting;
+        bool boot_waiting{false};
     };
 
     // Resets and releases every function `vm` held (DEVICE_RELEASED each),
@@ -275,6 +297,8 @@ private:
     // then release_vm. Erases it from _vms.
     auto kill_vm(std::map<std::uint64_t, Vm>::iterator it) -> void;
     [[nodiscard]] auto holder_of(const helm::mailbox::DeviceRef& ref) const -> const Vm*;
+    // Whether every storage function `vm` holds is serving.
+    [[nodiscard]] auto storage_serving(const Vm& vm) const -> bool;
     [[nodiscard]] auto socket_of(const InventoryEntry& e) const -> std::filesystem::path;
     auto queue_event(helm::mailbox::Body event) -> void { _events.push_back(std::move(event)); }
 

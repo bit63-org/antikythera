@@ -487,6 +487,132 @@ BOOST_AUTO_TEST_CASE(detach_retires_the_generation_until_fenced,
     BOOST_TEST(rig.master.detach(10, 0xA1, rig.now).error() == m::Error::unknown_attachment);
 }
 
+// kythira khold task 19: the hold end of a mirror migration. A target
+// is created awaiting the copier, takes its source's attachments verbatim
+// with no new key, and stops being a target at cut-over; the copier gets a
+// read-only attachment without a key.
+BOOST_AUTO_TEST_CASE(a_mirror_target_adopts_attachments_and_ends_at_cut_over,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Rig rig{{1, 2, 3}};
+    const proto::VolumeSource mirror{.kind = proto::SourceKind::mirror,
+                                     .store_id = 0,
+                                     .hydrate_mib_per_s = 0,
+                                     .manifest_name = {}};
+    m::VolumeSpec spec{.volume_id = 10,
+                       .lineage_id = 77,
+                       .capacity_blocks = blocks_1g,
+                       .block_size = proto::block_size_4096,
+                       .volume_class = m::general_class(),
+                       .multi_attach = false,
+                       .source = mirror};
+    auto named = spec;
+    named.source.store_id = 3;  // a mirror target names no store
+    BOOST_TEST(rig.master.create_volume(named, rig.now).error() == m::Error::bad_spec);
+    BOOST_REQUIRE(rig.master.create_volume(spec, rig.now).has_value());
+    BOOST_TEST(std::ranges::all_of(rig.t.configs, [](const proto::ReplicaConfig& c) {
+        return c.source.kind == proto::SourceKind::mirror;
+    }));
+    rig.all_status(10);
+
+    // The source's attachment (on khold, say) as it is: ID, server, generation.
+    const std::vector<proto::VolumeAttachment> theirs{{.attachment_id = 0xA1,
+                                                       .server_id = compute,
+                                                       .generation = 7,
+                                                       .mode = proto::AttachMode::rw}};
+    rig.t.clear();
+    const auto epoch = rig.vol(10).epoch;
+    BOOST_REQUIRE(rig.master.adopt_attachments(10, theirs, rig.now).has_value());
+    BOOST_TEST(rig.vol(10).epoch == epoch + 1);
+    BOOST_TEST((rig.vol(10).attachments == theirs));
+    BOOST_TEST(rig.t.keys.empty());  // the server holds the key already
+    BOOST_TEST(rig.master.key_allowed(compute, 10, 0xA1, 7));
+    BOOST_TEST(std::ranges::any_of(rig.t.configs, [&](const proto::ReplicaConfig& c) {
+        return c.server_id == compute && c.attachments == theirs;
+    }));
+    // The same list again changes nothing.
+    rig.t.clear();
+    BOOST_REQUIRE(rig.master.adopt_attachments(10, theirs, rig.now).has_value());
+    BOOST_TEST(rig.t.configs.empty());
+    // Malformed lists are refused.
+    auto two_rw = theirs;
+    two_rw.push_back({.attachment_id = 0xA2,
+                      .server_id = compute + 1,
+                      .generation = 1,
+                      .mode = proto::AttachMode::rw});
+    BOOST_TEST(rig.master.adopt_attachments(10, two_rw, rig.now).error() ==
+               m::Error::multi_attach_needed);
+    auto dup = theirs;
+    dup.push_back(theirs.front());
+    BOOST_TEST(rig.master.adopt_attachments(10, dup, rig.now).error() == m::Error::bad_spec);
+    auto no_gen = theirs;
+    no_gen.front().generation = 0;
+    BOOST_TEST(rig.master.adopt_attachments(10, no_gen, rig.now).error() == m::Error::bad_spec);
+
+    // The copier: read-only, no key.
+    const auto copier = rig.master.attach_copier(10, 0xC0, compute + 5, rig.now);
+    BOOST_REQUIRE(copier.has_value());
+    BOOST_TEST(*copier > 7U);  // generations go on from the adopted ones
+    BOOST_TEST(rig.t.keys.empty());
+    const auto& atts = rig.vol(10).attachments;
+    BOOST_REQUIRE(atts.size() == 2U);
+    BOOST_TEST((atts[1].mode == proto::AttachMode::ro));
+
+    // A leader change keeps it all.
+    rig.change_leader();
+    BOOST_TEST((rig.vol(10).spec.source == mirror));
+
+    // Cut-over: the copier leaves, the volume stops being a target.
+    BOOST_REQUIRE(rig.master.detach(10, 0xC0, rig.now).has_value());
+    rig.t.clear();
+    BOOST_REQUIRE(rig.master.end_mirror(10, rig.now).has_value());
+    BOOST_TEST((rig.vol(10).spec.source == proto::VolumeSource{}));
+    BOOST_REQUIRE(!rig.t.configs.empty());
+    BOOST_TEST(std::ranges::all_of(rig.t.configs, [](const proto::ReplicaConfig& c) {
+        return c.source.kind == proto::SourceKind::none;
+    }));
+    BOOST_TEST(rig.master.end_mirror(10, rig.now).error() == m::Error::bad_spec);
+    // Only a target adopts attachments.
+    BOOST_TEST(rig.master.adopt_attachments(10, theirs, rig.now).error() == m::Error::bad_spec);
+    rig.create(11);
+    BOOST_TEST(rig.master.adopt_attachments(11, theirs, rig.now).error() == m::Error::bad_spec);
+    BOOST_TEST(rig.master.end_mirror(11, rig.now).error() == m::Error::bad_spec);
+}
+
+// A stopped migration: the target drops what it adopted, each generation
+// retired as a detach would, and the target can then go.
+BOOST_AUTO_TEST_CASE(a_stopped_mirror_target_drops_its_attachments,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Rig rig{{1, 2, 3}};
+    BOOST_REQUIRE(rig.master
+                      .create_volume({.volume_id = 10,
+                                      .lineage_id = 10,
+                                      .capacity_blocks = blocks_1g,
+                                      .block_size = proto::block_size_4096,
+                                      .volume_class = m::general_class(),
+                                      .multi_attach = false,
+                                      .source = {.kind = proto::SourceKind::mirror,
+                                                 .store_id = 0,
+                                                 .hydrate_mib_per_s = 0,
+                                                 .manifest_name = {}}},
+                                     rig.now)
+                      .has_value());
+    const std::vector<proto::VolumeAttachment> theirs{{.attachment_id = 0xA1,
+                                                       .server_id = compute,
+                                                       .generation = 3,
+                                                       .mode = proto::AttachMode::rw}};
+    BOOST_REQUIRE(rig.master.adopt_attachments(10, theirs, rig.now).has_value());
+    rig.t.clear();
+    BOOST_REQUIRE(rig.master.adopt_attachments(10, {}, rig.now).has_value());
+    BOOST_TEST(rig.vol(10).attachments.empty());
+    BOOST_TEST(rig.vol(10).retired.contains(3U));
+    // The dropped server still hears about it.
+    BOOST_TEST(std::ranges::any_of(rig.t.configs, [](const proto::ReplicaConfig& c) {
+        return c.server_id == compute && c.attachments.empty();
+    }));
+    BOOST_TEST(!rig.master.key_allowed(compute, 10, 0xA1, 3));
+    BOOST_TEST(rig.master.delete_volume(10, rig.now).has_value());
+}
+
 BOOST_AUTO_TEST_CASE(resends_configs_a_member_has_not_applied,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     Rig rig{{1, 2, 3}};

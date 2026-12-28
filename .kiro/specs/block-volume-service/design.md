@@ -140,8 +140,9 @@ ReplicaConfig {
                replica_gen u32 }            // strictly increasing server_id
   attachments [] { attachment_id u64, generation u32, server_id u64,
                    mode u8 (rw | ro) }      // at most 16
-  source { kind u8 (none | snapshot | image), store_id u32,
-           manifest_name [32], hydrate_mib_per_s u32 }
+  source { kind u8 (none | snapshot | image | mirror), store_id u32,
+           manifest_name [32], hydrate_mib_per_s u32 }  // mirror: a khold
+                                            // mirror migration's target, no store
   signature [64]                            // Ed25519 over the above
 }
 ```

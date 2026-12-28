@@ -254,8 +254,11 @@ BOOST_AUTO_TEST_CASE(rules_are_enforced_both_ways) {
         {[](proto::ReplicaConfig& c) { c.qos.burst_iops = c.qos.iops - 1; }, DecodeError::bad_qos},
         {[](proto::ReplicaConfig& c) { c.qos.burst_mib = c.qos.mib_per_s - 1; },
          DecodeError::bad_qos},
-        {[](proto::ReplicaConfig& c) { c.source.kind = static_cast<proto::SourceKind>(3); },
+        {[](proto::ReplicaConfig& c) { c.source.kind = static_cast<proto::SourceKind>(4); },
          DecodeError::unknown_value},
+        // A mirror target names no store (kythira khold task 19).
+        {[](proto::ReplicaConfig& c) { c.source.kind = proto::SourceKind::mirror; },
+         DecodeError::bad_source},
         {[](proto::ReplicaConfig& c) { c.source.store_id = 0; }, DecodeError::bad_source},
         {[](proto::ReplicaConfig& c) { c.source.hydrate_mib_per_s = 0; }, DecodeError::bad_source},
         {[](proto::ReplicaConfig& c) { c.source.manifest_name = {}; }, DecodeError::bad_source},
@@ -341,6 +344,17 @@ BOOST_AUTO_TEST_CASE(accepted_edge_cases) {
     auto back = proto::decode_replica_config(b);
     BOOST_REQUIRE(back.has_value());
     BOOST_TEST((*back == c));
+
+    // A mirror migration's target: kind mirror and nothing else.
+    c = sample_config();
+    c.source = {.kind = proto::SourceKind::mirror,
+                .store_id = 0,
+                .hydrate_mib_per_s = 0,
+                .manifest_name = {}};
+    back = proto::decode_replica_config(encoded(c));
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((*back == c));
+    BOOST_TEST(std::to_integer<int>(encoded(c)[0x58]) == 3);
 
     c = sample_config();
     for (std::uint64_t s = 0x24; s <= 0x25; ++s) {

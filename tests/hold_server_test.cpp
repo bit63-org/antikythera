@@ -586,6 +586,60 @@ BOOST_AUTO_TEST_CASE(lets_read_only_attachments_hydrate,
     BOOST_TEST((rig.read_data() == image));
 }
 
+// kythira khold task 19: a mirror migration's hold target. The copier's
+// hydrate writes and the guest's mirrored writes fill it, guest writes
+// winning; the cut-over config (source none) ends the mirror, after which
+// what nobody stored reads as zeros.
+BOOST_AUTO_TEST_CASE(serves_a_mirror_target_until_cut_over,
+                     *utf::timeout(ak::test::unit_timeout_seconds)) {
+    Rig rig;
+    auto c = config(1);
+    c.source = {.kind = proto::SourceKind::mirror,
+                .store_id = 0,
+                .hydrate_mib_per_s = 0,
+                .manifest_name = {}};
+    rig.apply(c);
+    const auto s = rig.session();
+    const auto guest = blocks_of(1, 1);
+    rig.write(s, 5, guest);                                           // the guest, mirrored
+    rig.write(s, 4, blocks_of(2, 2), 1, proto::hold_flags::hydrate);  // the copier, 4-5
+    rig.run();
+    BOOST_TEST((rig.sink().last().header.status == HoldStatus::ok));
+    rig.read(s, 6, 1);
+    rig.run();
+    BOOST_TEST((rig.sink().last().header.status == HoldStatus::not_hydrated));
+    // Cut-over.
+    auto cut = config(2);
+    rig.apply(cut);
+    BOOST_TEST((rig.server().replica(vol)->meta().source.kind == proto::SourceKind::none));
+    BOOST_TEST(rig.server().replica(vol)->meta().epoch == 2U);
+    rig.read(s, 4, 3, 2);
+    rig.run();
+    BOOST_TEST((rig.sink().last().header.status == HoldStatus::ok));
+    auto expect = blocks_of(2, 2);
+    std::copy(guest.begin(), guest.end(), expect.begin() + bs);  // block 5 is the guest's
+    expect.resize(std::size_t{3} * bs);                          // block 6: zeros
+    BOOST_TEST((rig.read_data() == expect));
+}
+
+BOOST_AUTO_TEST_CASE(never_turns_a_replica_into_a_mirror_target,
+                     *utf::timeout(ak::test::unit_timeout_seconds)) {
+    Rig rig;
+    rig.apply(config(1));
+    auto c = config(2);
+    c.source = {.kind = proto::SourceKind::mirror,
+                .store_id = 0,
+                .hydrate_mib_per_s = 0,
+                .manifest_name = {}};
+    const auto r = rig.server().apply_config(c, t0);
+    BOOST_TEST_REQUIRE(!r.has_value());
+    BOOST_TEST(r.error() == ConfigError::mismatch);
+    // The replica is untouched and still serves epoch 1.
+    BOOST_TEST(rig.server().replica(vol) != nullptr);
+    BOOST_TEST(rig.server().replica(vol)->meta().epoch == 1U);
+    BOOST_TEST((rig.server().epoch(vol) == std::optional<std::uint64_t>{1}));
+}
+
 BOOST_AUTO_TEST_CASE(fails_reads_of_corrupt_blocks, *utf::timeout(ak::test::unit_timeout_seconds)) {
     Rig rig;
     rig.apply(config(1));

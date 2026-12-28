@@ -75,8 +75,8 @@ auto make_meta(std::uint64_t blocks, std::uint32_t bs = proto::block_size_512,
     m.capacity_blocks = blocks;
     m.block_size = bs;
     m.chunk_shift = shift;
-    if (kind != proto::SourceKind::none) {
-        m.source.kind = kind;
+    m.source.kind = kind;
+    if (kind == proto::SourceKind::snapshot || kind == proto::SourceKind::image) {
         m.source.store_id = 3;
         m.source.hydrate_mib_per_s = 50;
         m.source.manifest_name[0] = std::byte{'s'};
@@ -218,9 +218,21 @@ BOOST_AUTO_TEST_CASE(refuses_bad_fields, *utf::timeout(ak::test::unit_timeout_se
     BOOST_TEST(bad([](ReplicaMeta& m) { m.chunk_shift = max_chunk_shift + 1; }));
     BOOST_TEST(bad([](ReplicaMeta& m) { m.role = static_cast<proto::ReplicaRole>(0); }));
     BOOST_TEST(bad([](ReplicaMeta& m) { m.role = static_cast<proto::ReplicaRole>(5); }));
-    BOOST_TEST(bad([](ReplicaMeta& m) { m.source.kind = static_cast<proto::SourceKind>(3); }));
+    BOOST_TEST(bad([](ReplicaMeta& m) { m.source.kind = static_cast<proto::SourceKind>(4); }));
     BOOST_TEST(bad([](ReplicaMeta& m) { m.source.store_id = 1; }));  // with kind none
     BOOST_TEST(bad([](ReplicaMeta& m) { m.source_blocks = 8; }));    // with kind none
+    // A mirror target names no store (kythira khold task 19).
+    const auto target = make_meta(64, proto::block_size_512, 12, proto::SourceKind::mirror);
+    BOOST_TEST(encode_replica_meta(target).has_value());
+    auto bad_target = [&](auto mutate) {
+        auto m = target;
+        mutate(m);
+        const auto r = encode_replica_meta(m);
+        return !r && r.error() == MetaError::bad_field;
+    };
+    BOOST_TEST(bad_target([](ReplicaMeta& m) { m.source.store_id = 3; }));
+    BOOST_TEST(bad_target([](ReplicaMeta& m) { m.source.hydrate_mib_per_s = 50; }));
+    BOOST_TEST(bad_target([](ReplicaMeta& m) { m.source.manifest_name[0] = std::byte{'s'}; }));
     const auto sourced = make_meta(64, proto::block_size_512, 12, proto::SourceKind::image);
     auto limit = [&](std::uint64_t n) {
         auto m = sourced;
@@ -719,6 +731,140 @@ BOOST_AUTO_TEST_CASE(hydrate_writes_fill_only_unwritten_blocks,
     hp.add(1, 0, block_range(src, 512, 0, 2), true);
     BOOST_TEST_REQUIRE(p->write(hp.writes()).has_value());
     BOOST_TEST((read_blocks(*p, 0, 2)->data == Bytes(1024)));
+}
+
+// kythira khold task 19: a hold replica as a mirror migration's target.
+// The copier's hydrate writes fill only blocks the guest's mirrored writes
+// left alone, whichever arrives first; at cut-over end_mirror() makes the
+// blocks nobody stored read as zeros, durably.
+BOOST_AUTO_TEST_CASE(mirror_target_takes_copier_and_guest_writes,
+                     *utf::timeout(ak::test::unit_timeout_seconds)) {
+    MemFiles files;
+    auto s = create(files, make_meta(32, proto::block_size_512, 12, proto::SourceKind::mirror));
+    BOOST_TEST(s->unhydrated_blocks() == 32U);
+    const auto src = content(200, 512, 32);  // what the source holds
+    const auto g2 = content(2, 512, 1);
+    const auto g6 = content(6, 512, 1);
+    // The guest writes block 2 before the copier reaches it ...
+    BOOST_TEST_REQUIRE(write_one(*s, 1, 2, g2).has_value());
+    // ... the copier copies 0-7 (it read the source before block 6's write) ...
+    Batch copy{512};
+    copy.add(2, 0, block_range(src, 512, 0, 8), true);
+    BOOST_TEST_REQUIRE(s->write(copy.writes()).has_value());
+    // ... and the guest's write to block 6 lands after the copier's.
+    BOOST_TEST_REQUIRE(write_one(*s, 3, 6, g6).has_value());
+    // A late copier retry over 0-7 stores nothing new.
+    Batch again{512};
+    again.add(4, 0, block_range(src, 512, 0, 8), true);
+    BOOST_TEST_REQUIRE(s->write(again.writes()).has_value());
+    auto r = read_blocks(*s, 0, 8);
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST(r->bad.empty());
+    for (std::uint64_t b = 0; b < 8; ++b) {
+        BOOST_TEST_INFO("block " << b);
+        const auto want = b == 2 ? g2 : (b == 6 ? g6 : block_of(src, 512, b));
+        BOOST_TEST((block_of(r->data, 512, b) == want));
+    }
+    // Blocks 8-31 await the copier: the target refuses to read them.
+    const auto waiting = read_blocks(*s, 8, 1);
+    BOOST_TEST_REQUIRE(!waiting.has_value());
+    BOOST_TEST(waiting.error() == StoreError::not_hydrated);
+    BOOST_TEST(s->unhydrated_blocks() == 24U);
+    // The copier skipped 8-31 (never written on the source); the guest
+    // writes block 20. Cut-over: the rest reads as zeros.
+    const auto g20 = content(20, 512, 1);
+    BOOST_TEST_REQUIRE(write_one(*s, 5, 20, g20).has_value());
+    BOOST_TEST_REQUIRE(s->end_mirror().has_value());
+    BOOST_TEST((s->meta().source == proto::VolumeSource{}));
+    BOOST_TEST(s->unhydrated_blocks() == 0U);
+    BOOST_TEST(!s->unhydrated(9).value());
+    BOOST_TEST(s->end_mirror().has_value());  // again: nothing to do
+    s.reset();
+    s = reopen(files);
+    BOOST_TEST((s->meta().source.kind == proto::SourceKind::none));
+    BOOST_TEST(s->unhydrated_blocks() == 0U);
+    r = read_blocks(*s, 0, 32);
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST(r->bad.empty());
+    BOOST_TEST((block_of(r->data, 512, 2) == g2));
+    BOOST_TEST((block_of(r->data, 512, 7) == block_of(src, 512, 7)));
+    BOOST_TEST((block_of(r->data, 512, 9) == Bytes(512)));
+    BOOST_TEST((block_of(r->data, 512, 20) == g20));
+    // After the cut-over a hydrate write stores nothing.
+    Batch late{512};
+    late.add(6, 9, block_of(src, 512, 9), true);
+    BOOST_TEST_REQUIRE(s->write(late.writes()).has_value());
+    BOOST_TEST((read_blocks(*s, 9, 1)->data == Bytes(512)));
+}
+
+BOOST_AUTO_TEST_CASE(end_mirror_is_only_for_mirror_targets,
+                     *utf::timeout(ak::test::unit_timeout_seconds)) {
+    MemFiles files;
+    auto s = create(files, make_meta(24, proto::block_size_512, 12, proto::SourceKind::image));
+    const auto r = s->end_mirror();
+    BOOST_TEST_REQUIRE(!r.has_value());
+    BOOST_TEST(r.error() == StoreError::bad_request);
+    BOOST_TEST((s->meta().source.kind == proto::SourceKind::image));
+    MemFiles plain;
+    auto p = create(plain, make_meta(24));
+    BOOST_TEST(p->end_mirror().has_value());
+}
+
+// A crash anywhere in end_mirror() leaves either a target (the cut-over
+// config comes again) or a whole replica without a source; never a
+// checksum the header outlived.
+BOOST_AUTO_TEST_CASE(end_mirror_survives_a_crash_at_every_step,
+                     *utf::timeout(ak::test::unit_timeout_seconds)) {
+    const auto src = content(300, 512, 16);
+    const auto g = content(4, 512, 1);
+    // A target with a copied range and a guest write whose checksums no
+    // sync has carried yet.
+    const auto setup = [&](MemFiles& files) {
+        auto s = create(files, make_meta(16, proto::block_size_512, 12, proto::SourceKind::mirror));
+        Batch copy{512};
+        copy.add(1, 0, block_range(src, 512, 0, 4), true);
+        BOOST_TEST_REQUIRE(s->write(copy.writes()).has_value());
+        BOOST_TEST_REQUIRE(write_one(*s, 2, 4, g).has_value());
+        s->set_commit(2);
+        return s;
+    };
+    std::uint64_t total = 0;
+    {
+        MemFiles files;
+        auto s = setup(files);
+        const auto before = files.ops();
+        BOOST_TEST_REQUIRE(s->end_mirror().has_value());
+        total = files.ops() - before;
+    }
+    BOOST_TEST_REQUIRE(total > 0U);
+    for (std::uint64_t k = 1; k <= total; ++k) {
+        for (std::uint64_t seed = 1; seed <= 8; ++seed) {
+            BOOST_TEST_INFO("crash at op " << k << ", seed " << seed);
+            MemFiles files;
+            auto s = setup(files);
+            files.fail_after(k);
+            const bool ended = s->end_mirror().has_value();
+            s.reset();
+            files.crash(seed);
+            s = reopen(files);
+            const auto kind = s->meta().source.kind;
+            BOOST_TEST((kind == proto::SourceKind::mirror || kind == proto::SourceKind::none));
+            BOOST_TEST(!ended);  // it failed at the crash point
+            if (kind == proto::SourceKind::mirror) {
+                // Still a target: the cut-over config comes again (what the
+                // crash tore, the primary resends first, as for any write).
+                BOOST_TEST(s->end_mirror().has_value());
+                continue;
+            }
+            // No longer a target: everything written before is durable.
+            const auto r = read_blocks(*s, 0, 16);
+            BOOST_TEST_REQUIRE(r.has_value());
+            BOOST_TEST(r->bad.empty());
+            BOOST_TEST((block_range(r->data, 512, 0, 4) == block_range(src, 512, 0, 4)));
+            BOOST_TEST((block_of(r->data, 512, 4) == g));
+            BOOST_TEST((block_range(r->data, 512, 5, 11) == Bytes(std::size_t{11} * 512)));
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(reopens_a_hydrate_write_that_lost_its_checksums,

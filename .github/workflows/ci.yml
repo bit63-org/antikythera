@@ -533,12 +533,26 @@ jobs:
           harbor/deps.sh --help >/dev/null
 
       # Task 6: the topology parser and render, and the shipped topology
-      # files. The placement run itself needs nested KVM and is run by
-      # hand on a harbor host (harbor/placement.sh).
+      # files. The placement run itself needs nested KVM and runs on a
+      # harbor host (harbor.yml).
       - name: topology files
         run: |
           python3 -I tests/topology_test.py -v
           for t in harbor/topologies/*.topo; do python3 -I harbor/topology.py check "$t"; done
+
+      # Task 7: the datacenter network for every shipped topology: br-dc
+      # and one namespace per server, each address answering from every
+      # other server. As root: Ubuntu 24.04 refuses unprivileged user
+      # namespaces their capabilities.
+      - name: datacenter network
+        run: |
+          for t in harbor/topologies/*.topo; do
+            mapfile -t plan < <(harbor/topology.py dc-plan "$t")
+            sudo harbor/dcnet.sh up --dir "$RUNNER_TEMP/dcnet" "${plan[@]}"
+            sudo harbor/dcnet.sh check --dir "$RUNNER_TEMP/dcnet"
+            sudo harbor/dcnet.sh down --dir "$RUNNER_TEMP/dcnet"
+          done
+          ! ip link show br-dc 2>/dev/null
 
       # bluefield2-control-card task 10: ak-bmc-sim and the bluefield2
       # mode's QEMU command lines. The VMs run on a harbor host

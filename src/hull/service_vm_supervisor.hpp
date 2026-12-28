@@ -88,13 +88,17 @@ struct ServiceVmPlan;
 // --- The image --------------------------------------------------------------------
 
 // A service VM image verifies under hull's image keys with HostImageKind
-// service_vm (the helm guest check with the other kind).
+// service_vm (the helm guest check with the other kind), and its
+// descriptor must name `service` (task 12e-2): an image signed for one
+// service never runs as the other.
 [[nodiscard]] auto verify_service_vm_image(std::span<const std::byte> descriptor,
                                            std::span<const std::byte> image,
-                                           const SignatureVerifier& image_keys)
+                                           const SignatureVerifier& image_keys,
+                                           proto::ServiceKind service)
     -> std::expected<proto::HostImage, HelmImageError>;
 [[nodiscard]] auto load_service_vm_image(const std::filesystem::path& image,
-                                         const SignatureVerifier& image_keys)
+                                         const SignatureVerifier& image_keys,
+                                         proto::ServiceKind service)
     -> std::expected<proto::HostImage, HelmImageError>;
 
 // How service VM `plan` boots: its image as the kernel and `initrd` (the

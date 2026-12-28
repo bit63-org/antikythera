@@ -199,6 +199,7 @@
 // leaves running VMs alone (Requirement 2.3), and stopping run() leaves the
 // slots and the host as they are. shutdown() is the explicit power-off.
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -497,9 +498,15 @@ struct DaemonConfig {
     // of kind storage_vm; once it holds one, every slot helm_disk writes
     // carries that storage VM image with the pair. Null: storage VM
     // images are refused and counted, and slots carry none.
+    // service_vm_images (hull-host-agent task 12e-2) are a storage host's,
+    // one keeper per service in slot_services order, each keeping
+    // boot_image records of kind service_vm for its service; the slots
+    // carry every service VM image held. Null: that service's images are
+    // refused and counted.
     HelmDiskUpdater* helm_disk{nullptr};
     BootImageKeeper* helm_guest_images{nullptr};
     BootImageKeeper* storage_vm_images{nullptr};
+    std::array<BootImageKeeper*, proto::max_service_vms> service_vm_images{};
     RelayedBootControl* disk_boot{nullptr};
     std::chrono::seconds card_fetch_timeout{300};
     // The card's health (bluefield2-control-card task 8): with

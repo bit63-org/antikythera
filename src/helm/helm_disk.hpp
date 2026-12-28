@@ -14,7 +14,10 @@
 //                  descriptor as helm-guest.raw.akhi.raw, and on a host
 //                  with storage VMs the storage VM image as
 //                  storage-vm.raw with storage-vm.raw.akhi.raw
-//                  (storage-vm-nvme task 6); slot B the same with "b".
+//                  (storage-vm-nvme task 6), and on a storage host each
+//                  service VM image as service-vm-<service>.raw with
+//                  service-vm-<service>.raw.akhi.raw (hull-host-agent
+//                  task 12e-2); slot B the same with "b".
 //                  Boot entries "ak-helm-a" and "ak-helm-b".
 //   ak-helm-store  helm's sealed store (raw, at least 2 GiB)
 //   ak-helm-state  helm's files (ext4: master key, store anchor)
@@ -34,20 +37,25 @@
 // given a storage VM image (boot_image kind storage_vm) carries it in
 // the slot too, as a third member of the same set: written, booted and
 // kept with the pair, so a storage VM always runs the image its slot
-// was written with. An update: helm writes the
+// was written with. A storage host's service VM images (boot_image kind
+// service_vm, one per service) are further members the same way. An
+// update: helm writes the
 // pair to the inactive slot and sets BootNext to it, so the slot boots
 // once at the host's next power cycle and runs on trial; a keep_image
 // for each of its two digests within the trial time (default 300 s)
-// (and for the storage VM image's, when the slot has one) makes it the
-// primary. Otherwise the following boot is the primary's.
+// (and for the storage VM's and each service VM's image, when the slot
+// has them) makes it the primary. Otherwise the following boot is the primary's.
 // Boot control is the card's (helm/card_slots.hpp) with these entries.
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 #include "helm/card_slots.hpp"
@@ -81,6 +89,13 @@ inline constexpr std::string_view helm_guest_extra_dir = "/.extra/sysext";
 // default_storage_vm_image).
 inline constexpr std::string_view storage_vm_file = "storage-vm.raw";
 inline constexpr std::string_view storage_vm_descriptor_file = "storage-vm.raw.akhi.raw";
+// Each service VM image beside them, service-vm-<service>.raw
+// (hull/kvm_config.hpp default_service_vm_image), and its descriptor.
+[[nodiscard]] auto service_vm_file(proto::ServiceKind s) -> std::string;
+[[nodiscard]] auto service_vm_descriptor_file(proto::ServiceKind s) -> std::string;
+// Service VM images, indexed by service: khold 0, s3_storage 1.
+inline constexpr std::array<proto::ServiceKind, proto::max_service_vms> slot_services{
+    proto::ServiceKind::khold, proto::ServiceKind::s3_storage};
 inline constexpr std::uint64_t min_helm_disk_store_size = std::uint64_t{2} << 30;
 inline constexpr std::chrono::seconds default_helm_disk_trial{300};
 // Sealed store objects: the descriptors of each slot's two images.
@@ -90,6 +105,8 @@ inline constexpr std::string_view helm_slot_hull_b = "helm.disk-slot-b.hull";
 inline constexpr std::string_view helm_slot_guest_b = "helm.disk-slot-b.guest";
 inline constexpr std::string_view helm_slot_storage_vm_a = "helm.disk-slot-a.storage-vm";
 inline constexpr std::string_view helm_slot_storage_vm_b = "helm.disk-slot-b.storage-vm";
+// helm.disk-slot-<a|b>.service-vm-<service>
+[[nodiscard]] auto helm_slot_service_vm_object(DiskSlot slot, proto::ServiceKind s) -> std::string;
 
 // A slot's UKI, relative to the ESP, and its extra files beside it.
 [[nodiscard]] auto helm_slot_uki(DiskSlot s) -> std::filesystem::path;
@@ -113,13 +130,17 @@ struct HelmDiskLayout {
 // What one slot holds: the hull UKI, the helm guest image and the guest
 // image's descriptor (which hull-init verifies), and the storage VM image
 // with its descriptor or, both empty, none (a slot written without one
-// has no storage VM files left from an earlier write).
+// has no storage VM files left from an earlier write); each service VM
+// image (slot_services order) likewise.
 struct SlotPair {
+    using Spans = std::array<std::span<const std::byte>, proto::max_service_vms>;
     std::span<const std::byte> uki;
     std::span<const std::byte> guest;
     std::span<const std::byte> guest_descriptor;
     std::span<const std::byte> storage_vm{};
     std::span<const std::byte> storage_vm_descriptor{};
+    Spans service_vm{};
+    Spans service_vm_descriptor{};
 };
 
 class HelmDiskStorage {
@@ -163,7 +184,7 @@ enum class DiskUpdateResult : std::uint8_t {
     not_booted,       // boot() has not succeeded
     fetch_failed,     // the boot layer did not deliver an image
     digest_mismatch,  // the bytes are not the descriptor's
-    bad_image,        // a descriptor is not a hull, helm guest or storage VM image's
+    bad_image,        // a descriptor is not of the image it stands for
     write_failed,     // the slot could not be written
     boot_control,     // BootNext could not be set
     store_failed,     // the slot's descriptors could not be recorded
@@ -175,10 +196,24 @@ struct DiskSlotImages {
     std::optional<proto::HostImage> hull;
     std::optional<proto::HostImage> guest;
     std::optional<proto::HostImage> storage_vm;  // none: the slot has no storage VM image
+    // Each service's (slot_services order); none: the slot has none.
+    std::array<std::optional<proto::HostImage>, proto::max_service_vms> service_vm{};
     [[nodiscard]] auto holds(const proto::ImageDigest& d) const noexcept -> bool {
-        return (hull && hull->digest == d) || (guest && guest->digest == d) ||
-               (storage_vm && storage_vm->digest == d);
+        if ((hull && hull->digest == d) || (guest && guest->digest == d) ||
+            (storage_vm && storage_vm->digest == d)) {
+            return true;
+        }
+        return std::ranges::any_of(service_vm, [&](const auto& s) { return s && s->digest == d; });
     }
+};
+
+// The descriptor frames of one slot's set: the hull and helm guest
+// images', and the storage VM's and each service VM's or, empty, none.
+struct SlotDescriptors {
+    std::span<const std::byte> hull;
+    std::span<const std::byte> guest;
+    std::span<const std::byte> storage_vm{};
+    SlotPair::Spans service_vm{};
 };
 
 struct DiskSlotStatus {
@@ -190,6 +225,9 @@ struct DiskSlotStatus {
     // on trial: keep_image named the running storage VM image, or the
     // slot has none
     bool storage_vm_kept{false};
+    // on trial: keep_image named each of the running slot's service VM
+    // images (true when it has none)
+    bool service_vms_kept{false};
 };
 
 class HelmDiskUpdater {
@@ -217,7 +255,15 @@ public:
     auto apply(std::span<const std::byte> hull_descriptor,
                std::span<const std::byte> guest_descriptor,
                std::span<const std::byte> storage_vm_descriptor,
-               objstore::ObjectStore::Clock::time_point fetch_deadline) -> DiskUpdateResult;
+               objstore::ObjectStore::Clock::time_point fetch_deadline) -> DiskUpdateResult {
+        return apply(SlotDescriptors{.hull = hull_descriptor,
+                                     .guest = guest_descriptor,
+                                     .storage_vm = storage_vm_descriptor},
+                     fetch_deadline);
+    }
+    // The whole set, service VM images included.
+    auto apply(const SlotDescriptors& set, objstore::ObjectStore::Clock::time_point fetch_deadline)
+        -> DiskUpdateResult;
 
     // keep_image: nullopt when `digest` is none of the running slot's
     // images; true when it is, and the slot is now (or already was) the
@@ -229,8 +275,7 @@ public:
     [[nodiscard]] auto slot_images(DiskSlot s) const -> const DiskSlotImages&;
 
 private:
-    auto record(DiskSlot slot, std::span<const std::byte> hull, std::span<const std::byte> guest,
-                std::span<const std::byte> storage_vm) -> bool;
+    auto record(DiskSlot slot, const SlotDescriptors& set) -> bool;
     auto forget(DiskSlot slot) -> bool;
     auto fetch(const proto::HostImage& image, objstore::ObjectStore::Clock::time_point deadline)
         -> std::expected<std::vector<std::byte>, DiskUpdateResult>;
@@ -247,6 +292,7 @@ private:
     bool _hull_kept{false};
     bool _guest_kept{false};
     bool _storage_vm_kept{false};
+    std::array<bool, proto::max_service_vms> _service_vm_kept{};
 };
 
 }  // namespace ak::helm

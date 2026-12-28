@@ -436,6 +436,7 @@ install(TARGETS ak-hold RUNTIME DESTINATION bin)
 add_library(ak_khold_role
   khold/khold_role.cpp
   khold/node_process.cpp
+  khold/service_vm_link.cpp
   khold/self_test.cpp)
 add_library(ak::khold_role ALIAS ak_khold_role)
 target_include_directories(ak_khold_role PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

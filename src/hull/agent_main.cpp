@@ -595,7 +595,8 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
         service_launch.extra_paths.push_back({.path = initrd, .access = PathAccess::read_only});
         for (const auto& p : service.plans) {
             const std::string name{ak::proto::to_string(p.service())};
-            if (const auto img = load_service_vm_image(p.image, *image_verifier); !img) {
+            if (const auto img = load_service_vm_image(p.image, *image_verifier, p.service());
+                !img) {
                 say(name + " service VM image " + p.image.string() + ": " + to_string(img.error()) +
                     "; it does not run");
                 continue;

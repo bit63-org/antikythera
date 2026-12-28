@@ -136,7 +136,7 @@ struct Signed {
     std::vector<std::byte> image;
 };
 
-auto make_image(proto::HostImageKind kind) -> Signed {
+auto make_image(proto::HostImageKind kind, Kind service = Kind::khold) -> Signed {
     Signed s;
     for (int i = 0; i < 1000; ++i) {
         s.image.push_back(static_cast<std::byte>(i * 3));
@@ -147,6 +147,9 @@ auto make_image(proto::HostImageKind kind) -> Signed {
     h.size = s.image.size();
     h.kind = kind;
     h.digest = ak::hull::sha256(s.image).value();
+    if (kind == proto::HostImageKind::service_vm) {
+        h.service = service;
+    }
     s.descriptor = proto::encode_host_image(h).value();
     const ak::test::TestSigner signer{ak::test::rfc_test1_secret};
     proto::set_host_image_signature(s.descriptor,
@@ -157,7 +160,7 @@ auto make_image(proto::HostImageKind kind) -> Signed {
 auto error_of(const Signed& s) -> std::optional<HelmImageError> {
     const std::array k{ak::test::controller_key(image_key_id, ak::test::rfc_test1_public)};
     const auto keys = ak::hull::SignatureVerifier::create(k).value();
-    const auto r = ak::hull::verify_service_vm_image(s.descriptor, s.image, keys);
+    const auto r = ak::hull::verify_service_vm_image(s.descriptor, s.image, keys, Kind::khold);
     return r ? std::nullopt : std::optional{r.error()};
 }
 
@@ -173,6 +176,9 @@ BOOST_AUTO_TEST_CASE(only_a_signed_service_vm_image_verifies,
     auto t = make_image(proto::HostImageKind::service_vm);
     t.image[9] ^= std::byte{1};
     BOOST_TEST(error_of(t) == HelmImageError::wrong_digest);
+    // Signed for the S3 service: never started as khold.
+    BOOST_TEST(error_of(make_image(proto::HostImageKind::service_vm, Kind::s3_storage)) ==
+               HelmImageError::wrong_service);
 }
 
 BOOST_AUTO_TEST_CASE(the_image_boots_with_the_frame_as_its_initrd,

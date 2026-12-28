@@ -85,15 +85,32 @@ auto to_string(ServiceVmLostReason r) noexcept -> const char* {
     return "unknown";
 }
 
-auto verify_service_vm_image(std::span<const std::byte> descriptor,
-                             std::span<const std::byte> image, const SignatureVerifier& image_keys)
+namespace {
+
+auto of_service(std::expected<proto::HostImage, HelmImageError> r, proto::ServiceKind service)
     -> std::expected<proto::HostImage, HelmImageError> {
-    return verify_host_image(proto::HostImageKind::service_vm, descriptor, image, image_keys);
+    if (r && r->service != service) {
+        return std::unexpected(HelmImageError::wrong_service);
+    }
+    return r;
 }
 
-auto load_service_vm_image(const fs::path& image, const SignatureVerifier& image_keys)
+}  // namespace
+
+auto verify_service_vm_image(std::span<const std::byte> descriptor,
+                             std::span<const std::byte> image, const SignatureVerifier& image_keys,
+                             proto::ServiceKind service)
     -> std::expected<proto::HostImage, HelmImageError> {
-    return load_host_image(proto::HostImageKind::service_vm, image, image_keys);
+    return of_service(
+        verify_host_image(proto::HostImageKind::service_vm, descriptor, image, image_keys),
+        service);
+}
+
+auto load_service_vm_image(const fs::path& image, const SignatureVerifier& image_keys,
+                           proto::ServiceKind service)
+    -> std::expected<proto::HostImage, HelmImageError> {
+    return of_service(load_host_image(proto::HostImageKind::service_vm, image, image_keys),
+                      service);
 }
 
 auto service_vm_payload(const ServiceVmPlan& plan, const fs::path& initrd) -> BootPayload {

@@ -399,10 +399,19 @@ auto HelmDaemon::apply_helm_disk() -> void {
     // goes into the same slot (storage-vm-nvme task 6).
     const bool storage_vm =
         _config.storage_vm_images != nullptr && _config.storage_vm_images->current();
+    SlotDescriptors set{.hull = _config.boot_images->descriptor(),
+                        .guest = _config.helm_guest_images->descriptor(),
+                        .storage_vm = storage_vm ? _config.storage_vm_images->descriptor()
+                                                 : std::span<const std::byte>{}};
+    // And each service VM image a storage host has been given (task 12e-2).
+    for (std::size_t i = 0; i < set.service_vm.size(); ++i) {
+        const auto* keeper = _config.service_vm_images.at(i);
+        if (keeper != nullptr && keeper->current()) {
+            set.service_vm.at(i) = keeper->descriptor();
+        }
+    }
     const auto r = _config.helm_disk->apply(
-        _config.boot_images->descriptor(), _config.helm_guest_images->descriptor(),
-        storage_vm ? _config.storage_vm_images->descriptor() : std::span<const std::byte>{},
-        objstore::ObjectStore::Clock::now() + _config.card_fetch_timeout);
+        set, objstore::ObjectStore::Clock::now() + _config.card_fetch_timeout);
     if (r == DiskUpdateResult::not_booted) {
         return;  // applied once hull's entries arrive
     }
@@ -1759,6 +1768,27 @@ auto HelmDaemon::handle(Item& item) -> void {
         const bool kept =
             _config.helm_disk != nullptr && _config.storage_vm_images != nullptr &&
             _config.storage_vm_images->offer(sv->assignment, sv->frame) == PolicyVerdict::kept;
+        if (kept) {
+            apply_helm_disk();
+        } else {
+            const std::scoped_lock lock{_inbox_mutex};
+            ++_stats.helm_disk_images_refused;
+        }
+    } else if (const auto* svc = std::get_if<BootImageFrame>(&item);
+               svc != nullptr && svc->assignment.image.kind == proto::HostImageKind::service_vm) {
+        // A service VM image (hull-host-agent task 12e-2): kept by its
+        // service's keeper and written with the set like a storage VM
+        // image. The descriptor names the service, so the controller
+        // cannot put one service's image in the other's place.
+        const auto service = svc->assignment.image.service;
+        BootImageKeeper* keeper = nullptr;
+        for (std::size_t i = 0; i < slot_services.size(); ++i) {
+            if (slot_services.at(i) == service) {
+                keeper = _config.service_vm_images.at(i);
+            }
+        }
+        const bool kept = _config.helm_disk != nullptr && keeper != nullptr &&
+                          keeper->offer(svc->assignment, svc->frame) == PolicyVerdict::kept;
         if (kept) {
             apply_helm_disk();
         } else {

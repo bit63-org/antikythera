@@ -119,6 +119,8 @@ auto to_string(HelmImageError e) noexcept -> const char* {
             return "wrong_size";
         case HelmImageError::wrong_digest:
             return "wrong_digest";
+        case HelmImageError::wrong_service:
+            return "wrong_service";
     }
     return "unknown";
 }

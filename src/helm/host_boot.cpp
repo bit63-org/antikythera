@@ -199,7 +199,7 @@ auto BootImageKeeper::load() -> PolicyVerdict {
     if (b->server_id != _server_id) {
         return PolicyVerdict::wrong_server;
     }
-    if (b->image.kind != _kind) {
+    if (!holds_kind_of(b->image)) {
         return PolicyVerdict::wrong_kind;
     }
     // Checked again: a key retired since it was stored no longer counts.
@@ -216,7 +216,7 @@ auto BootImageKeeper::offer(const proto::BootImage& assignment, std::span<const 
     if (assignment.server_id != _server_id) {
         return PolicyVerdict::wrong_server;
     }
-    if (assignment.image.kind != _kind) {
+    if (!holds_kind_of(assignment.image)) {
         return PolicyVerdict::wrong_kind;
     }
     if (_current && assignment.assignment_version <= _current->assignment_version) {

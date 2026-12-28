@@ -24,9 +24,17 @@
 //   0x08  image_version  u64  non-zero; the release's number, for reports
 //   0x10  size           u64  image bytes, 1 .. max_host_image_size
 //   0x18  kind           u8   HostImageKind
-//   0x19  reserved       [7]  zero
+//   0x19  service        u8   kind service_vm: its ServiceKind (1 khold,
+//                             2 s3_storage); every other kind: zero
+//   0x1A  reserved       [6]  zero
 //   0x20  digest         [32] SHA-256 of the image bytes; never all zero
 //   0x40  signature      [64] Ed25519 over bytes [0x00, 0x40)
+//
+// A service VM image names its service (hull-host-agent task 12e-2):
+// helm keeps one per service in the helm disk slot and hull starts each
+// service from its own, so the byte the image key signs decides which
+// service an image may run. A controller cannot have the khold image
+// started as the S3 service, or the reverse.
 //
 // The boot layer's object keys for an image are host_image_descriptor_key()
 // and host_image_data_key(): the lowercase hex digest names both, so an
@@ -45,6 +53,7 @@
 #include "common/wire.hpp"
 #include "proto/codec.hpp"
 #include "proto/map_update.hpp"
+#include "proto/service_vm.hpp"
 #include "proto/standing_set.hpp"
 
 namespace ak::proto {
@@ -89,6 +98,8 @@ struct HostImage {
     HostImageKind kind{HostImageKind::hull};
     ImageDigest digest{};
     Ed25519Signature signature{};
+    // Kind service_vm: the service it runs; zero (no service) otherwise.
+    ServiceKind service{};
     friend auto operator==(const HostImage&, const HostImage&) -> bool = default;
 };
 
@@ -147,6 +158,9 @@ namespace detail {
     if (!known(h.kind)) {
         return std::unexpected(DecodeError::unknown_value);
     }
+    if (h.kind == HostImageKind::service_vm ? !known(h.service) : h.service != ServiceKind{}) {
+        return std::unexpected(DecodeError::bad_service_vm);
+    }
     if (all_zero(h.digest)) {
         return std::unexpected(DecodeError::bad_id);
     }
@@ -175,7 +189,8 @@ namespace detail {
     h.image_version = r.le64().value_or(0);
     h.size = r.le64().value_or(0);
     h.kind = static_cast<HostImageKind>(r.u8().value_or(0));
-    const bool zero = detail::all_zero(r.bytes(7).value_or(std::span<const std::byte>{}));
+    h.service = static_cast<ServiceKind>(r.u8().value_or(0));
+    const bool zero = detail::all_zero(r.bytes(6).value_or(std::span<const std::byte>{}));
     std::ranges::copy(r.bytes(image_digest_size).value_or(std::span<const std::byte>{}),
                       h.digest.begin());
     std::ranges::copy(r.bytes(ed25519_signature_size).value_or(std::span<const std::byte>{}),
@@ -211,7 +226,8 @@ namespace detail {
     w.le64(h.image_version);
     w.le64(h.size);
     w.u8(static_cast<std::uint8_t>(h.kind));
-    w.bytes(std::array<std::byte, 7>{});
+    w.u8(static_cast<std::uint8_t>(h.service));
+    w.bytes(std::array<std::byte, 6>{});
     w.bytes(h.digest);
     w.bytes(h.signature);
     return out;

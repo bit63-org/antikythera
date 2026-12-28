@@ -33,6 +33,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -966,6 +967,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
     std::unique_ptr<helm::EspHelmDiskStorage> disk_storage;
     std::optional<helm::BootImageKeeper> helm_guest_images;
     std::optional<helm::BootImageKeeper> storage_vm_images;
+    std::array<std::optional<helm::BootImageKeeper>, ak::proto::max_service_vms> service_vm_images;
     std::optional<helm::HelmDiskUpdater> helm_disk;
     if (cfg.profile == ak::proto::Profile::kvm) {
         auto layout = helm::find_helm_disk_layout();
@@ -1001,6 +1003,20 @@ auto run(const helm::HelmConfig& cfg) -> int {
                              helm::to_string(v));
             }
             daemon_config.storage_vm_images = &*storage_vm_images;
+            // A storage host's service VM images, one per service
+            // (hull-host-agent task 12e-2).
+            for (std::size_t i = 0; i < helm::slot_services.size(); ++i) {
+                const auto service = helm::slot_services.at(i);
+                auto& keeper = service_vm_images.at(i);
+                keeper.emplace(cfg.server_id, &*store, verifier.get(), image_verifier.get(),
+                               ak::proto::HostImageKind::service_vm, service);
+                if (const auto v = keeper->load();
+                    v != helm::PolicyVerdict::kept && v != helm::PolicyVerdict::none) {
+                    std::println(stderr, "{}: stored {} service VM image assignment: {}", log_name,
+                                 ak::proto::to_string(service), helm::to_string(v));
+                }
+                daemon_config.service_vm_images.at(i) = &*keeper;
+            }
             daemon_config.disk_boot = &disk_boot;
         }
     }

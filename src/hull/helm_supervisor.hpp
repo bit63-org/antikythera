@@ -89,6 +89,7 @@ enum class HelmImageError : std::uint8_t {
     bad_signature,  // the signature does not verify
     wrong_size,     // the image's length is not the descriptor's
     wrong_digest,   // the image's SHA-256 is not the descriptor's
+    wrong_service,  // a service VM image signed for another service
 };
 
 [[nodiscard]] auto to_string(HelmImageError e) noexcept -> const char*;

@@ -29,9 +29,13 @@
 //
 //   ak-image-pack --host --out DIR --image-version N --signing-key-id N
 //                 [--kind hull|kythira-host|discovery|wipe|card|helm-guest|
-//                        storage-vm]
+//                        storage-vm|service-vm]
+//                 [--service khold|s3_storage]
 //                 [--channel N]
 //                 [--min-firmware N] IMAGE
+//
+// --service names the service a service VM image runs; kind service-vm
+// needs it and no other kind takes it (proto/host_image.hpp).
 //
 // Writes DIR/<digest>/data (the image, exactly as given), DIR/<digest>/
 // manifest (its AKIMAGE manifest of 1 MiB chunks, objstore/
@@ -100,6 +104,7 @@ constexpr std::string_view arg_signing_key_id = "--signing-key-id";
 constexpr std::string_view arg_kind = "--kind";
 constexpr std::string_view arg_channel = "--channel";
 constexpr std::string_view arg_min_firmware = "--min-firmware";
+constexpr std::string_view arg_service = "--service";
 constexpr int exit_usage = 2;
 constexpr int base_decimal = 10;
 constexpr int hex_digit_bits = 4;
@@ -110,10 +115,10 @@ auto usage() -> int {
                  log_name, arg_out, arg_block_size, arg_chunk_shift, arg_key_file, arg_key_id);
     std::println(stderr,
                  "       {} {} {} DIR {} N {} N [{} "
-                 "hull|kythira-host|discovery|wipe|card|helm-guest|storage-vm] [{} N] "
-                 "[{} N] IMAGE",
+                 "hull|kythira-host|discovery|wipe|card|helm-guest|storage-vm|service-vm] "
+                 "[{} khold|s3_storage] [{} N] [{} N] IMAGE",
                  log_name, arg_host, arg_out, arg_image_version, arg_signing_key_id, arg_kind,
-                 arg_channel, arg_min_firmware);
+                 arg_service, arg_channel, arg_min_firmware);
     return exit_usage;
 }
 
@@ -166,6 +171,9 @@ auto parse_kind(std::string_view s) -> std::optional<ak::proto::HostImageKind> {
     }
     if (s == "storage-vm") {
         return K::storage_vm;
+    }
+    if (s == "service-vm") {
+        return K::service_vm;
     }
     return std::nullopt;
 }
@@ -287,6 +295,7 @@ struct HostOptions {
     ak::proto::HostImageKind kind{ak::proto::HostImageKind::hull};
     std::uint8_t channel{0};
     std::uint32_t min_firmware{0};
+    ak::proto::ServiceKind service{};  // kind service-vm only, which needs it
 };
 
 struct Options {
@@ -344,6 +353,12 @@ auto parse_args(std::span<char*> args) -> std::optional<Options> {
                 return std::nullopt;
             }
             o.host.kind = *k;
+        } else if (a == arg_service && has_value) {
+            const auto v = ak::proto::parse_service_kind(args[++i]);
+            if (!v) {
+                return std::nullopt;
+            }
+            o.host.service = *v;
         } else if (a == arg_channel && has_value) {
             const auto v = parse_u32(args[++i]);
             if (!v || *v > UINT8_MAX) {
@@ -420,7 +435,8 @@ auto pack_host(const Options& o) -> int {
                                       .size = image.size(),
                                       .kind = o.host.kind,
                                       .digest = packed->image_digest,
-                                      .signature = {}};
+                                      .signature = {},
+                                      .service = o.host.service};
     const proto::HostRelease release{.key_id = o.host.signing_key_id,
                                      .image_version = o.host.image_version,
                                      .size = image.size(),
@@ -429,7 +445,8 @@ auto pack_host(const Options& o) -> int {
                                      .min_firmware = o.host.min_firmware,
                                      .digest = packed->image_digest,
                                      .manifest = packed->name,
-                                     .signature = {}};
+                                     .signature = {},
+                                     .service = o.host.service};
     const auto descriptor_bytes = proto::encode_host_image(descriptor);
     const auto release_bytes = proto::encode_host_release(release);
     if (!descriptor_bytes || !release_bytes) {

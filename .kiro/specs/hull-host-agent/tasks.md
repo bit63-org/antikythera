@@ -199,6 +199,17 @@
     (43) and `drive_sanitized` (44) reports, `service_vms` and the split
     byte in `hardware_identity`. `SERVICE_VM` itself already relays as
     any controller command does.
-  - [ ] 12e-2. helm: service VM images in the helm disk slot and
+  - [x] 12e-2. helm: service VM images in the helm disk slot and
     `boot_image` kind `service_vm`; khold's sideband from the helm guest.
-  - [ ] 12f. harbor case (runs need Clark's go).
+    The `HostImage` and `HostRelease` descriptors name a service VM
+    image's service (`ak-image-pack --service`), helm keeps one
+    assignment per service and writes `service-vm-<service>.raw` with
+    its descriptor into the slot, and hull refuses an image signed for
+    the other service. ak-khold takes `--sideband vsock:2050` and
+    `--heartbeat` (`khold/service_vm_link.hpp`); helm needs only its
+    `slot S vsock:1057 ...` line.
+  - [ ] 12f. harbor case (runs need Clark's go). Waits on the real
+    images: kythira's khold service VM image (khold task 32: kernel,
+    init, ak-khold, `khold_node`) and its S3 service VM image, both
+    packed with `ak-image-pack --kind service-vm --service ...`. A case
+    on stand-in images would only retest the unit tests.

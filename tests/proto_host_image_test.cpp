@@ -96,12 +96,37 @@ BOOST_AUTO_TEST_CASE(decode_is_strict) {
     b[0x1F] = std::byte{1};
     BOOST_TEST((error(b) == DecodeError::reserved_not_zero));
     b = good;
+    b[0x1A] = std::byte{1};
+    BOOST_TEST((error(b) == DecodeError::reserved_not_zero));
+    b = good;
+    b[0x19] = std::byte{1};  // a service on a hull image
+    BOOST_TEST((error(b) == DecodeError::bad_service_vm));
+    b = good;
     b[0x18] = std::byte{0};
     BOOST_TEST((error(b) == DecodeError::unknown_value));
     BOOST_TEST((error(std::span{good}.first(0x7F)) == DecodeError::truncated));
     b = good;
     b.push_back(std::byte{0});
     BOOST_TEST((error(b) == DecodeError::trailing_bytes));
+}
+
+BOOST_AUTO_TEST_CASE(a_service_vm_image_names_its_service) {
+    auto h = sample();
+    h.kind = proto::HostImageKind::service_vm;
+    BOOST_TEST((proto::encode_host_image(h).error() == DecodeError::bad_service_vm));
+    for (const auto s : {proto::ServiceKind::khold, proto::ServiceKind::s3_storage}) {
+        h.service = s;
+        const auto b = encoded(h);
+        BOOST_TEST((b[0x19] == static_cast<std::byte>(s)));
+        const auto back = proto::decode_host_image(b);
+        BOOST_REQUIRE(back.has_value());
+        BOOST_TEST((*back == h));
+    }
+    auto b = encoded(h);
+    b[0x19] = std::byte{0};
+    BOOST_TEST((error(b) == DecodeError::bad_service_vm));
+    b[0x19] = std::byte{3};
+    BOOST_TEST((error(b) == DecodeError::bad_service_vm));
 }
 
 BOOST_AUTO_TEST_CASE(object_keys_name_the_digest) {

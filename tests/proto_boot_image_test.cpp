@@ -92,6 +92,15 @@ BOOST_AUTO_TEST_CASE(encode_refuses_what_decode_refuses) {
     b = sample();
     b.image.digest = {};
     BOOST_TEST((proto::encode_boot_image(b).error() == DecodeError::bad_id));
+    // hull-host-agent task 12e-2: a service VM image is assigned through
+    // helm, and only with its service.
+    b = sample();
+    b.image.kind = proto::HostImageKind::service_vm;
+    BOOST_TEST((proto::encode_boot_image(b).error() == DecodeError::bad_service_vm));
+    b.image.service = proto::ServiceKind::khold;
+    const auto frame = proto::encode_boot_image(b);
+    BOOST_REQUIRE(frame.has_value());
+    BOOST_TEST((proto::decode_boot_image(*frame).value() == b));
 }
 
 BOOST_AUTO_TEST_CASE(decode_is_strict) {

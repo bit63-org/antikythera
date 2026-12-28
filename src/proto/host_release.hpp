@@ -34,7 +34,9 @@
 //   0x10  size           u64  image bytes, 1 .. max_host_image_size
 //   0x18  kind           u8   HostImageKind
 //   0x19  channel        u8   rollout channel (0 none)
-//   0x1A  reserved       [2]  zero
+//   0x1A  service        u8   as HostImage's: kind service_vm's
+//                             ServiceKind, else zero
+//   0x1B  reserved       u8   zero
 //   0x1C  min_firmware   u32  lowest board firmware (0 any)
 //   0x20  digest         [32] SHA-256 of the image bytes; never all zero
 //   0x40  manifest       [32] the AKIMAGE manifest's name (its SHA-256);
@@ -81,6 +83,7 @@ struct HostRelease {
     ImageDigest digest{};
     ImageDigest manifest{};
     Ed25519Signature signature{};
+    ServiceKind service{};  // as HostImage::service
     friend auto operator==(const HostRelease&, const HostRelease&) -> bool = default;
 };
 
@@ -101,7 +104,7 @@ inline auto set_host_release_signature(
 [[nodiscard]] inline auto release_matches(const HostRelease& r, const HostImage& image) noexcept
     -> bool {
     return r.image_version == image.image_version && r.size == image.size && r.kind == image.kind &&
-           r.digest == image.digest;
+           r.service == image.service && r.digest == image.digest;
 }
 
 // v1/images/<hex digest>/release and v1/images/<hex digest>/manifest.
@@ -127,6 +130,9 @@ namespace detail {
     }
     if (!known(h.kind)) {
         return std::unexpected(DecodeError::unknown_value);
+    }
+    if (h.kind == HostImageKind::service_vm ? !known(h.service) : h.service != ServiceKind{}) {
+        return std::unexpected(DecodeError::bad_service_vm);
     }
     if (all_zero(h.digest) || all_zero(h.manifest)) {
         return std::unexpected(DecodeError::bad_id);
@@ -157,7 +163,8 @@ namespace detail {
     h.size = r.le64().value_or(0);
     h.kind = static_cast<HostImageKind>(r.u8().value_or(0));
     h.channel = r.u8().value_or(0);
-    const bool zero = detail::all_zero(r.bytes(2).value_or(std::span<const std::byte>{}));
+    h.service = static_cast<ServiceKind>(r.u8().value_or(0));
+    const bool zero = r.u8().value_or(1) == 0;
     h.min_firmware = r.le32().value_or(0);
     std::ranges::copy(r.bytes(image_digest_size).value_or(std::span<const std::byte>{}),
                       h.digest.begin());
@@ -197,7 +204,8 @@ namespace detail {
     w.le64(h.size);
     w.u8(static_cast<std::uint8_t>(h.kind));
     w.u8(h.channel);
-    w.bytes(std::array<std::byte, 2>{});
+    w.u8(static_cast<std::uint8_t>(h.service));
+    w.u8(0);
     w.le32(h.min_firmware);
     w.bytes(h.digest);
     w.bytes(h.manifest);

@@ -330,8 +330,12 @@ provisioning frame version 3.
   (`hull/initrd_cpio.hpp`) holding the `AKPV` frame exactly as PCR 15
   measured it. The VM's TPM is the host's own TPM through hull's
   filtering proxy (no swtpm): it sees the host's EK and quotes the host's
-  PCRs, and PCR 15 there is SHA-256(zeros || SHA-256(frame)), the value
-  metal already pins, so the quote covers the bytes the VM read. kythira's
+  PCRs, and PCR 15 there is SHA-256(zeros || SHA-256(frame)), so the
+  quote covers the bytes the VM read. metal cannot predict that value
+  (helm adds boot_epoch and sequence_floor to the frame, and no report
+  carries the frame back), so it takes PCR 15 from the host's own
+  attested enrollment in the current boot and holds the VM to it
+  (kythira metal task 16). kythira's
   init therefore reads the binary frame, version 3 with its layout, not
   metal's text file: that is a kythira change.
 - **Numbers** (task 12b, `proto/service_vm.hpp`): VMM IDs
@@ -374,5 +378,25 @@ provisioning frame version 3.
   is the khold role's own capacity report from inside its VM; helm adds
   nothing to it. No signing vectors: reports are not signed, and
   kythira's decoder comes with metal task 16.
+- **The image names its service** (task 12e-2). One kind,
+  `service_vm`, carries both services' images, so the descriptor's
+  byte 0x19 (`HostRelease` 0x1A) is the service for that kind and zero
+  for every other. The image key signs it: a compromised controller can
+  still only assign signed releases, and now cannot have the khold image
+  started as the S3 service or the reverse, because helm files an
+  assignment under the service its descriptor names and hull checks the
+  descriptor beside each image against the service it starts. Older
+  descriptors had zero there, which every other kind still requires, so
+  nothing already signed changes meaning. The release pipeline (kythira
+  metal) passes `--service` to `ak-image-pack --host --kind service-vm`.
+- **khold's sideband needs no helm code** (task 12e-2). helm already
+  serves a khold role on any slot, and a kvm slot is `vsock:PORT`, so
+  the storage host's helm.conf names `slot S vsock:1057 ...` and hull
+  joins that port to the VM's 2050. What changed is ak-khold's end: it
+  listens on AF_VSOCK with VsockLink framing, like the storage VM, and
+  beats hull's port 2051 only while its khold node runs, so a dead node
+  gets the VM restarted, not only a dead kernel. The image that runs it
+  (kernel, init, ak-khold, kythira's `khold_node`) is built with
+  kythira's khold task 32.
 
 

@@ -82,13 +82,22 @@ inline constexpr std::string_view helm_guest_image_object = "helm.helm-guest-ima
 // The storage VM image assignment (storage-vm-nvme task 6), written to
 // the same slot.
 inline constexpr std::string_view storage_vm_image_object = "helm.storage-vm-image";
+// The service VM image assignments (hull-host-agent task 12e-2), one per
+// service, written to the same slot.
+inline constexpr std::string_view khold_service_vm_image_object = "helm.service-vm-image.khold";
+inline constexpr std::string_view s3_service_vm_image_object = "helm.service-vm-image.s3_storage";
 
-// Where a keeper of `kind` keeps its assignment: one object per kind, so
-// the host's, the card's, the helm guest's and the storage VM's never
-// overwrite each other.
-[[nodiscard]] constexpr auto image_assignment_object(proto::HostImageKind kind) noexcept
+// Where a keeper of `kind` keeps its assignment: one object per kind (per
+// service for service VM images), so the host's, the card's, the helm
+// guest's, the storage VM's and each service VM's never overwrite each
+// other.
+[[nodiscard]] constexpr auto image_assignment_object(proto::HostImageKind kind,
+                                                     proto::ServiceKind service = {}) noexcept
     -> std::string_view {
     switch (kind) {
+        case proto::HostImageKind::service_vm:
+            return service == proto::ServiceKind::s3_storage ? s3_service_vm_image_object
+                                                             : khold_service_vm_image_object;
         case proto::HostImageKind::card:
             return card_image_object;
         case proto::HostImageKind::helm_guest:
@@ -106,20 +115,28 @@ public:
     // `store` may be null (the assignment then lives in memory only). A
     // null verifier refuses every record. None is owned. A keeper holds
     // assignments of one kind: hull (the host's, boot_image_object),
-    // card (the BlueField card's own image, card_image_object), helm_guest
-    // or storage_vm (a kvm host's helm disk slot); records of another
-    // kind are refused with wrong_kind.
+    // card (the BlueField card's own image, card_image_object), helm_guest,
+    // storage_vm or service_vm (a kvm host's helm disk slot); records of
+    // another kind, or a service VM image of another `service`, are
+    // refused with wrong_kind.
     BootImageKeeper(std::uint64_t server_id, SealedStore* store,
                     const RecordVerifier* controller_keys, const RecordVerifier* image_keys,
-                    proto::HostImageKind kind = proto::HostImageKind::hull) noexcept
+                    proto::HostImageKind kind = proto::HostImageKind::hull,
+                    proto::ServiceKind service = {}) noexcept
         : _server_id{server_id},
           _store{store},
           _controller{controller_keys},
           _images{image_keys},
           _kind{kind},
-          _object{image_assignment_object(kind)} {}
+          _service{kind == proto::HostImageKind::service_vm ? service : proto::ServiceKind{}},
+          _object{image_assignment_object(kind, service)} {}
 
     [[nodiscard]] auto kind() const noexcept -> proto::HostImageKind { return _kind; }
+    [[nodiscard]] auto service() const noexcept -> proto::ServiceKind { return _service; }
+    // True if `image` is of this keeper's kind (and service).
+    [[nodiscard]] auto holds_kind_of(const proto::HostImage& image) const noexcept -> bool {
+        return image.kind == _kind && image.service == _service;
+    }
 
     // Loads the stored assignment, if any. Call once at start.
     auto load() -> PolicyVerdict;
@@ -145,6 +162,7 @@ private:
     const RecordVerifier* _controller;
     const RecordVerifier* _images;
     proto::HostImageKind _kind;
+    proto::ServiceKind _service;
     std::string_view _object;
     std::optional<proto::BootImage> _current;
     std::vector<std::byte> _frame;

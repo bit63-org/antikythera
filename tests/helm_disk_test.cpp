@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -126,20 +127,22 @@ auto image(char tag, std::uint8_t seed) -> Bytes {
     return out;
 }
 
-auto descriptor(std::span<const std::byte> img, proto::HostImageKind kind, std::uint64_t version)
-    -> Bytes {
+auto descriptor(std::span<const std::byte> img, proto::HostImageKind kind, std::uint64_t version,
+                proto::ServiceKind service = {}) -> Bytes {
     proto::HostImage h{.key_id = 1,
                        .image_version = version,
                        .size = img.size(),
                        .kind = kind,
                        .digest = digest_of(img),
-                       .signature = {}};
+                       .signature = {},
+                       .service = service};
     h.signature.fill(std::byte{0x5A});
     return proto::encode_host_image(h).value();
 }
 
 struct Written {
     Bytes uki, guest, guest_descriptor, storage_vm, storage_vm_descriptor;
+    std::array<Bytes, proto::max_service_vms> service_vm, service_vm_descriptor;
 };
 
 class FakeStorage final : public helm::HelmDiskStorage {
@@ -155,7 +158,15 @@ public:
             .guest_descriptor = {pair.guest_descriptor.begin(), pair.guest_descriptor.end()},
             .storage_vm = {pair.storage_vm.begin(), pair.storage_vm.end()},
             .storage_vm_descriptor = {pair.storage_vm_descriptor.begin(),
-                                      pair.storage_vm_descriptor.end()}};
+                                      pair.storage_vm_descriptor.end()},
+            .service_vm = {},
+            .service_vm_descriptor = {}};
+        for (std::size_t i = 0; i < pair.service_vm.size(); ++i) {
+            slots[slot].service_vm.at(i).assign(pair.service_vm.at(i).begin(),
+                                                pair.service_vm.at(i).end());
+            slots[slot].service_vm_descriptor.at(i).assign(pair.service_vm_descriptor.at(i).begin(),
+                                                           pair.service_vm_descriptor.at(i).end());
+        }
         return {};
     }
     std::map<DiskSlot, Written> slots;
@@ -246,6 +257,33 @@ struct Fixture {
                               descriptor(guest, proto::HostImageKind::helm_guest, version), sv, {});
     }
 
+    // The pair with a khold service VM image (`khold`, empty: none) and an
+    // S3 one; `s3_service` is the service the S3 image's descriptor names.
+    auto offer_services(std::span<const std::byte> uki, std::span<const std::byte> guest,
+                        std::span<const std::byte> khold, std::span<const std::byte> s3,
+                        proto::ServiceKind s3_service = proto::ServiceKind::s3_storage)
+        -> DiskUpdateResult {
+        layer[digest_of(uki)].assign(uki.begin(), uki.end());
+        layer[digest_of(guest)].assign(guest.begin(), guest.end());
+        const auto hull_d = descriptor(uki, proto::HostImageKind::hull, 1);
+        const auto guest_d = descriptor(guest, proto::HostImageKind::helm_guest, 1);
+        Bytes khold_d;
+        Bytes s3_d;
+        if (!khold.empty()) {
+            layer[digest_of(khold)].assign(khold.begin(), khold.end());
+            khold_d =
+                descriptor(khold, proto::HostImageKind::service_vm, 1, proto::ServiceKind::khold);
+        }
+        if (!s3.empty()) {
+            layer[digest_of(s3)].assign(s3.begin(), s3.end());
+            s3_d = descriptor(s3, proto::HostImageKind::service_vm, 1, s3_service);
+        }
+        return updater->apply(
+            helm::SlotDescriptors{
+                .hull = hull_d, .guest = guest_d, .storage_vm = {}, .service_vm = {khold_d, s3_d}},
+            {});
+    }
+
     FakeEfi efi;
     helm::CardBootControl control{efi, helm::helm_slot_entries};
     FakeStorage storage;
@@ -327,6 +365,28 @@ BOOST_AUTO_TEST_CASE(a_slot_is_the_uki_with_its_extra_files) {
     BOOST_TEST(!fs::exists(s.dir / "EFI/ak/hull-b.efi.extra.d/storage-vm.raw"));
     BOOST_TEST(!fs::exists(s.dir / "EFI/ak/hull-b.efi.extra.d/storage-vm.raw.akhi.raw"));
     BOOST_TEST(fs::exists(s.dir / "EFI/ak/hull-b.efi.extra.d/helm-guest.raw"));
+    // hull-host-agent task 12e-2: each service VM image under its
+    // service's name, where hull's service-vm-image default looks.
+    const Bytes kh(120, std::byte{'K'});
+    const Bytes kh_desc(100, std::byte{'k'});
+    helm::SlotPair with{.uki = uki, .guest = guest, .guest_descriptor = desc};
+    with.service_vm.at(0) = kh;
+    with.service_vm_descriptor.at(0) = kh_desc;
+    BOOST_TEST_REQUIRE(storage.write_slot(DiskSlot::b, with).has_value());
+    BOOST_TEST(slurp(s.dir / "EFI/ak/hull-b.efi.extra.d/service-vm-khold.raw") ==
+               std::string(120, 'K'));
+    BOOST_TEST(slurp(s.dir / "EFI/ak/hull-b.efi.extra.d/service-vm-khold.raw.akhi.raw") ==
+               std::string(100, 'k'));
+    BOOST_TEST(!fs::exists(s.dir / "EFI/ak/hull-b.efi.extra.d/service-vm-s3_storage.raw"));
+    BOOST_TEST_REQUIRE(
+        storage.write_slot(DiskSlot::b, {.uki = uki, .guest = guest, .guest_descriptor = desc})
+            .has_value());
+    BOOST_TEST(!fs::exists(s.dir / "EFI/ak/hull-b.efi.extra.d/service-vm-khold.raw"));
+    BOOST_TEST(!fs::exists(s.dir / "EFI/ak/hull-b.efi.extra.d/service-vm-khold.raw.akhi.raw"));
+    BOOST_TEST(helm::service_vm_file(proto::ServiceKind::s3_storage) ==
+               "service-vm-s3_storage.raw");
+    BOOST_TEST(helm::helm_slot_service_vm_object(DiskSlot::a, proto::ServiceKind::khold) ==
+               "helm.disk-slot-a.service-vm-khold");
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -482,6 +542,45 @@ BOOST_AUTO_TEST_CASE(a_storage_vm_image_goes_with_the_pair) {
     BOOST_TEST(updater->keep(digest_of(image('U', 2)), now).value());
     BOOST_TEST(updater->keep(digest_of(image('G', 2)), now).value());
     BOOST_TEST(!updater->status()->trial);
+}
+
+BOOST_AUTO_TEST_CASE(service_vm_images_go_with_the_pair) {
+    const auto uki = image('U', 1);
+    const auto guest = image('G', 1);
+    const auto khold = image('K', 1);
+    const auto s3 = image('S', 1);
+    // An S3 image whose descriptor names khold is not the S3 image.
+    BOOST_TEST((offer_services(uki, guest, {}, s3, proto::ServiceKind::khold) ==
+                DiskUpdateResult::bad_image));
+    BOOST_TEST(storage.slots.empty());
+    BOOST_TEST_REQUIRE((offer_services(uki, guest, khold, {}) == DiskUpdateResult::written));
+    BOOST_TEST((storage.slots.at(DiskSlot::b).service_vm.at(0) == khold));
+    BOOST_TEST(storage.slots.at(DiskSlot::b).service_vm.at(1).empty());
+    // Adding the S3 image is another set.
+    BOOST_TEST((offer_services(uki, guest, khold, s3) == DiskUpdateResult::written));
+    BOOST_TEST((storage.slots.at(DiskSlot::b).service_vm.at(1) == s3));
+    BOOST_TEST(
+        (storage.slots.at(DiskSlot::b).service_vm_descriptor.at(1) ==
+         descriptor(s3, proto::HostImageKind::service_vm, 1, proto::ServiceKind::s3_storage)));
+    power_cycle();
+    // Known across the power cycle, with both service images.
+    const auto& b = updater->slot_images(DiskSlot::b);
+    BOOST_TEST_REQUIRE(b.service_vm.at(0).has_value());
+    BOOST_TEST_REQUIRE(b.service_vm.at(1).has_value());
+    BOOST_TEST((b.service_vm.at(1)->service == proto::ServiceKind::s3_storage));
+    BOOST_TEST((offer_services(uki, guest, khold, s3) == DiskUpdateResult::current));
+    // Promotion needs keep_image for every member.
+    BOOST_TEST(updater->keep(digest_of(uki), now).value());
+    BOOST_TEST(updater->keep(digest_of(guest), now).value());
+    BOOST_TEST(updater->keep(digest_of(khold), now).value());
+    auto st = updater->status().value();
+    BOOST_TEST(st.trial);
+    BOOST_TEST(st.storage_vm_kept);
+    BOOST_TEST(!st.service_vms_kept);
+    BOOST_TEST(order(efi.vars.at("BootOrder")) == (std::vector<std::uint16_t>{2, 4, 0}));
+    BOOST_TEST(updater->keep(digest_of(s3), now).value());
+    BOOST_TEST(!updater->status()->trial);
+    BOOST_TEST(order(efi.vars.at("BootOrder")) == (std::vector<std::uint16_t>{4, 2, 0}));
 }
 
 BOOST_AUTO_TEST_CASE(the_running_pair_is_left_alone) {

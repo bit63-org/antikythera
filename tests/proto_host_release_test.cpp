@@ -115,8 +115,8 @@ BOOST_AUTO_TEST_CASE(decode_is_strict) {
     b[4] = std::byte{2};
     BOOST_TEST((error(b) == DecodeError::bad_version));
     b = good;
-    b[0x1A] = std::byte{1};
-    BOOST_TEST((error(b) == DecodeError::reserved_not_zero));
+    b[0x1A] = std::byte{1};  // a service on a hull image
+    BOOST_TEST((error(b) == DecodeError::bad_service_vm));
     b = good;
     b[0x1B] = std::byte{1};
     BOOST_TEST((error(b) == DecodeError::reserved_not_zero));
@@ -151,6 +151,31 @@ BOOST_AUTO_TEST_CASE(matches_only_the_descriptors_image) {
     other = image;
     other.digest[5] = std::byte{0};
     BOOST_TEST(!proto::release_matches(r, other));
+}
+
+BOOST_AUTO_TEST_CASE(a_service_vm_release_names_its_service) {
+    auto r = sample();
+    r.kind = proto::HostImageKind::service_vm;
+    BOOST_TEST((proto::encode_host_release(r).error() == DecodeError::bad_service_vm));
+    r.service = proto::ServiceKind::s3_storage;
+    const auto b = encoded(r);
+    BOOST_TEST((b[0x1A] == std::byte{2}));
+    const auto back = proto::decode_host_release(b);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((*back == r));
+    proto::HostImage image{.key_id = 9,
+                           .image_version = r.image_version,
+                           .size = r.size,
+                           .kind = r.kind,
+                           .digest = r.digest,
+                           .signature = {},
+                           .service = proto::ServiceKind::s3_storage};
+    BOOST_TEST(proto::release_matches(r, image));
+    image.service = proto::ServiceKind::khold;
+    BOOST_TEST(!proto::release_matches(r, image));
+    auto bad = b;
+    bad[0x1A] = std::byte{3};
+    BOOST_TEST((error(bad) == DecodeError::bad_service_vm));
 }
 
 BOOST_AUTO_TEST_CASE(object_keys_sit_beside_the_image) {

@@ -3632,20 +3632,24 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
             -> std::expected<void, helm::SlotWriteError> override {
             written.push_back(slot);
             storage_vm_sizes.push_back(pair.storage_vm.size());
+            khold_sizes.push_back(pair.service_vm.at(0).size());
             return {};
         }
         std::vector<helm::DiskSlot> written;
         std::vector<std::size_t> storage_vm_sizes;
+        std::vector<std::size_t> khold_sizes;
     } storage;
     std::map<proto::ImageDigest, std::vector<std::byte>> layer;
-    const auto make = [&](proto::HostImageKind kind, std::uint8_t fill) {
+    const auto make = [&](proto::HostImageKind kind, std::uint8_t fill,
+                          proto::ServiceKind service = {}) {
         const std::vector<std::byte> img(64, std::byte{fill});
         proto::HostImage d{.key_id = 1,
                            .image_version = 1,
                            .size = img.size(),
                            .kind = kind,
                            .digest = {},
-                           .signature = {}};
+                           .signature = {},
+                           .service = service};
         SHA256(reinterpret_cast<const unsigned char*>(img.data()), img.size(),
                reinterpret_cast<unsigned char*>(d.digest.data()));
         d.signature.fill(std::byte{1});
@@ -3667,6 +3671,13 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
                                  proto::HostImageKind::helm_guest};
     helm::BootImageKeeper storage_vms{server, nullptr, &verifier, &verifier,
                                       proto::HostImageKind::storage_vm};
+    // Only khold's keeper: this host takes no S3 service VM image.
+    helm::BootImageKeeper kholds{server,
+                                 nullptr,
+                                 &verifier,
+                                 &verifier,
+                                 proto::HostImageKind::service_vm,
+                                 proto::ServiceKind::khold};
     Rig r{link_timeout,
           nullptr,
           false,
@@ -3681,6 +3692,7 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
               c.boot_images = &hulls;
               c.helm_guest_images = &guests;
               c.storage_vm_images = &storage_vms;
+              c.service_vm_images = {&kholds, nullptr};
               c.helm_disk = &updater;
               c.disk_boot = &disk_boot;
           }};
@@ -3761,6 +3773,23 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
     BOOST_TEST((rearm.op == mb::HelmDiskBootOp::arm_next));
     answer(rearm_seq, {.running = 1, .primary = 1, .next = 2});
     BOOST_TEST(r.daemon.stats().helm_disk_images_refused == 0U);
+
+    // hull-host-agent task 12e-2: a service VM image joins the set too,
+    // by its service's keeper; one for a service with no keeper is refused.
+    const auto khold_image =
+        make(proto::HostImageKind::service_vm, 0x44, proto::ServiceKind::khold);
+    r.daemon.on_boot_image(khold_image, proto::encode_boot_image(khold_image).value());
+    r.daemon.run_once(0ms);
+    BOOST_TEST(storage.written.size() == 3U);
+    BOOST_TEST((storage.khold_sizes == std::vector<std::size_t>{0, 0, 64}));
+    BOOST_TEST(updater.slot_images(helm::DiskSlot::b).service_vm.at(0).has_value());
+    BOOST_TEST(r.daemon.stats().helm_disk_images == 3U);
+    const auto s3_image =
+        make(proto::HostImageKind::service_vm, 0x55, proto::ServiceKind::s3_storage);
+    r.daemon.on_boot_image(s3_image, proto::encode_boot_image(s3_image).value());
+    r.daemon.run_once(0ms);
+    BOOST_TEST(storage.written.size() == 3U);
+    BOOST_TEST(r.daemon.stats().helm_disk_images_refused == 1U);
 }
 
 // bluefield2-control-card task 8: on a card, every poll pets the

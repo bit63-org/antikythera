@@ -1141,7 +1141,7 @@ BOOST_AUTO_TEST_CASE(volume_event_rules_are_enforced_both_ways) {
     auto att_gen = sample_attachment();
     att_gen.generation = 0;
     auto att_state = sample_attachment();
-    att_state.state = static_cast<proto::AttachmentState>(6);
+    att_state.state = static_cast<proto::AttachmentState>(7);
     auto out_kind = sample_outcome();
     out_kind.kind = static_cast<proto::VolumeOpKind>(8);
     auto out_status = sample_outcome();

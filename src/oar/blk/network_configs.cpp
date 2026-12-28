@@ -112,34 +112,69 @@ auto NetworkConfigs::open_attachment(std::uint64_t volume_id, std::uint64_t atta
                                      KholdInitiatorConfig khold_initiator) const
     -> std::expected<NetworkAttachment, oar::Status> {
     if (const auto* l = layout(volume_id); l != nullptr) {
-        const auto* att = attachment(*l, attachment_id, generation);
-        if (att == nullptr) {
-            return std::unexpected(oar::Status::failed);
-        }
-        khold_initiator.attachment_id = attachment_id;
-        auto backend =
-            KholdVolumeBackend::create({.initiator = khold_initiator,
-                                        .tls = tls,
-                                        .connect_timeout = KholdVolumeConfig{}.connect_timeout,
-                                        .write_timeout = KholdVolumeConfig{}.write_timeout});
-        if (!backend || !(*backend)->set_layout(*l)) {
-            return std::unexpected(oar::Status::failed);
-        }
-        KholdVolumeBackend* khold = backend->get();
-        return NetworkAttachment{.backend = std::move(*backend),
-                                 .volume = khold,
-                                 .network = nullptr,
-                                 .khold = khold,
-                                 .capacity_blocks = l->capacity_blocks,
-                                 .block_size = l->block_size,
-                                 .read_only = att->mode == proto::AttachMode::ro,
-                                 .trim = true};
+        return open_khold(*l, attachment_id, generation, tls, khold_initiator);
     }
     const auto* c = config(volume_id);
     if (c == nullptr) {
         return std::unexpected(oar::Status::failed);  // helm sends the config first
     }
-    const auto* att = attachment(*c, attachment_id, generation);
+    return open_hold(*c, attachment_id, generation, tls, initiator);
+}
+
+auto NetworkConfigs::open_end(MirrorEnd end, std::uint64_t attachment_id, std::uint32_t generation,
+                              const tls::Config& tls, InitiatorConfig initiator,
+                              KholdInitiatorConfig khold_initiator) const
+    -> std::expected<NetworkAttachment, oar::Status> {
+    if (end.backend == proto::MirrorBackend::khold) {
+        const auto* l = layout(end.volume_id);
+        if (l == nullptr) {
+            return std::unexpected(oar::Status::failed);
+        }
+        return open_khold(*l, attachment_id, generation, tls, khold_initiator);
+    }
+    if (end.backend == proto::MirrorBackend::hold) {
+        const auto* c = config(end.volume_id);
+        if (c == nullptr) {
+            return std::unexpected(oar::Status::failed);
+        }
+        return open_hold(*c, attachment_id, generation, tls, initiator);
+    }
+    return std::unexpected(oar::Status::failed);
+}
+
+auto NetworkConfigs::open_khold(const proto::VolumeLayout& l, std::uint64_t attachment_id,
+                                std::uint32_t generation, const tls::Config& tls,
+                                KholdInitiatorConfig khold_initiator) const
+    -> std::expected<NetworkAttachment, oar::Status> {
+    const auto* att = attachment(l, attachment_id, generation);
+    if (att == nullptr) {
+        return std::unexpected(oar::Status::failed);
+    }
+    khold_initiator.attachment_id = attachment_id;
+    auto backend =
+        KholdVolumeBackend::create({.initiator = khold_initiator,
+                                    .tls = tls,
+                                    .connect_timeout = KholdVolumeConfig{}.connect_timeout,
+                                    .write_timeout = KholdVolumeConfig{}.write_timeout});
+    if (!backend || !(*backend)->set_layout(l)) {
+        return std::unexpected(oar::Status::failed);
+    }
+    KholdVolumeBackend* khold = backend->get();
+    return NetworkAttachment{.backend = std::move(*backend),
+                             .volume = khold,
+                             .network = nullptr,
+                             .khold = khold,
+                             .capacity_blocks = l.capacity_blocks,
+                             .block_size = l.block_size,
+                             .read_only = att->mode == proto::AttachMode::ro,
+                             .trim = true};
+}
+
+auto NetworkConfigs::open_hold(const proto::ReplicaConfig& c, std::uint64_t attachment_id,
+                               std::uint32_t generation, const tls::Config& tls,
+                               InitiatorConfig initiator) const
+    -> std::expected<NetworkAttachment, oar::Status> {
+    const auto* att = attachment(c, attachment_id, generation);
     if (att == nullptr) {
         return std::unexpected(oar::Status::failed);
     }
@@ -149,7 +184,7 @@ auto NetworkConfigs::open_attachment(std::uint64_t volume_id, std::uint64_t atta
                                       .tls = tls,
                                       .connect_timeout = NetworkVolumeConfig{}.connect_timeout,
                                       .write_timeout = NetworkVolumeConfig{}.write_timeout});
-    if (!backend || !(*backend)->set_route(*c)) {
+    if (!backend || !(*backend)->set_route(c)) {
         return std::unexpected(oar::Status::failed);
     }
     NetworkVolumeBackend* network = backend->get();
@@ -157,10 +192,80 @@ auto NetworkConfigs::open_attachment(std::uint64_t volume_id, std::uint64_t atta
                              .volume = network,
                              .network = network,
                              .khold = nullptr,
-                             .capacity_blocks = c->capacity_blocks,
-                             .block_size = c->block_size,
+                             .capacity_blocks = c.capacity_blocks,
+                             .block_size = c.block_size,
                              .read_only = att->mode == proto::AttachMode::ro,
                              .trim = false};
+}
+
+namespace {
+
+// `l` is in a mirror's running phase with `flag`, its peer `peer`.
+auto in_mirror(const proto::VolumeLayout& l, std::uint32_t flag, MirrorEnd peer) -> bool {
+    return (l.flags & flag) != 0 && l.mirror.peer_backend == peer.backend &&
+           l.mirror.peer_volume == peer.volume_id &&
+           (l.mirror.phase == proto::MirrorPhase::mirror ||
+            l.mirror.phase == proto::MirrorPhase::copy);
+}
+
+}  // namespace
+
+auto NetworkConfigs::lists(MirrorEnd end, std::uint64_t attachment_id,
+                           std::uint32_t generation) const -> bool {
+    if (end.backend == proto::MirrorBackend::khold) {
+        const auto* l = layout(end.volume_id);
+        return l != nullptr && attachment(*l, attachment_id, generation) != nullptr;
+    }
+    if (end.backend == proto::MirrorBackend::hold) {
+        const auto* c = config(end.volume_id);
+        return c != nullptr && attachment(*c, attachment_id, generation) != nullptr;
+    }
+    return false;
+}
+
+auto NetworkConfigs::mirror_target(MirrorEnd serving, std::uint64_t attachment_id,
+                                   std::uint32_t generation) const -> std::optional<MirrorEnd> {
+    std::optional<MirrorEnd> want;
+    if (serving.backend == proto::MirrorBackend::khold) {
+        if (const auto* l = layout(serving.volume_id);
+            l != nullptr && (l->flags & proto::layout_flags::mirror_source) != 0) {
+            const MirrorEnd peer{l->mirror.peer_backend, l->mirror.peer_volume};
+            if (in_mirror(*l, proto::layout_flags::mirror_source, peer)) {
+                want = peer;
+            }
+        }
+    }
+    if (!want) {
+        for (const auto& [id, l] : _layouts) {
+            if (in_mirror(l, proto::layout_flags::mirror_target, serving)) {
+                want = MirrorEnd{proto::MirrorBackend::khold, id};
+                break;
+            }
+        }
+    }
+    if (!want || *want == serving || !lists(*want, attachment_id, generation)) {
+        return std::nullopt;
+    }
+    return want;
+}
+
+auto NetworkConfigs::mirror_outcome(MirrorEnd source, MirrorEnd target, std::uint64_t attachment_id,
+                                    std::uint32_t generation) const -> MirrorOutcome {
+    if (target.backend == proto::MirrorBackend::khold) {
+        if (const auto* l = layout(target.volume_id);
+            l != nullptr && (l->flags & proto::layout_flags::mirror_target) == 0) {
+            return attachment(*l, attachment_id, generation) != nullptr ? MirrorOutcome::cut_over
+                                                                        : MirrorOutcome::stop;
+        }
+    }
+    if (source.backend == proto::MirrorBackend::khold) {
+        if (const auto* l = layout(source.volume_id);
+            l != nullptr && (l->flags & proto::layout_flags::mirror_source) == 0) {
+            return attachment(*l, attachment_id, generation) != nullptr ? MirrorOutcome::stop
+                                                                        : MirrorOutcome::cut_over;
+        }
+    }
+    return MirrorOutcome::mirroring;
 }
 
 auto FaultReports::queue(proto::ReportBody body) -> void {

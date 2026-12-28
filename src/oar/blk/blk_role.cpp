@@ -165,6 +165,10 @@ auto BlkRole::close(Slot& s) -> bool {
     s.network = nullptr;
     s.hydrating = nullptr;
     s.khold = nullptr;
+    s.mirror = nullptr;
+    s.target = {};
+    s.target_network = nullptr;
+    s.target_khold = nullptr;
     s.attachment_id = 0;
     s.generation = 0;
     s.active.reset();
@@ -321,6 +325,13 @@ auto BlkRole::prepare_network(Slot& s, const oar::BlkConfig& cfg) -> oar::Status
         hydrating = h->get();
         served = std::move(*h);
     }
+    // Every network attachment can become a mirror migration's source.
+    auto mirror = MirrorBackend::create(std::move(served), att->trim);
+    if (!mirror) {
+        return oar::Status::failed;
+    }
+    MirrorBackend* const mirror_ptr = mirror.get();
+    served = std::move(mirror);
     // Requests wait on the network: let the rest of the ring go past them.
     auto f = VirtioBlkFunction::create(
         params(g, volume_serial(cfg.volume_id), _config.image_max_in_flight), s.transport->memory(),
@@ -332,10 +343,75 @@ auto BlkRole::prepare_network(Slot& s, const oar::BlkConfig& cfg) -> oar::Status
     if (st == oar::Status::ok) {
         s.network = att->network;
         s.khold = att->khold;
+        s.mirror = mirror_ptr;
         s.attachment_id = cfg.attachment_id;
         s.generation = cfg.generation;
+        follow_mirror(s);  // attached mid-migration
     }
     return st;
+}
+
+auto BlkRole::follow_mirror(Slot& s) -> void {
+    if (s.mirror == nullptr || !s.active || !_config.storage_tls) {
+        return;
+    }
+    using B = proto::MirrorBackend;
+    const MirrorEnd source{s.khold != nullptr ? B::khold : B::hold, s.volume};
+    if (s.target.backend == B::none) {
+        // A volume still hydrating from an image does not mirror: the
+        // copier could not read what it has yet to fetch.
+        if (s.hydrating != nullptr) {
+            return;
+        }
+        const auto want = _network.mirror_target(source, s.attachment_id, s.generation);
+        if (!want) {
+            return;
+        }
+        auto att = _network.open_end(*want, s.attachment_id, s.generation, *_config.storage_tls,
+                                     _config.initiator, _config.khold_initiator);
+        if (!att) {
+            return;  // tried again with the next config or layout
+        }
+        NetworkVolumeBackend* const network = att->network;
+        KholdVolumeBackend* const khold = att->khold;
+        if (!s.mirror->add_target(std::move(att->backend))) {
+            return;
+        }
+        s.target = *want;
+        s.target_network = network;
+        s.target_khold = khold;
+        report_mirroring(s);
+        return;
+    }
+    switch (_network.mirror_outcome(source, s.target, s.attachment_id, s.generation)) {
+        case MirrorOutcome::mirroring:
+            // Said again on every config or layout followed: the
+            // controller keeps it in memory only, and a new leader, which
+            // sends every layout again, must hear it before the copy.
+            report_mirroring(s);
+            return;
+        case MirrorOutcome::cut_over:
+            s.mirror->cut_over();
+            s.volume = s.target.volume_id;
+            s.network = s.target_network;
+            s.khold = s.target_khold;
+            break;
+        case MirrorOutcome::stop:
+            s.mirror->drop_target();
+            break;
+    }
+    s.target = {};
+    s.target_network = nullptr;
+    s.target_khold = nullptr;
+}
+
+auto BlkRole::report_mirroring(const Slot& s) -> void {
+    _reports.queue(proto::AttachmentStatus{.attachment_id = s.attachment_id,
+                                           .volume_id = s.target.volume_id,
+                                           .generation = s.generation,
+                                           .state = proto::AttachmentState::mirroring,
+                                           .slot = 0,
+                                           .in_flight = 0});
 }
 
 auto BlkRole::attached_volume(const Slot& s) -> AttachedVolume* {
@@ -396,6 +472,12 @@ auto BlkRole::set_storage_tls(const tls::Config& config) -> void {
         if (auto* v = attached_volume(s); v != nullptr) {
             v->set_tls(config);
         }
+        if (s.target_network != nullptr) {
+            s.target_network->set_tls(config);
+        }
+        if (s.target_khold != nullptr) {
+            s.target_khold->set_tls(config);
+        }
     }
     for (auto& [local, copy] : _copies) {
         copy.network->set_tls(config);
@@ -424,7 +506,17 @@ auto BlkRole::replica_config(std::span<const std::byte> frame) -> oar::Status {
             return oar::Status::failed;
         }
     }
+    // So does a mirror migration's hold target.
+    for (auto& s : _slots) {
+        if (s.target_network != nullptr && s.target.volume_id == c->volume_id &&
+            !s.target_network->set_route(*c)) {
+            return oar::Status::failed;
+        }
+    }
     _network.keep(std::move(*c));
+    for (auto& s : _slots) {
+        follow_mirror(s);
+    }
     return oar::Status::ok;
 }
 
@@ -443,7 +535,17 @@ auto BlkRole::volume_layout(std::span<const std::byte> frame) -> oar::Status {
             return oar::Status::failed;
         }
     }
+    // A mirror migration's khold target follows its own layouts.
+    for (auto& s : _slots) {
+        if (s.target_khold != nullptr && s.target.volume_id == l->volume_id &&
+            !s.target_khold->set_layout(*l)) {
+            return oar::Status::failed;
+        }
+    }
     _network.keep(std::move(*l));
+    for (auto& s : _slots) {
+        follow_mirror(s);
+    }
     return oar::Status::ok;
 }
 
@@ -544,6 +646,14 @@ auto BlkRole::poll() -> bool {
         }
         if (auto* v = attached_volume(s); v != nullptr) {
             _reports.faults(s.attachment_id, s.volume, s.generation, v->take_faults());
+        }
+        AttachedVolume* target = s.target_network;
+        if (target == nullptr) {
+            target = s.target_khold;
+        }
+        if (target != nullptr) {
+            _reports.faults(s.attachment_id, s.target.volume_id, s.generation,
+                            target->take_faults());
         }
     }
     for (auto& [local, copy] : _copies) {

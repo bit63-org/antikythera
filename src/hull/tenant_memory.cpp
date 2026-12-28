@@ -58,8 +58,10 @@ auto create_tenant_memory(std::span<const MemoryZone> zones, uid_t uid, gid_t gi
             ::open(z.file.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
         int err = fd < 0 ? errno : 0;
         if (fd >= 0) {
-            if (::ftruncate(fd, static_cast<off_t>(z.size)) != 0 || ::fchown(fd, uid, gid) != 0 ||
-                ::fchmod(fd, 0660) != 0) {
+            // fallocate, not ftruncate: the pages exist before any VMM maps
+            // them (see tenant_memory.hpp).
+            if (::fallocate(fd, 0, 0, static_cast<off_t>(z.size)) != 0 ||
+                ::fchown(fd, uid, gid) != 0 || ::fchmod(fd, 0660) != 0) {
                 err = errno;
             }
             ::close(fd);

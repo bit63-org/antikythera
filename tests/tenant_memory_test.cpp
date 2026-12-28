@@ -94,6 +94,9 @@ BOOST_AUTO_TEST_CASE(files_are_made_shared_and_removed,
         BOOST_TEST(S_ISREG(st.st_mode));
         BOOST_TEST((st.st_mode & 07777U) == 0660U);
         BOOST_TEST(static_cast<std::uint64_t>(st.st_size) == z.size);
+        // Allocated, not sparse: no VMM's first touch allocates (and is
+        // charged for) the pages.
+        BOOST_TEST(static_cast<std::uint64_t>(st.st_blocks) * 512U >= z.size);
         BOOST_TEST(st.st_uid == uid);
         BOOST_TEST(st.st_gid == gid);
     }

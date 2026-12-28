@@ -24,6 +24,7 @@ Steering that applies to all of them is in `../steering/`.
 | [bluefield2-control-card](bluefield2-control-card/) | The BlueField-2 as the server's control-plane computer: our signed card image on its Arm cores, host restriction, a parked host and BMC-driven power and cold start, the 8-core budget, combined or split (two-card) placement, harbor's card VM | 0/15 |
 | [helm-kvm-guests](helm-kvm-guests/) | Cardless hosts: the `kvm` profile, helm in one to three KVM guests started and fenced by hull, oar roles as jailed vfio-user software boards (harbor one level down), host TPM proxy, a boot disk helm writes, drain-based migration to and from cards | 0/15 |
 | [storage-vm-nvme](storage-vm-nvme/) | A small storage VM as a stand-in for a SNAP DPU: host NVMe drives by VFIO, SPDK and oar-blk inside, an emulated NVMe controller per volume for guests through a host relay and memory windows, local and khold back ends, NVMe/TCP and iSCSI to guests, a path onto BlueField SNAP | 0/18 |
+| [cardless-host-option](cardless-host-option/) | Kconfig in antikythera and a build option, off by default, that leaves out every piece of cardless host support (`kvm` profile, storage VM, service VMs) here and in kythira's control plane | 0/5 |
 | [backplane-hardware](backplane-hardware/) | Physical PCIe backplane requirements | deferred |
 | [build-and-ci](build-and-ci/) | Toolchain, vcpkg, caching and CI, following kythira | 10/11 |
 

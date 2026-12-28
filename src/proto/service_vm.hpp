@@ -66,4 +66,19 @@ inline constexpr std::uint32_t service_vm_sideband_vsock_base = 1056;
     return service_vm_sideband_vsock_base + static_cast<std::uint8_t>(s);
 }
 
+// A storage host's socket split (Requirement 11.10; hull/socket_split.hpp),
+// one byte wherever hull or helm reports it: 0 when the layout is not
+// mixed, 1 when it is and the split held (tenants run), and 0x80 | check
+// when it is and check 1-6 (hull::SplitCheck: numa_nodes, drive_node,
+// cores, memory, iommu, tenant_node) failed, so the host runs dedicated.
+inline constexpr std::uint8_t split_not_mixed = 0;
+inline constexpr std::uint8_t split_held = 1;
+inline constexpr std::uint8_t split_refused = 0x80;
+inline constexpr std::uint8_t max_split_check = 6;
+
+[[nodiscard]] constexpr auto split_byte_valid(std::uint8_t b) noexcept -> bool {
+    return b == split_not_mixed || b == split_held ||
+           (b > split_refused && b <= (split_refused | max_split_check));
+}
+
 }  // namespace ak::proto

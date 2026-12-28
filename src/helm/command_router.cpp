@@ -2237,6 +2237,34 @@ auto CommandRouter::on_event(const mailbox::Body& body) -> void {
         ++_stats.boot_releases;
         _stats.last_boot_release = b->boot_epoch;
         audit(AuditRecord::of(AuditEvent::boot_released).with_count(b->boot_epoch));
+    } else if (const auto* v = std::get_if<mailbox::ServiceVmStateEvent>(&body)) {
+        // hull-host-agent task 12e: hull's word, as it said it.
+        proto::ServiceVmStateReport state{.service = static_cast<proto::ServiceKind>(v->service),
+                                          .state = static_cast<proto::ServiceVmState>(v->state),
+                                          .restarts = v->restarts,
+                                          .drives = v->drives,
+                                          .split = v->split,
+                                          .cpus = v->cpus,
+                                          .memory_mib = v->memory_mib,
+                                          .network = {}};
+        std::ranges::transform(v->network, state.network.begin(),
+                               [](std::byte x) { return static_cast<char>(x); });
+        _reports->report(state);
+        if (_config.on_service_vm) {
+            _config.on_service_vm(*v);
+        }
+    } else if (const auto* d = std::get_if<mailbox::DriveSanitized>(&body)) {
+        // The serial as hardware_identity has it: the NVMe field's spaces
+        // are padding.
+        std::string_view serial{reinterpret_cast<const char*>(d->serial.data()), d->serial.size()};
+        while (!serial.empty() && serial.back() == ' ') {
+            serial.remove_suffix(1);
+        }
+        _reports->report(
+            proto::DriveSanitizedReport{.service = static_cast<proto::ServiceKind>(d->service),
+                                        .result = static_cast<proto::ServiceVmSanitize>(d->result),
+                                        .action = d->action,
+                                        .serial = proto::identity_text(serial)});
     } else if (const auto* f = std::get_if<mailbox::HostFault>(&body)) {
         _reports->report(proto::HostFaultReport{
             .code = static_cast<proto::FaultCode>(f->code), .slot = f->slot, .detail = f->detail});

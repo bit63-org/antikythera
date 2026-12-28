@@ -112,6 +112,7 @@ public:
     // Advances every running sanitize. Whether any drive finished.
     auto poll() -> bool;
     [[nodiscard]] auto sanitizing() const noexcept -> bool { return !_runs.empty(); }
+    [[nodiscard]] auto sanitizing(proto::ServiceKind s) const -> bool { return running(s); }
     [[nodiscard]] auto take_events() -> std::vector<helm::mailbox::DriveSanitized>;
 
 private:

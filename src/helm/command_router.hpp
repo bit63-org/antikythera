@@ -539,6 +539,11 @@ struct RouterConfig {
     // sends them to the network roles (HelmDaemon::set_storage_ports).
     // Empty: no one is told.
     std::function<void(VmId vm, std::uint8_t ports)> on_storage_ports{};
+    // hull's SERVICE_VM_STATE (hull-host-agent task 12e): each event is
+    // reported (service_vm_state) and then given here, so the daemon can
+    // put the service VMs and the socket split in hardware_identity.
+    // Empty: only reported.
+    std::function<void(const mailbox::ServiceVmStateEvent&)> on_service_vm{};
 };
 
 struct RouterStats {

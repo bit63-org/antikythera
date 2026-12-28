@@ -2974,3 +2974,57 @@ BOOST_AUTO_TEST_CASE(a_role_that_holds_nothing_starts_no_census,
     BOOST_TEST(other.cleaned.size() == 2U);
     BOOST_TEST(h.router.stats().functions_adopted == 0U);
 }
+
+// hull-host-agent task 12e: SERVICE_VM goes to hull as any controller
+// command does, its state answer back in the outcome; hull's service VM
+// events become reports.
+BOOST_AUTO_TEST_CASE(service_vms_are_relayed_and_reported,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    const mb::ServiceVmCommand sanitize{.op = mb::ServiceVmOp::sanitize, .service = 1};
+    const auto s = h.send(sanitize);
+    BOOST_TEST((h.host.posted.back() == command_slot(s, sanitize)));
+    const auto state = mb::encode_service_vm_state(
+        {.service = 1, .state = mb::ServiceVmRunState::sanitizing, .restarts = 0, .drives = 2});
+    mb::Response rsp{.in_reply_to = s, .command = mb::Type::service_vm, .status = mb::Status::ok};
+    rsp.payload_len = static_cast<std::uint8_t>(state.size());
+    std::ranges::copy(state, rsp.payload.begin());
+    h.router.on_host_slot(host_slot(rsp));
+    const auto o = h.reports.last_outcome();
+    BOOST_TEST(o.in_reply_to == s);
+    BOOST_TEST((status_of(o) == mb::Status::ok));
+    BOOST_TEST((o.payload == std::vector<std::byte>{state.begin(), state.end()}));
+
+    h.router.on_host_slot(host_slot(
+        mb::ServiceVmStateEvent{.service = 2,
+                                .state = mb::ServiceVmRunState::running,
+                                .restarts = 1,
+                                .drives = 3,
+                                .split = 0x81,
+                                .cpus = 4,
+                                .memory_mib = 8192,
+                                .network = mb::service_vm_network_field("0000:43:00.2")}));
+    h.router.on_host_slot(host_slot(mb::DriveSanitized{.service = 1,
+                                                       .result = mb::SanitizeResult::ok,
+                                                       .action = 4,
+                                                       .serial = mb::drive_serial_field("SN-7")}));
+    const auto* vm =
+        std::get_if<proto::ServiceVmStateReport>(&h.reports.all.at(h.reports.all.size() - 2));
+    BOOST_REQUIRE(vm != nullptr);
+    BOOST_TEST((vm->service == proto::ServiceKind::s3_storage));
+    BOOST_TEST((vm->state == proto::ServiceVmState::running));
+    BOOST_TEST(vm->split == 0x81U);
+    BOOST_TEST(vm->memory_mib == 8192U);
+    BOOST_TEST(std::string_view(vm->network.data(), 12) == "0000:43:00.2");
+    BOOST_TEST(vm->network.at(12) == '\0');
+    const auto* d = std::get_if<proto::DriveSanitizedReport>(&h.reports.all.back());
+    BOOST_REQUIRE(d != nullptr);
+    BOOST_TEST((d->result == proto::ServiceVmSanitize::ok));
+    BOOST_TEST(d->action == 4U);
+    BOOST_TEST(proto::identity_text_view(d->serial) == "SN-7");  // padding gone
+    // Both encode as reports the controller accepts.
+    for (const auto& b : {h.reports.all.at(h.reports.all.size() - 2), h.reports.all.back()}) {
+        BOOST_TEST(
+            proto::encode_report({.server_id = server, .report_seq = 1, .body = b}).has_value());
+    }
+}

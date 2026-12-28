@@ -485,9 +485,11 @@ BOOST_AUTO_TEST_CASE(belong_to_kvm_alone) {
     b[fixed_tail] = std::byte{0};  // no custody
     BOOST_TEST((decoded_error(b) == DecodeError::unknown_value));
     b = good;
-    // storage-vm-nvme took the next two bytes (block_interfaces, storage_vms).
-    b[fixed_tail + 4] = std::byte{1};
-    BOOST_TEST((decoded_error(b) == DecodeError::reserved_not_zero));
+    // storage-vm-nvme took the next two bytes (block_interfaces,
+    // storage_vms), hull-host-agent the last two (service_vms, split): a
+    // split with no service VM breaks their rule.
+    b[fixed_tail + 5] = std::byte{1};
+    BOOST_TEST((decoded_error(b) == DecodeError::bad_service_vm));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

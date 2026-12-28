@@ -194,6 +194,11 @@
     a strict IOMMU, tenant CPUs left on another node. Passing gives
     tenants only the other nodes' CPUs and pages (`cpuset.mems`);
     failing runs dedicated with the check logged (reported in 12e).
-  - [ ] 12e. helm: image delivery in the helm disk slot, service VMs in
-    `hardware_identity` and capacity, relaying `SERVICE_VM`.
+  - [x] 12e-1. Reporting: hull's `SERVICE_VM_STATE` event (0x0206) on
+    each change and each mailbox connection, helm's `service_vm_state`
+    (43) and `drive_sanitized` (44) reports, `service_vms` and the split
+    byte in `hardware_identity`. `SERVICE_VM` itself already relays as
+    any controller command does.
+  - [ ] 12e-2. helm: service VM images in the helm disk slot and
+    `boot_image` kind `service_vm`; khold's sideband from the helm guest.
   - [ ] 12f. harbor case (runs need Clark's go).

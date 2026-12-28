@@ -612,7 +612,16 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
         kvm.tpm ? kvm.tpm->device : std::filesystem::path{"/dev/tpmrm0"}, opt.vmm_stderr};
     const auto service_count = service_plans.size();
     ServiceVmSupervisor service_vms{{.vms = std::move(service_plans)}, service_launcher};
-    ServiceVmHost service_host{{.log = say}, service_vms};
+    // The split as helm reports it (task 12e): held, refused with its
+    // check, or not asked for.
+    std::uint8_t split = ak::proto::split_not_mixed;
+    if (service.split) {
+        split = ak::proto::split_held;
+    } else if (service.refusal.check != SplitCheck::none) {
+        split = static_cast<std::uint8_t>(ak::proto::split_refused |
+                                          std::to_underlying(service.refusal.check));
+    }
+    ServiceVmHost service_host{{.log = say, .split = split}, service_vms};
     // SERVICE_VM (task 12c): sanitize over hull's own admin queue.
     NvmeDriveSanitizer sanitizer{{.sysfs = opt.sysfs.string(),
                                   .dev = "/dev",

@@ -238,7 +238,12 @@
 //     with storage_vms non-zero or profile bluefield3)
 //     storage_vms u8 (storage VMs hull runs, 0..max_storage_vms; non-zero
 //     only with profile kvm or bluefield2, where oar-blk is placed in them
-//     rather than on a card or in a software board; Requirement 9.4) | rsvd [2]
+//     rather than on a card or in a software board; Requirement 9.4)
+//     service_vms u8 (the khold and S3 service VMs hull runs,
+//     0..max_service_vms; non-zero only with profile kvm; hull-host-agent
+//     Requirement 11.4, task 12e, in what were reserved bytes, 0 from an
+//     older helm) | split u8 (the host's socket split, service_vm.hpp;
+//     0 when service_vms is)
 //     slots   slot_count x 72, strictly increasing slot, at most
 //             max_identity_slots:
 //       slot u8 | kind u8 (SlotKind) | rsvd [6] | serial [32] (text,
@@ -375,6 +380,27 @@
 //   Names only: the values are the BMC's to show, and a setup password
 //   attribute must never carry one.
 //
+// Service VMs (.kiro/specs/hull-host-agent/ Requirement 11.4-11.6, task
+// 12e), from helm on a storage host, as hull's SERVICE_VM_STATE and
+// DRIVE_SANITIZED mailbox events say:
+//   service_vm_state  -- kind 43, whenever a VM's state, restarts or
+//                        sanitize changes, and for every VM after each
+//                        mailbox connection
+//     service u8 (ServiceKind, service_vm.hpp) | state u8 (ServiceVmState)
+//     restarts u16 (since the host booted, saturating) | drives u8
+//     split u8 (the host's socket split, service_vm.hpp: 0 not mixed,
+//     1 held, 0x80 | check refused) | cpus u8 (pinned, non-zero) | rsvd u8
+//     memory_mib u32 (non-zero) | rsvd u32
+//     network [16] (its storage network function's PCI address: printable
+//     ASCII, non-empty, zero padded)
+//   drive_sanitized  -- kind 44, once per drive when a SERVICE_VM sanitize
+//                       of it finishes
+//     service u8 | result u8 (ServiceVmSanitize) | action u8 (the last
+//     Sanitize action run: 0 none, 2 block erase, 3 overwrite, 4 crypto
+//     erase; non-zero when ok) | rsvd [5]
+//     serial [32] (text, non-empty: the drive's NVMe serial, as in
+//     hardware_identity's drives)
+//
 // The controller seals every VolumeKey for this server to the newest
 // transport key it holds. A cert_request's CSR is the role's own key pair
 // (the private key never leaves the role); its outer framing is checked
@@ -445,6 +471,7 @@
 #include "proto/host_lifecycle.hpp"
 #include "proto/map_update.hpp"
 #include "proto/replica_config.hpp"
+#include "proto/service_vm.hpp"
 #include "proto/standing_set.hpp"
 #include "proto/volume_op.hpp"
 #include "proto/tunnel_peers.hpp"
@@ -583,6 +610,9 @@ inline constexpr std::size_t max_helm_group_status_size =
     helm_group_status_fixed_size + (max_helm_group_guests * helm_group_guest_size) +
     (max_helm_boards * helm_group_board_size);
 inline constexpr std::size_t decommission_progress_size = 8 + identity_text_size;
+inline constexpr std::size_t service_vm_network_text_size = 16;
+inline constexpr std::size_t service_vm_state_size = 16 + service_vm_network_text_size;
+inline constexpr std::size_t drive_sanitized_size = 8 + identity_text_size;
 inline constexpr std::size_t host_firmware_fixed_size = 8;
 inline constexpr std::size_t max_firmware_attributes = 32;
 inline constexpr std::size_t max_host_firmware_size =
@@ -666,6 +696,8 @@ enum class ReportKind : std::uint16_t {
     card_status = 40,
     helm_group_status = 41,
     host_firmware_policy = 42,
+    service_vm_state = 43,
+    drive_sanitized = 44,
 };
 
 // What a data-plane slot holds (hardware_identity).
@@ -1467,6 +1499,8 @@ struct HardwareIdentity {
     std::uint8_t guest_flags{0};            // guest_* bits; kvm only
     std::uint8_t block_interfaces{0};       // block_interface_bit()s; 0: virtio_blk only
     std::uint8_t storage_vms{0};            // kvm or bluefield2 only
+    std::uint8_t service_vms{0};            // kvm only, <= max_service_vms
+    std::uint8_t split{0};                  // service_vm.hpp; 0 without service VMs
     friend auto operator==(const HardwareIdentity&, const HardwareIdentity&) -> bool = default;
 };
 
@@ -1664,6 +1698,44 @@ struct HelmGroupStatus {
     friend auto operator==(const HelmGroupStatus&, const HelmGroupStatus&) -> bool = default;
 };
 
+// Values are part of the wire protocol: never renumber. The mailbox's
+// ServiceVmRunState and SanitizeResult (tests/service_vm_config_test.cpp
+// pins them together).
+enum class ServiceVmState : std::uint8_t {
+    running = 1,
+    restarting = 2,
+    stopped = 3,
+    sanitizing = 4,
+};
+enum class ServiceVmSanitize : std::uint8_t {
+    ok = 0,
+    failed = 1,
+    unsupported = 2,
+    unreachable = 3,
+};
+
+struct ServiceVmStateReport {
+    ServiceKind service{ServiceKind::khold};
+    ServiceVmState state{ServiceVmState::running};
+    std::uint16_t restarts{0};
+    std::uint8_t drives{0};
+    std::uint8_t split{0};
+    std::uint8_t cpus{1};
+    std::uint32_t memory_mib{1};
+    std::array<char, service_vm_network_text_size> network{};
+    friend auto operator==(const ServiceVmStateReport&, const ServiceVmStateReport&)
+        -> bool = default;
+};
+
+struct DriveSanitizedReport {
+    ServiceKind service{ServiceKind::khold};
+    ServiceVmSanitize result{ServiceVmSanitize::ok};
+    std::uint8_t action{0};
+    IdentityText serial{};
+    friend auto operator==(const DriveSanitizedReport&, const DriveSanitizedReport&)
+        -> bool = default;
+};
+
 struct HostFirmwareReport {
     HostFirmwareModel model{HostFirmwareModel::r640};
     HostFirmwareState state{HostFirmwareState::matches};
@@ -1678,7 +1750,7 @@ using ReportBody =
                  GroupMembership, GroupStatus, Capacity, GroupFault, ConversionProgress, ColdStart,
                  BootCache, HardwareIdentity, DecommissionProgress, CredentialRequest,
                  SecurityUsage, EdgeApplied, EdgeUsage, NatUsage, StreamStatus, CardStatus,
-                 HostFirmwareReport, HelmGroupStatus>;
+                 HostFirmwareReport, HelmGroupStatus, ServiceVmStateReport, DriveSanitizedReport>;
 
 struct Report {
     std::uint64_t server_id{0};
@@ -1697,7 +1769,8 @@ inline constexpr std::array report_kinds_after_contiguous{
     ReportKind::edge_applied,       ReportKind::edge_usage,
     ReportKind::nat_usage,          ReportKind::stream_status,
     ReportKind::card_status,        ReportKind::host_firmware_policy,
-    ReportKind::helm_group_status};
+    ReportKind::helm_group_status,  ReportKind::service_vm_state,
+    ReportKind::drive_sanitized};
 [[nodiscard]] inline auto report_kind(const ReportBody& body) noexcept -> ReportKind {
     constexpr auto contiguous = static_cast<std::size_t>(ReportKind::conversion_progress);
     if (body.index() < contiguous) {
@@ -2312,6 +2385,12 @@ namespace detail {
          h.storage_vms == 0 && h.profile != Profile::bluefield3)) {
         return std::unexpected(DecodeError::bad_storage_vm);
     }
+    // Service VMs run on kvm only (hull-host-agent Requirement 11, task
+    // 12e); a split is reported only by a host that has them.
+    if (h.service_vms > max_service_vms || (h.service_vms != 0 && !kvm) ||
+        !split_byte_valid(h.split) || (h.split != split_not_mixed && h.service_vms == 0)) {
+        return std::unexpected(DecodeError::bad_service_vm);
+    }
     if (h.slots.size() > max_identity_slots || h.drives.size() > max_identity_drives) {
         return std::unexpected(DecodeError::too_many_entries);
     }
@@ -2376,6 +2455,32 @@ namespace detail {
         if (i > 0 && c.temperatures[i - 1].sensor >= c.temperatures[i].sensor) {
             return std::unexpected(DecodeError::not_ascending);
         }
+    }
+    return {};
+}
+
+[[nodiscard]] inline auto check_body(const ServiceVmStateReport& r) noexcept
+    -> std::expected<void, DecodeError> {
+    const auto* const end = std::ranges::find(r.network, '\0');
+    const bool text =
+        end != r.network.begin() &&
+        std::all_of(r.network.begin(), end, [](char c) { return c >= 0x20 && c <= 0x7E; }) &&
+        std::all_of(end, r.network.end(), [](char c) { return c == '\0'; });
+    if (!known(r.service) || r.state < ServiceVmState::running ||
+        r.state > ServiceVmState::sanitizing || !split_byte_valid(r.split) || r.cpus == 0 ||
+        r.memory_mib == 0 || !text) {
+        return std::unexpected(DecodeError::bad_service_vm);
+    }
+    return {};
+}
+
+[[nodiscard]] inline auto check_body(const DriveSanitizedReport& r) noexcept
+    -> std::expected<void, DecodeError> {
+    const bool action = r.action == 0 || (r.action >= 2 && r.action <= 4);
+    if (!known(r.service) || r.result > ServiceVmSanitize::unreachable || !action ||
+        (r.result == ServiceVmSanitize::ok && r.action == 0) || !valid_text(r.serial) ||
+        empty_text(r.serial)) {
+        return std::unexpected(DecodeError::bad_service_vm);
     }
     return {};
 }
@@ -3947,7 +4052,9 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
     h.guest_flags = in.u8();
     h.block_interfaces = in.u8();
     h.storage_vms = in.u8();
-    bool zero = in.zeros(2);
+    h.service_vms = in.u8();
+    h.split = in.u8();
+    bool zero = true;
     if (!in.ok) {
         return std::unexpected(DecodeError::truncated);
     }
@@ -4066,6 +4173,65 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
         return std::unexpected(ok.error());
     }
     return c;
+}
+
+[[nodiscard]] inline auto decode_service_vm_state(std::span<const std::byte> body)
+    -> std::expected<ServiceVmStateReport, DecodeError> {
+    if (body.size() < service_vm_state_size) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (body.size() > service_vm_state_size) {
+        return std::unexpected(DecodeError::trailing_bytes);
+    }
+    BodyReader in{.r = wire::Reader{body}};
+    ServiceVmStateReport r{};
+    r.service = static_cast<ServiceKind>(in.u8());
+    r.state = static_cast<ServiceVmState>(in.u8());
+    r.restarts = in.le16();
+    r.drives = in.u8();
+    r.split = in.u8();
+    r.cpus = in.u8();
+    bool zero = in.zeros(1);
+    r.memory_mib = in.le32();
+    zero = in.zeros(4) && zero;
+    in.bytes(std::as_writable_bytes(std::span{r.network}));
+    if (!in.ok) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = check_body(r); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return r;
+}
+
+[[nodiscard]] inline auto decode_drive_sanitized(std::span<const std::byte> body)
+    -> std::expected<DriveSanitizedReport, DecodeError> {
+    if (body.size() < drive_sanitized_size) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (body.size() > drive_sanitized_size) {
+        return std::unexpected(DecodeError::trailing_bytes);
+    }
+    BodyReader in{.r = wire::Reader{body}};
+    DriveSanitizedReport r{};
+    r.service = static_cast<ServiceKind>(in.u8());
+    r.result = static_cast<ServiceVmSanitize>(in.u8());
+    r.action = in.u8();
+    const bool zero = in.zeros(5);
+    read_text(in, r.serial);
+    if (!in.ok) {
+        return std::unexpected(DecodeError::truncated);
+    }
+    if (!zero) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    if (auto ok = check_body(r); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return r;
 }
 
 [[nodiscard]] inline auto decode_helm_group_status(std::span<const std::byte> body)
@@ -4195,7 +4361,8 @@ inline auto write_provisioning_body(wire::Writer& w, const HardwareIdentity& h) 
     w.u8(h.guest_flags);
     w.u8(h.block_interfaces);
     w.u8(h.storage_vms);
-    w.bytes(std::array<std::byte, 2>{});
+    w.u8(h.service_vms);
+    w.u8(h.split);
     for (const auto& s : h.slots) {
         w.u8(s.slot);
         w.u8(static_cast<std::uint8_t>(s.kind));
@@ -4254,6 +4421,27 @@ inline auto write_card_status(wire::Writer& w, const CardStatus& c) -> void {
     for (const auto l : c.core_loads) {
         w.le16(l);
     }
+}
+
+inline auto write_service_vm_body(wire::Writer& w, const ServiceVmStateReport& r) -> void {
+    w.u8(static_cast<std::uint8_t>(r.service));
+    w.u8(static_cast<std::uint8_t>(r.state));
+    w.le16(r.restarts);
+    w.u8(r.drives);
+    w.u8(r.split);
+    w.u8(r.cpus);
+    w.u8(0);
+    w.le32(r.memory_mib);
+    w.le32(0);
+    w.bytes(std::as_bytes(std::span{r.network}));
+}
+
+inline auto write_service_vm_body(wire::Writer& w, const DriveSanitizedReport& r) -> void {
+    w.u8(static_cast<std::uint8_t>(r.service));
+    w.u8(static_cast<std::uint8_t>(r.result));
+    w.u8(r.action);
+    w.bytes(std::array<std::byte, 5>{});
+    write_text(w, r.serial);
 }
 
 inline auto write_helm_group_status(wire::Writer& w, const HelmGroupStatus& g) -> void {
@@ -4425,6 +4613,9 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
                 write_host_firmware(w, b);
             } else if constexpr (std::is_same_v<T, HelmGroupStatus>) {
                 write_helm_group_status(w, b);
+            } else if constexpr (std::is_same_v<T, ServiceVmStateReport> ||
+                                 std::is_same_v<T, DriveSanitizedReport>) {
+                write_service_vm_body(w, b);
             } else if constexpr (volume_event_size<T> != 0) {
                 write_volume_event(w, b);
             } else if constexpr (std::is_same_v<T, Enrollment>) {
@@ -4572,6 +4763,10 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
             return wrap(detail::decode_host_firmware(body));
         case ReportKind::helm_group_status:
             return wrap(detail::decode_helm_group_status(body));
+        case ReportKind::service_vm_state:
+            return wrap(detail::decode_service_vm_state(body));
+        case ReportKind::drive_sanitized:
+            return wrap(detail::decode_drive_sanitized(body));
     }
     return std::unexpected(DecodeError::unknown_value);
 }

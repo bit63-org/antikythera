@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -84,6 +85,10 @@ public:
     auto load() -> void;
     // A slot's role answered role_identity.
     auto set_slot(SlotNumber slot, oar::Role role, const oar::RoleIdentity& identity) -> void;
+    // hull reported service VM `service` (SERVICE_VM_STATE, task 12e) with
+    // the host's socket split byte. kvm only; not hardware, so a change is
+    // reported but never against the baseline.
+    auto set_service_vm(std::uint8_t service, std::uint8_t split) -> void;
     auto set_host(const HostIdentity& host) -> void;
     // The server's BlueField cards (bluefield2-control-card Requirement
     // 1.3), read on this card boot; sorted here into serial order.
@@ -107,6 +112,8 @@ public:
     }
 
 private:
+    std::set<std::uint8_t> _service_vms;
+    std::uint8_t _split{0};
     struct Slot {
         oar::Role role{oar::Role::net};
         oar::RoleIdentity identity;

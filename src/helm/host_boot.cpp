@@ -3,8 +3,16 @@
 
 #include "helm/host_boot.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cstdio>
+#include <iterator>
+#include <system_error>
 #include <utility>
+
+#include "common/wire.hpp"
 
 namespace ak::helm {
 
@@ -14,7 +22,142 @@ auto all_zero(const proto::ImageDigest& d) -> bool {
     return std::ranges::all_of(d, [](std::byte b) { return b == std::byte{0}; });
 }
 
+constexpr std::size_t record_head = 4 + sizeof(proto::ImageDigest) + 8;
+
+// Written whole to a sibling and renamed over the record, so a helm that
+// dies part way leaves the last one or none. Not synced: on a tmpfs.
+auto write_record(const std::filesystem::path& path, std::span<const std::byte> bytes) -> bool {
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    auto tmp = path;
+    tmp += ".new";
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    std::size_t done = 0;
+    while (done < bytes.size()) {
+        const auto n = ::write(fd, bytes.data() + done, bytes.size() - done);
+        if (n <= 0) {
+            (void)::close(fd);
+            return false;
+        }
+        done += static_cast<std::size_t>(n);
+    }
+    if (::close(fd) != 0) {
+        return false;
+    }
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+auto read_record(const std::filesystem::path& path) -> std::optional<std::vector<std::byte>> {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return std::nullopt;
+    }
+    // A record is a few dozen bytes; anything past a page is not one.
+    constexpr std::size_t limit = 4096;
+    std::vector<std::byte> out(limit + 1);
+    std::size_t done = 0;
+    while (done < out.size()) {
+        const auto n = ::read(fd, out.data() + done, out.size() - done);
+        if (n < 0) {
+            (void)::close(fd);
+            return std::nullopt;
+        }
+        if (n == 0) {
+            break;
+        }
+        done += static_cast<std::size_t>(n);
+    }
+    (void)::close(fd);
+    if (done > limit) {
+        return std::nullopt;
+    }
+    out.resize(done);
+    return out;
+}
+
 }  // namespace
+
+auto to_string(HostBootRecordError e) noexcept -> const char* {
+    switch (e) {
+        case HostBootRecordError::truncated:
+            return "truncated";
+        case HostBootRecordError::bad_version:
+            return "bad_version";
+        case HostBootRecordError::bad_slot:
+            return "bad_slot";
+        case HostBootRecordError::bad_source:
+            return "bad_source";
+        case HostBootRecordError::reserved_not_zero:
+            return "reserved_not_zero";
+        case HostBootRecordError::bad_provisioning:
+            return "bad_provisioning";
+    }
+    return "unknown";
+}
+
+auto encode_host_boot_record(const HostBoot& boot)
+    -> std::expected<std::vector<std::byte>, HostBootRecordError> {
+    auto frame = proto::encode_provisioning(boot.provisioning);
+    if (!frame) {
+        return std::unexpected(HostBootRecordError::bad_provisioning);
+    }
+    std::vector<std::byte> out;
+    out.reserve(record_head + frame->size());
+    wire::Writer w{out};
+    w.u8(host_boot_record_version);
+    w.u8(static_cast<std::uint8_t>(boot.slot));
+    w.u8(static_cast<std::uint8_t>(boot.source));
+    w.u8(0);
+    w.bytes(boot.digest);
+    w.le64(boot.image_version);
+    w.bytes(*frame);
+    return out;
+}
+
+auto decode_host_boot_record(std::span<const std::byte> bytes)
+    -> std::expected<HostBoot, HostBootRecordError> {
+    if (bytes.size() < record_head) {
+        return std::unexpected(HostBootRecordError::truncated);
+    }
+    wire::Reader r{bytes};
+    const auto version = r.u8().value_or(0);
+    const auto slot = r.u8().value_or(0xFF);
+    const auto source = r.u8().value_or(0);
+    const auto reserved = r.u8().value_or(1);
+    if (version != host_boot_record_version) {
+        return std::unexpected(HostBootRecordError::bad_version);
+    }
+    if (slot > static_cast<std::uint8_t>(ImageSlot::previous)) {
+        return std::unexpected(HostBootRecordError::bad_slot);
+    }
+    if (source < static_cast<std::uint8_t>(proto::BootSource::lkg) ||
+        source > static_cast<std::uint8_t>(proto::BootSource::netboot)) {
+        return std::unexpected(HostBootRecordError::bad_source);
+    }
+    if (reserved != 0) {
+        return std::unexpected(HostBootRecordError::reserved_not_zero);
+    }
+    HostBoot out;
+    out.slot = static_cast<ImageSlot>(slot);
+    out.source = static_cast<proto::BootSource>(source);
+    const auto digest = bytes.subspan(4, out.digest.size());
+    std::ranges::copy(digest, out.digest.begin());
+    wire::Reader v{bytes.subspan(4 + out.digest.size(), 8)};
+    out.image_version = v.le64().value_or(0);
+    auto p = proto::decode_provisioning(bytes.subspan(record_head));
+    if (!p) {
+        return std::unexpected(p.error() == proto::DecodeError::truncated
+                                   ? HostBootRecordError::truncated
+                                   : HostBootRecordError::bad_provisioning);
+    }
+    out.provisioning = *p;
+    return out;
+}
 
 auto BootImageKeeper::verified(const proto::BootImage& b, std::span<const std::byte> frame) const
     -> bool {
@@ -124,7 +267,7 @@ auto to_string(HostBootError e) noexcept -> const char* {
 HostBooter::HostBooter(HostBootConfig config, ImageCache& images, const BootImageKeeper& assignment,
                        SealedStore& store, StoreAnchor& anchor, ImageFetch fetch,
                        BootDiskWriter write, std::function<Clock::time_point()> clock)
-    : _config{config},
+    : _config{std::move(config)},
       _images{&images},
       _assignment{&assignment},
       _store{&store},
@@ -223,7 +366,40 @@ auto HostBooter::prepare(const std::optional<proto::ImageDigest>& failed)
     out.digest = held->descriptor.digest;
     out.image_version = held->descriptor.image_version;
     out.provisioning = *provisioning;
+    if (!_config.record.empty()) {
+        // A record that cannot be kept only costs a restarted helm the
+        // resume: it boots the host again, as before task 12.
+        auto bytes = encode_host_boot_record(out);
+        if (!bytes || !write_record(_config.record, *bytes)) {
+            std::error_code ec;
+            std::filesystem::remove(_config.record, ec);
+        }
+    }
     return out;
+}
+
+auto HostBooter::resume() -> std::optional<HostBoot> {
+    if (_config.record.empty()) {
+        return std::nullopt;
+    }
+    auto bytes = read_record(_config.record);
+    if (!bytes) {
+        return std::nullopt;
+    }
+    auto boot = decode_host_boot_record(*bytes);
+    if (!boot || boot->provisioning.server_id != _config.server_id) {
+        return std::nullopt;
+    }
+    const auto epoch = _anchor->counter(Counter::boot_epoch);
+    if (!epoch || *epoch != boot->provisioning.boot_epoch) {
+        return std::nullopt;
+    }
+    const auto& held = _images->slot(boot->slot);
+    if (!held || held->descriptor.digest != boot->digest) {
+        return std::nullopt;
+    }
+    boot->resumed = true;
+    return *boot;
 }
 
 }  // namespace ak::helm

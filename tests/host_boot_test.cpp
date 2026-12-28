@@ -12,6 +12,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -173,7 +174,8 @@ struct Fixture {
         keeper = std::make_unique<helm::BootImageKeeper>(server, store.get(), &keys, &keys);
         (void)keeper->load();
         booter = std::make_unique<helm::HostBooter>(
-            helm::HostBootConfig{.server_id = server, .mailbox = transport, .cell_id = cell},
+            helm::HostBootConfig{
+                .server_id = server, .mailbox = transport, .cell_id = cell, .record = record},
             *cache, *keeper, *store, *anchor, helm::object_store_fetch(layer),
             [this](std::span<const std::byte> uki,
                    const proto::Provisioning& p) -> std::expected<void, helm::BootDiskError> {
@@ -216,6 +218,7 @@ struct Fixture {
     bool write_fails{false};
     proto::MailboxTransport transport{proto::MailboxTransport::bar0};
     std::optional<std::uint32_t> cell;  // HostBootConfig::cell_id, at reopen()
+    fs::path record;                    // HostBootConfig::record, at reopen()
     std::vector<std::byte> written;
     proto::Provisioning provisioning{};
 };
@@ -223,6 +226,113 @@ struct Fixture {
 }  // namespace
 
 BOOST_AUTO_TEST_SUITE(host_boot, *boost::unit_test::timeout(unit_timeout_seconds))
+
+// bluefield2-control-card task 12: a helm that restarts in place takes
+// the boot the host runs, with its epoch, rather than spending another.
+BOOST_FIXTURE_TEST_CASE(a_restarted_helm_resumes_the_last_boot_only, Fixture) {
+    const auto dir = fs::temp_directory_path() / ("host-boot-resume-" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    record = dir / "run" / "host-boot";
+    make_lkg(image(1), 5);
+    reopen();
+    BOOST_TEST(!booter->resume().has_value());  // nothing booted yet
+    const auto first = boot();
+    BOOST_REQUIRE(fs::exists(record));
+    BOOST_TEST(!first.resumed);
+
+    // A new helm on the same card boot: the same boot, nothing written.
+    written.clear();
+    reopen();
+    auto again = booter->resume();
+    BOOST_REQUIRE(again.has_value());
+    BOOST_TEST(again->resumed);
+    BOOST_TEST((again->provisioning == first.provisioning));
+    BOOST_TEST((again->digest == first.digest));
+    BOOST_TEST((again->slot == first.slot));
+    BOOST_TEST((again->source == first.source));
+    BOOST_TEST(again->image_version == first.image_version);
+    BOOST_TEST(written.empty());
+    BOOST_TEST(anchor->counter(helm::Counter::boot_epoch).value() == 1U);
+
+    // Once another boot spent an epoch the record must be that one's, so
+    // an older record (copied back, or left by a failed write) is refused.
+    const auto old_bytes = helm::encode_host_boot_record(first);
+    BOOST_REQUIRE(old_bytes.has_value());
+    (void)boot();
+    {
+        std::FILE* f = std::fopen(record.c_str(), "wb");
+        BOOST_REQUIRE(f != nullptr);
+        BOOST_REQUIRE(std::fwrite(old_bytes->data(), 1, old_bytes->size(), f) == old_bytes->size());
+        BOOST_REQUIRE(std::fclose(f) == 0);
+    }
+    BOOST_TEST(!booter->resume().has_value());
+
+    // Another server's, or an image no longer in its slot: booted again.
+    auto other = first;
+    other.provisioning.server_id = server + 1;
+    other.provisioning.boot_epoch = 2;
+    auto bytes = helm::encode_host_boot_record(other);
+    BOOST_REQUIRE(bytes.has_value());
+    {
+        std::FILE* f = std::fopen(record.c_str(), "wb");
+        BOOST_REQUIRE(f != nullptr);
+        BOOST_REQUIRE(std::fwrite(bytes->data(), 1, bytes->size(), f) == bytes->size());
+        BOOST_REQUIRE(std::fclose(f) == 0);
+    }
+    BOOST_TEST(!booter->resume().has_value());
+    other = first;
+    other.provisioning.boot_epoch = 2;
+    other.digest[0] ^= std::byte{1};
+    bytes = helm::encode_host_boot_record(other);
+    BOOST_REQUIRE(bytes.has_value());
+    {
+        std::FILE* f = std::fopen(record.c_str(), "wb");
+        BOOST_REQUIRE(f != nullptr);
+        BOOST_REQUIRE(std::fwrite(bytes->data(), 1, bytes->size(), f) == bytes->size());
+        BOOST_REQUIRE(std::fclose(f) == 0);
+    }
+    BOOST_TEST(!booter->resume().has_value());
+    fs::remove_all(dir);
+}
+
+BOOST_AUTO_TEST_CASE(the_boot_record_round_trips_and_refuses_bad_fields) {
+    helm::HostBoot b;
+    b.source = BootSource::netboot;
+    b.slot = ImageSlot::staged;
+    b.digest.fill(std::byte{0x33});
+    b.image_version = 0x0102030405060708ULL;
+    b.provisioning = proto::Provisioning{.server_id = server, .boot_epoch = 9, .sequence_floor = 4};
+    b.provisioning.cell_id = 3;
+    const auto bytes = helm::encode_host_boot_record(b);
+    BOOST_REQUIRE(bytes.has_value());
+    const auto back = helm::decode_host_boot_record(*bytes);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((back->source == b.source));
+    BOOST_TEST((back->slot == b.slot));
+    BOOST_TEST((back->digest == b.digest));
+    BOOST_TEST(back->image_version == b.image_version);
+    BOOST_TEST((back->provisioning == b.provisioning));
+    BOOST_TEST(!back->resumed);
+
+    const auto refused = [&](std::size_t at, std::byte value, helm::HostBootRecordError want) {
+        auto bad = *bytes;
+        bad[at] = value;
+        const auto r = helm::decode_host_boot_record(bad);
+        BOOST_TEST((!r && r.error() == want));
+    };
+    refused(0, std::byte{2}, helm::HostBootRecordError::bad_version);
+    refused(1, std::byte{3}, helm::HostBootRecordError::bad_slot);
+    refused(2, std::byte{0}, helm::HostBootRecordError::bad_source);
+    refused(2, std::byte{4}, helm::HostBootRecordError::bad_source);
+    refused(3, std::byte{1}, helm::HostBootRecordError::reserved_not_zero);
+    refused(44, std::byte{0}, helm::HostBootRecordError::bad_provisioning);  // frame magic
+    for (std::size_t n = 0; n < bytes->size(); ++n) {
+        BOOST_TEST(!helm::decode_host_boot_record(std::span{*bytes}.first(n)).has_value());
+    }
+    auto longer = *bytes;
+    longer.push_back(std::byte{0});
+    BOOST_TEST(!helm::decode_host_boot_record(longer).has_value());
+}
 
 BOOST_FIXTURE_TEST_CASE(an_assignment_needs_both_signatures_and_only_grows, Fixture) {
     const auto img = image(1);

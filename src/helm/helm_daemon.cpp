@@ -446,7 +446,7 @@ auto HelmDaemon::boot() -> BootResult {
     const bool release = enrolled() && !_decommission && !_decommissioned && card_serves() &&
                          (_config.host_booter == nullptr || fill_boot_function(std::nullopt));
     auto result = _sequencer.boot(release);
-    if (result.host_released) {
+    if (result.host_released && !_resumed) {
         watch_host_start();
     }
     publish();
@@ -454,6 +454,24 @@ auto HelmDaemon::boot() -> BootResult {
 }
 
 auto HelmDaemon::fill_boot_function(const std::optional<proto::ImageDigest>& failed) -> bool {
+    if (!failed && _config.resume_host_boot && !_resume_tried) {
+        _resume_tried = true;
+        if (auto resumed = _config.host_booter->resume()) {
+            // Shown as on any release: helm does not know whether hull
+            // hid it, and the host's next reset must find it.
+            _host_boot = *resumed;
+            _resumed = true;
+            show_boot_function();
+            {
+                const std::scoped_lock lock{_inbox_mutex};
+                ++_stats.host_boots_resumed;
+            }
+            if (_config.on_host_boot) {
+                _config.on_host_boot(std::expected<HostBoot, HostBootFailure>{*resumed});
+            }
+            return true;
+        }
+    }
     auto prepared = _config.host_booter->prepare(failed);
     if (prepared) {
         _host_boot = *prepared;

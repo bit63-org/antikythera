@@ -106,6 +106,16 @@ public:
         }
     }
 
+    // helm restarted in place (bluefield2-control-card task 12): the
+    // host's agent still holds the last doorbell the earlier helm rang and
+    // takes a command only when the value changes, so a new helm counting
+    // from zero could ring the value it last saw. Start from `last`
+    // instead (a random one: the earlier helm's count is gone).
+    auto continue_doorbell(std::uint32_t last) -> void {
+        const std::scoped_lock lock{_mutex};
+        _doorbell = last;
+    }
+
     // A function or link reset: the doorbell and the transport's slots
     // start again from zero.
     auto reset() -> void {

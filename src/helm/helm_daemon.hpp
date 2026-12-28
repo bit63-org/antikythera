@@ -384,6 +384,14 @@ struct DaemonConfig {
     // reboots the host once onto another image (Requirement 2.4). Zero:
     // never (no mailbox to hear the agent on).
     std::chrono::milliseconds host_start_timeout{std::chrono::seconds{120}};
+    // With a host_booter: helm restarted in place (its power marker was
+    // already there), so the host may still run the boot an earlier helm
+    // made. The first fill takes that boot (HostBooter::resume) instead of
+    // spending a new epoch, and the host start is not watched: hull's
+    // agent is up already and will not announce itself again
+    // (bluefield2-control-card task 12). With no boot to resume, helm
+    // boots as on a power return.
+    bool resume_host_boot{false};
     // With a host_booter: shows and hides the boot function (Requirement
     // 4.2). Null: helm only records BOOT_RELEASED (harbor). Not owned.
     BootFunctionControl* boot_function_control{nullptr};
@@ -581,6 +589,7 @@ struct DaemonStats {
     std::uint64_t boot_images_refused{0};  // stale, unsigned, unstorable, or no keeper
     std::uint64_t host_boots{0};           // boot function filled and the host released
     std::uint64_t host_boots_failed{0};    // no image to boot, or the fill failed: host held
+    std::uint64_t host_boots_resumed{0};   // a restarted helm took the boot the host runs
     std::uint64_t host_starts{0};          // hull's agent came up after a release
     std::uint64_t host_fallbacks{0};       // rebooted onto another image after a failed start
     std::uint64_t host_start_timeouts{0};  // no agent, and the one fallback was already used
@@ -1247,6 +1256,9 @@ private:
     std::optional<std::uint64_t> _host_resets_seen;
     bool _boot_hidden{false};
     bool _fallback_used{false};
+    // resume_host_boot: tried once, on the first fill; taken.
+    bool _resume_tried{false};
+    bool _resumed{false};
     HostPowerOverride _host_override{HostPowerOverride::none};
     bool _booted{false};
     std::optional<DecommissionRun> _decommission;

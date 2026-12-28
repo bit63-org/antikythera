@@ -49,6 +49,7 @@
 #include <mutex>
 #include <memory>
 #include <optional>
+#include <random>
 #include <pthread.h>
 #include <print>
 #include <stop_token>
@@ -225,6 +226,12 @@ class DetachedHostPort final : public helm::HostPort {
 public:
     auto post_command(const helm::mailbox::Slot& /*slot*/) -> bool override { return false; }
 };
+
+// Where the host's boot is kept for a helm that restarts in place: beside
+// the power marker, on the same tmpfs, so a card boot forgets both.
+auto host_boot_record(const helm::HelmConfig& cfg) -> std::filesystem::path {
+    return cfg.power_marker.parent_path() / "host-boot";
+}
 
 auto make_daemon_config(const helm::HelmConfig& cfg) -> helm::DaemonConfig {
     helm::DaemonConfig dc;
@@ -836,7 +843,8 @@ auto run(const helm::HelmConfig& cfg) -> int {
         host_booter.emplace(
             helm::HostBootConfig{.server_id = cfg.server_id,
                                  .mailbox = helm::mailbox_transport(cfg),
-                                 .cell_id = cfg.cell_id},
+                                 .cell_id = cfg.cell_id,
+                                 .record = host_boot_record(cfg)},
             *images, boot_images, *store, *anchor,
             boot_stores.empty()
                 ? helm::ImageFetch{}
@@ -852,7 +860,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
             daemon_config.host_start_timeout = std::chrono::milliseconds{0};
         }
         daemon_config.on_host_boot =
-            [&ethernet_mailbox, &fetch_stats,
+            [&ethernet_mailbox, &link_mailbox, &fetch_stats,
              &images](const std::expected<helm::HostBoot, helm::HostBootFailure>& b) {
                 if (fetch_stats.releases + fetch_stats.whole_images + fetch_stats.bad_releases +
                         fetch_stats.bad_manifests !=
@@ -883,9 +891,10 @@ auto run(const helm::HelmConfig& cfg) -> int {
                                  helm::to_string(b.error().error), why);
                     return;
                 }
-                std::println(stderr, "{}: boot function: hull {} ({}) from {}, boot epoch {}{}",
+                std::println(stderr, "{}: boot function: hull {} ({}) from {}, boot epoch {}{}{}",
                              log_name, ak::proto::digest_hex(b->digest).substr(0, 16),
                              b->image_version, helm::to_string(b->slot), b->provisioning.boot_epoch,
+                             b->resumed ? ", resumed: helm restarted under it" : "",
                              b->assigned_unavailable ? "; the assigned image was unavailable" : "");
                 // Frames carry the low 32 bits of the boot epoch, so
                 // nothing from the previous boot's hull is taken for this
@@ -896,8 +905,15 @@ auto run(const helm::HelmConfig& cfg) -> int {
                     if (auto frame = ak::proto::encode_provisioning(b->provisioning)) {
                         ethernet_mailbox->set_provisioning(std::move(*frame));
                     }
-                    ethernet_mailbox->set_epoch(
-                        static_cast<std::uint32_t>(b->provisioning.boot_epoch));
+                    const auto epoch = static_cast<std::uint32_t>(b->provisioning.boot_epoch);
+                    if (b->resumed) {
+                        ethernet_mailbox->resume_epoch(epoch);
+                        if (link_mailbox) {
+                            link_mailbox->continue_doorbell(std::random_device{}());
+                        }
+                    } else {
+                        ethernet_mailbox->set_epoch(epoch);
+                    }
                 }
             };
     } else if (cfg.boot_function || cfg.http_boot) {
@@ -1069,6 +1085,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
         std::println(stderr, "{}: power marker {}: errno {}; assuming power returned", log_name,
                      cfg.power_marker.string(), returned.error());
     }
+    // A helm that restarted in place takes the boot the host still runs
+    // (bluefield2-control-card task 12): hull keeps that boot's epoch.
+    daemon_config.resume_host_boot = returned && !*returned;
     const auto& policy = power_policy.current();
     // `power-on-policy skip` counts as a restart: no wait.
     auto plan =

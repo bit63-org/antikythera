@@ -3,6 +3,8 @@
 
 #include "helm/card_placement.hpp"
 
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace ak::helm {
@@ -112,8 +114,21 @@ auto CardPlacementKeeper::offer(const proto::CardPlacement& p, std::span<const s
     if (!part) {
         return PolicyVerdict::wrong_card;
     }
-    if (_store != nullptr && !_store->put(card_placement_object, frame)) {
-        return PolicyVerdict::store_failed;
+    if (_store != nullptr) {
+        // The record and, in the same commit, forgetting every pinned data
+        // card key: a new placement may name a new data card, whose role
+        // pins its own key when it first enrolls (task 12).
+        std::vector<StoreWrite> writes{
+            StoreWrite{.name = std::string{card_placement_object},
+                       .data = std::vector<std::byte>{frame.begin(), frame.end()}}};
+        for (auto& name : _store->names()) {
+            if (name.starts_with(sideband_pin_prefix)) {
+                writes.push_back(StoreWrite{.name = std::move(name), .data = std::nullopt});
+            }
+        }
+        if (!_store->commit(writes)) {
+            return PolicyVerdict::store_failed;
+        }
     }
     _current = p;
     _next = part;

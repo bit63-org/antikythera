@@ -181,6 +181,11 @@ struct ProcessSpec {
 // and a different listening socket than last time, a role restarted
 // between two checks, reads as one not-ready so the sequencer recovers
 // the slot and helm opens the new sideband.
+//
+// A slot with neither argv nor ready_path is a board on another card (the
+// split placement's data card, over the card sideband): power changes
+// nothing here and it is always link-ready; the daemon finds it up when
+// its sideband opens, and tries again on every check until then.
 class ProcessBackplane final : public Backplane {
 public:
     ProcessBackplane(std::map<SlotNumber, ProcessSpec> slots, ProcessSpec host,

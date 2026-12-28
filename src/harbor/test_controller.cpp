@@ -2057,6 +2057,31 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
         }
         return std::optional<Action>{SendDecommission{.seq = *seq}};
     }
+    if (verb == "card-placement") {
+        constexpr std::string_view want =
+            "card-placement: want VERSION combined CONTROL | split CONTROL DATA";
+        const bool split = args.size() == 4 && args[1] == "split";
+        const bool combined = args.size() == 3 && args[1] == "combined";
+        if (!split && !combined) {
+            return std::unexpected(std::string{want});
+        }
+        auto version = number<std::uint64_t>(args[0], "card-placement version");
+        if (!version || *version == 0) {
+            return std::unexpected(version ? "card-placement: version must be non-zero"
+                                           : version.error());
+        }
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if (args[i].size() > proto::identity_text_size) {
+                return std::unexpected("card-placement: a serial is at most 32 characters");
+            }
+        }
+        return std::optional<Action>{
+            SendCardPlacement{.placement_version = *version,
+                              .placement = split ? proto::CardPlacementKind::split
+                                                 : proto::CardPlacementKind::combined,
+                              .control_serial = std::string{args[2]},
+                              .data_serial = split ? std::string{args[3]} : std::string{}}};
+    }
     if (verb == "host-power") {
         const bool force = args.size() == 2 && args[1] == "force";
         if (args.empty() || args.size() > 2 || (args.size() == 2 && !force)) {
@@ -2814,6 +2839,24 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                 }
                 std::ranges::copy(*sig, frame->begin() + static_cast<std::ptrdiff_t>(signed_size));
                 return send(proto::RecordType::decommission, *frame);
+            } else if constexpr (std::is_same_v<T, SendCardPlacement>) {
+                proto::CardPlacement p;
+                p.key_id = _options.key_id;
+                p.server_id = _options.server_id;
+                p.placement_version = a.placement_version;
+                p.placement = a.placement;
+                p.control_serial = proto::identity_text(a.control_serial);
+                p.data_serial = proto::identity_text(a.data_serial);
+                auto frame = proto::encode_card_placement(p);
+                if (!frame) {
+                    return std::unexpected("card-placement: could not encode the record");
+                }
+                auto sig = _signer.sign(proto::card_placement_signed_bytes(*frame));
+                if (!sig) {
+                    return std::unexpected("card-placement: could not sign the record");
+                }
+                proto::set_card_placement_signature(*frame, *sig);
+                return send(proto::RecordType::card_placement, *frame);
             } else if constexpr (std::is_same_v<T, SendHostPower>) {
                 // In the command sequence: helm claims it like an envelope.
                 const auto seq = _next_seq;

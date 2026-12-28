@@ -1764,10 +1764,16 @@ auto HelmDaemon::handle(Item& item) -> void {
     } else if (const auto* placement = std::get_if<CardPlacementFrame>(&item)) {
         // Kept for the next card boot: nothing moves under a running host
         // (design "Migration between placements").
-        const auto verdict =
-            _config.card_placement != nullptr
-                ? _config.card_placement->offer(placement->placement, placement->frame)
-                : PolicyVerdict::bad_signature;
+        auto* keeper = _config.card_placement;
+        const auto failures = keeper != nullptr ? keeper->variable_failures() : 0;
+        const auto verdict = keeper != nullptr
+                                 ? keeper->offer(placement->placement, placement->frame)
+                                 : PolicyVerdict::bad_signature;
+        if (_config.on_card_placement) {
+            _config.on_card_placement(verdict,
+                                      keeper != nullptr ? keeper->next_boot() : std::nullopt,
+                                      keeper != nullptr && keeper->variable_failures() == failures);
+        }
         const std::scoped_lock lock{_inbox_mutex};
         ++(verdict == PolicyVerdict::kept ? _stats.card_placements
                                           : _stats.card_placements_refused);

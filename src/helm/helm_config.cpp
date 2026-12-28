@@ -252,6 +252,18 @@ public:
                 return std::unexpected(std::string{needs} + " without card-device or card-facts");
             }
         }
+        if (_config.split_sideband) {
+            if (_config.profile != proto::Profile::bluefield2) {
+                return std::unexpected("split-sideband with profile " +
+                                       std::string{profile_name(_config.profile)} +
+                                       " (the split placement is a BlueField-2's)");
+            }
+            if (!_config.card_efivars || !_config.sideband_key) {
+                return std::unexpected("split-sideband without card-efivars and sideband-key");
+            }
+        } else if (_config.sideband_key) {
+            return std::unexpected("sideband-key without split-sideband");
+        }
         if (_config.card_slots && (!_config.card_efivars || !_config.store)) {
             return std::unexpected("card-slots without card-efivars and store");
         }
@@ -553,6 +565,16 @@ private:
                 return fail("card-device must be an absolute device path");
             }
             _config.card_device = std::string{value};
+        } else if (name == "split-sideband") {
+            if (!interface_name_ok(value)) {
+                return fail("split-sideband needs an interface name");
+            }
+            _config.split_sideband = std::string{value};
+        } else if (name == "sideband-key") {
+            if (!value.starts_with('/')) {
+                return fail("sideband-key must be an absolute path");
+            }
+            _config.sideband_key = std::filesystem::path{value};
         } else if (name == "card-facts") {
             _config.card_facts = std::filesystem::path{value};
         } else if (name == "card-restriction") {

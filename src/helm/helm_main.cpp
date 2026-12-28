@@ -101,6 +101,7 @@
 #include "helm/helm_disk.hpp"
 #include "helm/helm_disk_boot.hpp"
 #include "helm/sideband_binding.hpp"
+#include "helm/sideband_port.hpp"
 #include "helm/vsock_binding.hpp"
 #include "helm/store_anchor.hpp"
 #include "helm/time_floor.hpp"
@@ -181,6 +182,10 @@ auto stopped_before(const std::stop_token& stop, std::chrono::system_clock::time
 
 // How long one enrollment request may take.
 constexpr auto enroll_timeout = std::chrono::seconds{30};
+// How long an attach waits for the data card's sideband session (task
+// 12). The daemon's loop waits with it, so it is short: a data card that
+// is not up yet is tried again on the next check.
+constexpr auto split_open_wait = std::chrono::milliseconds{1000};
 
 // helm's RecordVerifier over hull's Ed25519 verifier and the configured
 // controller keys.
@@ -343,9 +348,30 @@ auto run(const helm::HelmConfig& cfg) -> int {
         return exit_failed;
     }
 
+    // The split placement (task 12): on the control card, the boards init
+    // would run here run on the data card instead, and their sidebands
+    // come over the direct cable. The part is the one this boot runs as.
+    std::optional<helm::SidebandKeyPair> split_key;
+    if (cfg.split_sideband) {
+        helm::EfivarfsVariables part_vars{*cfg.card_efivars};
+        if (helm::read_run_as(part_vars) == helm::CardRunAs::control) {
+            auto k = helm::load_sideband_key(*cfg.sideband_key);
+            if (!k) {
+                std::println(stderr, "{}: sideband-key: {}", log_name, k.error());
+                return exit_failed;
+            }
+            split_key = *k;
+            std::println(stderr, "{}: control card of a split placement: sidebands on {}", log_name,
+                         *cfg.split_sideband);
+        }
+    }
+    const auto on_data_card = [&split_key](const helm::SlotEntry& entry) {
+        return split_key && entry.process.argv.empty() && !entry.vsock_port;
+    };
+
     std::map<helm::SlotNumber, helm::ProcessSpec> boards;
     for (const auto& [slot, entry] : cfg.slots) {
-        boards.emplace(slot, entry.process);
+        boards.emplace(slot, on_data_card(entry) ? helm::ProcessSpec{} : entry.process);
     }
     helm::ProcessBackplane backplane{std::move(boards),
                                      helm::ProcessSpec{.argv = cfg.host_argv, .ready_path = {}}};
@@ -485,6 +511,21 @@ auto run(const helm::HelmConfig& cfg) -> int {
                              helm::to_string(r.error()));
             }
         };
+    daemon_config.on_card_placement = [](helm::PolicyVerdict v, std::optional<helm::CardRunAs> next,
+                                         bool written) {
+        if (v == helm::PolicyVerdict::kept && next && written) {
+            std::println(stderr,
+                         "{}: card placement: kept, this card runs as {} from its next boot",
+                         log_name, helm::to_string(*next));
+        } else if (v == helm::PolicyVerdict::kept && next) {
+            std::println(stderr,
+                         "{}: card placement: kept, but AkPlacement could not be set to {}: the "
+                         "next boot runs as before",
+                         log_name, helm::to_string(*next));
+        } else {
+            std::println(stderr, "{}: card placement refused: {}", log_name, helm::to_string(v));
+        }
+    };
     daemon_config.on_card_kept = [](bool primary) {
         std::println(stderr, "{}: card image: {}", log_name,
                      primary ? "the running slot is the primary"
@@ -1281,15 +1322,49 @@ auto run(const helm::HelmConfig& cfg) -> int {
         std::println(stderr, "{}: no mailbox: commands are refused", log_name);
     }
 
+    std::map<std::string, helm::sideband_frame::PublicKey> memory_pins;  // no store
     helm::HelmDaemon daemon{
         std::move(daemon_config),
         keys,
         *audit,
         *host,
         *active_backplane,
-        [&cfg](helm::SlotNumber slot)
+        [&cfg, &split_key, &on_data_card, &store, &memory_pins](helm::SlotNumber slot)
             -> std::expected<std::unique_ptr<helm::Binding>, helm::BindingError> {
             const auto& entry = cfg.slots.at(slot);
+            if (on_data_card(entry)) {
+                // The data role's key is pinned when its first session
+                // opens (its enrollment) and only that key is taken after,
+                // until a new placement forgets it.
+                auto accept = [&store, &memory_pins,
+                               name =
+                                   std::string{helm::sideband_pin_prefix} + std::to_string(slot)](
+                                  const helm::sideband_frame::PublicKey& peer) {
+                    if (!store) {
+                        return memory_pins.try_emplace(name, peer).first->second == peer;
+                    }
+                    const auto pin = store->get(name);
+                    if (!pin) {
+                        return false;  // unreadable: no session until it reads
+                    }
+                    if (*pin) {
+                        return std::ranges::equal(**pin, peer);
+                    }
+                    return store->put(name, peer).has_value();
+                };
+                auto e = helm::EthernetSideband::open(
+                    *cfg.split_sideband, helm::sideband_frame::Role::control,
+                    static_cast<std::uint8_t>(slot), *split_key, std::move(accept));
+                if (!e) {
+                    return std::unexpected(helm::BindingError::io);
+                }
+                if (!(*e)->wait_open(split_open_wait)) {
+                    return std::unexpected(helm::BindingError::timed_out);  // tried again
+                }
+                std::println(stderr, "{}: slot {}: sideband open on {} to the data card", log_name,
+                             slot, *cfg.split_sideband);
+                return std::unique_ptr<helm::Binding>{std::move(*e)};
+            }
             if (entry.vsock_port) {
                 auto v = helm::VsockBinding::connect(*entry.vsock_port);
                 if (!v) {

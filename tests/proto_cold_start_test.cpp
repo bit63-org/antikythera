@@ -83,6 +83,7 @@ auto layout_frame(std::uint64_t recipient = server) -> std::vector<std::byte> {
                          .server_id = server,
                          .generation = 2,
                          .mode = proto::AttachMode::rw}},
+        .source = std::nullopt,
         .signature = {}};
     auto b = proto::encode_volume_layout(l);
     BOOST_REQUIRE_MESSAGE(b.has_value(), (b ? "" : proto::to_string(b.error())));

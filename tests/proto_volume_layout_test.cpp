@@ -74,15 +74,39 @@ auto sample() -> proto::VolumeLayout {
                          .server_id = 7,
                          .generation = 2,
                          .mode = proto::AttachMode::rw}},
+        .source = std::nullopt,
         .signature = {}};
     l.signature[0] = std::byte{0x5A};
+    return l;
+}
+
+// A snapshot source (kythira khold task 28a).
+auto snapshot_source() -> proto::LayoutSource {
+    proto::LayoutSource s{.kind = proto::LayoutSourceKind::snapshot,
+                          .chunk_shift = 20,
+                          .flags = proto::source_flags::fast,
+                          .store_id = 4,
+                          .hydrate_mib_per_s = 1000,
+                          .manifest_name = {},
+                          .source_volume = 0,
+                          .cut_id = 0};
+    s.manifest_name[0] = std::byte{0xAB};
+    s.manifest_name[31] = std::byte{0xCD};
+    return s;
+}
+
+auto sourced(proto::LayoutSource s) -> proto::VolumeLayout {
+    auto l = sample();
+    l.flags |= proto::layout_flags::sourced;
+    l.source = s;
     return l;
 }
 
 // The largest layout format 1 allows.
 auto biggest() -> proto::VolumeLayout {
     auto l = sample();
-    l.flags = proto::layout_flags::multi_attach;
+    l.flags = proto::layout_flags::multi_attach | proto::layout_flags::sourced;
+    l.source = snapshot_source();
     l.groups.clear();
     for (std::uint64_t g = 0; g < proto::max_stripe_width; ++g) {
         l.groups.push_back({.group_id = 0x5000 + g,
@@ -153,7 +177,20 @@ BOOST_AUTO_TEST_CASE(layouts_round_trip_canonically) {
     auto single = sample();
     single.groups = {{.group_id = 9, .members = {member(1)}}};
     single.attachments = {};
-    for (const auto& l : {sample(), split, mirroring, provisioned, single, biggest()}) {
+    auto image = snapshot_source();
+    image.kind = proto::LayoutSourceKind::image;
+    image.flags = proto::source_flags::foreign_key;
+    image.chunk_shift = 16;
+    proto::LayoutSource clone{.kind = proto::LayoutSourceKind::volume_cut,
+                              .chunk_shift = 20,
+                              .flags = 0,
+                              .store_id = 0,
+                              .hydrate_mib_per_s = 200,
+                              .manifest_name = {},
+                              .source_volume = 0x1FF,
+                              .cut_id = 0xC07};
+    for (const auto& l : {sample(), split, mirroring, provisioned, single, biggest(),
+                          sourced(snapshot_source()), sourced(image), sourced(clone)}) {
         const auto b = encoded(l);
         BOOST_TEST(b.size() == proto::volume_layout_size(l));
         auto back = proto::decode_volume_layout(b);
@@ -218,7 +255,7 @@ BOOST_AUTO_TEST_CASE(rules_are_enforced_both_ways) {
         {with([](L& l) { l.stripe_unit = proto::max_stripe_unit * 2; }), DecodeError::bad_stripe},
         {with([](L& l) { l.stripe_unit = proto::min_stripe_unit / 2; }), DecodeError::bad_stripe},
         {with([](L& l) { l.groups.clear(); }), DecodeError::bad_stripe},
-        {with([](L& l) { l.flags = 0x40; }), DecodeError::reserved_not_zero},
+        {with([](L& l) { l.flags = 0x80; }), DecodeError::reserved_not_zero},
         {with([](L& l) { l.commit_rule = static_cast<proto::CommitRule>(3); }),
          DecodeError::unknown_value},
         {with([](L& l) { l.qos.iops = 0; }), DecodeError::bad_qos},
@@ -320,6 +357,94 @@ BOOST_AUTO_TEST_CASE(rules_are_enforced_both_ways) {
     auto dup_group = b;
     set_at<std::uint64_t>(dup_group, off_first_group, 0x5002);
     BOOST_TEST((decode_error(dup_group) == DecodeError::bad_id));
+}
+
+// kythira khold task 28a: the source section, present exactly with its
+// flag, and its rules.
+BOOST_AUTO_TEST_CASE(sources) {
+    const auto plain = encoded(sample());
+    const auto b = encoded(sourced(snapshot_source()));
+    BOOST_REQUIRE_EQUAL(b.size(), plain.size() + proto::layout_source_size);
+    // The source sits between the attachments and the signature.
+    const std::size_t src = b.size() - proto::ed25519_signature_size - proto::layout_source_size;
+    BOOST_TEST(std::to_integer<int>(b[src]) == 1);       // snapshot
+    BOOST_TEST(std::to_integer<int>(b[src + 1]) == 20);  // chunk shift
+    BOOST_TEST(std::to_integer<int>(b[src + 2]) == 1);   // fast
+    BOOST_TEST(std::to_integer<int>(b[src + 0x10]) == 0xAB);
+    BOOST_TEST(std::to_integer<int>(b[src + 0x2F]) == 0xCD);
+    BOOST_TEST(std::ranges::equal(std::span{b}.first(src).subspan(0x48),
+                                  std::span{plain}.first(src).subspan(0x48)));
+
+    // The flag without the section, and the section without the flag.
+    auto l = sample();
+    l.source = snapshot_source();
+    BOOST_TEST((encode_error(l) == DecodeError::bad_source));
+    l = sample();
+    l.flags |= proto::layout_flags::sourced;
+    BOOST_TEST((encode_error(l) == DecodeError::bad_source));
+    auto flag_only = plain;
+    set_at<std::uint32_t>(flag_only, 0x40, proto::layout_flags::sourced);
+    BOOST_TEST((decode_error(flag_only) == DecodeError::truncated));
+    auto no_flag = b;
+    set_at<std::uint32_t>(no_flag, 0x40, 0);
+    BOOST_TEST((decode_error(no_flag) == DecodeError::trailing_bytes));
+
+    const auto refused = [](auto change, DecodeError want) {
+        auto s = snapshot_source();
+        change(s);
+        BOOST_TEST((encode_error(sourced(s)) == want));
+    };
+    using S = proto::LayoutSource;
+    refused([](S& s) { s.kind = static_cast<proto::LayoutSourceKind>(4); },
+            DecodeError::unknown_value);
+    refused([](S& s) { s.flags = 0x4; }, DecodeError::reserved_not_zero);
+    refused([](S& s) { s.chunk_shift = 15; }, DecodeError::bad_source);
+    refused([](S& s) { s.chunk_shift = 21; }, DecodeError::bad_source);  // over the 1 MiB unit
+    refused([](S& s) { s.hydrate_mib_per_s = 0; }, DecodeError::bad_source);
+    refused([](S& s) { s.manifest_name = {}; }, DecodeError::bad_source);
+    refused([](S& s) { s.store_id = 0; }, DecodeError::bad_source);
+    refused([](S& s) { s.source_volume = 1; }, DecodeError::bad_source);
+    refused([](S& s) { s.cut_id = 1; }, DecodeError::bad_source);
+    refused([](S& s) { s.flags = proto::source_flags::fast | proto::source_flags::foreign_key; },
+            DecodeError::bad_source);
+    refused(
+        [](S& s) {
+            s.kind = proto::LayoutSourceKind::image;  // an image is always foreign-keyed
+            s.flags = 0;
+        },
+        DecodeError::bad_source);
+    refused(
+        [](S& s) {
+            s.kind = proto::LayoutSourceKind::volume_cut;  // a clone names a volume and cut only
+            s.flags = 0;
+            s.store_id = 0;
+            s.manifest_name = {};
+        },
+        DecodeError::bad_source);
+    refused(
+        [](S& s) {
+            s.kind = proto::LayoutSourceKind::volume_cut;
+            s.flags = proto::source_flags::foreign_key;
+            s.store_id = 0;
+            s.manifest_name = {};
+            s.source_volume = 1;
+            s.cut_id = 1;
+        },
+        DecodeError::bad_source);
+    // A foreign-keyed snapshot (a new KmsKeyId) is fine, without `fast`.
+    auto rekeyed = snapshot_source();
+    rekeyed.flags = proto::source_flags::foreign_key;
+    BOOST_TEST(proto::encode_volume_layout(sourced(rekeyed)).has_value());
+
+    // Reserved bytes of the section.
+    for (std::size_t off : {src + 3, src + 0x0C}) {
+        auto bad = b;
+        bad[off] = std::byte{1};
+        BOOST_TEST((decode_error(bad) == DecodeError::reserved_not_zero), "offset " << off);
+    }
+    for (std::size_t n = plain.size(); n < b.size(); ++n) {
+        BOOST_TEST((decode_error(std::span{b}.first(n)) == DecodeError::truncated), "length " << n);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(reserved_bytes_and_versions) {

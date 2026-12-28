@@ -544,10 +544,10 @@ static_assert(max_security_policy_frame <= max_map_frame);
 inline constexpr std::size_t max_instance_metadata_frame =
     0x38 + (9 * 256) + 1 + (64 * 8) + 16384 + 64;
 // Largest VolumeLayout frame (proto::max_volume_layout_size: the header, 64
-// stripe groups of five members, 16 gateways, 16 attachments and the
-// signature).
+// stripe groups of five members, 16 gateways, 16 attachments, the source
+// section and the signature).
 inline constexpr std::size_t max_volume_layout_frame =
-    0x78 + (64 * (16 + (5 * 32))) + (16 * 32) + (16 * 24) + 64;
+    0x78 + (64 * (16 + (5 * 32))) + (16 * 32) + (16 * 24) + 64 + 64;
 // Largest InstanceSecrets frame: the header and eight entries of the
 // longest name and value.
 inline constexpr std::size_t instance_secrets_head_size = 24;

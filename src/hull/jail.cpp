@@ -787,6 +787,22 @@ auto spawn_jailed(const JailSpec& spec) -> std::expected<JailedProcess, JailFail
             return abort_child(JailError::rlimit_failed, errno, "RLIMIT_MEMLOCK");
         }
     }
+    if (spec.open_files) {
+        rlimit nofile{*spec.open_files, *spec.open_files};
+        if (::prlimit(pid, RLIMIT_NOFILE, &nofile, nullptr) != 0) {
+            // Without CAP_SYS_RESOURCE the hard limit cannot rise: take
+            // as much as the agent's own allows.
+            rlimit own{};
+            if (errno != EPERM || ::getrlimit(RLIMIT_NOFILE, &own) != 0) {
+                return abort_child(JailError::rlimit_failed, errno, "RLIMIT_NOFILE");
+            }
+            nofile.rlim_cur = std::min<rlim_t>(*spec.open_files, own.rlim_max);
+            nofile.rlim_max = nofile.rlim_cur;
+            if (::prlimit(pid, RLIMIT_NOFILE, &nofile, nullptr) != 0) {
+                return abort_child(JailError::rlimit_failed, errno, "RLIMIT_NOFILE");
+            }
+        }
+    }
 
     const char go = 1;
     if (::write(sync_write.get(), &go, 1) != 1) {

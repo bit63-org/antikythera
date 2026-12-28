@@ -50,6 +50,8 @@ auto report() -> int {
     }
     rlimit core{};
     rlimit memlock{};
+    rlimit nofile{};
+    (void)::getrlimit(RLIMIT_NOFILE, &nofile);
     (void)::getrlimit(RLIMIT_CORE, &core);
     (void)::getrlimit(RLIMIT_MEMLOCK, &memlock);
     std::array<char, 4096> cwd{};
@@ -66,7 +68,8 @@ auto report() -> int {
               << " cap_eff=" << (caps[0].effective | caps[1].effective)
               << " cap_prm=" << (caps[0].permitted | caps[1].permitted) << " cap_bnd=" << bounding
               << " nnp=" << ::prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) << " core=" << core.rlim_cur
-              << " memlock=" << memlock.rlim_cur << " cwd=" << cwd.data() << " env=" << env_count
+              << " memlock=" << memlock.rlim_cur << " nofile=" << nofile.rlim_cur
+              << " nofile_max=" << nofile.rlim_max << " cwd=" << cwd.data() << " env=" << env_count
               << "\n";
     return 0;
 }

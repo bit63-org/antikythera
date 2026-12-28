@@ -26,6 +26,7 @@ constexpr std::size_t icmp_checksum = 2;
 constexpr std::uint16_t flag_df = 0x4000;
 constexpr std::uint16_t flag_mf = 0x2000;
 constexpr std::uint16_t offset_mask = 0x1FFF;
+constexpr std::size_t max_datagram_size = 0xFFFF;
 constexpr std::uint8_t reply_ttl = 64;
 
 auto be16(std::span<const std::byte> p, std::size_t at) -> std::uint16_t {
@@ -340,6 +341,13 @@ auto fragment_ipv4(std::span<const std::byte> frame, std::size_t mtu)
     }
     const std::size_t base_offset = flags & offset_mask;
     const bool last_had_more = (flags & flag_mf) != 0;
+    // A fragment whose data would end past byte 65,535 of its datagram
+    // cannot be legal (RFC 791), and its later pieces' offsets would not
+    // fit 13 bits: they would spill into the flags, and an offset that
+    // wrapped to zero with MF set reads as a first fragment.
+    if ((base_offset * 8) + payload.size() > max_datagram_size) {
+        return {};
+    }
 
     std::vector<std::vector<std::byte>> out;
     std::size_t done = 0;

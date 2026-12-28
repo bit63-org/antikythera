@@ -136,13 +136,15 @@ printf 'endpoint = http://10.0.2.102:80\nbucket = images\nstyle = path\n' \
 
 # The card VM's NICs by their MACs (harbor/bf2/vm.sh): the out-of-band
 # port on QEMU's user network, the host port's and the mailbox's
-# representors.
+# representors, the guest NICs' and the port the split placement's direct
+# cable joins (vm.sh gives both cards' ports one MAC: it is a cable).
 cat >"${out}/init-extra.conf" <<'CONF'
 link 52:54:bf:00:ff:00 oob0
 link 52:54:bf:00:00:00 pf0hpf
 link 52:54:bf:00:00:01 pf0mb
 link 52:54:bf:00:00:02 pf0vf0
 link 52:54:bf:00:00:03 pf0vf1
+link 52:54:bf:00:fe:00 p1
 address oob0 10.0.2.15/24 via 10.0.2.2
 CONF
 
@@ -153,12 +155,23 @@ CONF
 # peers, so the VTEP is the loopback address. The fault agent
 # (src/harbor/card_agent.hpp) lets harbor crash a service or run one out
 # of memory from L0: harbor's image only.
+#
+# The split placement (task 12): the same image on both cards. The data
+# card runs oar-net-data, the same role with its sideband on p1 to the
+# control card's helm, which then opens slot 1 there (split-sideband in
+# helm.conf); its key and its pin of helm's key live in ak-state.
 extra_bins=()
 data_slot=""
+split_conf=""
+combined_roles=(helm) control_roles=(helm) data_roles=()
 if [[ -f "${bin_dir}/ak-oar-net" ]]; then
-    printf '%s\n' "service oar-net oar-net /usr/bin/ak-oar-net --vtep ::1 --server-id 7 --underlay-mtu 1500 --controller-key 1:${signing_pub} --sideband /run/oar-net.sock --addr 0x10 --helm-addr 0x08 --eid 9 --helm-eid 8 --guest-port pf0vf0,veth,pf0vf0 --guest-port pf0vf1,veth,pf0vf1 --guest-port-io packet" \
+    role_args="--vtep ::1 --server-id 7 --underlay-mtu 1500 --controller-key 1:${signing_pub} --addr 0x10 --helm-addr 0x08 --eid 9 --helm-eid 8 --guest-port pf0vf0,veth,pf0vf0 --guest-port pf0vf1,veth,pf0vf1 --guest-port-io packet"
+    printf '%s\n' "service oar-net oar-net /usr/bin/ak-oar-net ${role_args} --sideband /run/oar-net.sock" \
+        "service oar-net-data oar-net /usr/bin/ak-oar-net ${role_args} --sideband ether:p1 --sideband-slot 1 --sideband-key /var/lib/ak/sideband.key --sideband-pin /var/lib/ak/helm-sideband.pin" \
         >>"${out}/init-extra.conf"
     data_slot="slot 1 /run/oar-net.sock 0x08 0x10 8 9"
+    split_conf=$'split-sideband p1\nsideband-key /var/lib/ak/sideband.key'
+    combined_roles+=(oar-net) data_roles+=(oar-net-data)
 else
     warn "${bin_dir}/ak-oar-net not built (AK_VFIO_USER=OFF): the card runs no data role"
 fi
@@ -166,7 +179,10 @@ if [[ -f "${bin_dir}/ak-harbor-card-agent" ]]; then
     printf 'service card-agent system /usr/bin/ak-harbor-card-agent --port 7600\n' \
         >>"${out}/init-extra.conf"
     extra_bins+=(--extra-bin "${bin_dir}/ak-harbor-card-agent")
+    combined_roles+=(card-agent) control_roles+=(card-agent) data_roles+=(card-agent)
 fi
+printf 'roles %s\n' "combined ${combined_roles[*]}" "control ${control_roles[*]}" \
+    "data ${data_roles[*]}" >>"${out}/init-extra.conf"
 
 # The host port's MAC on the host side (vm.sh mac 0 1). The store is the
 # whole ak-store partition (card/gpt.hpp, 4 GiB): helm's default of 1 MiB
@@ -208,6 +224,7 @@ controller-keys 1:${signing_pub}
 image-keys 1:${signing_pub}
 boot-layer /etc/ak/boot-layer.conf
 ${data_slot}
+${split_conf}
 CONF
 pack_args=()
 [[ -n "${pack}" ]] && pack_args=(--pack "${pack}")

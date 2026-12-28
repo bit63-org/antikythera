@@ -85,7 +85,10 @@
 #                 refuses the power-off again, with the guests' pings
 #                 never waiting long for a reply (task 12, Requirement
 #                 8.4-8.5); needs a KVM host (nested KVM for hull's VMs)
-#                 and the agent
+#                 and the agent. --migrate (with --guests) then moves the
+#                 server to the split placement and back, the same guests
+#                 running and checked in each (split's steps, Requirement
+#                 8)
 #   role-faults   task 11's faults inside the card, through the fault
 #                 agent in harbor's card image (src/harbor/card_agent.hpp):
 #                 helm crashes, the data role (oar-net) is killed, and it
@@ -94,6 +97,16 @@
 #                 new sideband, and the host keeps running. Needs a card
 #                 image built with ak-oar-net (AK_VFIO_USER) and the agent,
 #                 and the card on QEMU's user network
+#   split --pki DIR --controller BIN
+#                 the move between placements both ways (task 12,
+#                 Requirements 8.2-8.3): the controller sends a split
+#                 card_placement, the data card and its cable are
+#                 installed (a second card VM, the guest NICs its
+#                 functions), and a host power cycle boots the card as
+#                 the control card, which opens the data card's oar-net
+#                 over the cable; then combined again, the data card
+#                 removed, and another power cycle brings oar-net back on
+#                 the card. Needs a card image built with ak-oar-net
 #   card-update --update-dir DIR --pki DIR --controller BIN
 #                 the card's own image update and its decommission (task
 #                 11): a test controller assigns DIR's card.img (harbor/
@@ -120,6 +133,9 @@ run="${RUN_DIR}/bf2"
 key_owner="3c5e1a7d-8b42-4f6e-a1d9-5b0c7e2f9a14"
 install_timeout_s="${BF2_INSTALL_TIMEOUT_S:-3600}"
 boot_timeout_s="${BF2_BOOT_TIMEOUT_S:-1800}"
+# The card serials the split placement names: the card's (card.facts in
+# harbor/bf2/build.sh's image) and the data card's, which runs no helm.
+card_serial=HARBOR-BF2-0 data_serial=HARBOR-BF2-1
 
 args=()
 while [[ $# -gt 0 ]]; do
@@ -320,7 +336,8 @@ wait_console() {
 cmd_install() {
     load_env
     vm_running card && die "the card VM is running: power off first"
-    rm -f "${run}/card-console.log" "${run}/card.mark"
+    rm -f "${run}/card-console.log" "${run}/card.mark" "${run}/data-card" \
+        "${run}/data-console.log" "${run}/data.mark"
     BF2_CARD_EXTRA_DISK="${run}/install.img" "${bf2}/vm.sh" "${run}" card start
     local deadline=$((SECONDS + install_timeout_s))
     while vm_running card; do
@@ -332,6 +349,16 @@ cmd_install() {
         die "the installer stopped early (see ${run}/card-console.log)"
     grep -aq "boot entries .* first in BootOrder" "${run}/card-console.log" ||
         die "the installer wrote no boot entries"
+    # A second card for the split placement (task 12), installed the same
+    # way: a copy of this eMMC and its variables, saying AkPlacement=data,
+    # as a card the controller had already made the data card would. It
+    # joins only once data-card is there (vm.sh).
+    cp --sparse=always "${run}/emmc.img" "${run}/data-emmc.img"
+    printf '{"version":2,"variables":[{"name":"AkPlacement","guid":"%s","attr":7,"data":"%s"}]}\n' \
+        "${key_owner}" "$(printf data | od -An -tx1 | tr -d ' \n')" >"${run}/data-placement.json"
+    virt-fw-vars --input "${run}/card-vars.fd" --output "${run}/data-vars.fd" \
+        --set-json "${run}/data-placement.json" >/dev/null 2>&1 ||
+        die "could not write the data card's AkPlacement"
     put_credentials
     log "installed: both slots, the boot entries and the BMC credentials written"
 }
@@ -775,17 +802,20 @@ load_test() {
 # while they run; once guests.restart appears (helm crashed), the link
 # served until helm comes back and the power-off refused again; then,
 # once guests.done appears, both VMs destroyed.
+# $1 names the phase's files (default guests): hull-boot --migrate runs
+# it again on the data card and once more after the move back.
 guests_script() {
-    printf 'wait-file %s\n' "${run}/guests.go"
+    local p="${run}/${1:-guests}"
+    printf 'wait-file %s\n' "${p}.go"
     printf '%s\nexpect ok\n' "create-network 5" \
         "create-vm 1 1 1024" "attach-device 1 1 nic 0 5 0x10 52:54:bf:01:00:02" \
         "create-vm 2 1 1024" "attach-device 2 1 nic 1 5 0x11 52:54:bf:01:00:03"
     printf 'map-update 5 1 0x10,52:54:bf:01:00:02,::1,10.0.0.2 0x11,52:54:bf:01:00:03,::1,10.0.0.3\n'
     printf 'wait map_applied\n'
-    printf 'wait-file %s\nhost-power off\nexpect conflict\n' "${run}/guests.drain"
-    printf 'wait-file %s\nwait-reconnect\n' "${run}/guests.restart"
+    printf 'wait-file %s\nhost-power off\nexpect conflict\n' "${p}.drain"
+    printf 'wait-file %s\nwait-reconnect\n' "${p}.restart"
     printf 'host-power off\nexpect conflict\n'
-    printf 'wait-file %s\n' "${run}/guests.done"
+    printf 'wait-file %s\n' "${p}.done"
     printf '%s\nexpect ok\n' "destroy-vm 1" "destroy-vm 2"
 }
 
@@ -814,6 +844,67 @@ guest_pings() {
     python3 -I "${bf2}/icmp_pcap.py" "${run}/guest$1.pcap" "10.0.0.${self}" "10.0.0.${peer}" ${2:+"$2"}
 }
 
+# The guests' phase files of hull-boot --guests and --migrate.
+clear_phases() {
+    local phase
+    for phase in guests split back; do
+        rm -f "${run}/${phase}".{go,drain,restart,done}
+    done
+}
+
+# hull-boot --migrate's part of the controller script, after the guests'
+# (task 12, Requirement 8): the split card_placement, the link again once
+# the power cycle that applies it has brought helm back as the control
+# card, the guests' phase on the data card's oar-net, then combined again
+# and the guests' phase once more on the card's own.
+migrate_script() {
+    printf '%s\n' "card-placement 1 split ${card_serial} ${data_serial}" wait-reconnect
+    guests_script split
+    printf '%s\n' "card-placement 2 combined ${card_serial}" wait-reconnect
+    guests_script back
+}
+
+# The host back on hull after a power cycle: helm boots the image it
+# keeps, and hull-agent serves the mailbox again.
+hull_up_again() {
+    wait_serving
+    wait_console card "boot function: hull [0-9a-f]+ \(1\)" 900
+    wait_console host "hull-agent: server 7, boot epoch [1-9][0-9]*, sequence floor" 1200
+}
+
+# Both directions with guests (Requirement 8.1-8.5): the guests were
+# destroyed (the drain), the controller's split placement is kept, the
+# data card and its cable go in, and a host power cycle boots the card as
+# the control card, the guest NICs now the data card's functions. The
+# same two guests, by their MACs and addresses, ping each other through
+# the data card's oar-net, the power-off is refused while they run, and
+# helm restarted in place keeps them, over the cable. Then back: combined,
+# the data card out, a power cycle, and the guests once more on the card.
+migrate_test() {
+    wait_console card "ak-helm: card placement: kept, this card runs as control from its next boot" 300
+    ! grep -aq "card placement refused\|AkPlacement could not be set" "${run}/card-console.log" ||
+        guests_fail "helm did not keep the split placement"
+    : >"${run}/data-card"
+    rm -f "${run}"/guest*.pcap
+    power_cycle
+    wait_console card "running as a control card" 900
+    wait_console data "ak-oar-net: helm sideband on ether:p1: session open" 900
+    wait_console card "ak-helm: slot 1: sideband open on p1 to the data card" 600
+    hull_up_again
+    log "migrate: the card runs as the control card and reaches the data card's oar-net over the cable"
+    guests_test split "the data card's"
+
+    wait_console card "ak-helm: card placement: kept, this card runs as combined from its next boot" 300
+    rm -f "${run}/data-card" "${run}"/guest*.pcap
+    power_cycle
+    wait_console card "running as a combined card" 900
+    wait_console card "ak-card-init: started oar-net \(pid" 300
+    hull_up_again
+    ! vm_running data || guests_fail "the data card is still running"
+    log "migrate: combined again, oar-net back on the card"
+    guests_test back
+}
+
 # Two tenants on hull, one guest NIC function each, with the card's
 # oar-net between them (hull-boot --guests): the controller creates the
 # VPC and both VMs and attaches the NICs, helm prepares each guest port
@@ -831,19 +922,27 @@ guests_fail() {
         console_since host | grep -aiE 'hull-agent|cloud-hypervisor|error|vfio' | tail -n 40 || true
         printf -- '--- card: helm and oar-net ---\n'
         grep -aE 'ak-helm|oar-net' "${run}/card-console.log" | tail -n 40 || true
+        if [[ -f "${run}/data-card" ]]; then
+            printf -- '--- data card: oar-net ---\n'
+            grep -aE 'ak-card-init|oar-net' "${run}/data-console.log" | tail -n 40 || true
+        fi
         printf -- '--- controller ---\n'
         tail -n 20 "${run}/controller.log" || true
     } >&2
     die "guests: $1"
 }
 
+# $1 names the phase's files as for guests_script; $2 says whose oar-net
+# carries the guests. The round trips count from the phase's start.
 guests_test() {
-    local pages
+    local p="${run}/${1:-guests}" whose="the card's" base pages
+    [[ -n "${2:-}" ]] && whose="$2"
+    base="$(trips)"
     pages="$(console_since host | grep -aoE 'hull-agent: server 7.* [0-9]+ page\(s\)' | tail -1 |
         grep -oE '[0-9]+ page' | cut -d' ' -f1)"
     [[ "${pages:-0}" -ge 2 ]] ||
         guests_fail "hull has ${pages:-no} 1 GiB page(s) for tenants, want 2 (prepare --host-mem 8G)"
-    : >"${run}/guests.go"
+    : >"${p}.go"
     local i got0="0 0" got1="0 0" want=5
     for i in $(seq 1 300); do
         got0="$(guest_pings 0)" got1="$(guest_pings 1)"
@@ -856,12 +955,12 @@ guests_test() {
     done
     [[ "${got0#* }" -ge "${want}" && "${got1#* }" -ge "${want}" ]] ||
         guests_fail "VM 1 sent ${got0% *} pings with ${got0#* } replies, VM 2 ${got1% *} with ${got1#* }, want ${want} replies each (see ${run}/controller.log)"
-    log "guests: VM 1 and VM 2 booted on hull and ping each other through the card's oar-net (${got0#* } and ${got1#* } replies)"
+    log "guests: VM 1 and VM 2 booted on hull and ping each other through ${whose} oar-net (${got0#* } and ${got1#* } replies)"
 
     # The drain (Requirement 8.4): the five set-up commands, then a
     # power-off helm refuses with conflict while the guests run.
-    : >"${run}/guests.drain"
-    wait_trips 6 120 "the host power-off was not refused while the guests ran"
+    : >"${p}.drain"
+    wait_trips $((base + 6)) 120 "the host power-off was not refused while the guests ran"
     log "guests: a host power-off is refused while they run"
 
     # helm restarted in place (Requirement 8.5): it crashes, ak-card-init
@@ -874,12 +973,12 @@ guests_test() {
     # The controller first, so it is waiting for helm's drop (wait-
     # reconnect) rather than for this file when the link goes: it looks
     # for the file every 250 ms.
-    : >"${run}/guests.restart"
+    : >"${p}.restart"
     sleep 1
     agent kill helm segv
     wait_console card "ak-card-init: restarting helm in" 120
     wait_console card "ak-helm: slot 1: 2 function\(s\) still serve guests: kept, not cleaned" 600
-    wait_trips 7 600 "the power-off was not refused after helm restarted (did hull's census confirm the VMs?)"
+    wait_trips $((base + 7)) 600 "the power-off was not refused after helm restarted (did hull's census confirm the VMs?)"
     card_not_reset "after helm crashed under running guests"
     log "guests: helm restarted in place, kept both guests' functions, and refuses the power-off again"
     sleep 5  # pings after helm is back, too
@@ -892,10 +991,10 @@ guests_test() {
         guests_fail "guest traffic stopped while helm restarted: VM 1 waited ${gap0} ms for a reply, VM 2 ${gap1} ms (at most ${limit_ms})"
     log "guests: their pings went on through helm's restart (${r0} and ${r1} replies, longest wait ${gap0} and ${gap1} ms)"
 
-    : >"${run}/guests.done"
+    : >"${p}.done"
     # With --load the controller goes on to the load test, so it is not
     # waited for here.
-    wait_trips 9 300 "both VMs were not destroyed within 300 s"
+    wait_trips $((base + 9)) 300 "both VMs were not destroyed within 300 s"
     log "guests: both VMs destroyed"
 }
 
@@ -1032,8 +1131,90 @@ cmd_card_update() {
     log "card-update PASS"
 }
 
+# Task 12's move between placements, both ways, with no guests (hull-boot
+# --guests --migrate runs it with guests): the controller's card_placement
+# is kept for the next card boot, and only a host power cycle (the card's
+# power) applies it.
+cmd_split() {
+    local pki="" controller=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --pki) pki="$2"; shift 2 ;;
+            --controller) controller="$2"; shift 2 ;;
+            *) die "split: unknown argument: $1" ;;
+        esac
+    done
+    [[ -f "${pki}/controller-ed25519.pem" && -f "${pki}/controller.pem" ]] ||
+        die "--pki: harbor/bf2/build.sh's OUT/pki"
+    [[ -x "${controller}" ]] || die "--controller: the build tree's ak-test-controller"
+    load_env
+    cmd_install
+    rm -f "${run}/split.done"
+    printf '%s\n' "card-placement 1 split ${card_serial} ${data_serial}" wait-reconnect \
+        "card-placement 2 combined ${card_serial}" wait-reconnect \
+        "wait-file ${run}/split.done" >"${run}/controller.script"
+    start_controller "${controller}" "${pki}"
+    cmd_up
+    cmd_power on
+    wait_serving
+    wait_console card "ak-helm: boot: 1 slot\(s\) ready" 600
+    grep -aq "running as a combined card" "${run}/card-console.log" ||
+        die "the card did not start in the combined placement"
+    wait_console card "ak-helm: card placement: kept, this card runs as control from its next boot" 300
+    ! console_since card | grep -aq "card placement refused" || die "helm refused the placement"
+    log "combined: helm kept the split placement for its next boot; nothing moved"
+    split_to_data_card
+    combined_again
+    : >"${run}/split.done"
+    local pid status=0
+    pid="$(cat "${run}/controller.pid")"
+    wait "${pid}" || status=$?
+    rm -f "${run}/controller.pid" "${run}/split.done"
+    [[ "${status}" -eq 0 ]] ||
+        die "the controller failed, status ${status}: $(tail -n 2 "${run}/controller.log")"
+    rm -f "${run}/controller.port"
+    cmd_down
+    log "split PASS"
+}
+
+# The data card and its cable go in, and a power cycle makes the card the
+# control card: helm with no data role of its own, which opens slot 1
+# over the cable to the data card's oar-net.
+split_to_data_card() {
+    : >"${run}/data-card"
+    console_mark card
+    console_mark data
+    power_cycle
+    wait_console card "running as a control card" 900
+    wait_console card "ak-helm: control card of a split placement: sidebands on p1" 600
+    wait_console data "running as a data card" 900
+    wait_console data "ak-card-init: started oar-net-data \\(pid" 300
+    wait_console data "ak-oar-net: helm sideband on ether:p1: session open" 600
+    wait_console card "ak-helm: slot 1: sideband open on p1 to the data card" 600
+    wait_console card "http-boot: serving on pf0hpf" 600
+    ! console_since card | grep -aqE "ak-card-init: started oar-net \(pid" ||
+        die "the control card started its own oar-net"
+    ! console_since data | grep -aq "ak-card-init: started helm" || die "the data card started helm"
+    log "split: the control card runs helm alone and reaches the data card's oar-net over the cable"
+}
+
+# Back to combined: the controller's record is kept, the data card comes
+# out, and a power cycle brings oar-net back on the card.
+combined_again() {
+    wait_console card "ak-helm: card placement: kept, this card runs as combined from its next boot" 600
+    rm -f "${run}/data-card"
+    console_mark card
+    power_cycle
+    wait_console card "running as a combined card" 900
+    wait_console card "ak-card-init: started oar-net \\(pid" 300
+    wait_console card "ak-helm: boot: 1 slot\(s\) ready" 600
+    ! vm_running data || die "the data card is still running"
+    ! console_since card | grep -aq "split placement" || die "helm still runs as the control card"
+    log "combined: oar-net is back on the card and helm links to it"
+}
+
 cmd_hull_boot() {
-    local hull_dir="" pki="" controller="" load=no guests=no i
+    local hull_dir="" pki="" controller="" load=no guests=no migrate=no i
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --hull-dir) hull_dir="$2"; shift 2 ;;
@@ -1041,6 +1222,7 @@ cmd_hull_boot() {
             --controller) controller="$2"; shift 2 ;;
             --load) load=yes; shift ;;
             --guests) guests=yes; shift ;;
+            --migrate) migrate=yes; shift ;;
             *) die "hull-boot: unknown argument: $1" ;;
         esac
     done
@@ -1053,8 +1235,9 @@ cmd_hull_boot() {
     [[ "${BF2_HOST_SECURE_BOOT}" == yes && "${BF2_HOST_TPM}" == yes &&
         "${BF2_HOST_MAILBOX}" == e1000e ]] ||
         die "hull-boot: prepare with --host-cert, --host-tpm and --host-mailbox e1000e"
-    rm -f "${run}/agent.port" "${run}/load.go" "${run}/load.on" "${run}/guests.go" \
-        "${run}/guests.done" "${run}/guests.drain" "${run}/guests.restart" "${run}"/guest*.pcap
+    [[ "${migrate}" == no || "${guests}" == yes ]] || die "hull-boot --migrate needs --guests"
+    rm -f "${run}/agent.port" "${run}/load.go" "${run}/load.on" "${run}"/guest*.pcap
+    clear_phases
     if [[ "${guests}" == yes ]]; then
         [[ "${BF2_GUEST_NICS}" -ge 2 ]] || die "hull-boot --guests: prepare with --guest-nics 2 or more"
         [[ "${BF2_HOST_ACCEL}" == kvm ]] ||
@@ -1082,6 +1265,7 @@ cmd_hull_boot() {
     {
         printf 'boot-image 1 1 %s\n' "${hull_dir}/hull.efi"
         [[ "${guests}" == yes ]] && guests_script
+        [[ "${migrate}" == yes ]] && migrate_script
         if [[ "${load}" == yes ]]; then
             printf 'wait-file %s\n' "${run}/load.go"
             for i in $(seq 1 10); do printf 'vm-status 1\nexpect unknown_vm\nsleep 500\n'; done
@@ -1127,13 +1311,14 @@ cmd_hull_boot() {
     ! console_since host | grep -aq "Kernel panic" || die "the host's hull panicked: $(console_since host | grep -a 'hull-agent:' | tail -1)"
     log "host: hull-init measured helm's provisioning frame into PCR 15 (${pcr15:0:16}), and hull-agent serves the mailbox"
     [[ "${guests}" == yes ]] && guests_test
+    [[ "${migrate}" == yes ]] && migrate_test
     [[ "${load}" == yes ]] && load_test
 
     stop_helper "${run}/controller.pid"
     stop_helper "${run}/boot-layer.pid"
     rm -f "${run}/controller.port" "${run}/boot-layer.port" "${run}/agent.port" \
-        "${run}/load.go" "${run}/load.on" "${run}/guests.go" "${run}/guests.done" \
-        "${run}/guests.drain" "${run}/guests.restart"
+        "${run}/load.go" "${run}/load.on"
+    clear_phases
     cmd_down
     log "hull-boot PASS"
 }
@@ -1167,6 +1352,7 @@ case "${command}" in
     faults) cmd_faults ;;
     hull-boot) cmd_hull_boot "$@" ;;
     card-update) cmd_card_update "$@" ;;
+    split) cmd_split "$@" ;;
     role-faults) cmd_role_faults ;;
     down) cmd_down ;;
     *) die "unknown command: ${command} (--help)" ;;

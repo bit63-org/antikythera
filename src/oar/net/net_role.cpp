@@ -17,6 +17,7 @@
 #include "proto/group_members.hpp"
 #include "proto/group_policy.hpp"
 #include "proto/map_update.hpp"
+#include "proto/provisioning.hpp"
 #include "proto/vpc_config.hpp"
 
 namespace ak::oar::net {
@@ -445,6 +446,12 @@ auto NetRole::prepare_function(const oar::PrepareFunction& request) -> oar::Stat
     }
     const NicIdentity identity{.nic_id = nic, .mac = cfg->mac, .mtu = _config.mtu.guest_mtu};
     if (!validate(identity)) {
+        return oar::Status::bad_request;
+    }
+    // The BlueField-2 mailbox function's MAC (host-model-profiles task 3):
+    // a guest NIC carrying it would be a second mailbox candidate to
+    // hull-init, which then refuses to boot.
+    if (proto::is_mailbox_function_mac(identity.mac)) {
         return oar::Status::bad_request;
     }
     if (s->port != nullptr) {

@@ -37,10 +37,25 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
   - Not here: kythira's service VM init parses the frame hull hands it
     (AKPV v3 today) and must accept v4 before a storage host boots
     with a profile (kythira image-release-pipeline / metal).
-- [ ] 3. The mailbox table: hull-init finds the mailbox from the
+- [x] 3. The mailbox table: hull-init finds the mailbox from the
   frame's transport without a `mailbox` line; the line leaves
   `hull.conf` (kept as a refusal with a message for old files).
   _Requirements: 4.3_
+  - Done (design "Finding the mailbox without the profile"): bar0 row
+    `1de5:a010`; Ethernet row a virtio-net function with the reserved
+    mailbox MAC, else the BlueField-2 host port's function 0 (packet).
+    Zero or several matches, or an unreadable MAC, stop the boot.
+  - The reserved MAC was the coordinator's pick (2026-12-28 22:41Z),
+    not Clark's; it is one constant to change. helm sets it with the new
+    `mailbox-virtnet PF` config line; oar-net refuses a guest NIC with
+    it; kythira's MAC allocator must avoid it.
+  - The `mailbox` line is refused in profiles (hull-init and
+    `ak-model-profile`) but still accepted in a baked `hull.conf`,
+    where it wins: harbor's bf2 case uses `mailbox 8086:10d3 packet`,
+    an e1000e no real card has, so it stays baked until task 10.
+  - The first HTTP-booted hosts take the Ethernet row (only a
+    BlueField-2 HTTP-boots), since there is no frame before the
+    mailbox.
 - [x] 4. `ak-model-profile` (build and check a profile from
   `models/<name>/`), `ak-image-sign --signed-bytes profile` /
   `--sig-profile` / verify; `models/` with harbor's models first.

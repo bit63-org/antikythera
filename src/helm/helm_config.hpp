@@ -103,6 +103,16 @@
 //                               2; harbor: a veth or tap end). hull is told
 //                               to use the Ethernet mailbox. Profiles
 //                               harbor and bluefield2; not with mailbox
+//   mailbox-virtnet PF          the mailbox-link is the representor of the
+//                               BlueField-2's emulated virtio-net function
+//                               PF: at start helm gives it the mailbox MAC
+//                               (proto::mailbox_function_mac, `virtnet
+//                               modify -p PF device -m MAC`), by which a
+//                               hull with no mailbox line tells it from the
+//                               guest NICs (host-model-profiles task 3).
+//                               Without it hull falls back to the host
+//                               port. Profile bluefield2, with mailbox-link
+//                               and card-device
 //   mailbox-vsock PORT          carry the mailbox as frames over a vsock
 //                               stream to the host (CID 2) on PORT, hull's
 //                               mailbox port (1024; helm-kvm-guests
@@ -306,6 +316,7 @@ struct HelmConfig {
     std::optional<std::filesystem::path> mailbox;  // nullopt: no mailbox function
     std::optional<std::string> mailbox_link;       // nullopt: not the Ethernet mailbox
     std::optional<std::uint32_t> mailbox_vsock;    // kvm: hull's mailbox port on the host
+    std::optional<std::uint32_t> mailbox_virtnet;  // the mailbox function's emulated PF
     std::optional<std::string> http_boot;          // nullopt: no HTTP Boot
     std::optional<std::array<std::uint8_t, 6>> http_boot_mac;
     std::optional<std::string> card_device;           // nullopt: no card tools
@@ -352,6 +363,10 @@ struct HelmConfig {
 // Errors name the line ("line 4: ...") or the missing directive.
 [[nodiscard]] auto parse_helm_config(std::string_view text)
     -> std::expected<HelmConfig, std::string>;
+
+// The card tool command that gives emulated virtio-net PF `pf` the
+// mailbox MAC (mailbox-virtnet).
+[[nodiscard]] auto mailbox_mac_command(std::uint32_t pf) -> std::vector<std::string>;
 
 // The mailbox transport hull is told to open: Ethernet with mailbox-link,
 // otherwise the profile's.

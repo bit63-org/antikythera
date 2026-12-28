@@ -14,6 +14,9 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <map>
+#include <expected>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -26,6 +29,7 @@
 
 #include "hull/helm_supervisor.hpp"
 #include "hull/host_setup.hpp"
+#include "proto/provisioning.hpp"
 #include "hull/software_board.hpp"
 #include "test_support.hpp"
 
@@ -193,9 +197,11 @@ BOOST_AUTO_TEST_CASE(parses_a_packet_mailbox) {
 }
 
 BOOST_AUTO_TEST_CASE(rejects_a_bad_allow_list) {
-    BOOST_TEST(reason("") == "no mailbox line");
+    BOOST_TEST(reason("") == "no server-id line");
     BOOST_TEST(reason("mailbox 1af4:10ff\n") == "no server-id line");
-    BOOST_TEST(reason("server-id cmdline\n") == "no mailbox line");
+    // host-model-profiles task 3: without a mailbox line hull-init uses
+    // its compiled mailbox table.
+    BOOST_TEST(!parse_host_config("server-id cmdline\n")->mailbox.has_value());
     const std::string head = "mailbox 1af4:10ff\nserver-id cmdline\n";
     BOOST_TEST(reason(head + "mailbox 1af4:10fe\n") == "second mailbox line");
     BOOST_TEST(reason(head + "server-id cmdline\n") == "second server-id line");
@@ -407,6 +413,100 @@ BOOST_AUTO_TEST_CASE(refuses_a_missing_or_ambiguous_mailbox) {
     const auto ambiguous = discover(*parse_host_config(good_config), two.root());
     BOOST_TEST_REQUIRE(!ambiguous.has_value());
     BOOST_TEST(ambiguous.error().step == "mailbox");
+}
+
+// host-model-profiles task 3: with no mailbox line, the frame's
+// transport picks a row of the compiled table.
+BOOST_AUTO_TEST_CASE(the_mailbox_table_finds_a_bar0_mailbox) {
+    FakeSysfs host;
+    host.device("0000:00:1f.0", {}, "1de5:a010", 1);
+    host.device("0000:00:02.0", {}, "1af4:1041", 2);  // a guest NIC, not probed for BAR0
+    int probes = 0;
+    const ak::hull::MacProbe probe = [&](const std::string&) {
+        ++probes;
+        return std::expected<std::optional<std::array<std::byte, 6>>, std::string>{std::nullopt};
+    };
+    const auto m = ak::hull::find_mailbox(ak::proto::MailboxTransport::bar0, host.root(), probe);
+    BOOST_TEST_REQUIRE(m.has_value());
+    BOOST_TEST(m->bdf == "0000:00:1f.0");
+    BOOST_TEST((m->kind == ak::hull::MailboxKind::bar0));
+    BOOST_TEST(probes == 0);
+
+    // discover() then skips it and reports it as the mailbox.
+    auto config = parse_host_config("server-id partition\n");
+    BOOST_TEST_REQUIRE(config.has_value());
+    const auto found = discover(*config, host.root(), m->bdf);
+    BOOST_TEST_REQUIRE(found.has_value());
+    BOOST_TEST(found->mailbox_bdf == "0000:00:1f.0");
+
+    FakeSysfs two;
+    two.device("0000:00:1e.0", {}, "1de5:a010", 1);
+    two.device("0000:00:1f.0", {}, "1de5:a010", 2);
+    const auto several =
+        ak::hull::find_mailbox(ak::proto::MailboxTransport::bar0, two.root(), probe);
+    BOOST_TEST_REQUIRE(!several.has_value());
+    BOOST_TEST(several.error().step == "mailbox");
+    BOOST_TEST(several.error().detail.find("several") != std::string::npos);
+    FakeSysfs none;
+    BOOST_TEST(!ak::hull::find_mailbox(ak::proto::MailboxTransport::bar0, none.root(), probe));
+}
+
+BOOST_AUTO_TEST_CASE(the_mailbox_table_tells_the_mailbox_from_guest_nics_by_mac) {
+    using Mac = std::array<std::byte, 6>;
+    using Probed = std::expected<std::optional<Mac>, std::string>;
+    const Mac guest{std::byte{0x02}, std::byte{0}, std::byte{0},
+                    std::byte{0},    std::byte{0}, std::byte{7}};
+    std::map<std::string, Probed> macs;
+    const ak::hull::MacProbe probe = [&](const std::string& bdf) -> Probed {
+        const auto it = macs.find(bdf);
+        return it == macs.end() ? Probed{std::nullopt} : it->second;
+    };
+    const auto find = [&](const fs::path& root) {
+        return ak::hull::find_mailbox(ak::proto::MailboxTransport::ethernet, root, probe);
+    };
+    // A BlueField-2 host: the card's host port, and three virtio-net
+    // functions with the same IDs, one of them (transitional) the mailbox.
+    FakeSysfs host;
+    host.device("0000:03:00.0", {}, "15b3:a2d6", 1);
+    host.device("0000:03:00.1", {}, "15b3:a2d6", 2);
+    host.device("0000:04:00.0", {}, "1af4:1041", 3);
+    host.device("0000:04:00.1", {}, "1af4:1041", 4);
+    host.device("0000:04:00.2", {}, "1af4:1000", 5);
+    macs["0000:04:00.0"] = Probed{guest};
+    macs["0000:04:00.1"] = Probed{std::nullopt};  // offers no MAC
+    macs["0000:04:00.2"] = Probed{ak::proto::mailbox_function_mac};
+    auto m = find(host.root());
+    BOOST_TEST_REQUIRE(m.has_value());
+    BOOST_TEST(m->bdf == "0000:04:00.2");
+    BOOST_TEST((m->kind == ak::hull::MailboxKind::ethernet));
+
+    // Two with the mailbox MAC: refused, never a guess.
+    macs["0000:04:00.0"] = Probed{ak::proto::mailbox_function_mac};
+    m = find(host.root());
+    BOOST_TEST_REQUIRE(!m.has_value());
+    BOOST_TEST(m.error().detail.find("several") != std::string::npos);
+
+    // None: the packet fallback, the host port's function 0.
+    macs["0000:04:00.0"] = Probed{guest};
+    macs["0000:04:00.2"] = Probed{guest};
+    m = find(host.root());
+    BOOST_TEST_REQUIRE(m.has_value());
+    BOOST_TEST(m->bdf == "0000:03:00.0");
+    BOOST_TEST((m->kind == ak::hull::MailboxKind::packet));
+
+    // A MAC that cannot be read stops the boot rather than falling back.
+    macs["0000:04:00.1"] = Probed{std::unexpect, "vfio-pci did not take it"};
+    m = find(host.root());
+    BOOST_TEST_REQUIRE(!m.has_value());
+    BOOST_TEST(m.error().detail.find("0000:04:00.1") != std::string::npos);
+
+    // Two cards' host ports and no virtio-net mailbox: ambiguous.
+    FakeSysfs two;
+    two.device("0000:03:00.0", {}, "15b3:a2d6", 1);
+    two.device("0000:05:00.0", {}, "15b3:a2d6", 2);
+    BOOST_TEST(!find(two.root()).has_value());
+    FakeSysfs none;
+    BOOST_TEST(!find(none.root()).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(finds_the_sriov_pf_below_its_port) {
@@ -823,6 +923,19 @@ BOOST_AUTO_TEST_CASE(a_baked_allow_list_refuses_a_frame_naming_a_profile) {
     config.replace(config.find("server-id cmdline"), 17, "server-id file " + file.string());
     const auto dir = sys.root() / "init";
     BOOST_TEST(run_init(sys, config, "ro\n") == 1);
+    BOOST_TEST(!fs::exists(dir / "args"));
+}
+
+// host-model-profiles task 3: without a mailbox line the table's row
+// comes from the measured frame's transport; with only a command-line
+// server ID there is none to pick it, so init stops.
+BOOST_AUTO_TEST_CASE(without_a_mailbox_line_init_needs_a_frame_first) {
+    FakeSysfs sys;
+    sys.standard_host();
+    std::string config{good_config};
+    config.erase(config.find("mailbox 1af4:10ff\n"), 18);
+    const auto dir = sys.root() / "init";
+    BOOST_TEST(run_init(sys, config, "ro hull.server_id=77\n") == 1);
     BOOST_TEST(!fs::exists(dir / "args"));
 }
 

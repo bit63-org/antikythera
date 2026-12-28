@@ -42,6 +42,9 @@ sudo dpkg --add-architecture arm64
 packages=(
   g++-14-aarch64-linux-gnu cmake ninja-build file
   libssl-dev:arm64 libboost-test-dev:arm64
+  # mke2fs's libraries, for the arm64 BlueField-2 card's installer
+  # (harbor/bf2/fetch-arm64-tools.sh fetches mke2fs itself).
+  libext2fs2t64:arm64 libcom-err2:arm64 libblkid1:arm64 libuuid1:arm64
 )
 
 # Without a bound, a stalled mirror connection hangs apt until the job's

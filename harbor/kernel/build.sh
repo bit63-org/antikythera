@@ -8,7 +8,7 @@
 #
 # Usage: harbor/kernel/build.sh --src LINUX_TREE [--out DIR]
 #            [--variant hull|hull-packet|l1-debug|card|card-installer|host-installer|helm-guest|storage-vm]
-#            [--arch x86_64|arm64] [--initramfs CPIO] [--build]
+#            [--arch x86_64|arm64] [--initramfs CPIO] [--fragment FILE]... [--build]
 #            [-j N]
 #   --src      a Linux source tree (kernel.org tarball or Ubuntu's
 #              linux-source package); it is not modified, output goes to
@@ -33,6 +33,8 @@
 #   --initramfs  build this cpio into the kernel (CONFIG_INITRAMFS_SOURCE):
 #              the helm guest and storage VM images are one file each,
 #              the vmlinux
+#   --fragment one more fragment after the variant's, checked like them
+#              (harbor's arm64 card VM: card-vm-arm64.config)
 #   --build    also build the kernel image (bzImage on x86_64, Image on
 #              arm64)
 #
@@ -53,6 +55,7 @@ arch="x86_64"
 build=0
 initramfs=""
 jobs="$(nproc)"
+extra_fragments=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -62,6 +65,7 @@ while [[ $# -gt 0 ]]; do
         --arch) arch="$2"; shift 2 ;;
         --build) build=1; shift ;;
         --initramfs) initramfs="$2"; shift 2 ;;
+        --fragment) extra_fragments+=("$2"); shift 2 ;;
         -j) jobs="$2"; shift 2 ;;
         *) die "unknown argument: $1" ;;
     esac
@@ -106,6 +110,11 @@ fi
 out="${out:-${RUN_DIR}/kernel/${variant}}"
 mkdir -p "${out}"
 out="$(cd "${out}" && pwd)"
+
+for fragment in "${extra_fragments[@]+"${extra_fragments[@]}"}"; do
+    [[ -f "${fragment}" ]] || die "--fragment: no such file: ${fragment}"
+    fragments+=("${fragment}")
+done
 
 # The built-in initramfs is a fragment of its own, written into --out: its
 # path is the caller's, so check-config.py compares it like any other.

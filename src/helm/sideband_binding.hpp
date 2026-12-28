@@ -68,6 +68,13 @@ public:
     // Waits up to `timeout` for one packet. A zero timeout polls.
     virtual auto receive(std::chrono::milliseconds timeout)
         -> std::expected<std::vector<std::byte>, BindingError> = 0;
+
+    // True once the peer's end is closed, so every later send or receive
+    // would fail with disconnected. Looks without consuming a packet, so
+    // helm can tell a dropped sideband from a quiet one between requests.
+    // A binding that cannot tell (a link over the card cable that is
+    // re-established underneath) answers false.
+    [[nodiscard]] virtual auto gone() const -> bool { return false; }
 };
 
 // ---- InProcessBinding ------------------------------------------------------
@@ -92,6 +99,7 @@ public:
     auto send(std::span<const std::byte> packet) -> std::expected<void, BindingError> override;
     auto receive(std::chrono::milliseconds timeout)
         -> std::expected<std::vector<std::byte>, BindingError> override;
+    [[nodiscard]] auto gone() const -> bool override;
 
 private:
     struct Channel {
@@ -135,6 +143,8 @@ public:
     auto send(std::span<const std::byte> packet) -> std::expected<void, BindingError> override;
     auto receive(std::chrono::milliseconds timeout)
         -> std::expected<std::vector<std::byte>, BindingError> override;
+    // POLLHUP or POLLRDHUP on the socket: the board closed its end.
+    [[nodiscard]] auto gone() const -> bool override;
 
     [[nodiscard]] auto fd() const noexcept -> int { return _fd; }
 

@@ -3178,9 +3178,32 @@ auto HelmDaemon::on_role_lost(SlotNumber slot) -> void {
     ++_stats.roles_lost;
 }
 
+auto HelmDaemon::on_sideband_dropped(SlotState& slot) -> void {
+    // The board's end of the sideband closed while the sequencer still
+    // reads the slot as ready: a pulled cable, or a board that reopened its
+    // sideband without restarting. Without this the dead link stayed
+    // attached and every request on it failed until the board died
+    // (harbor-virt-on-virt task 10). The role kept its state, so this only
+    // dials again: no power cycle and no replay. Nor a device_lost to
+    // hull: the functions still carry the guests' traffic; only helm's
+    // control of them waits for the redial.
+    detach(slot);
+    slot.pending = true;
+    {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.sidebands_dropped;
+    }
+    if (_config.on_sideband_dropped) {
+        _config.on_sideband_dropped(slot.number);
+    }
+}
+
 auto HelmDaemon::check() -> void {
     _sequencer.check();
     for (auto& [n, slot] : _slots) {
+        if (slot->binding && slot->binding->gone()) {
+            on_sideband_dropped(*slot);
+        }
         // A slot attached late may hold functions that faulted while its
         // sideband was unreachable; clean them now that it answers. A role
         // hull replaced starts empty: what was attached through it is

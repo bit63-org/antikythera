@@ -404,6 +404,10 @@ struct DaemonConfig {
     // Called on the loop thread when the sequencer recovers or faults a
     // slot after boot (`recovered` false: faulted), for helm's log.
     std::function<void(SlotNumber, bool recovered)> on_slot_change;
+    // Called on the loop thread when a powered slot's sideband closed under
+    // helm (the board's end went away, the board did not): helm dials it
+    // again on this and every later check until it answers.
+    std::function<void(SlotNumber)> on_sideband_dropped;
     // Called on the loop thread when a slot's role says it still serves
     // functions for VMs (helm restarted under running guests;
     // bluefield2-control-card task 12), with how many: helm keeps them.
@@ -546,6 +550,7 @@ struct DaemonStats {
     std::uint64_t inbox_dropped{0};
     std::uint64_t sideband_failures{0};  // a slot's sideband or inventory could not be read
     std::uint64_t roles_lost{0};  // hull replaced a slot's role: dialled again, then replayed
+    std::uint64_t sidebands_dropped{0};  // a live slot's sideband closed: dialled again
     // Block volumes.
     std::uint64_t replica_configs{0};  // received from the controller
     std::uint64_t volume_ops{0};
@@ -1240,6 +1245,7 @@ private:
     // Opens the sideband, reads the inventory, registers with the router.
     auto attach(SlotState& slot) -> bool;
     auto detach(SlotState& slot) noexcept -> void;
+    auto on_sideband_dropped(SlotState& slot) -> void;
     auto check() -> void;
     auto publish() -> void;
     auto slot_state(SlotNumber slot) -> SlotState*;

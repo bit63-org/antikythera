@@ -141,6 +141,11 @@ auto InProcessBinding::receive(std::chrono::milliseconds timeout)
     return std::unexpected(BindingError::timed_out);
 }
 
+auto InProcessBinding::gone() const -> bool {
+    const std::scoped_lock lock{_channel->mutex};
+    return _channel->closed.at(1 - _side);
+}
+
 // ---- SocketBinding ----------------------------------------------------------
 
 SocketBinding::~SocketBinding() {
@@ -198,6 +203,15 @@ auto SocketBinding::send(std::span<const std::byte> packet) -> std::expected<voi
         }
         return std::unexpected(BindingError::io);
     }
+}
+
+auto SocketBinding::gone() const -> bool {
+    pollfd p{.fd = _fd, .events = POLLRDHUP, .revents = 0};
+    int rc = 0;
+    do {
+        rc = ::poll(&p, 1, 0);
+    } while (rc < 0 && errno == EINTR);
+    return rc > 0 && (p.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL)) != 0;
 }
 
 auto SocketBinding::receive(std::chrono::milliseconds timeout)

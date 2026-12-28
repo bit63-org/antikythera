@@ -680,6 +680,15 @@ public:
         return std::unique_ptr<helm::Binding>{std::move(helm_end)};
     }
 
+    // Closes the role's end of the newest sideband, as a pulled cable
+    // would; the board itself stays up.
+    auto hang_up() -> void {
+        const std::scoped_lock lock{_mutex};
+        if (!_sessions.empty()) {
+            _sessions.pop_back();
+        }
+    }
+
 private:
     struct Session {
         std::unique_ptr<helm::Binding> binding;
@@ -3023,6 +3032,49 @@ BOOST_AUTO_TEST_CASE(a_recovered_slot_gets_a_new_sideband) {
     BOOST_TEST(r.daemon.attached(net_slot));
     BOOST_TEST((r.daemon.sequencer().health(net_slot) == helm::SlotHealth::ready));
     // The reopened sideband works.
+    std::vector<std::byte> frame(frame_size, std::byte{0x24});
+    r.daemon.on_map_update({.server_id = server,
+                            .key_id = 1,
+                            .vni = vni,
+                            .map_version = 1,
+                            .entries = {},
+                            .ipv4 = {},
+                            .ipv6 = {},
+                            .signature = {}},
+                           frame);
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.net.role.frames().size() == 1U);
+}
+
+// harbor-virt-on-virt task 10: the board's end of the sideband closes
+// while its slot stays powered and link-ready. helm notices between
+// requests, dials again on each check until the board answers, and the
+// slot is never power-cycled for it.
+BOOST_AUTO_TEST_CASE(a_dropped_sideband_is_dialled_again_without_a_power_cycle) {
+    Rig r;
+    (void)r.daemon.boot();
+    BOOST_TEST(r.net.connects.load() == 1);
+    const auto faults = r.count<proto::HostFaultReport>();
+
+    r.net.hang_up();
+    r.net.refuse = true;  // still unplugged on the first redial
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.daemon.stats().sidebands_dropped == 1U);
+    BOOST_TEST(!r.daemon.attached(net_slot));
+    BOOST_TEST(r.net.connects.load() == 2);
+    // The functions still carry traffic: nothing for hull to act on.
+    BOOST_TEST(r.count<proto::HostFaultReport>() == faults);
+    BOOST_TEST((r.daemon.sequencer().health(net_slot) == helm::SlotHealth::ready));
+    BOOST_TEST(r.backplane.powered.contains(net_slot));
+
+    r.net.refuse = false;
+    r.daemon.run_once(0ms);
+    BOOST_TEST(r.daemon.attached(net_slot));
+    BOOST_TEST(r.net.connects.load() == 3);
+    BOOST_TEST(r.daemon.stats().sidebands_dropped == 1U);
+    BOOST_TEST(r.daemon.stats().roles_lost == 0U);
+    BOOST_TEST(r.count<proto::HostFaultReport>() == faults);
+    // The new sideband carries frames again.
     std::vector<std::byte> frame(frame_size, std::byte{0x24});
     r.daemon.on_map_update({.server_id = server,
                             .key_id = 1,

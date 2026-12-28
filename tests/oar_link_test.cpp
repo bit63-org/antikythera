@@ -746,6 +746,24 @@ BOOST_AUTO_TEST_CASE(peer_gone_is_disconnected) {
     BOOST_TEST((socket_link.health().error().code == LinkErrc::disconnected));
 }
 
+// gone() sees the peer's close without a request and without taking a
+// packet that is still queued.
+BOOST_AUTO_TEST_CASE(gone_sees_the_peer_close_between_requests) {
+    auto [helm_b, oar_b] = InProcessBinding::make_pair();
+    BOOST_TEST(!helm_b->gone());
+    oar_b.reset();
+    BOOST_TEST(helm_b->gone());
+
+    auto pair = SocketBinding::make_pair().value();
+    BOOST_TEST(!pair.first->gone());
+    const std::array<std::byte, 4> packet{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+    BOOST_REQUIRE(pair.second->send(packet).has_value());
+    BOOST_TEST(!pair.first->gone());  // a waiting packet is not a close
+    pair.second.reset();
+    BOOST_TEST(pair.first->gone());
+    BOOST_TEST(pair.first->receive(0ms).has_value());  // still there to read
+}
+
 BOOST_AUTO_TEST_CASE(peer_closing_mid_wait_is_disconnected) {
     auto [helm_b, oar_b] = InProcessBinding::make_pair();
     OarLink link{*helm_b, config()};

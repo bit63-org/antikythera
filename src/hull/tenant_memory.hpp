@@ -48,9 +48,19 @@ inline constexpr std::string_view default_doorbell_dir = "/run/hull/doorbell";
 [[nodiscard]] auto tenant_memory_plan(const std::filesystem::path& mem_dir, VmId vm_id,
                                       std::uint64_t bytes) -> std::vector<MemoryZone>;
 
-// Creates the directory and the files, each ftruncate'd to its size and
+// Creates the directory and the files, each fallocate'd to its size and
 // owned by `uid`:`gid` mode 0660. On failure nothing is left behind; the
 // errno.
+//
+// The pages are allocated here, by hull-agent, not on first touch: a
+// tenant is only created (not booted) when its volumes attach, so the
+// first to touch its memory would be the storage VM's VMM, pinning a
+// window for VFIO. That fault is charged to the storage VM's cgroup,
+// whose hugetlb.1GB.max covers only its own RAM, so it failed (SIGBUS,
+// and VFIO_IOMMU_MAP_DMA EFAULT: harbor's kvm latency run). Allocated
+// here, the pages are charged to hull-agent once and every VMM maps
+// them as page cache; the allocator already bounds the pages tenants
+// take.
 [[nodiscard]] auto create_tenant_memory(std::span<const MemoryZone> zones, uid_t uid, gid_t gid)
     -> std::expected<void, int>;
 // Gives the files' group to `gid` (a storage VM VMM's), keeping the owner.

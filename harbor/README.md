@@ -536,6 +536,20 @@ errors land there too. Without `/dev/kvm`, L1 runs on TCG: hull starts
 and promotes helm guest 1 on the emulated SVM, but the guest is too slow
 to dial the mailbox before it is fenced, so `smoke` refuses to run.
 
+`build --storage-vm` adds storage VM 1
+([`.kiro/specs/storage-vm-nvme/`](../.kiro/specs/storage-vm-nvme/), tasks
+13 and 14) with L1's NVMe drive, and `latency` then runs task 12's
+interrupt latency comparison: for each of `interrupts relay` (phase 1) and
+`interrupts direct` (phase 2) it installs that hull image, starts
+`ak-test-controller` on L0's port 7443, creates VM 1 and a 1 GiB volume on
+the storage VM's drive (which that image's storage VM formats:
+`blank-drives format`) and attaches it as NVMe. The tenant,
+`ak-harbor-tenant`, times queue-depth-1 4 KiB reads and writes and prints
+them on its console, which the debug image puts on L1's;
+`latency-summary.md` compares the two modes. The `--bin-dir` tree then
+also needs SPDK (`AK_VFIO_USER=ON`) and the `ak-storage-vm`,
+`ak-storage-relay`, `ak-harbor-tenant` and `ak-test-controller` targets.
+
 ## Layout
 
 | Path | Purpose |
@@ -543,6 +557,7 @@ to dial the mailbox before it is fenced, so `smoke` refuses to run.
 | `lib.sh` | shared paths, pins and helpers |
 | `check-host.sh` | prerequisites check; reports every problem at once |
 | `kvm.sh` | kvm mode: a cardless server L1 running hull and its helm guests |
+| `latency_summary.py` | `kvm.sh latency`'s table: relay against direct interrupts |
 | `deps.sh` | pinned QEMU build and verified L1 image download |
 | `l1/run.sh`, `l1/stop.sh` | start and stop one server (board processes, then QEMU) |
 | `l1/phase1-check.sh`, `l1/testdev_mmio.py` | the checks that run inside L1 |

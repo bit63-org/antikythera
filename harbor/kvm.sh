@@ -50,7 +50,12 @@
 #       signed with the same image key, hull.conf's storage-vm lines with
 #       L1's NVMe drive and second NIC passed to it, the relay in the hull image and the
 #       image in both slots; L1 grows to 8G and 6 vCPUs unless --mem and
-#       --cpus say otherwise.
+#       --cpus say otherwise. It also builds what `latency` needs: helm's
+#       slot line for the storage VM's sideband, tenants' kernel and
+#       initramfs (ak-harbor-tenant, so --bin-dir also needs it and
+#       ak-test-controller), a hull.conf whose storage VM formats the
+#       blank drive, and that hull image twice, once per interrupt mode,
+#       each with its own installer (installer-direct, installer-relay).
 #       --service-vms instead adds a storage host's two service VMs
 #       (hull-host-agent task 12f), from kythira's real images: SRC is a
 #       kythira checkout and DIR holds its khold_node and s3_gateway_node
@@ -84,6 +89,22 @@
 #                 and its heartbeat reaching hull; with --service-vms
 #                 the service VM case below instead of the storage VM's;
 #                 then down
+#   latency       (--storage-vm builds) the interrupt latency comparison of
+#                 storage-vm-nvme task 12: for each interrupt mode, relay
+#                 (phase 1: the relay turns the storage VM's notify frames
+#                 into the tenant's interrupts) then direct (phase 2: the
+#                 storage VM's store to its notify device raises them),
+#                 install that mode's hull image, boot L1, and have the
+#                 test controller (ak-test-controller on L0's 127.0.0.1:
+#                 7443, which helm reaches as 10.0.2.2:7443) create VM 1,
+#                 a 1 GiB volume on the storage VM's drive and attach it to
+#                 VM 1 as NVMe on storage VM 1's function 0. hull boots the
+#                 tenant (ak-harbor-tenant) through the relay; it times
+#                 queue-depth-1 4 KiB I/O and prints the numbers on its
+#                 console, which reaches L1's. Then VM 1 is destroyed and
+#                 L1 stopped. Each mode's lines go to DIR/latency-MODE.txt,
+#                 and DIR/latency-summary.md compares the two (each figure
+#                 the median over the tenant's rounds)
 #
 # The service VM case (smoke after build --service-vms): ak-test-controller
 # on L0's 127.0.0.1:7443 answers helm's certificate request with this
@@ -120,6 +141,12 @@ control_mac="52:54:00:4b:00:03"
 # port forwarded to L0.
 svc_controller_port=7443
 khold_hold_port=17460
+# The installer `install` boots (latency picks each mode's).
+installer="installer"
+# The controller helm.conf names (10.0.2.2:7443 is L0's loopback on QEMU's
+# user network) and latency's run of ak-test-controller.
+controller_port=7443
+latency_timeout_s="${KVM_LATENCY_TIMEOUT_S:-1200}"
 
 args=()
 while [[ $# -gt 0 ]]; do
@@ -283,7 +310,7 @@ cmd_build() {
         die "no keys in ${keys}: run 'harbor/kvm.sh keys' and build with its arguments"
     local b
     local bins=(hull-init hull-agent ak-host-install ak-card-init ak-helm ak-image-pack)
-    ((storage_vm)) && bins+=(ak-storage-vm ak-storage-relay)
+    ((storage_vm)) && bins+=(ak-storage-vm ak-storage-relay ak-harbor-tenant ak-test-controller)
     if ((service_vms)); then
         ((storage_vm)) && die "build: --storage-vm and --service-vms are separate cases"
         [[ -f "${kythira}/services/metal/images/uki/build.sh" ]] ||
@@ -356,6 +383,9 @@ CONF
     # (1) to the VM's 2050. Bus addresses and EIDs as the khold image's
     # service.env below says (helm's first).
     ((service_vms)) && printf 'slot 1 vsock:1057 8 20 10 30\n' >>"${etc}/helm.conf"
+    # Storage VM 1's sideband (proto/storage_vm_boot.hpp): its slot 4,
+    # vsock port 1040 + 1, helm 0x08 / EID 8, the storage VM 0x14 / EID 20.
+    ((storage_vm)) && printf 'slot 4 vsock:1041 0x08 0x14 8 20\n' >>"${etc}/helm.conf"
     # The control port, by the MAC L1's QEMU gives it, on QEMU's user
     # network with L0 at 10.0.2.2.
     printf 'link %s ctl0\naddress ctl0 10.0.2.15/24 via 10.0.2.2\n' "${control_mac}" \
@@ -409,16 +439,40 @@ helm-control-port pci 0000:00:03.0
 helm-disk pci 0000:00:04.0
 CONF
     local pages=$(((seat_memory + 1023) / 1024 + 1))
+    local cmdline_extra guest_payload=()
+    "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --out "${run}/kernel-hull" --variant hull \
+        --build -j "${jobs}"
     if ((storage_vm)); then
         # Slot 4 and two functions, as hull/storage-vm-smoke.sh's; the
         # drive and the storage network function are L1's 00:05.0 and
         # 00:06.0 (l1_args), each alone in its IOMMU group on the root bus.
+        # The drive is blank and stays so for the smoke unless the
+        # storage VM formats it (blank-drives format, latency's images).
         cat >>"${run}/hull.conf" <<CONF
 storage-vm 1 cpus ${sv_cpus} memory ${sv_memory} slot 4 functions 2
 storage-vm-drive 1 pci 0000:00:05.0
 storage-vm-net 1 pci 0000:00:06.0 address 10.0.3.15/24 gateway 10.0.3.2
 CONF
-        pages=$((pages + (sv_memory + 1023) / 1024))
+        # One 1 GiB page more for latency's tenant, and the cores the helm
+        # seat and the storage VM leave isolated for it: hull-agent gives
+        # tenants only isolated cores.
+        pages=$((pages + (sv_memory + 1023) / 1024 + 1))
+        cmdline_extra="hugepages=${pages} isolcpus=1-$((cpus - 1)) hull.server_id=7"
+        # Tenants boot a kernel: the helm-guest variant (PVH, NVMe,
+        # virtio-net), with ak-harbor-tenant as /init.
+        "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --variant helm-guest \
+            --out "${run}/kernel-tenant" --build -j "${jobs}"
+        rm -rf "${run}/tenant-root"
+        mkdir -p "${run}/tenant-root"
+        install -m 0755 "${bin_dir}/ak-harbor-tenant" "${run}/tenant-root/init"
+        python3 -I "${REPO_DIR}/hull/mkcpio.py" --root "${run}/tenant-root" \
+            --out "${run}/tenant.cpio" --node dev/console:0600:c:5:1
+        guest_payload=(--guest-kernel "${run}/kernel-tenant/vmlinux"
+            --guest-initramfs "${run}/tenant.cpio")
+    else
+        cmdline_extra="hugepages=${pages} hull.server_id=7"
+        head -c 4096 /dev/zero >"${run}/guest-firmware"
+        guest_payload=(--guest-firmware "${run}/guest-firmware")
     fi
     if ((service_vms)); then
         # Both VMs' drives and NICs (l1_args), each alone in its IOMMU
@@ -435,25 +489,46 @@ CONF
         # The layout's CPUs (2 for khold, 3 for S3) must be isolated:
         # hull gives a service VM only isolated CPUs no seat holds.
         isolate=" isolcpus=2-3"
+        cmdline_extra="hugepages=${pages} hull.server_id=7${isolate}"
     fi
-    "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --out "${run}/kernel-hull" --variant hull \
-        --build -j "${jobs}"
-    head -c 4096 /dev/zero >"${run}/guest-firmware"
     "${REPO_DIR}/hull/build-image.sh" --bin-dir "${bin_dir}" \
         --kernel "${run}/kernel-hull/arch/x86/boot/bzImage" --hull-conf "${run}/hull.conf" \
-        --guest-firmware "${run}/guest-firmware" --key "${db}.key" --cert "${db}.crt" \
-        --cmdline-extra "hugepages=${pages} hull.server_id=7${isolate}" --vmm-stderr \
+        "${guest_payload[@]}" --key "${db}.key" --cert "${db}.crt" \
+        --cmdline-extra "${cmdline_extra}" --vmm-stderr \
         "${image_frame[@]+"${image_frame[@]}"}" --out "${run}/hull-image"
+    # latency's two images: the storage VM formats its blank drive, and
+    # tenants' completions take the relay (phase 1) or the notify device
+    # (phase 2, hull's default).
+    local mode
+    if ((storage_vm)); then
+        for mode in relay direct; do
+            sed "s/^storage-vm 1 .*/& blank-drives format interrupts ${mode}/" "${run}/hull.conf" \
+                >"${run}/hull-${mode}.conf"
+            grep -q "interrupts ${mode}" "${run}/hull-${mode}.conf" || die "hull-${mode}.conf"
+            "${REPO_DIR}/hull/build-image.sh" --bin-dir "${bin_dir}" \
+                --kernel "${run}/kernel-hull/arch/x86/boot/bzImage" \
+                --hull-conf "${run}/hull-${mode}.conf" "${guest_payload[@]}" --key "${db}.key" \
+                --cert "${db}.crt" --cmdline-extra "${cmdline_extra}" --vmm-stderr \
+                --out "${run}/hull-image-${mode}"
+        done
+    fi
 
     # --- the installer -----------------------------------------------------
     "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --out "${run}/kernel-installer" \
         --variant host-installer --build -j "${jobs}"
-    "${REPO_DIR}/hull/build-installer.sh" --bin-dir "${bin_dir}" \
-        --hull-image-dir "${run}/hull-image" --helm-guest "${run}/helm-guest/helm-guest.raw" \
-        --helm-guest-descriptor "${run}/helm-guest/helm-guest.raw.akhi.raw" \
-        "${installer_sv[@]+"${installer_sv[@]}"}" "${installer_svc[@]+"${installer_svc[@]}"}" \
-        --out "${run}/installer" --initramfs-only
-    ((service_vms)) && install -m 0755 "${bin_dir}/ak-test-controller" "${run}/ak-test-controller"
+    local images=(installer:hull-image)
+    ((storage_vm)) && images+=(installer-relay:hull-image-relay installer-direct:hull-image-direct)
+    local pair
+    for pair in "${images[@]}"; do
+        "${REPO_DIR}/hull/build-installer.sh" --bin-dir "${bin_dir}" \
+            --hull-image-dir "${run}/${pair#*:}" --helm-guest "${run}/helm-guest/helm-guest.raw" \
+            --helm-guest-descriptor "${run}/helm-guest/helm-guest.raw.akhi.raw" \
+            "${installer_sv[@]+"${installer_sv[@]}"}" "${installer_svc[@]+"${installer_svc[@]}"}" \
+            --out "${run}/${pair%%:*}" --initramfs-only
+    done
+    if ((storage_vm || service_vms)); then
+        install -m 0755 "${bin_dir}/ak-test-controller" "${run}/ak-test-controller"
+    fi
 
     local qemu accel="tcg" fw_code fw_vars
     qemu="$(qemu_bin)"
@@ -535,7 +610,7 @@ l1_args() {
     )
     if [[ "$1" == install ]]; then
         a+=(-kernel "${run}/kernel-installer/arch/x86/boot/bzImage"
-            -initrd "${run}/installer/installer.cpio.gz"
+            -initrd "${run}/${installer}/installer.cpio.gz"
             -append "console=ttyS0,115200 panic=10 rdinit=/init -- --disk /dev/vda")
     else
         a+=(-chardev "socket,id=chrtpm,path=${run}/swtpm.sock"
@@ -627,7 +702,7 @@ cmd_up() {
 
 cmd_down() {
     local p
-    for p in l1 swtpm svc-controller; do
+    for p in l1 swtpm svc-controller controller; do
         if pid_running "${p}"; then
             kill "$(cat "${run}/${p}.pid")" 2>/dev/null || true
         fi
@@ -699,6 +774,125 @@ cmd_smoke() {
     fi
     [[ "${KVM_SERVICE_VMS:-0}" == 1 ]] && smoke_service_vms
     log "kvm smoke passed"
+}
+
+# ak-test-controller on L0's 127.0.0.1:7443 with the run's PKI and
+# controller key, as the controller helm dials, running $1 as its script.
+start_controller() {
+    local script="$1" _
+    python3 -I -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1])))' \
+        "${controller_port}" 2>/dev/null ||
+        die "127.0.0.1:${controller_port} is taken: helm.conf's controller must be there"
+    "${run}/ak-test-controller" --listen "127.0.0.1:${controller_port}" --ca "${run}/pki/ca.pem" \
+        --cert "${run}/pki/controller.pem" --key "${run}/pki/controller.key" \
+        --signing-key "${keys}/controller.pem" --key-id 1 --server-id 7 \
+        --client-name server-7 --timeout "${latency_timeout_s}" --script "${script}" \
+        >"${run}/controller.log" 2>&1 &
+    printf '%s\n' "$!" >"${run}/controller.pid"
+    for _ in $(seq 1 100); do
+        grep -q "listening on" "${run}/controller.log" && return 0
+        sleep 0.1
+    done
+    die "ak-test-controller did not start (see ${run}/controller.log)"
+}
+
+stop_controller() {
+    if pid_running controller; then
+        kill "$(cat "${run}/controller.pid")" 2>/dev/null || true
+    fi
+    rm -f "${run}/controller.pid"
+}
+
+latency_exit() {
+    local rc=$?
+    if ((rc != 0)); then
+        if [[ -f "${run}/controller.log" ]]; then
+            log "controller log, last 30 lines:"
+            tail -n 30 "${run}/controller.log" >&2 || true
+        fi
+        if [[ -f "${run}/console.log" ]]; then
+            log "L1 console, hull, relay, storage VM and tenant lines:"
+            tr -d '\r' <"${run}/console.log" |
+                grep -aoE "(hull-init|hull-agent|ak-storage-relay|ak-storage-vm|ak-harbor-tenant|nvme[0-9]*|cloud-hypervisor): .*" |
+                tail -n 200 || true
+            log "L1 console, last 150 lines:"
+            tr -d '\r' <"${run}/console.log" | grep -av "Could not get VFIO IRQ info" | tail -n 150
+        fi
+    fi
+    stop_controller
+    cmd_down
+}
+
+# One mode's run (relay or direct): its lines in run/latency-MODE.txt.
+latency_mode() {
+    local mode="$1"
+    installer="installer-${mode}"
+    [[ -f "${run}/${installer}/installer.cpio.gz" ]] ||
+        die "no ${installer}: build with --storage-vm"
+    rm -f "${run}/latency.go" "${run}/latency.stop"
+    # VM 1 (1 vCPU, 1 GiB), volume 0x51 (1 GiB) on the storage VM's drive,
+    # attached as NVMe on storage VM 1's function 0 (slot 4): hull boots
+    # the tenant with it. The commands wait until the storage VM serves
+    # with its drive formatted (latency.go); VM 1 goes when the tenant is
+    # done (latency.stop).
+    {
+        printf 'wait-file %s\n' "${run}/latency.go"
+        printf '%s\nexpect ok\n' "create-vm 1 1 1024" "create-volume 0x51 1 1" \
+            "attach-volume 0x51 1 4 0 nvme"
+        printf 'wait-file %s\n' "${run}/latency.stop"
+        printf '%s\nexpect ok\n' "destroy-vm 1"
+    } >"${run}/controller.script"
+    cmd_install
+    start_controller "${run}/controller.script"
+    cmd_up
+    wait_console "hull-agent: helm mailbox: connected"
+    wait_console "ak-storage-vm: drive nvme0n1: no volume store, formatted"
+    wait_console "ak-storage-vm: .*function\\(s\\), 1 drive\\(s\\), .*serving"
+    wait_console "hull-agent: storage VM 1 heartbeat"
+    grep -q "server 7 registered" "${run}/controller.log" ||
+        wait_log "${run}/controller.log" "server 7 registered" 300
+    # helm takes VM commands once it has released the host, after its
+    # default power policy's wait (about 300 s: the test controller sends
+    # no policy), and reports its slots' functions then.
+    wait_console "ak-helm: boot: .*host released" 600
+    # helm learns the storage VM's functions over the sideband once the
+    # storage VM serves, and reports its inventory with them; without one
+    # in two minutes the commands go anyway, and create-volume says why.
+    local deadline=$((SECONDS + 120))
+    while ! grep -aEq "kind=inventory .*functions=[1-9]" "${run}/controller.log" &&
+        ((SECONDS < deadline)); do
+        sleep 2
+    done
+    grep -aEq "kind=inventory .*functions=[1-9]" "${run}/controller.log" ||
+        log "${mode}: no inventory with the storage VM's functions yet; attaching anyway"
+    log "${mode}: storage VM 1 serves its formatted drive, helm is registered: attaching"
+    : >"${run}/latency.go"
+    wait_console "hull-agent: storage VM 1 function 0, VM 1: attached, interrupts ${mode}" 300
+    log "${mode}: VM 1 attached through the relay, interrupts ${mode}"
+    if [[ "${mode}" == direct ]]; then
+        wait_console "hull-agent: storage VM 1 function 0: vectors .* wired to the notify device" 300
+        log "${mode}: the tenant's vectors are wired to the storage VM's notify device"
+    fi
+    wait_console "ak-harbor-tenant: latency nvme" 300
+    wait_console "ak-harbor-tenant: latency done" "${latency_timeout_s}"
+    tr -d '\r' <"${run}/console.log" | grep -ao "ak-harbor-tenant: latency .*" \
+        >"${run}/latency-${mode}.txt"
+    if [[ "${mode}" == relay ]] &&
+        tr -d '\r' <"${run}/console.log" | grep -aq "wired to the notify device"; then
+        die "relay: vectors were wired to the notify device"
+    fi
+    : >"${run}/latency.stop"
+    deadline=$((SECONDS + 120))
+    while pid_running controller && ((SECONDS < deadline)); do
+        sleep 1
+    done
+    pid_running controller && die "${mode}: VM 1 was not destroyed in 120 s"
+    rm -f "${run}/controller.pid"
+    grep -q "round trip" "${run}/controller.log" || die "${mode}: the controller ran no command"
+    cp "${run}/controller.log" "${run}/controller-${mode}.log"
+    cp "${run}/console.log" "${run}/console-${mode}.log"
+    cmd_down
+    log "${mode}: $(grep -c ' round ' "${run}/latency-${mode}.txt") line(s) in ${run}/latency-${mode}.txt"
 }
 
 # --- the service VM case (hull-host-agent task 12f) --------------------------
@@ -822,6 +1016,21 @@ smoke_service_vms() {
     : >"${run}/svc.done"
 }
 
+cmd_latency() {
+    load_env
+    [[ "${KVM_ACCEL}" == kvm ]] || die "latency needs /dev/kvm with nested virtualization"
+    [[ "${KVM_STORAGE_VM:-0}" == 1 ]] || die "latency needs a --storage-vm build"
+    trap latency_exit EXIT
+    local mode
+    for mode in relay direct; do
+        latency_mode "${mode}"
+    done
+    python3 -I "${REPO_DIR}/harbor/latency_summary.py" \
+        "${run}/latency-relay.txt" "${run}/latency-direct.txt" >"${run}/latency-summary.md"
+    cat "${run}/latency-summary.md"
+    log "latency comparison done: ${run}/latency-summary.md"
+}
+
 case "${command}" in
     keys) cmd_keys "$@" ;;
     build) cmd_build "$@" ;;
@@ -832,5 +1041,6 @@ case "${command}" in
     console) tr -d '\r' <"${run}/console.log" ;;
     cmdline) cmd_cmdline ;;
     smoke) cmd_smoke "$@" ;;
+    latency) cmd_latency "$@" ;;
     *) die "unknown command: ${command} (see --help)" ;;
 esac

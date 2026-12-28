@@ -347,6 +347,22 @@ auto policy(std::string_view s) -> std::expected<mb::DetachPolicy, std::string> 
     return std::unexpected("policy must be force, destroy-vm or wait");
 }
 
+auto interface_of(std::string_view s) -> std::expected<std::uint8_t, std::string> {
+    if (s == "virtio-blk") {
+        return mb::volume_interface_virtio_blk;
+    }
+    if (s == "nvme") {
+        return mb::volume_interface_nvme;
+    }
+    if (s == "nvme-tcp") {
+        return mb::volume_interface_nvme_tcp;
+    }
+    if (s == "iscsi") {
+        return mb::volume_interface_iscsi;
+    }
+    return std::unexpected("interface must be virtio-blk, nvme, nvme-tcp or iscsi");
+}
+
 auto convert_direction(std::string_view s) -> std::expected<mb::ConvertDirection, std::string> {
     if (s == "to-network") {
         return mb::ConvertDirection::to_network;
@@ -1575,6 +1591,7 @@ public:
     [[nodiscard]] auto more() const noexcept -> bool { return _pos < _args.size(); }
     auto detach_policy() -> mb::DetachPolicy { return take(policy(next())); }
     auto direction() -> mb::ConvertDirection { return take(convert_direction(next())); }
+    auto volume_interface() -> std::uint8_t { return take(interface_of(next())); }
 
     [[nodiscard]] auto error() const -> const std::string& { return _error; }
 
@@ -1675,13 +1692,21 @@ constexpr std::array verbs{
          [](Args& p) -> mb::Body {
              return mb::DeleteVolume{.volume_id = p.num<std::uint64_t>("volume id")};
          }},
+    // An optional guest interface (mailbox v4's ATTACH_VOLUME field):
+    // virtio-blk, nvme, nvme-tcp or iscsi; without one the role picks
+    // (virtio-blk).
     Verb{"attach-volume", 4,
          [](Args& p) -> mb::Body {
              const auto vol = p.num<std::uint64_t>("volume id");
              const auto vm = p.num<std::uint64_t>("VM id");
              const auto dev = device_ref(p, mb::DeviceType::blk_fn);
-             return mb::AttachVolume{.volume_id = vol, .vm_id = vm, .device = dev};
-         }},
+             mb::AttachVolume out{.volume_id = vol, .vm_id = vm, .device = dev};
+             if (p.more()) {
+                 out.interface = p.volume_interface();
+             }
+             return out;
+         },
+         1},
     Verb{"detach-volume", 6,
          [](Args& p) -> mb::Body {
              const auto vol = p.num<std::uint64_t>("volume id");

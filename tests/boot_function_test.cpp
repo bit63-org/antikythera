@@ -18,6 +18,7 @@
 
 #include "helm/boot_function.hpp"
 #include "helm/flash.hpp"
+#include "helm/model_profile.hpp"
 #include "proto/provisioning.hpp"
 #include "test_support.hpp"
 
@@ -200,6 +201,42 @@ BOOST_AUTO_TEST_CASE(disk_boots_the_uki_and_carries_the_frame) {
     auto back = proto::decode_provisioning(frame);
     BOOST_REQUIRE(back.has_value());
     BOOST_TEST((*back == prov));
+}
+
+// host-model-profiles task 5: a version 4 frame with the profile it
+// names right after it, as hull-init splits the partition.
+BOOST_AUTO_TEST_CASE(the_partition_carries_the_profile_the_frame_names) {
+    auto profile = helm::build_model_profile({.model = "r640",
+                                              .release = 3,
+                                              .key_id = 1,
+                                              .hull = "server-id partition\n",
+                                              .helm = {},
+                                              .card = {}});
+    BOOST_REQUIRE(profile.has_value());
+    auto named = prov;
+    named.profile_sha256 = helm::model_profile_digest(*profile);
+    const auto uki = uki_of(5000);
+    helm::MemoryFlash f{helm::boot_disk_size(uki.size())};
+    BOOST_REQUIRE(
+        helm::write_boot_disk(f, uki, named, helm::BootArch::x86_64, *profile).has_value());
+    const auto d = std::span<const std::byte>{f.bytes()};
+    const auto g = check_gpt(d, 1, (d.size() / sec) - 1);
+    const auto part = d.subspan(static_cast<std::size_t>(g.prov_first * sec),
+                                static_cast<std::size_t>((g.prov_last - g.prov_first + 1) * sec));
+    const auto content = helm::split_provisioning_content(part);
+    BOOST_REQUIRE(content.has_value());
+    BOOST_TEST((proto::decode_provisioning(content->frame).value() == named));
+    BOOST_TEST(std::ranges::equal(content->profile, *profile));
+
+    // The profile must be the one the frame names, and given exactly when
+    // it names one.
+    auto other = named;
+    other.profile_sha256->at(0) ^= std::byte{1};
+    BOOST_TEST((helm::write_boot_disk(f, uki, other, helm::BootArch::x86_64, *profile).error() ==
+                helm::BootDiskError::bad_profile));
+    BOOST_TEST((helm::write_boot_disk(f, uki, named).error() == helm::BootDiskError::bad_profile));
+    BOOST_TEST((helm::write_boot_disk(f, uki, prov, helm::BootArch::x86_64, *profile).error() ==
+                helm::BootDiskError::bad_profile));
 }
 
 BOOST_AUTO_TEST_CASE(aarch64_uses_its_removable_path) {

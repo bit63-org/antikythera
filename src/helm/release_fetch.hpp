@@ -66,4 +66,10 @@ struct ReleaseFetchStats {
 [[nodiscard]] auto release_fetch(std::vector<BootStore> stores, const RecordVerifier* image_keys,
                                  ReleaseFetchStats* stats = nullptr) -> ImageFetch;
 
+// The ProfileFetch over `stores`, in order (host-model-profiles task 5):
+// the first object at model_profile_key(digest) whose SHA-256 is
+// `digest`. A profile is a few KiB and never chunked; a store that times
+// out ends the fetch, as for images.
+[[nodiscard]] auto profile_fetch(std::vector<BootStore> stores) -> ProfileFetch;
+
 }  // namespace ak::helm

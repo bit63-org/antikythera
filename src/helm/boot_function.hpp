@@ -13,8 +13,10 @@
 //      media boot path (\EFI\BOOT\BOOTX64.EFI or BOOTAA64.EFI), which
 //      firmware boots with no boot entry configured
 //   2  "ak-provisioning": helm's Provisioning frame (proto/provisioning.hpp)
-//      at its first byte, zero-padded; hull-init finds it by its GPT name,
-//      measures it into a PCR, and only then reads it
+//      at its first byte, then, for a version 4 frame, the model profile
+//      it names (.kiro/specs/host-model-profiles/ design "Partition
+//      layout"), zero-padded; hull-init finds it by its GPT name,
+//      measures the frame into a PCR, and only then reads it
 //
 // Layout (512-byte sectors): protective MBR, primary GPT header and 128
 // entries, partitions aligned to 1 MiB, backup entries and header in the
@@ -34,6 +36,7 @@
 #include <filesystem>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "helm/flash.hpp"
 #include "proto/provisioning.hpp"
@@ -63,20 +66,35 @@ enum class BootDiskError : std::uint8_t {
     empty_uki,         // no UKI
     bad_provisioning,  // the provisioning frame does not encode (server ID or epoch 0)
     flash,             // the target failed
+    // A profile that the frame does not name, a frame naming one that is
+    // not given, or the two too large for the partition.
+    bad_profile,
+    // The boot path cannot carry a model profile (HTTP Boot until
+    // host-model-profiles task 7).
+    no_profile_carrier,
 };
 
 [[nodiscard]] auto to_string(BootDiskError e) noexcept -> const char*;
 
-// Writes the whole disk to `target` and syncs it.
+// Checks that `profile` is what `provisioning` names (empty exactly when
+// it names none, else its SHA-256) and that frame and profile fit the
+// partition; returns the partition's content, frame then profile.
+[[nodiscard]] auto provisioning_content(const proto::Provisioning& provisioning,
+                                        std::span<const std::byte> profile)
+    -> std::expected<std::vector<std::byte>, BootDiskError>;
+
+// Writes the whole disk to `target` and syncs it. `profile`: the model
+// profile the frame names, if it names one.
 auto write_boot_disk(Flash& target, std::span<const std::byte> uki,
-                     const proto::Provisioning& provisioning, BootArch arch = BootArch::x86_64)
-    -> std::expected<void, BootDiskError>;
+                     const proto::Provisioning& provisioning, BootArch arch = BootArch::x86_64,
+                     std::span<const std::byte> profile = {}) -> std::expected<void, BootDiskError>;
 
 // Writes the disk to a fresh file beside `path` and renames it over
 // `path`, so whatever reads the boot function sees the old disk or the
 // new one, never half of each.
 auto write_boot_disk_file(const std::filesystem::path& path, std::span<const std::byte> uki,
-                          const proto::Provisioning& provisioning, BootArch arch = BootArch::x86_64)
+                          const proto::Provisioning& provisioning, BootArch arch = BootArch::x86_64,
+                          std::span<const std::byte> profile = {})
     -> std::expected<void, BootDiskError>;
 
 // The IEEE 802.3 CRC-32 GPT uses (exposed for tests).

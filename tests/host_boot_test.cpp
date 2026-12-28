@@ -32,6 +32,7 @@
 #include "helm/flash.hpp"
 #include "helm/host_boot.hpp"
 #include "helm/image_cache.hpp"
+#include "helm/model_profile.hpp"
 #include "helm/sealed_store.hpp"
 #include "helm/store_anchor.hpp"
 #include "objstore/object_store.hpp"
@@ -116,11 +117,43 @@ auto assignment(std::span<const std::byte> img, std::uint64_t assignment_version
     return {.record = b, .frame = *f};
 }
 
+// A model profile for `release`, signed as FakeVerifier accepts
+// (host-model-profiles task 5).
+auto profile(std::uint64_t release, const std::string& hull = "server-id partition\n")
+    -> std::vector<std::byte> {
+    auto p = helm::build_model_profile(
+        {.model = "r640", .release = release, .key_id = 1, .hull = hull, .helm = {}, .card = {}});
+    BOOST_REQUIRE(p.has_value());
+    proto::Ed25519Signature s{};
+    s.fill(good_sig);
+    proto::set_model_profile_signature(*p, s);
+    return *p;
+}
+
+// As assignment(), version 2, naming `p`.
+auto profiled_assignment(std::span<const std::byte> img, std::uint64_t assignment_version,
+                         std::span<const std::byte> p) -> Assignment {
+    proto::BootImage b{.key_id = 1,
+                       .server_id = server,
+                       .assignment_version = assignment_version,
+                       .image = host_image(img, 100 + assignment_version),
+                       .profile_sha256 = digest_of(p),
+                       .signature = {}};
+    b.signature.fill(good_sig);
+    auto f = proto::encode_boot_image(b);
+    BOOST_REQUIRE(f.has_value());
+    BOOST_REQUIRE(f->size() == proto::boot_image_profile_size);
+    return {.record = b, .frame = *f};
+}
+
 // The metal boot layer: objects by key, a call count, and a way to fail.
 class BootLayer final : public objstore::ObjectStore {
 public:
     auto add(std::span<const std::byte> img) -> void {
         objects[proto::host_image_data_key(digest_of(img))].assign(img.begin(), img.end());
+    }
+    auto add_profile(std::span<const std::byte> p) -> void {
+        objects[proto::model_profile_key(digest_of(p))].assign(p.begin(), p.end());
     }
     auto get_range(std::string_view /*key*/, std::uint64_t /*offset*/, std::span<std::byte> /*out*/,
                    Clock::time_point /*deadline*/)
@@ -177,16 +210,17 @@ struct Fixture {
             helm::HostBootConfig{
                 .server_id = server, .mailbox = transport, .cell_id = cell, .record = record},
             *cache, *keeper, *store, *anchor, helm::object_store_fetch(layer),
-            [this](std::span<const std::byte> uki,
-                   const proto::Provisioning& p) -> std::expected<void, helm::BootDiskError> {
+            [this](std::span<const std::byte> uki, const proto::Provisioning& p,
+                   std::span<const std::byte> profile) -> std::expected<void, helm::BootDiskError> {
                 if (write_fails) {
                     return std::unexpected(helm::BootDiskError::flash);
                 }
                 written.assign(uki.begin(), uki.end());
+                written_profile.assign(profile.begin(), profile.end());
                 provisioning = p;
                 return {};
             },
-            [this] { return now; });
+            [this] { return now; }, helm::object_store_profile_fetch(layer));
     }
 
     // Stages `img` and makes it the LKG through keep_image.
@@ -220,6 +254,7 @@ struct Fixture {
     std::optional<std::uint32_t> cell;  // HostBootConfig::cell_id, at reopen()
     fs::path record;                    // HostBootConfig::record, at reopen()
     std::vector<std::byte> written;
+    std::vector<std::byte> written_profile;
     proto::Provisioning provisioning{};
 };
 
@@ -293,6 +328,100 @@ BOOST_FIXTURE_TEST_CASE(a_restarted_helm_resumes_the_last_boot_only, Fixture) {
     }
     BOOST_TEST(!booter->resume().has_value());
     fs::remove_all(dir);
+}
+
+// host-model-profiles task 5: a version 2 assignment names the host's
+// model profile. helm fetches it with the image, checks it, keeps it in
+// the image's slot and writes it beside a version 4 frame naming it.
+BOOST_FIXTURE_TEST_CASE(an_assigned_profile_is_fetched_kept_and_written, Fixture) {
+    const auto img = image(1);
+    const auto p = profile(101);
+    layer.add(img);
+    layer.add_profile(p);
+    const auto a = profiled_assignment(img, 1, p);
+    BOOST_REQUIRE((keeper->offer(a.record, a.frame) == PolicyVerdict::kept));
+    BOOST_TEST((keeper->profile() == digest_of(p)));
+    const auto first = boot();
+    BOOST_TEST((first.source == BootSource::netboot));
+    BOOST_TEST(!first.assigned_unavailable);
+    BOOST_TEST((provisioning.profile_sha256 == digest_of(p)));
+    BOOST_TEST((written_profile == p));
+    BOOST_TEST((first.provisioning.profile_sha256 == digest_of(p)));
+    BOOST_TEST(layer.gets == 2);
+
+    // Kept: a power cycle boots it again with no fetch, and the stored
+    // assignment still names the profile.
+    reopen();
+    BOOST_TEST((keeper->profile() == digest_of(p)));
+    written_profile.clear();
+    (void)boot();
+    BOOST_TEST((written_profile == p));
+    BOOST_TEST(layer.gets == 2);
+
+    // A new profile for the same image: only the profile is fetched.
+    const auto q = profile(101, "server-id partition\nallow 8086:1572\n");
+    layer.add_profile(q);
+    auto b = profiled_assignment(img, 1, q);
+    b.record.assignment_version = 2;
+    auto f = proto::encode_boot_image(b.record);
+    BOOST_REQUIRE(f.has_value());
+    BOOST_REQUIRE((keeper->offer(b.record, *f) == PolicyVerdict::kept));
+    (void)boot();
+    BOOST_TEST((written_profile == q));
+    BOOST_TEST(layer.gets == 3);
+
+    // The LKG boots with the profile it was kept with, not the newest
+    // assignment's: here the assignment's image cannot be had at all.
+    BOOST_REQUIRE(cache->promote(digest_of(img)).has_value());
+    const auto other = image(2);
+    const auto r = profile(103);
+    layer.add_profile(r);  // the image itself is not in the boot layer
+    BOOST_REQUIRE((keeper->offer(profiled_assignment(other, 3, r).record,
+                                 profiled_assignment(other, 3, r).frame) == PolicyVerdict::kept));
+    const auto fallback = boot();
+    BOOST_TEST(fallback.assigned_unavailable);
+    BOOST_TEST((fallback.source == BootSource::lkg));
+    BOOST_TEST((written_profile == q));
+    BOOST_TEST((provisioning.profile_sha256 == digest_of(q)));
+}
+
+BOOST_FIXTURE_TEST_CASE(an_assigned_profile_that_fails_its_checks_is_not_booted, Fixture) {
+    make_lkg(image(9), 50);  // no profile: a baked-config LKG
+    const auto img = image(1);
+    layer.add(img);
+
+    // Not in the boot layer.
+    const auto p = profile(101);
+    BOOST_REQUIRE((keeper->offer(profiled_assignment(img, 1, p).record,
+                                 profiled_assignment(img, 1, p).frame) == PolicyVerdict::kept));
+    auto b = boot();
+    BOOST_TEST(b.assigned_unavailable);
+    BOOST_TEST((b.fetch_error == objstore::FetchError::not_found));
+    BOOST_TEST((b.source == BootSource::lkg));
+    BOOST_TEST(written_profile.empty());
+    BOOST_TEST(!provisioning.profile_sha256.has_value());
+
+    // Built for another release than the image (101 here).
+    const auto wrong = profile(7);
+    layer.add_profile(wrong);
+    BOOST_REQUIRE((keeper->offer(profiled_assignment(img, 2, wrong).record,
+                                 profiled_assignment(img, 2, wrong).frame) == PolicyVerdict::kept));
+    b = boot();
+    BOOST_TEST(b.assigned_unavailable);
+    BOOST_TEST((b.image_error == helm::ImageError::profile_release));
+    BOOST_TEST((b.source == BootSource::lkg));
+
+    // The boot layer serving other bytes under the profile's name.
+    const auto q = profile(103);
+    auto forged = q;
+    forged.back() ^= std::byte{1};
+    layer.objects[proto::model_profile_key(digest_of(q))] = forged;
+    BOOST_REQUIRE((keeper->offer(profiled_assignment(img, 3, q).record,
+                                 profiled_assignment(img, 3, q).frame) == PolicyVerdict::kept));
+    b = boot();
+    BOOST_TEST(b.assigned_unavailable);
+    BOOST_TEST((b.image_error == helm::ImageError::bad_profile));
+    BOOST_TEST(written_profile.empty());
 }
 
 BOOST_AUTO_TEST_CASE(the_boot_record_round_trips_and_refuses_bad_fields) {

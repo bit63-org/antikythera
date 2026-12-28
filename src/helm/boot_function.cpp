@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <charconv>
+#include <utility>
 #include <vector>
 
 #include "common/wire.hpp"
+#include "helm/model_profile.hpp"
 
 namespace ak::helm {
 
@@ -191,6 +193,10 @@ auto to_string(BootDiskError e) noexcept -> const char* {
             return "provisioning frame does not encode";
         case BootDiskError::flash:
             return "boot function write failed";
+        case BootDiskError::bad_profile:
+            return "model profile is not the one the frame names, or too large";
+        case BootDiskError::no_profile_carrier:
+            return "this boot path cannot carry a model profile";
     }
     return "unknown";
 }
@@ -238,15 +244,36 @@ auto boot_disk_size(std::uint64_t uki_size) noexcept -> std::uint64_t {
     return geometry(uki_size).total_sectors * sector;
 }
 
+auto provisioning_content(const proto::Provisioning& provisioning,
+                          std::span<const std::byte> profile)
+    -> std::expected<std::vector<std::byte>, BootDiskError> {
+    auto frame = proto::encode_provisioning(provisioning);
+    if (!frame) {
+        return std::unexpected(BootDiskError::bad_provisioning);
+    }
+    if (provisioning.profile_sha256.has_value() == profile.empty()) {
+        return std::unexpected(BootDiskError::bad_profile);
+    }
+    if (!profile.empty()) {
+        const auto digest = model_profile_digest(profile);
+        if (!digest || *digest != *provisioning.profile_sha256 ||
+            frame->size() + profile.size() > provisioning_sectors * sector) {
+            return std::unexpected(BootDiskError::bad_profile);
+        }
+        frame->insert(frame->end(), profile.begin(), profile.end());
+    }
+    return std::move(*frame);
+}
+
 auto write_boot_disk(Flash& target, std::span<const std::byte> uki,
-                     const proto::Provisioning& provisioning, BootArch arch)
-    -> std::expected<void, BootDiskError> {
+                     const proto::Provisioning& provisioning, BootArch arch,
+                     std::span<const std::byte> profile) -> std::expected<void, BootDiskError> {
     if (uki.empty()) {
         return std::unexpected(BootDiskError::empty_uki);
     }
-    const auto frame = proto::encode_provisioning(provisioning);
+    const auto frame = provisioning_content(provisioning, profile);
     if (!frame) {
-        return std::unexpected(BootDiskError::bad_provisioning);
+        return std::unexpected(frame.error());
     }
     const auto g = geometry(uki.size());
     if (target.size() != g.total_sectors * sector) {
@@ -372,7 +399,8 @@ auto write_boot_disk(Flash& target, std::span<const std::byte> uki,
         w.at(cluster_lba(file_cluster), uki);
     }
 
-    // The provisioning partition: the frame at its first byte.
+    // The provisioning partition: the frame at its first byte, then the
+    // profile it names.
     w.at(g.provisioning_start, *frame);
 
     if (!w.ok() || !target.sync()) {
@@ -382,7 +410,8 @@ auto write_boot_disk(Flash& target, std::span<const std::byte> uki,
 }
 
 auto write_boot_disk_file(const std::filesystem::path& path, std::span<const std::byte> uki,
-                          const proto::Provisioning& provisioning, BootArch arch)
+                          const proto::Provisioning& provisioning, BootArch arch,
+                          std::span<const std::byte> profile)
     -> std::expected<void, BootDiskError> {
     if (uki.empty()) {
         return std::unexpected(BootDiskError::empty_uki);
@@ -396,7 +425,7 @@ auto write_boot_disk_file(const std::filesystem::path& path, std::span<const std
         if (!flash) {
             return std::unexpected(BootDiskError::flash);
         }
-        if (auto ok = write_boot_disk(**flash, uki, provisioning, arch); !ok) {
+        if (auto ok = write_boot_disk(**flash, uki, provisioning, arch, profile); !ok) {
             std::filesystem::remove(temp, ec);
             return ok;
         }

@@ -36,6 +36,19 @@
 //
 //                    Then begin_host_boot() advances the boot epoch and
 //                    the disk is written with that provisioning frame.
+//
+//                    A version 2 assignment also names the host's model
+//                    profile (.kiro/specs/host-model-profiles/
+//                    Requirement 5, task 5). The profile is fetched by
+//                    its digest (proto::model_profile_key()) with the
+//                    image, checked by ImageCache::stage against the
+//                    assignment's digest, the image keys and the image's
+//                    release, and kept in the image's slot. Whatever slot
+//                    is booted, its own profile (or none) goes into the
+//                    frame (version 4) and beside it on the disk: an LKG
+//                    boots with the profile it was kept with. An
+//                    assigned image whose profile cannot be had is
+//                    unavailable, as an image that cannot be fetched is.
 //                    The epoch is taken after the image is chosen, so a
 //                    server with no image to boot burns no epoch.
 //
@@ -147,6 +160,10 @@ public:
     [[nodiscard]] auto current() const noexcept -> const std::optional<proto::BootImage>& {
         return _current;
     }
+    // The model profile the assignment names, if any.
+    [[nodiscard]] auto profile() const noexcept -> std::optional<proto::ImageDigest> {
+        return _current ? _current->profile_sha256 : std::nullopt;
+    }
     // The assigned image's descriptor frame, as the image key signed it;
     // empty with no assignment.
     [[nodiscard]] auto descriptor() const noexcept -> std::span<const std::byte> {
@@ -179,10 +196,23 @@ using ImageFetch = std::function<std::expected<std::vector<std::byte>, objstore:
 [[nodiscard]] auto object_store_fetch(objstore::ObjectStore& store, std::string prefix = {})
     -> ImageFetch;
 
-// Writes the boot disk for `uki` with `provisioning` (write_boot_disk_file
-// on the boot function's backing file in production).
+// The model profile with `digest` from the metal boot layer, by
+// `deadline` (host-model-profiles task 5).
+using ProfileFetch = std::function<std::expected<std::vector<std::byte>, objstore::FetchError>(
+    const proto::ImageDigest& digest, objstore::ObjectStore::Clock::time_point deadline)>;
+
+// Fetches model_profile_key(digest) from `store`, under `prefix` when it
+// is not empty, refusing an object larger than a profile can be. Checked
+// by the caller (ImageCache::stage). `store` must outlive the function.
+[[nodiscard]] auto object_store_profile_fetch(objstore::ObjectStore& store, std::string prefix = {})
+    -> ProfileFetch;
+
+// Writes the boot disk for `uki` with `provisioning` and, when the frame
+// names one, the model profile (write_boot_disk_file on the boot
+// function's backing file in production).
 using BootDiskWriter = std::function<std::expected<void, BootDiskError>(
-    std::span<const std::byte> uki, const proto::Provisioning& provisioning)>;
+    std::span<const std::byte> uki, const proto::Provisioning& provisioning,
+    std::span<const std::byte> profile)>;
 
 enum class HostBootError : std::uint8_t {
     no_image,    // no slot holds an image that may be booted and passes its check
@@ -260,10 +290,11 @@ public:
     using Clock = objstore::ObjectStore::Clock;
 
     // Every reference must outlive the booter. An empty `fetch` means no
-    // boot layer: an assigned image not in the cache is unavailable.
+    // boot layer: an assigned image not in the cache is unavailable. An
+    // empty `fetch_profile` likewise for an assigned profile.
     HostBooter(HostBootConfig config, ImageCache& images, const BootImageKeeper& assignment,
                SealedStore& store, StoreAnchor& anchor, ImageFetch fetch, BootDiskWriter write,
-               std::function<Clock::time_point()> clock = {});
+               std::function<Clock::time_point()> clock = {}, ProfileFetch fetch_profile = {});
 
     // Chooses an image, advances the boot epoch and writes the boot
     // function. `failed`: an image that just failed to start, skipped
@@ -284,6 +315,7 @@ private:
         ImageSlot slot{ImageSlot::lkg};
         proto::BootSource source{proto::BootSource::lkg};
         std::vector<std::byte> uki;
+        std::vector<std::byte> profile;  // empty = none
     };
     // The assigned image's slot, fetching and staging it if no slot holds
     // it; empty (with `out` noting why) if it cannot be had.
@@ -299,6 +331,7 @@ private:
     ImageFetch _fetch;
     BootDiskWriter _write;
     std::function<Clock::time_point()> _clock;
+    ProfileFetch _fetch_profile;
 };
 
 }  // namespace ak::helm

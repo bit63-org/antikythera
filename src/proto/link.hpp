@@ -260,7 +260,7 @@ inline constexpr std::size_t max_record_payload =
               power_policy_size,
               host_power_size,
               decommission_size,
-              boot_image_size,
+              boot_image_profile_size,
               card_placement_size,
               helm_group_size,
               host_firmware_apply_size,

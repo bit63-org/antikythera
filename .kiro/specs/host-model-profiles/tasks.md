@@ -9,8 +9,9 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
   "The record"), signed bytes, section accessors; `model_profile_test`
   and `fuzz_model_profile`. _Requirements: 2.1, 2.2, 2.4_
   - Done. The codec has no hashing (proto never has), so the section
-    digests are filled in and checked by `hull/model_profile.hpp`
-    (`build_model_profile`, `verify_model_profile`), which the test
+    digests are filled in and checked by `helm/model_profile.hpp`
+    (`build_model_profile`, `verify_model_profile`; shared with hull,
+    which wraps it with its compiled keys), which the test
     covers with the RFC 8032 keys. New `DecodeError::bad_model_profile`.
     Every section is at most 64 KiB (`max_model_section_size`, hull's
     `max_config_bytes`), so a whole record is at most 0xE0 + 192 KiB.
@@ -55,10 +56,21 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
     `server-id mailbox`, which profiles cannot do before task 7, and
     the other harbor allow-lists are generated per run (task 10 moves
     them here).
-- [ ] 5. helm: `boot_image` takes the profile digest; fetch
+- [x] 5. helm: `boot_image` takes the profile digest; fetch
   `v1/profiles/<digest>`, verify, write frame v4 and the profile into
   the boot function's and the boot disk's partition.
   _Requirements: 4.1, 5_
+  - Done (design "helm: the assignment and the image cache"):
+    `boot_image` version 2, `ImageCache` slots keep their image's
+    profile, `profile_fetch` over the boot stores, `HostBooter` writes
+    the booted slot's profile with a v4 frame, `write_boot_disk` takes
+    the profile and refuses one the frame does not name.
+  - helm also checks the profile's `release` against the image's
+    `image_version`; the spec did not say so, but a profile built for
+    another release has no business with this hull.
+  - HTTP Boot writers refuse a profile (`no_profile_carrier`) until
+    task 7. kvm hosts get their frame from the helm guest (AK #366,
+    behind the cardless option), so the helm disk slot is unchanged.
 - [ ] 6. kvm hosts: the helm guest's per-model `helm.conf` lines move
   to the profile's helm section, which hull passes each guest as an
   initrd file; the guest image builds without them.

@@ -80,6 +80,58 @@ not oar-blk's, since software boards must share memory with tenants. It
 depends on Cloud Hypervisor's KVM support for it, so it is a paper check
 (task 13), not a requirement.
 
+- As checked (task 13, 2026-12-28, from Cloud Hypervisor's release notes
+  and pull requests; nothing here was run):
+  - SEV-SNP on KVM landed in Cloud Hypervisor v52 (PR #7942): private
+    memory in `guest_memfd` (host kernel 6.8 or later for the API, 6.11
+    or later for KVM's SNP host support), launched with
+    `--platform sev_snp=on --igvm <firmware> --kernel <image>`, the
+    firmware being an IGVM-wrapped Oak stage0 that loads the kernel,
+    initramfs and command line over `fw_cfg`. Measured boot (PR #8123)
+    puts their hashes in the launch measurement and accepts a signed ID
+    block. v55 added CPU hotplug and requires ACPI tables over `fw_cfg`.
+    Launch measurement still depends on the vCPU count (issue #9091,
+    open when checked).
+  - So it is not direct kernel boot as helm guests use it today: the
+    PVH `vmlinux` with its initramfs built in would become a bzImage plus
+    initramfs behind stage0, and the guest kernel gains
+    `AMD_MEM_ENCRYPT` and `SEV_GUEST`. The `cloud-hypervisor-static`
+    release binary harbor pins (v54) is built without the `igvm` and
+    `sev_snp` features (`--platform` lists no `sev_snp`), so hull would
+    carry its own build.
+  - TDX is not available: v55 removed Intel TDX support pending a new
+    implementation. It is also moot for the planned bench, whose
+    R640s (Xeon Scalable first generation) have neither TDX nor SNP;
+    only an EPYC 7003 or later host such as reliant can run SNP.
+  - Not shown by any source and left for a bench check: vsock, the
+    helm disk and control port passed through by VFIO, and the vTPM
+    under SNP. Each needs DMA to shared (bounce-buffered) guest memory
+    and was not called out as working or broken. Software boards stay
+    outside the confidential boundary either way, as above.
+  - What the attestation report would add to enrollment: helm asks the
+    AMD secure processor (`/dev/sev-guest`) for a report whose 64-byte
+    `REPORT_DATA` holds a hash of its enrollment key and the
+    controller's nonce. The report carries the launch measurement (hull's
+    helm-guest image: kernel, initramfs, command line), the guest policy
+    (debug off, no migration agent), the platform TCB versions and the
+    chip ID, signed by the chip's VCEK, which chains to AMD's ARK and
+    ASK. The controller could then check, without trusting the host,
+    that this exact helm image runs with memory the host cannot read on
+    a genuine AMD part at a known firmware level; today PCR 13 is
+    extended by hull, so a compromised host can fake it. It would be a
+    third trust value beside `hosted-tpm` and `hosted-software`
+    (`hardware_identity` `guest_flags` bit 0 set), and kythira metal's
+    enrollment would verify the VCEK chain and the measurement against
+    the signed image. It does not make the host TPM's sealed keys
+    private to the guest (the TPM proxy is the host's), so key custody
+    would want a guest-owned vTPM (an SVSM) as well, and the host keeps
+    denial of service and every tenant's memory.
+  - Verdict: possible on reliant-class AMD hosts with a self-built Cloud
+    Hypervisor and an IGVM boot path, not with what hull ships now. It
+    stays out of scope; picking it up means a spec amendment (IGVM image
+    format, attested enrollment in kythira metal, a bench run of vsock
+    and VFIO under SNP).
+
 - As built (task 6a, `hull/tpm_filter.hpp`, `hull/tpm_proxy.hpp`):
   - The proxy is swtpm's control channel, not a new protocol: Cloud
     Hypervisor's `tpm.socket` connects to it and hands over the data
@@ -666,7 +718,10 @@ hull image PRs):
 1. What NIC is in the first cardless host? It decides whether
    `VfioPmdUplink` (Intel) or `XdpUplink` (ConnectX) comes first.
 2. Does Cloud Hypervisor's KVM backend run SEV-SNP guests well enough for
-   a confidential helm guest? (Task 13.)
+   a confidential helm guest? (Task 13.) Answered on paper under Trust
+   boundary: SEV-SNP yes since v52, through IGVM firmware rather than
+   direct kernel boot; TDX no. Whether vsock and VFIO work under SNP
+   needs a bench run.
 3. Does every candidate host have a disk device alone in its IOMMU group
    for the helm disk (BOSS, spare M.2)? If not, the partition fallback
    ships first.

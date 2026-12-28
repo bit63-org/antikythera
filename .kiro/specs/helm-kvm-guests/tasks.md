@@ -284,16 +284,36 @@ processes.
     fence, so `smoke` needs nested KVM: task 14. Left: two servers, the
     lifecycle, faults, resize and migration scenarios.
 
-- [ ] 13. Confidential helm guest check (paper)
+- [x] 13. Confidential helm guest check (paper)
   - whether Cloud Hypervisor's KVM backend runs SEV-SNP (EPYC 7003, as
     in reliant) or TDX guests with direct kernel boot and vsock; what the
     attestation report would add to enrollment; results written into
     this design
   - _Requirements: 2.6_
+  - As checked: written up under the design's Trust boundary. SEV-SNP
+    runs on KVM since Cloud Hypervisor v52, but through IGVM firmware
+    that loads the kernel over `fw_cfg`, not PVH direct boot, and only
+    in a build with the `igvm` and `sev_snp` features; TDX was removed
+    in v55. vsock and VFIO under SNP are unknown until a bench run. The
+    report would let the controller check the helm image and memory
+    encryption without trusting the host. Out of scope for now.
 
-- [ ] 14. harbor `kvm` mode on reliant (needs Clark's typed go)
+- [x] 14. harbor `kvm` mode on reliant (needs Clark's typed go)
   - task 12's scenarios on reliant's nested KVM, reliant staying L0
   - _Requirements: 12.5_
+  - As built: Clark's go 2026-12-26. Four runs of `harbor kvm` on
+    reliant's runner; the fourth (PR #330) passed the smoke, with
+    helm guest 1 promoted and its helm dialling the mailbox. The
+    earlier runs found: the helm-guest kernel lacked `X86_X2APIC`
+    (Cloud Hypervisor's MADT lists vCPUs only as x2APIC entries), so
+    it never brought up its CPUs (#328, which also puts a debug
+    guest's serial on the console and prints the console tail when
+    the smoke fails); L1's virtio functions bypassed the vIOMMU, so the
+    helm disk stalled (`disable-legacy=on,iommu_platform=on`, #330); a
+    boardless `kvm` helm.conf was refused as "missing slot", and
+    ak-card-init looked only for `ak-state` where a helm disk has
+    `ak-helm-state` (both #330). Left: task 12's two-server, lifecycle,
+    fault, resize and migration scenarios.
 
 - [ ] 15. Bare-metal run (needs a spare cardless host and Clark's typed go)
   - install, enrollment with the host TPM, tenants with NICs and volumes,

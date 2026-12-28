@@ -776,7 +776,7 @@ cmd_smoke() {
         # unassigned (never formatted) until the controller assigns it,
         # so the serving line counts no drives.
         wait_console "ak-storage-vm: drive nvme0n1 .*no volume store, unassigned"
-        wait_console "ak-storage-vm: .*function\\(s\\), 0 drive\\(s\\), .*serving"
+        wait_console "0 drive\\(s\\), [0-9]+ image store\\(s\\), serving"
         log "ok: oar-blk serves in it, with L1's NVMe drive under SPDK"
         wait_console "hull-agent: storage VM 1 heartbeat"
         log "ok: its heartbeat reaches hull"
@@ -856,7 +856,10 @@ latency_mode() {
     cmd_up
     wait_console "hull-agent: helm mailbox: connected"
     wait_console "ak-storage-vm: drive nvme0n1: no volume store, formatted"
-    wait_console "ak-storage-vm: .*function\\(s\\), 1 drive\\(s\\), .*serving"
+    # Every guest's serial shares L1's console with hull's log, so a line
+    # can be split by another (run 9 had "ak-st" + a hull line +
+    # "orage-vm: ..."): match the end of the line only.
+    wait_console "1 drive\\(s\\), [0-9]+ image store\\(s\\), serving"
     wait_console "hull-agent: storage VM 1 heartbeat"
     grep -q "server 7 registered" "${run}/controller.log" ||
         wait_log "${run}/controller.log" "server 7 registered" 300

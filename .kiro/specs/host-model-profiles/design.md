@@ -73,6 +73,35 @@ separately. A frame of version 1 to 3 is followed by nothing.
 Frame v4 = v3 plus `profile_sha256 [32]` after the fixed fields and
 before the layout; v4 always carries one (no profile is a v1-v3 frame).
 
+## helm: the assignment and the image cache
+
+`boot_image` version 2 (0x100 bytes) is version 1 with
+`profile_sha256 [32]` at 0xA0; the controller signs [0, 0xC0) and the
+signature moves to 0xC0. Only a hull image may name a profile, and
+version 1 still means "no profile", so a controller that does not name
+profiles keeps working with baked-config images.
+
+helm fetches `v1/profiles/<digest>` from the same boot stores as the
+image, in order, taking the first object whose SHA-256 is the digest,
+and checks it before storing anything: the assignment's digest, the
+image keys, each section's digest, and that its `release` is the
+image's `image_version` (another release's allow-list may not suit this
+hull). It keeps the profile in the image's cache slot (the slot object
+gains the profile's digest, the profile is stored as one more chunk), so:
+
+- the LKG and previous images boot with the profiles they were kept
+  with, never the newest assignment's, which names another release;
+- a new profile for an image a slot already holds is fetched alone and
+  staged beside the same chunks; `keep_image`, which names only the
+  image, keeps that staged copy;
+- a profile that cannot be fetched or does not check makes the
+  assignment unavailable, exactly as an image that cannot be fetched:
+  helm boots the LKG instead and reports it.
+
+Whatever slot boots, its profile (or none) is what the frame names
+(version 4, or version 3 without one) and what follows the frame in the
+partition. HTTP Boot refuses a frame naming a profile until task 7.
+
 ## Finding the mailbox without the profile
 
 The `mailbox <vendor>:<device> [packet]` line names the function hull
@@ -143,6 +172,7 @@ whose ports are fixed needs none.
 - metal: a model per host (set at registration or by an operator), the
   profile digest per (release, model), `boot_image` naming both, and
   frame v4 rendering; the expected PCR 15 follows from the frame.
+  `boot_image` version 2 is 0x100 bytes, signed over [0, 0xC0) (above).
 
 ## Testing
 

@@ -394,7 +394,7 @@ BOOST_AUTO_TEST_CASE(the_host_booter_arms_the_server) {
     helm::HttpBootServer s{helm::HttpBootConfig{.client_mac = host_mac}};
     auto write = helm::http_boot_writer(s);
     const ak::proto::Provisioning p{.server_id = 7, .boot_epoch = 3, .sequence_floor = 11};
-    BOOST_REQUIRE(write(uki, p));
+    BOOST_REQUIRE(write(uki, p, {}));
     BOOST_TEST(s.serving());
     const auto r = s.on_http(request("GET /provisioning HTTP/1.1\r\n\r\n"));
     BOOST_REQUIRE(r);
@@ -405,8 +405,17 @@ BOOST_AUTO_TEST_CASE(the_host_booter_arms_the_server) {
 
     helm::HttpBootServer fresh{helm::HttpBootConfig{.client_mac = host_mac}};
     auto w2 = helm::http_boot_writer(fresh);
-    BOOST_TEST(w2({}, p).error() == helm::BootDiskError::empty_uki);
-    BOOST_TEST(w2(uki, ak::proto::Provisioning{}).error() == helm::BootDiskError::bad_provisioning);
+    BOOST_TEST(w2({}, p, {}).error() == helm::BootDiskError::empty_uki);
+    BOOST_TEST(w2(uki, ak::proto::Provisioning{}, {}).error() ==
+               helm::BootDiskError::bad_provisioning);
+    // host-model-profiles task 5: the provision answer cannot carry a
+    // profile until task 7's chunks.
+    auto named = p;
+    named.profile_sha256 = ak::proto::ImageDigest{};
+    named.profile_sha256->fill(std::byte{1});
+    const std::vector<std::byte> profile(300, std::byte{2});
+    BOOST_TEST(w2(uki, named, profile).error() == helm::BootDiskError::no_profile_carrier);
+    BOOST_TEST(w2(uki, p, profile).error() == helm::BootDiskError::no_profile_carrier);
     BOOST_TEST(!fresh.serving());
 }
 
@@ -416,7 +425,7 @@ BOOST_AUTO_TEST_CASE(the_runner_applies_arms_and_stops_on_its_thread) {
     helm::HttpBootRunner runner{helm::HttpBootConfig{.client_mac = host_mac}};
     auto write = runner.writer();
     const ak::proto::Provisioning p{.server_id = 7, .boot_epoch = 3, .sequence_floor = 11};
-    BOOST_REQUIRE(write(uki, p));
+    BOOST_REQUIRE(write(uki, p, {}));
     BOOST_TEST(!runner.server().serving());  // not until the runner steps
     runner.step(0ms);
     BOOST_TEST(runner.server().serving());
@@ -428,12 +437,12 @@ BOOST_AUTO_TEST_CASE(the_runner_applies_arms_and_stops_on_its_thread) {
     // A late frame from the last boot's hull and the next boot's arm, both
     // waiting: the stop goes first, so the new boot is served.
     runner.hull_up();
-    BOOST_REQUIRE(write(uki, p));
+    BOOST_REQUIRE(write(uki, p, {}));
     runner.step(0ms);
     BOOST_TEST(runner.server().serving());
 
-    BOOST_TEST(write({}, p).error() == helm::BootDiskError::empty_uki);
-    BOOST_TEST(write(uki, ak::proto::Provisioning{}).error() ==
+    BOOST_TEST(write({}, p, {}).error() == helm::BootDiskError::empty_uki);
+    BOOST_TEST(write(uki, ak::proto::Provisioning{}, {}).error() ==
                helm::BootDiskError::bad_provisioning);
     BOOST_TEST(runner.sockets() == nullptr);
 }
@@ -572,7 +581,7 @@ BOOST_AUTO_TEST_CASE(the_runner_serves_over_loopback) {
                                .http_address = helm::Ipv4Address{127, 0, 0, 1}}));
     BOOST_REQUIRE(runner.sockets() != nullptr);
     const ak::proto::Provisioning p{.server_id = 7, .boot_epoch = 3, .sequence_floor = 11};
-    BOOST_REQUIRE(runner.writer()(uki, p));
+    BOOST_REQUIRE(runner.writer()(uki, p, {}));
 
     Fd tcp{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
     const auto http = loopback(runner.sockets()->http_port());

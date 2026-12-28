@@ -303,19 +303,23 @@ auto HttpBootServer::on_http(const std::expected<BootHttpRequest, BootHttpError>
 }
 
 auto http_boot_writer(HttpBootServer& server) -> BootDiskWriter {
-    return
-        [&server](std::span<const std::byte> uki,
-                  const proto::Provisioning& provisioning) -> std::expected<void, BootDiskError> {
-            if (uki.empty()) {
-                return std::unexpected(BootDiskError::empty_uki);
-            }
-            const auto frame = proto::encode_provisioning(provisioning);
-            if (!frame) {
-                return std::unexpected(BootDiskError::bad_provisioning);
-            }
-            server.arm(uki, *frame);
-            return {};
-        };
+    return [&server](std::span<const std::byte> uki, const proto::Provisioning& provisioning,
+                     std::span<const std::byte> profile) -> std::expected<void, BootDiskError> {
+        if (uki.empty()) {
+            return std::unexpected(BootDiskError::empty_uki);
+        }
+        // The provision answer carries one 64-byte frame; the profile
+        // needs host-model-profiles task 7's chunks.
+        if (!profile.empty() || provisioning.profile_sha256) {
+            return std::unexpected(BootDiskError::no_profile_carrier);
+        }
+        const auto frame = proto::encode_provisioning(provisioning);
+        if (!frame) {
+            return std::unexpected(BootDiskError::bad_provisioning);
+        }
+        server.arm(uki, *frame);
+        return {};
+    };
 }
 
 // ---- HttpBootSockets ---------------------------------------------------------
@@ -599,10 +603,14 @@ auto HttpBootRunner::open(HttpBootSocketsConfig config) -> std::expected<void, i
 }
 
 auto HttpBootRunner::writer() -> BootDiskWriter {
-    return [this](std::span<const std::byte> uki,
-                  const proto::Provisioning& provisioning) -> std::expected<void, BootDiskError> {
+    return [this](std::span<const std::byte> uki, const proto::Provisioning& provisioning,
+                  std::span<const std::byte> profile) -> std::expected<void, BootDiskError> {
         if (uki.empty()) {
             return std::unexpected(BootDiskError::empty_uki);
+        }
+        // As http_boot_writer: no profile until task 7.
+        if (!profile.empty() || provisioning.profile_sha256) {
+            return std::unexpected(BootDiskError::no_profile_carrier);
         }
         auto frame = proto::encode_provisioning(provisioning);
         if (!frame) {

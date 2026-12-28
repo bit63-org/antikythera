@@ -841,8 +841,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
             write = http_boot->writer();
         } else {
             write = [path = *cfg.boot_function](std::span<const std::byte> uki,
-                                                const ak::proto::Provisioning& p) {
-                return helm::write_boot_disk_file(path, uki, p);
+                                                const ak::proto::Provisioning& p,
+                                                std::span<const std::byte> profile) {
+                return helm::write_boot_disk_file(path, uki, p, helm::BootArch::x86_64, profile);
             };
         }
         host_booter.emplace(
@@ -853,8 +854,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
             *images, boot_images, *store, *anchor,
             boot_stores.empty()
                 ? helm::ImageFetch{}
-                : helm::release_fetch(std::move(boot_stores), image_verifier.get(), &fetch_stats),
-            std::move(write));
+                : helm::release_fetch(boot_stores, image_verifier.get(), &fetch_stats),
+            std::move(write), std::function<helm::HostBooter::Clock::time_point()>{},
+            boot_stores.empty() ? helm::ProfileFetch{} : helm::profile_fetch(boot_stores));
         daemon_config.host_booter = &*host_booter;
         // Without a mailbox hull's agent cannot be heard, so a start
         // timeout would always fire: off unless configured. With one, the

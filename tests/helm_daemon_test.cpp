@@ -3970,8 +3970,9 @@ struct BootRig {
         booter = std::make_unique<helm::HostBooter>(
             helm::HostBootConfig{.server_id = server, .record = std::move(record)}, *images,
             *keeper, *store, *anchor, helm::ImageFetch{},
-            [this](std::span<const std::byte> uki,
-                   const proto::Provisioning& /*p*/) -> std::expected<void, helm::BootDiskError> {
+            [this](std::span<const std::byte> uki, const proto::Provisioning& /*p*/,
+                   std::span<const std::byte> /*profile*/)
+                -> std::expected<void, helm::BootDiskError> {
                 written.assign(uki.begin(), uki.end());
                 ++writes;
                 return {};

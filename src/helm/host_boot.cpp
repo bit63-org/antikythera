@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "common/wire.hpp"
+#include "proto/model_profile.hpp"
 
 namespace ak::helm {
 
@@ -161,7 +162,9 @@ auto decode_host_boot_record(std::span<const std::byte> bytes)
 
 auto BootImageKeeper::verified(const proto::BootImage& b, std::span<const std::byte> frame) const
     -> bool {
-    if (_controller == nullptr || _images == nullptr || frame.size() != proto::boot_image_size) {
+    if (_controller == nullptr || _images == nullptr ||
+        (frame.size() != proto::boot_image_size &&
+         frame.size() != proto::boot_image_profile_size)) {
         return false;
     }
     if (!_controller->verify(proto::boot_image_signed_bytes(frame), b.signature, b.key_id)) {
@@ -252,6 +255,18 @@ auto object_store_fetch(objstore::ObjectStore& store, std::string prefix) -> Ima
     };
 }
 
+auto object_store_profile_fetch(objstore::ObjectStore& store, std::string prefix) -> ProfileFetch {
+    return [&store, prefix = std::move(prefix)](const proto::ImageDigest& digest,
+                                                objstore::ObjectStore::Clock::time_point deadline)
+               -> std::expected<std::vector<std::byte>, objstore::FetchError> {
+        auto key = proto::model_profile_key(digest);
+        if (!prefix.empty()) {
+            key = prefix + "/" + key;
+        }
+        return store.get(key, proto::max_model_profile_size, deadline);
+    };
+}
+
 auto to_string(HostBootError e) noexcept -> const char* {
     switch (e) {
         case HostBootError::no_image:
@@ -266,7 +281,8 @@ auto to_string(HostBootError e) noexcept -> const char* {
 
 HostBooter::HostBooter(HostBootConfig config, ImageCache& images, const BootImageKeeper& assignment,
                        SealedStore& store, StoreAnchor& anchor, ImageFetch fetch,
-                       BootDiskWriter write, std::function<Clock::time_point()> clock)
+                       BootDiskWriter write, std::function<Clock::time_point()> clock,
+                       ProfileFetch fetch_profile)
     : _config{std::move(config)},
       _images{&images},
       _assignment{&assignment},
@@ -274,28 +290,50 @@ HostBooter::HostBooter(HostBootConfig config, ImageCache& images, const BootImag
       _anchor{&anchor},
       _fetch{std::move(fetch)},
       _write{std::move(write)},
-      _clock{clock ? std::move(clock) : [] { return Clock::now(); }} {}
+      _clock{clock ? std::move(clock) : [] { return Clock::now(); }},
+      _fetch_profile{std::move(fetch_profile)} {}
 
 auto HostBooter::assigned_slot(HostBoot& out) -> std::optional<ImageSlot> {
     const auto& assigned = _assignment->current();
-    if (auto held = _images->find(assigned->image.digest)) {
+    if (auto held = _images->find(assigned->image.digest, assigned->profile_sha256)) {
         return held;
     }
-    // Only a change of image reaches the boot layer (server-provisioning
-    // Requirement 4.4): everything else boots from the store.
-    if (!_fetch) {
-        return std::nullopt;
+    // Only a change of image or profile reaches the boot layer
+    // (server-provisioning Requirement 4.4): everything else boots from
+    // the store. One deadline covers both fetches.
+    const auto deadline = _clock() + _config.fetch_limit;
+    std::vector<std::byte> profile;
+    if (assigned->profile_sha256) {
+        if (!_fetch_profile) {
+            return std::nullopt;
+        }
+        auto got = _fetch_profile(*assigned->profile_sha256, deadline);
+        if (!got) {
+            out.fetch_error = got.error();
+            return std::nullopt;
+        }
+        profile = std::move(*got);
     }
-    auto bytes = _fetch(assigned->image, _clock() + _config.fetch_limit);
-    if (!bytes) {
-        out.fetch_error = bytes.error();
-        return std::nullopt;
+    // An image a slot holds is not fetched again for a new profile.
+    std::vector<std::byte> image;
+    if (!_images->find(assigned->image.digest)) {
+        if (!_fetch) {
+            return std::nullopt;
+        }
+        auto bytes = _fetch(assigned->image, deadline);
+        if (!bytes) {
+            out.fetch_error = bytes.error();
+            return std::nullopt;
+        }
+        image = std::move(*bytes);
     }
-    if (auto ok = _images->stage(_assignment->descriptor(), *bytes); !ok) {
+    if (auto ok =
+            _images->stage(_assignment->descriptor(), image, profile, assigned->profile_sha256);
+        !ok) {
         out.image_error = ok.error();
         return std::nullopt;
     }
-    return _images->find(assigned->image.digest);
+    return _images->find(assigned->image.digest, assigned->profile_sha256);
 }
 
 auto HostBooter::choose(const std::optional<proto::ImageDigest>& failed, HostBoot& out)
@@ -304,21 +342,30 @@ auto HostBooter::choose(const std::optional<proto::ImageDigest>& failed, HostBoo
         const auto d = _images->digest(s);
         return !all_zero(d) && (!failed || d != *failed);
     };
-    const auto read = [&](ImageSlot s) -> std::optional<std::vector<std::byte>> {
+    // The slot's image and its profile, both checked again.
+    const auto read = [&](ImageSlot s) -> std::optional<Choice> {
         auto bytes = _images->read(s);
         if (!bytes) {
             out.image_error = bytes.error();
             return std::nullopt;
         }
-        return std::move(*bytes);
+        auto profile = _images->read_profile(s);
+        if (!profile) {
+            out.image_error = profile.error();
+            return std::nullopt;
+        }
+        return Choice{.slot = s,
+                      .source = proto::BootSource::lkg,
+                      .uki = std::move(*bytes),
+                      .profile = std::move(*profile)};
     };
 
     if (_assignment->current() && (!failed || _assignment->current()->image.digest != *failed)) {
         if (auto slot = assigned_slot(out)) {
-            if (auto uki = read(*slot)) {
-                const auto source =
+            if (auto c = read(*slot)) {
+                c->source =
                     *slot == ImageSlot::lkg ? proto::BootSource::lkg : proto::BootSource::netboot;
-                return Choice{.slot = *slot, .source = source, .uki = std::move(*uki)};
+                return c;
             }
         }
         out.assigned_unavailable = true;
@@ -329,8 +376,9 @@ auto HostBooter::choose(const std::optional<proto::ImageDigest>& failed, HostBoo
         if (!usable(slot)) {
             continue;
         }
-        if (auto uki = read(slot)) {
-            return Choice{.slot = slot, .source = source, .uki = std::move(*uki)};
+        if (auto c = read(slot)) {
+            c->source = source;
+            return c;
         }
     }
     return std::nullopt;
@@ -354,7 +402,8 @@ auto HostBooter::prepare(const std::optional<proto::ImageDigest>& failed)
     }
     provisioning->mailbox = _config.mailbox;
     provisioning->cell_id = _config.cell_id;
-    if (auto ok = _write(choice->uki, *provisioning); !ok) {
+    provisioning->profile_sha256 = _images->slot(choice->slot)->profile;
+    if (auto ok = _write(choice->uki, *provisioning, choice->profile); !ok) {
         return std::unexpected(HostBootFailure{.error = HostBootError::boot_disk,
                                                .boot_disk = ok.error(),
                                                .fetch_error = {},
@@ -395,7 +444,8 @@ auto HostBooter::resume() -> std::optional<HostBoot> {
         return std::nullopt;
     }
     const auto& held = _images->slot(boot->slot);
-    if (!held || held->descriptor.digest != boot->digest) {
+    if (!held || held->descriptor.digest != boot->digest ||
+        held->profile != boot->provisioning.profile_sha256) {
         return std::nullopt;
     }
     boot->resumed = true;

@@ -22,6 +22,7 @@
 
 #include "helm/flash.hpp"
 #include "helm/image_cache.hpp"
+#include "helm/model_profile.hpp"
 #include "helm/sealed_store.hpp"
 #include "helm/store_anchor.hpp"
 #include "proto/host_image.hpp"
@@ -81,6 +82,22 @@ auto descriptor(std::span<const std::byte> img, std::uint64_t version = 1,
     auto f = proto::encode_host_image(h);
     BOOST_REQUIRE(f.has_value());
     return *f;
+}
+
+// A model profile for `release`, signed as FakeVerifier accepts.
+auto profile(std::uint64_t release, const std::string& hull = "server-id partition\n",
+             std::byte sig = good_sig) -> std::vector<std::byte> {
+    auto p = helm::build_model_profile(
+        {.model = "r640", .release = release, .key_id = 1, .hull = hull, .helm = {}, .card = {}});
+    BOOST_REQUIRE(p.has_value());
+    proto::Ed25519Signature s{};
+    s.fill(sig);
+    proto::set_model_profile_signature(*p, s);
+    return *p;
+}
+
+auto profile_digest(std::span<const std::byte> p) -> proto::ImageDigest {
+    return digest_of(p);
 }
 
 struct Fixture {
@@ -255,7 +272,8 @@ BOOST_FIXTURE_TEST_CASE(malformed_slots_are_faults_not_images, Fixture) {
                             helm::ImageCache::encode_slot(
                                 {.descriptor = *proto::decode_host_image(descriptor(b)),
                                  .frame = descriptor(b),
-                                 .chunks = {digest_of(b)}}))
+                                 .chunks = {digest_of(b)},
+                                 .profile = {}}))
                       .has_value());
     reopen();
     // The LKG does not decode, and a previous image without an LKG is
@@ -269,15 +287,98 @@ BOOST_AUTO_TEST_CASE(slot_encoding_is_strict) {
     const auto a = image(1, helm::image_chunk_size + 1);
     helm::CachedImage img{.descriptor = *proto::decode_host_image(descriptor(a)),
                           .frame = descriptor(a),
-                          .chunks = {digest_of(a), digest_of(a)}};
+                          .chunks = {digest_of(a), digest_of(a)},
+                          .profile = {}};
     const auto bytes = helm::ImageCache::encode_slot(img);
     const auto back = helm::ImageCache::decode_slot(bytes);
     BOOST_REQUIRE(back.has_value());
     BOOST_TEST((back->chunks == img.chunks));
+    BOOST_TEST(!back->profile.has_value());
+    // host-model-profiles task 5: a profile digest after the list.
+    auto with = img;
+    with.profile = digest_of(image(9, 10));
+    const auto profiled = helm::ImageCache::encode_slot(with);
+    BOOST_TEST(profiled.size() == bytes.size() + 32U);
+    const auto again = helm::ImageCache::decode_slot(profiled);
+    BOOST_REQUIRE(again.has_value());
+    BOOST_TEST((again->profile == with.profile));
+    with.profile = proto::ImageDigest{};  // all zero names nothing
+    BOOST_TEST(!helm::ImageCache::decode_slot(helm::ImageCache::encode_slot(with)));
+    BOOST_TEST(!helm::ImageCache::decode_slot(std::span{profiled}.first(profiled.size() - 1)));
     BOOST_TEST(!helm::ImageCache::decode_slot(std::span{bytes}.first(bytes.size() - 1)));
     img.chunks.pop_back();  // one chunk short for the size
     BOOST_TEST(!helm::ImageCache::decode_slot(helm::ImageCache::encode_slot(img)));
     BOOST_TEST(helm::ImageCache::chunk_object(digest_of(a)).size() == 11U + 32U);
+}
+
+// host-model-profiles task 5: a slot keeps the profile its image boots
+// with; it moves with the image through promotion, is shared and dropped
+// like a chunk, and survives a power cycle.
+BOOST_FIXTURE_TEST_CASE(a_profile_goes_with_its_image, Fixture) {
+    const auto a = image(1, 3000);
+    const auto pa = profile(1);
+    const auto pb = profile(1, "server-id partition\nallow 8086:1572\n");
+    BOOST_REQUIRE(cache->stage(descriptor(a, 1), a, pa, profile_digest(pa)).has_value());
+    BOOST_REQUIRE(cache->promote(digest_of(a)).has_value());
+    BOOST_TEST((cache->slot(ImageSlot::lkg)->profile == profile_digest(pa)));
+    BOOST_TEST(chunks_in_store() == 2U);  // the image's one chunk and the profile
+    reopen();
+    BOOST_TEST((cache->slot(ImageSlot::lkg)->profile == profile_digest(pa)));
+    BOOST_TEST((cache->read_profile(ImageSlot::lkg).value() == pa));
+    BOOST_TEST((cache->find(digest_of(a), std::nullopt) == std::nullopt));
+
+    // The same image with a new profile: no image bytes, its chunks shared.
+    BOOST_REQUIRE(cache->stage(descriptor(a, 1), {}, pb, profile_digest(pb)).has_value());
+    BOOST_TEST((cache->find(digest_of(a), profile_digest(pb)) == ImageSlot::staged));
+    BOOST_TEST((cache->find(digest_of(a), profile_digest(pa)) == ImageSlot::lkg));
+    BOOST_TEST(chunks_in_store() == 3U);
+    // keep_image names only the image: the staged copy, the one booted,
+    // is kept, and the old profile becomes previous.
+    BOOST_TEST(cache->promote(digest_of(a)).value());
+    BOOST_TEST((cache->slot(ImageSlot::lkg)->profile == profile_digest(pb)));
+    BOOST_TEST((cache->slot(ImageSlot::previous)->profile == profile_digest(pa)));
+    BOOST_TEST(!cache->slot(ImageSlot::staged).has_value());
+    BOOST_TEST(!cache->promote(digest_of(a)).value());
+
+    // A new release with no profile pushes the old profile out.
+    const auto b = image(2, 3000);
+    stage(b, 2);
+    BOOST_REQUIRE(cache->promote(digest_of(b)).has_value());
+    BOOST_TEST(chunks_in_store() == 3U);  // b, a, pb
+    BOOST_TEST((cache->read_profile(ImageSlot::lkg).value().empty()));
+    BOOST_TEST((cache->read_profile(ImageSlot::previous).value() == pb));
+}
+
+BOOST_FIXTURE_TEST_CASE(a_profile_is_checked_when_stored_and_read, Fixture) {
+    const auto a = image(1, 3000);
+    const auto pa = profile(1);
+    // Not the one assigned, another release's, or not signed.
+    auto other = profile_digest(pa);
+    other[0] ^= std::byte{1};
+    BOOST_TEST((cache->stage(descriptor(a, 1), a, pa, other).error() == ImageError::bad_profile));
+    const auto p2 = profile(2);
+    BOOST_TEST((cache->stage(descriptor(a, 1), a, p2, profile_digest(p2)).error() ==
+                ImageError::profile_release));
+    const auto unsigned_profile = profile(1, "server-id partition\n", std::byte{0});
+    BOOST_TEST(
+        (cache->stage(descriptor(a, 1), a, unsigned_profile, profile_digest(unsigned_profile))
+             .error() == ImageError::bad_profile));
+    // An assignment naming a profile with none given.
+    BOOST_TEST((cache->stage(descriptor(a, 1), a, {}, profile_digest(pa)).error() ==
+                ImageError::bad_profile));
+    // No image bytes for an image no slot holds.
+    BOOST_TEST((cache->stage(descriptor(a, 1), {}, pa, profile_digest(pa)).error() ==
+                ImageError::size_mismatch));
+    BOOST_TEST(chunks_in_store() == 0U);
+
+    BOOST_REQUIRE(cache->stage(descriptor(a, 1), a, pa, profile_digest(pa)).has_value());
+    // A profile chunk changed in the store, or gone, is not booted.
+    auto bad = pa;
+    bad.back() ^= std::byte{1};
+    BOOST_REQUIRE(store->put(helm::ImageCache::chunk_object(profile_digest(pa)), bad).has_value());
+    BOOST_TEST(!cache->read_profile(ImageSlot::staged).has_value());
+    BOOST_REQUIRE(store->remove(helm::ImageCache::chunk_object(profile_digest(pa))).has_value());
+    BOOST_TEST((cache->read_profile(ImageSlot::staged).error() == ImageError::corrupt));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

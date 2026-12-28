@@ -34,6 +34,20 @@
 // cut leaves either the old slot or the new one. A chunk no slot names is
 // removed in the same commit that drops its last reference.
 //
+// A slot may also hold the model profile its image boots with
+// (.kiro/specs/host-model-profiles/ task 5): the profile's SHA-256
+// follows the chunk list, and the profile itself is kept as one more
+// chunk object named by that digest, so it is shared and dropped exactly
+// as image chunks are. A profile goes with its image through promotion,
+// so the LKG boots with the profile it was kept with, never the
+// assignment's newer one (which names a different release):
+//
+//   ... chunk digests | profile_sha256 [32] (present only with a profile)
+//
+// The same image may sit in two slots with different profiles (the
+// controller moved the host to a re-signed profile of the same release):
+// find() then needs the profile too.
+//
 // Every image is checked when it is stored (stage) and again, from the
 // chunks read back, before it is booted (read): the descriptor's
 // signature under an image key, kind hull, the exact size, and the SHA-256
@@ -79,6 +93,8 @@ enum class ImageError : std::uint8_t {
     corrupt,          // a slot object or chunk in the store is malformed or missing
     store,            // the sealed store failed (store_error() says how)
     crypto,           // OpenSSL failed
+    bad_profile,      // the model profile does not verify, or is not the expected one
+    profile_release,  // the profile was built for another release than the image
 };
 
 [[nodiscard]] auto to_string(ImageError e) noexcept -> const char*;
@@ -87,6 +103,7 @@ struct CachedImage {
     proto::HostImage descriptor;
     std::vector<std::byte> frame;  // the descriptor's exact encoding
     std::vector<proto::ImageDigest> chunks;
+    std::optional<proto::ImageDigest> profile;  // the model profile's SHA-256, if any
 };
 
 class ImageCache {
@@ -104,7 +121,14 @@ public:
     // Checks `frame` and `image` and stores them as the staged image,
     // replacing any staged one. An image already in a slot is not
     // stored twice: staging the LKG's digest only points staged at it.
-    auto stage(std::span<const std::byte> frame, std::span<const std::byte> image)
+    // `profile`, if not empty, is the model profile the image boots
+    // with: it must verify under an image key, be `profile_sha256` when
+    // that is given, and be built for the descriptor's image_version.
+    // `image` may be empty when a slot already holds the descriptor's
+    // image (only the profile is new).
+    auto stage(std::span<const std::byte> frame, std::span<const std::byte> image,
+               std::span<const std::byte> profile = {},
+               const std::optional<proto::ImageDigest>& profile_sha256 = std::nullopt)
         -> std::expected<void, ImageError>;
 
     // keep_image: makes the image with `digest` (in any slot) the LKG and
@@ -117,12 +141,21 @@ public:
 
     // The slot's image bytes, checked again (Requirement 2.5).
     [[nodiscard]] auto read(ImageSlot slot) -> std::expected<std::vector<std::byte>, ImageError>;
+    // The slot's model profile, checked again (digest, signature,
+    // release); empty when the slot holds none.
+    [[nodiscard]] auto read_profile(ImageSlot slot)
+        -> std::expected<std::vector<std::byte>, ImageError>;
 
     [[nodiscard]] auto slot(ImageSlot s) const noexcept -> const std::optional<CachedImage>&;
     // The slot's digest, all zero if it holds nothing.
     [[nodiscard]] auto digest(ImageSlot s) const noexcept -> proto::ImageDigest;
     // The slot holding `digest`, preferring lkg, then staged, then previous.
     [[nodiscard]] auto find(const proto::ImageDigest& digest) const noexcept
+        -> std::optional<ImageSlot>;
+    // The slot holding `digest` with exactly `profile` (none = a slot
+    // with no profile), in the same order.
+    [[nodiscard]] auto find(const proto::ImageDigest& digest,
+                            const std::optional<proto::ImageDigest>& profile) const noexcept
         -> std::optional<ImageSlot>;
 
     [[nodiscard]] auto faults() const noexcept -> std::uint32_t { return _faults; }
@@ -137,6 +170,10 @@ public:
 private:
     [[nodiscard]] auto check(std::span<const std::byte> frame) const
         -> std::expected<proto::HostImage, ImageError>;
+    [[nodiscard]] auto check_profile(std::span<const std::byte> profile,
+                                     const proto::ImageDigest& expected,
+                                     std::uint64_t release) const
+        -> std::expected<void, ImageError>;
     // Commits the slot changes in `next`, adding `new_chunks` and removing
     // chunks no slot names any more.
     auto commit(const std::array<std::optional<CachedImage>, 3>& next,

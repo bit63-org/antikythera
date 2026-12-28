@@ -14,6 +14,7 @@
 #include "objstore/image_manifest.hpp"
 #include "proto/host_image.hpp"
 #include "proto/host_release.hpp"
+#include "proto/model_profile.hpp"
 
 namespace ak::helm {
 
@@ -235,6 +236,31 @@ auto release_fetch(std::vector<BootStore> stores, const RecordVerifier* image_ke
             return std::unexpected(FetchError::not_found);
         }
         return Fetch{stores, image_keys, stats, image, deadline}.run();
+    };
+}
+
+auto profile_fetch(std::vector<BootStore> stores) -> ProfileFetch {
+    return [stores = std::move(stores)](
+               const proto::ImageDigest& digest,
+               Deadline deadline) -> std::expected<std::vector<std::byte>, FetchError> {
+        const auto key = proto::model_profile_key(digest);
+        Failure failure;
+        for (const auto& s : stores) {
+            auto bytes = s.store->get(keyed(s, key), proto::max_model_profile_size, deadline);
+            if (!bytes) {
+                if (bytes.error() == FetchError::timed_out) {
+                    return std::unexpected(FetchError::timed_out);
+                }
+                failure.note(bytes.error());
+                continue;
+            }
+            if (!digest_matches(*bytes, digest)) {
+                failure.note(FetchError::corrupt);
+                continue;
+            }
+            return std::move(*bytes);
+        }
+        return std::unexpected(failure.error());
     };
 }
 

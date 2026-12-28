@@ -21,9 +21,10 @@
 // cannot pick its own floor without changing its measurement.
 //
 // Layout (little-endian; 0x20 bytes in version 1, 0x28 in version 2,
-// 0x28 plus the layout's length in version 3):
+// 0x28 plus the layout's length in version 3, 0x48 plus the layout's
+// length in version 4):
 //   0x00  magic           u32  'AKPV'
-//   0x04  version         u16  frame format version (1 or 2)
+//   0x04  version         u16  frame format version (1 to 4)
 //   0x06  mailbox         u8   MailboxTransport: how hull reaches helm's
 //                              mailbox on this boot (dpu-profiles
 //                              Requirement 1, task 1); 0, BAR0, is what
@@ -49,6 +50,21 @@
 //                              in '\n', as kythira's metal registry
 //                              renders them; hull/service_vm_config.hpp
 //                              parses them
+//   version 4 only (version 3's head, then):
+//   0x24  layout_length   u16  as version 3, but 0 (no layout) is allowed
+//   0x28  profile_sha256  [32] SHA-256 of the model profile that follows
+//                              the frame (proto/model_profile.hpp); never
+//                              all zero
+//   0x48  layout          [layout_length] as version 3
+//
+// Version 4 names the host's model profile
+// (.kiro/specs/host-model-profiles/ Requirement 3): the record holding
+// what used to be baked into the image as /etc/hull/hull.conf. The frame
+// is measured into PCR 15 as before, and the profile is bound to it by
+// this digest, so the PCR a host quotes covers which profile it booted
+// without the profile being measured itself. Every frame that carries a
+// profile is version 4; versions 1 to 3 mean "no profile", which only a
+// build with a baked-in hull.conf accepts (hull/model_profile.hpp).
 //
 // A server with no cell configured gets version 1, so its frame (and the
 // PCR it is measured into) is exactly what it was before cells existed.
@@ -83,6 +99,7 @@
 
 #include "common/wire.hpp"
 #include "proto/codec.hpp"
+#include "proto/standing_set.hpp"
 
 namespace ak::proto {
 
@@ -92,13 +109,15 @@ inline constexpr std::uint16_t provisioning_cell_version = 2;
 inline constexpr std::size_t provisioning_size = 0x20;       // version 1
 inline constexpr std::size_t provisioning_cell_size = 0x28;  // version 2
 inline constexpr std::uint16_t provisioning_layout_version = 3;
+inline constexpr std::uint16_t provisioning_profile_version = 4;
+inline constexpr std::size_t provisioning_profile_size = 0x48;  // version 4, before its layout
 inline constexpr std::size_t provisioning_version_offset = 4;
 inline constexpr std::size_t provisioning_layout_length_offset = 0x24;
 // The longest layout a frame carries: two service VMs' lines with room to
 // spare (kythira's own limits allow more, but a layout past this is
 // refused here rather than truncated).
 inline constexpr std::size_t max_layout_size = 2048;
-inline constexpr std::size_t max_provisioning_size = provisioning_cell_size + max_layout_size;
+inline constexpr std::size_t max_provisioning_size = provisioning_profile_size + max_layout_size;
 inline constexpr std::uint8_t provisioning_flag_cell = 0x01;
 
 // Values are part of the frame: never renumber.
@@ -118,6 +137,8 @@ struct Provisioning {
     MailboxTransport mailbox{MailboxTransport::bar0};
     std::optional<std::uint32_t> cell_id{};  // version 2 when set
     std::string layout{};                    // version 3 when non-empty
+    // Version 4 when set: the model profile's SHA-256.
+    std::optional<ImageDigest> profile_sha256{};
     friend auto operator==(const Provisioning&, const Provisioning&) -> bool = default;
 };
 
@@ -126,6 +147,8 @@ struct Provisioning {
 // it. A version 3 head must hold provisioning_cell_size bytes for its
 // layout's length to be read; with fewer, or with a length out of range,
 // the size is provisioning_cell_size, so decoding reports that too.
+// Version 4 likewise, with provisioning_profile_size (and a length of 0
+// allowed).
 [[nodiscard]] inline auto provisioning_frame_size(std::span<const std::byte> head) noexcept
     -> std::size_t {
     wire::Reader r{head.subspan(std::min(head.size(), provisioning_version_offset))};
@@ -133,13 +156,18 @@ struct Provisioning {
     if (version == provisioning_cell_version) {
         return provisioning_cell_size;
     }
-    if (version == provisioning_layout_version) {
-        wire::Reader l{head.subspan(std::min(head.size(), provisioning_layout_length_offset))};
-        const auto length = l.le16().value_or(0);
-        if (length == 0 || length > max_layout_size) {
-            return provisioning_cell_size;
+    if (version == provisioning_layout_version || version == provisioning_profile_version) {
+        const bool v4 = version == provisioning_profile_version;
+        const std::size_t fixed = v4 ? provisioning_profile_size : provisioning_cell_size;
+        if (head.size() < provisioning_cell_size) {
+            return fixed;
         }
-        return provisioning_cell_size + length;
+        wire::Reader l{head.subspan(provisioning_layout_length_offset)};
+        const auto length = l.le16().value_or(0);
+        if ((length == 0 && !v4) || length > max_layout_size) {
+            return fixed;
+        }
+        return fixed + length;
     }
     return provisioning_size;
 }
@@ -165,6 +193,9 @@ namespace detail {
     }
     if (p.layout.size() > max_layout_size) {
         return std::unexpected(DecodeError::bad_service_vm);
+    }
+    if (p.profile_sha256 && detail::all_zero(*p.profile_sha256)) {
+        return std::unexpected(DecodeError::bad_model_profile);
     }
     if (!p.layout.empty()) {
         const bool text = std::ranges::all_of(
@@ -205,7 +236,8 @@ namespace detail {
     if (version == provisioning_cell_version) {
         p.cell_id = r.le32().value_or(0);
         zero = zero && r.le32().value_or(1) == 0;
-    } else if (version == provisioning_layout_version) {
+    } else if (version == provisioning_layout_version || version == provisioning_profile_version) {
+        const bool v4 = version == provisioning_profile_version;
         const auto cell = r.le32().value_or(0);
         const auto length = r.le16().value_or(0);
         const auto flags = r.u8().value_or(0);
@@ -215,10 +247,16 @@ namespace detail {
         } else {
             zero = zero && cell == 0;
         }
+        if (v4) {
+            ImageDigest d{};
+            std::ranges::copy(r.bytes(image_digest_size).value_or(std::span<const std::byte>{}),
+                              d.begin());
+            p.profile_sha256 = d;
+        }
         // provisioning_frame_size() gave the size from this length, so a
         // length out of range left exactly the head: refused below.
-        layout_ok = length != 0 && length <= max_layout_size;
-        if (layout_ok) {
+        layout_ok = (length != 0 || v4) && length <= max_layout_size;
+        if (layout_ok && length != 0) {
             const auto text = r.bytes(length).value_or(std::span<const std::byte>{});
             p.layout.assign(reinterpret_cast<const char*>(text.data()), text.size());
         }
@@ -227,7 +265,7 @@ namespace detail {
         return std::unexpected(DecodeError::bad_magic);
     }
     if (version != provisioning_version && version != provisioning_cell_version &&
-        version != provisioning_layout_version) {
+        version != provisioning_layout_version && version != provisioning_profile_version) {
         return std::unexpected(DecodeError::bad_version);
     }
     if (!layout_ok) {
@@ -248,13 +286,16 @@ namespace detail {
         return std::unexpected(ok.error());
     }
     std::vector<std::byte> out;
-    const bool layout = !p.layout.empty();
-    out.reserve(layout      ? provisioning_cell_size + p.layout.size()
+    const bool profile = p.profile_sha256.has_value();
+    const bool layout = profile || !p.layout.empty();
+    out.reserve(profile     ? provisioning_profile_size + p.layout.size()
+                : layout    ? provisioning_cell_size + p.layout.size()
                 : p.cell_id ? provisioning_cell_size
                             : provisioning_size);
     wire::Writer w{out};
     w.le32(provisioning_magic);
-    w.le16(layout      ? provisioning_layout_version
+    w.le16(profile     ? provisioning_profile_version
+           : layout    ? provisioning_layout_version
            : p.cell_id ? provisioning_cell_version
                        : provisioning_version);
     w.u8(static_cast<std::uint8_t>(p.mailbox));
@@ -267,6 +308,9 @@ namespace detail {
         w.le16(static_cast<std::uint16_t>(p.layout.size()));
         w.u8(p.cell_id ? provisioning_flag_cell : 0);
         w.u8(0);
+        if (profile) {
+            w.bytes(*p.profile_sha256);
+        }
         w.bytes(std::as_bytes(std::span{p.layout}));
     } else if (p.cell_id) {
         w.le32(*p.cell_id);

@@ -110,6 +110,7 @@ enum class DecodeError : std::uint8_t {
     bad_helm_group,       // helm guest counts, states or images that break their rules
     bad_storage_vm,       // storage VM numbers, counts or interfaces that break their rules
     bad_service_vm,       // a service VM layout, command or result that breaks its rules
+    bad_model_profile,    // a model profile's name, section lengths or digests outside its rules
 };
 
 [[nodiscard]] inline constexpr auto to_string(DecodeError e) noexcept -> const char* {
@@ -272,6 +273,8 @@ enum class DecodeError : std::uint8_t {
             return "storage VM numbers, counts or interfaces outside their rules";
         case DecodeError::bad_service_vm:
             return "service VM layout, command or result breaks its rules";
+        case DecodeError::bad_model_profile:
+            return "model profile name, section lengths or digests outside their rules";
     }
     return "unknown";
 }

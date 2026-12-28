@@ -955,6 +955,11 @@ enum class AttachmentState : std::uint8_t {
     released = 3,         // the guest let go; hull may hot-unplug
     fenced = 4,           // the primary refused this generation
     busy = 5,             // the guest did not let go within the detach timeout
+    // A mirror migration's target (kythira khold task 19): the initiator
+    // now writes to it as well as the source, every write it had yet to
+    // acknowledge included. volume_id names the target. The controller
+    // starts the copy only once every attachment has said so.
+    mirroring = 6,
 };
 
 enum class OpStatus : std::uint8_t {
@@ -1815,7 +1820,7 @@ namespace detail {
     return r == FaultReporter::hold || r == FaultReporter::initiator;
 }
 [[nodiscard]] constexpr auto known(AttachmentState s) noexcept -> bool {
-    return s >= AttachmentState::attached && s <= AttachmentState::busy;
+    return s >= AttachmentState::attached && s <= AttachmentState::mirroring;
 }
 [[nodiscard]] constexpr auto known(OpStatus s) noexcept -> bool {
     return s <= OpStatus::unsupported;

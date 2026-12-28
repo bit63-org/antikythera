@@ -36,6 +36,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -48,6 +49,21 @@
 #include "tls/tls.hpp"
 
 namespace ak::oar::blk {
+
+// One end of a mirror migration (kythira .kiro/specs/khold-block-service/
+// task 19): a hold volume (its ReplicaConfig) or a khold one (its layout).
+struct MirrorEnd {
+    proto::MirrorBackend backend{proto::MirrorBackend::none};
+    std::uint64_t volume_id{0};
+    friend auto operator==(const MirrorEnd&, const MirrorEnd&) -> bool = default;
+};
+
+// What the kept layouts say of a running mirror.
+enum class MirrorOutcome : std::uint8_t {
+    mirroring,  // both ends serve
+    cut_over,   // the target alone serves
+    stop,       // the source alone serves
+};
 
 // Network volume configs (ReplicaConfigs and VolumeLayouts together) a
 // role keeps at once.
@@ -106,8 +122,43 @@ public:
                                        KholdInitiatorConfig khold_initiator) const
         -> std::expected<NetworkAttachment, helm::oar::Status>;
 
+    // The backend for `end` (its kind picks the config or layout), for an
+    // attachment it lists: a mirror migration's second end.
+    [[nodiscard]] auto open_end(MirrorEnd end, std::uint64_t attachment_id,
+                                std::uint32_t generation, const tls::Config& tls,
+                                InitiatorConfig initiator,
+                                KholdInitiatorConfig khold_initiator) const
+        -> std::expected<NetworkAttachment, helm::oar::Status>;
+
+    // Mirror migrations. One end is always khold, and its layout carries
+    // the migration: the target's names the source as its peer
+    // (mirror_target), the source's names the target (mirror_source).
+    //
+    // The end an attachment serving `serving` should add as its mirror
+    // target: a kept layout in phase mirror or copy names it, and the
+    // target's own config or layout lists the attachment at `generation`.
+    [[nodiscard]] auto mirror_target(MirrorEnd serving, std::uint64_t attachment_id,
+                                     std::uint32_t generation) const -> std::optional<MirrorEnd>;
+    // Whether a running mirror goes on. The first khold end's layout that
+    // drops its mirror flag decides: the target's lists the attachment at
+    // cut-over and not at a stop, the source's the other way round
+    // (kythira's Controller::wanted()).
+    [[nodiscard]] auto mirror_outcome(MirrorEnd source, MirrorEnd target,
+                                      std::uint64_t attachment_id, std::uint32_t generation) const
+        -> MirrorOutcome;
+
 private:
     [[nodiscard]] auto room_for(std::uint64_t volume_id) const -> bool;
+    [[nodiscard]] auto open_khold(const proto::VolumeLayout& l, std::uint64_t attachment_id,
+                                  std::uint32_t generation, const tls::Config& tls,
+                                  KholdInitiatorConfig khold_initiator) const
+        -> std::expected<NetworkAttachment, helm::oar::Status>;
+    [[nodiscard]] auto open_hold(const proto::ReplicaConfig& c, std::uint64_t attachment_id,
+                                 std::uint32_t generation, const tls::Config& tls,
+                                 InitiatorConfig initiator) const
+        -> std::expected<NetworkAttachment, helm::oar::Status>;
+    [[nodiscard]] auto lists(MirrorEnd end, std::uint64_t attachment_id,
+                             std::uint32_t generation) const -> bool;
 
     std::uint64_t _server_id;
     VerifyConfig _verify;

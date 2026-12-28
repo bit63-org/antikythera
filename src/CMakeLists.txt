@@ -504,6 +504,7 @@ endif()
 add_library(ak_oar_blk
   oar/blk/file_backend.cpp
   oar/blk/key_slot.cpp
+  oar/blk/mirror_backend.cpp
   oar/blk/request_parser.cpp
   oar/blk/storage_vm_drives.cpp
   oar/blk/storage_vm_net.cpp

@@ -108,6 +108,20 @@
 // function offers virtio-blk DISCARD and WRITE_ZEROES, ranges of at most
 // RoleConfig::max_trim_bytes.
 //
+// Mirror migrations (kythira khold-block-service task 19, Requirement
+// 15.3): every network attachment's function sits on a MirrorBackend
+// (mirror_backend.hpp). When a kept layout puts the attachment's volume in
+// a migration's mirror or copy phase (the khold target's layout naming it
+// as peer, or its own khold layout naming a target) and the target's
+// config or layout lists the same attachment and generation, the role
+// opens the target and starts the mirror, then reports an
+// attachment_status `mirroring` for the target so the controller knows
+// every write now reaches both. The first khold end's layout that drops
+// its mirror flag ends it: cut-over (the target serves on, and becomes the
+// slot's volume) or stop (the target goes). The target follows its own
+// configs and layouts, and its faults are reported under its own volume.
+// The function's geometry, trim included, stays the source's.
+//
 // Faults (kythira khold-block-service Requirement 9.9, closing the
 // take_faults() gap for hold volumes too). poll() takes each network
 // attachment's initiator faults and queues them as reports, which helm
@@ -146,6 +160,7 @@
 #include "oar/blk/image_volumes.hpp"
 #include "oar/blk/lazy_image_backend.hpp"
 #include "oar/blk/khold_volume_backend.hpp"
+#include "oar/blk/mirror_backend.hpp"
 #include "oar/blk/network_configs.hpp"
 #include "oar/blk/network_volume_backend.hpp"
 #include "objstore/object_store.hpp"
@@ -297,6 +312,12 @@ private:
         KholdVolumeBackend* khold{nullptr};      // ... for a khold volume
         std::uint64_t attachment_id{0};          // the network attachment, for reports
         std::uint32_t generation{0};
+        // A network attachment's function backend: one volume, or two
+        // during a mirror migration (kythira khold task 19).
+        MirrorBackend* mirror{nullptr};
+        MirrorEnd target{};                             // the migration's target, if any
+        NetworkVolumeBackend* target_network{nullptr};  // ... a hold volume
+        KholdVolumeBackend* target_khold{nullptr};      // ... a khold volume
     };
 
     explicit BlkRole(RoleConfig config)
@@ -325,6 +346,11 @@ private:
     auto prepare_network(Slot& s, const helm::oar::BlkConfig& cfg) -> helm::oar::Status;
     // The network attachment's backend, hold or khold; null otherwise.
     [[nodiscard]] static auto attached_volume(const Slot& s) -> AttachedVolume*;
+    // Starts, cuts over or stops the slot's mirror migration as the kept
+    // configs and layouts now say (kythira khold task 19).
+    auto follow_mirror(Slot& s) -> void;
+    // Reports that the slot writes to both ends, naming the target.
+    auto report_mirroring(const Slot& s) -> void;
     // Grows the slot's function to the backend's capacity, if larger.
     [[nodiscard]] static auto follow_capacity(Slot& s, const AttachedVolume& v) -> bool;
     // Puts `f` behind the slot's transport (the placeholder back on failure).

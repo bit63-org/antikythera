@@ -231,18 +231,24 @@ function nic net1
 - `expect`: what the in-L1 check looks for
 
 ```bash
-harbor/placement.sh                               # combined.topo, then split.topo
+harbor/placement.sh                               # combined, split, then two-server
 harbor/placement.sh harbor/topologies/split.topo  # one file
+harbor/placement.sh harbor/topologies/three-server.topo
 harbor/placement.sh --keep my.topo                # leave it running afterwards
 ```
 
-For each file, `placement.sh` renders the server, makes throwaway TLS and
-controller keys, and runs `ak-helm --check` and then `ak-helm`. helm powers
-the board processes, serves the mailbox and releases L1. The run then
-checks:
+For each file, `placement.sh` brings up the datacenter network (below),
+renders every server, makes throwaway TLS and controller keys, and runs
+`ak-helm --check` and then one `ak-helm` per server, side by side. helm
+powers the board processes inside its server's namespace, serves the
+mailbox and releases L1. The run then checks:
 
 - **L0:** helm booted every data-plane slot with none faulted, and there
-  is one board process per board, with one VTEP per network role
+  is one board process per board, with one VTEP per network role; every
+  board runs in its server's namespace, and each VTEP listens at its own
+  address on port 6081
+- **datacenter:** from every server, every address of every other server
+  answers over `br-dc` (`dcnet.sh check`)
 - **L1** (`l1/topology-check.sh`): every function is at the port and
   function number the topology gives, with its PCI ID, alone in its IOMMU
   group; `hull-init` accepts the rendered `hull.conf` and inventories
@@ -253,9 +259,43 @@ started is still running. Every vfio-user function carries an ACS
 capability (libvfio-user patch 0002), so the functions of a multi-function
 board get IOMMU groups of their own. Without it, hull refuses a combined
 board. The host needs `ak-helm`, `ak-oar-net`,
-`ak-oar-blk` and `hull-init` built with `-DAK_VFIO_USER=ON`. Until task 7
-adds network namespaces, each topology runs one server, and every VTEP is
-`::1` on a port of its own.
+`ak-oar-blk` and `hull-init` built with `-DAK_VFIO_USER=ON`.
+
+## The datacenter network: several servers
+
+`dcnet.sh` gives each server of a topology a network namespace of its own,
+joined by a bridge, `br-dc`, that stands in for the datacenter network
+(task 7). `topology.py dc-plan FILE` picks the addresses, all on the ULA
+prefix `fd61:6b68:6172::/64`:
+
+| Address | Who |
+|---|---|
+| `::ff:1` | the datacenter itself, on `br-dc` |
+| `::N:1` | server N (its place in the topology file, from 1) |
+| `::N:(10+slot)` | the network role on that slot of server N: its VTEP, on port 6081 |
+
+```bash
+harbor/dcnet.sh up $(harbor/topology.py dc-plan harbor/topologies/three-server.topo)
+harbor/dcnet.sh check                       # every server pings every other one
+harbor/dcnet.sh exec srv2 -- ip -6 addr     # run something in srv2's namespace
+harbor/dcnet.sh down
+```
+
+Every board process of a server runs in that server's namespace: the
+rendered `helm.conf` starts each one through `dcnet.sh exec`, which execs
+it there, so helm still holds the board's own PID. helm, the L1 QEMU and
+the controller link stay on L0's own network: only the data plane crosses
+`br-dc`. The bridge sits in a namespace of its own too, so nothing on the
+host's network changes and `down` (or killing the `sleep` processes that
+hold the namespaces) leaves nothing behind.
+
+As an ordinary user the namespaces belong to an unprivileged user
+namespace (the board processes are root only inside it); as root they are
+plain network namespaces. Ubuntu 24.04 refuses unprivileged user
+namespaces their capabilities by default, so there run as root, or set
+`kernel.apparmor_restrict_unprivileged_userns=0`. `dcnet.sh probe` and
+`check-host.sh` say which applies. Addresses are added with `nodad`, so a
+VTEP can bind the moment `up` returns.
 
 ## bluefield2 mode: the card as a VM
 

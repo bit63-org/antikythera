@@ -214,19 +214,24 @@ auto EfivarfsVariables::write(std::string_view name, std::span<const std::byte> 
     struct statfs fs{};
     const bool efivarfs =
         ::statfs(_dir.c_str(), &fs) == 0 && static_cast<unsigned long>(fs.f_type) == efivarfs_magic;
+    // efivarfs marks every variable it does not know as removable (the
+    // Boot entries, BootOrder, BootNext) immutable, so a vendor variable
+    // such as AkPlacement can be rewritten only once the flag is off, and
+    // an immutable file does not even open for writing: the flag comes
+    // off through a read-only descriptor first. Not every file system has
+    // the flags; that is no error.
+    if (const int ro = ::open(path(name).c_str(), O_RDONLY | O_CLOEXEC); ro >= 0) {
+        int flags = 0;
+        if (::ioctl(ro, FS_IOC_GETFLAGS, &flags) == 0 && (flags & FS_IMMUTABLE_FL) != 0) {
+            flags &= ~FS_IMMUTABLE_FL;
+            (void)::ioctl(ro, FS_IOC_SETFLAGS, &flags);
+        }
+        ::close(ro);
+    }
     const int fd =
         ::open(path(name).c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | (efivarfs ? 0 : O_TRUNC), 0644);
     if (fd < 0) {
         return std::unexpected(EfiError::io);
-    }
-    // efivarfs marks every variable it does not know as removable (the
-    // Boot entries, BootOrder, BootNext) immutable, so a vendor variable
-    // such as AkPlacement can be rewritten only once the flag is off.
-    // Not every file system has the flags; that is no error.
-    int flags = 0;
-    if (::ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0 && (flags & FS_IMMUTABLE_FL) != 0) {
-        flags &= ~FS_IMMUTABLE_FL;
-        (void)::ioctl(fd, FS_IOC_SETFLAGS, &flags);
     }
     const auto n = ::write(fd, out.data(), out.size());
     const bool ok = n == static_cast<ssize_t>(out.size());

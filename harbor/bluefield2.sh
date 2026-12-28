@@ -235,8 +235,10 @@ cmd_prepare() {
         boot_name="BOOTX64.EFI"
         [[ -w /dev/kvm ]] && accel="kvm"
     else
-        fw_code="$(first_file /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/AAVMF/AAVMF_CODE.ms.fd)" ||
-            die "AAVMF not found (apt install qemu-efi-aarch64)"
+        # The Secure Boot build: Ubuntu's AAVMF_CODE.fd is the one without,
+        # which boots anything whatever db holds.
+        fw_code="$(first_file /usr/share/AAVMF/AAVMF_CODE.secboot.fd /usr/share/edk2/aarch64/QEMU_EFI.secboot.fd)" ||
+            die "AAVMF with Secure Boot not found (apt install qemu-efi-aarch64)"
         fw_vars="$(first_file /usr/share/AAVMF/AAVMF_VARS.fd)" || die "AAVMF variables not found"
         boot_name="BOOTAA64.EFI"
     fi
@@ -519,6 +521,10 @@ cmd_smoke() {
     cmd_up
     cmd_power on
     wait_console card "ak-card-init: started helm"
+    # The kernel's own word, so a firmware that does not enforce Secure
+    # Boot fails here rather than in the faults' corrupted slots.
+    grep -aq "secureboot: Secure boot enabled" "${run}/card-console.log" ||
+        die "card: the kernel booted without Secure Boot (see ${run}/card-console.log)"
     log "card: booted its eMMC under Secure Boot to helm"
     grep -aq "running as a combined card" "${run}/card-console.log" ||
         die "the card did not start in the combined placement"

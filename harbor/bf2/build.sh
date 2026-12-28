@@ -37,11 +37,16 @@
 # then prints the `harbor/bluefield2.sh prepare` arguments that use them.
 #
 # Usage: harbor/bf2/build.sh --arch x86_64|arm64 --bin-dir DIR --linux-src DIR
-#            --out DIR [--sysroot DIR] [--pack PATH] [--hull DIR] [-j N]
+#            --out DIR [--sysroot DIR] [--pack PATH] [--stub EFI_STUB] [--hull DIR] [-j N]
 #   --bin-dir  the build tree's src/ for --arch (ak-helm, ak-card-init,
 #              ak-card-install, ak-card-pack)
 #   --sysroot  --arch's libraries and mkfs.fat (default /)
 #   --pack     a native ak-card-pack when --bin-dir is a cross build
+#   --stub     systemd's EFI stub for --arch (default the build host's
+#              /usr/lib/systemd/boot/efi/linux{x64,aa64}.efi.stub)
+# An arm64 card built on a host without arm64 tools (an amd64 host: its
+# systemd-boot-efi has no aa64 stub, its mkfs.fat and mke2fs are amd64)
+# takes them from OUT/arm64-tools, fetched by bf2/fetch-arm64-tools.sh.
 #   --hull     an x86_64 build tree's src/: also build the host's hull
 #              image, with hull-init and hull-agent rebuilt in OUT/hull-build
 #              from that tree's compiler and build type plus harbor's
@@ -52,7 +57,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=harbor/lib.sh
 source "${here}/../lib.sh"
 
-arch="" bin_dir="" linux="" out="" sysroot="/" pack="" hull_bin="" jobs="$(nproc)"
+arch="" bin_dir="" linux="" out="" sysroot="/" pack="" stub="" hull_bin="" jobs="$(nproc)"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --arch) arch="$2"; shift 2 ;;
@@ -61,6 +66,7 @@ while [[ $# -gt 0 ]]; do
         --out) out="$2"; shift 2 ;;
         --sysroot) sysroot="$2"; shift 2 ;;
         --pack) pack="$2"; shift 2 ;;
+        --stub) stub="$2"; shift 2 ;;
         --hull) hull_bin="$2"; shift 2 ;;
         -j) jobs="$2"; shift 2 ;;
         -h | --help) usage_from_header "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -68,8 +74,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 case "${arch}" in
-    x86_64) image="arch/x86/boot/bzImage" ;;
-    arm64) image="arch/arm64/boot/Image" ;;
+    x86_64) image="arch/x86/boot/bzImage" efi_arch=x64 ;;
+    arm64) image="arch/arm64/boot/Image" efi_arch=aa64 ;;
     *) die "--arch x86_64|arm64" ;;
 esac
 [[ -d "${bin_dir}" && -d "${linux}" && -n "${out}" ]] || die "--bin-dir, --linux-src and --out are required"
@@ -80,9 +86,13 @@ if [[ ! -f "${out}/db.key" ]]; then
     openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=harbor bluefield2 db" \
         -keyout "${out}/db.key" -out "${out}/db.crt" 2>/dev/null
 fi
+# The arm64 card kernel is the BlueField's; harbor's card VM is QEMU's
+# virt machine, whose disk and ports are virtio.
+vm_fragment=()
+[[ "${arch}" == arm64 ]] && vm_fragment=(--fragment "${REPO_DIR}/harbor/kernel/card-vm-arm64.config")
 for variant in card card-installer; do
     "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --variant "${variant}" --arch "${arch}" \
-        --out "${out}/kernel-${variant#card-}" --build -j "${jobs}"
+        --out "${out}/kernel-${variant#card-}" --build -j "${jobs}" "${vm_fragment[@]+"${vm_fragment[@]}"}"
 done
 # --- the card's helm --------------------------------------------------------
 # Throwaway PKI. The card VM reaches ak-bmc-sim at 10.0.2.100:443 and a
@@ -226,16 +236,28 @@ boot-layer /etc/ak/boot-layer.conf
 ${data_slot}
 ${split_conf}
 CONF
-pack_args=()
-[[ -n "${pack}" ]] && pack_args=(--pack "${pack}")
+image_args=()
+[[ -n "${pack}" ]] && image_args=(--pack "${pack}")
+installer_args=()
+host_stub="/usr/lib/systemd/boot/efi/linux${efi_arch}.efi.stub"
+if [[ "${arch}" == arm64 && "$(uname -m)" != aarch64 ]]; then
+    tools="${out}/arm64-tools"
+    [[ -f "${tools}/usr/sbin/mke2fs" ]] || "${here}/fetch-arm64-tools.sh" --out "${tools}"
+    [[ -f "${host_stub}" ]] || host_stub="${tools}${host_stub}"
+    installer_args=(--mkfs-fat "${tools}/usr/sbin/mkfs.fat" --mke2fs "${tools}/usr/sbin/mke2fs")
+fi
+stub="${stub:-${host_stub}}"
+[[ -f "${stub}" ]] || die "no EFI stub for ${arch}: ${stub} (pass --stub)"
+image_args+=(--stub "${stub}")
+installer_args+=(--stub "${stub}")
 "${REPO_DIR}/card/build-image.sh" --arch "${arch}" --bin-dir "${bin_dir}" --sysroot "${sysroot}" \
     --out "${out}/image" --kernel "${out}/kernel-card/${image}" --helm-conf "${out}/helm.conf" \
     --init-extra "${out}/init-extra.conf" --overlay "${overlay}" \
-    --key "${out}/db.key" --cert "${out}/db.crt" "${pack_args[@]+"${pack_args[@]}"}" \
+    --key "${out}/db.key" --cert "${out}/db.crt" "${image_args[@]+"${image_args[@]}"}" \
     "${extra_bins[@]+"${extra_bins[@]}"}"
 "${REPO_DIR}/card/build-installer.sh" --arch "${arch}" --bin-dir "${bin_dir}" --sysroot "${sysroot}" \
     --image-dir "${out}/image" --kernel "${out}/kernel-installer/${image}" --out "${out}/installer" \
-    --key "${out}/db.key" --cert "${out}/db.crt" -- --disk /dev/vda
+    --key "${out}/db.key" --cert "${out}/db.crt" "${installer_args[@]}" -- --disk /dev/vda
 # The update: the same image with a file of its own in the root, so its
 # root hash, UKIs and container digest all differ from the installed one.
 rm -rf "${out}/overlay-update"
@@ -244,7 +266,7 @@ printf 'update\n' >"${out}/overlay-update/etc/ak/harbor-image"
 "${REPO_DIR}/card/build-image.sh" --arch "${arch}" --bin-dir "${bin_dir}" --sysroot "${sysroot}" \
     --out "${out}/image-update" --kernel "${out}/kernel-card/${image}" --helm-conf "${out}/helm.conf" \
     --init-extra "${out}/init-extra.conf" --overlay "${out}/overlay-update" \
-    --key "${out}/db.key" --cert "${out}/db.crt" "${pack_args[@]+"${pack_args[@]}"}" \
+    --key "${out}/db.key" --cert "${out}/db.crt" "${image_args[@]+"${image_args[@]}"}" \
     "${extra_bins[@]+"${extra_bins[@]}"}"
 # --- the host's hull image -------------------------------------------------
 # hull-init asks the card's helm for its provisioning frame over the

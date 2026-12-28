@@ -146,8 +146,12 @@ because its answers decide details in them.
     refuses while a guest runs; helm restart in place with guests
     running in both placements, with no interruption of guest traffic
   - _Requirements: 8.1-8.5_
-  - Built 2026-12-28 (open until both PRs' harbor runs pass):
-    - helm restarted in place keeps running guests (AK #350): a data
+  - Built 2026-12-28 in AK #350. Its harbor run 9 on the bit63 harbor
+    runner (KVM) passed `split` and `hull-boot --guests --migrate --load`:
+    the same guests in the combined placement, the split one and
+    combined again, each with the drain and a helm crash under them.
+    The task stays open for the items under Open below.
+    - helm restarted in place keeps running guests: a data
       role reports the functions that still serve a VM (OarLink
       `held_functions`, vendor type 0x2A; oar-net answers, block roles
       do not yet, so theirs are still cleaned), helm adopts them as
@@ -171,6 +175,12 @@ because its answers decide details in them.
       TCG). `hull-boot --guests --migrate` runs the guests in each
       placement: same MACs and addresses, drain, and a helm restart over
       the cable.
+    - Found by harbor run 8: a restarted helm ran its boot path again,
+      spending a new boot epoch and restarting its mailbox numbering, so
+      the running hull's answers were dropped (destroy-vm timed out).
+      helm now keeps the boot it prepared in `/run/ak-helm/host-boot`
+      and resumes it after a restart in place (design.md, "Restart in
+      place").
     - Found while building it: helm could create AkPlacement but not
       rewrite it on efivarfs, because an immutable variable does not open
       for writing. The flag now comes off through a read-only descriptor

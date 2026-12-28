@@ -366,6 +366,13 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/image_sign_tool_test.py
                    $<TARGET_FILE:ak-image-pack> $<TARGET_FILE:ak-image-sign> -v)
   set_tests_properties(image_sign_tool_test PROPERTIES TIMEOUT 60)
+  # ak-model-profile over models/, signed by ak-image-sign with openssl as
+  # the external signer (host-model-profiles task 4).
+  add_test(NAME model_profile_tool_test
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/model_profile_tool_test.py
+                   $<TARGET_FILE:ak-model-profile> $<TARGET_FILE:ak-image-sign>
+                   ${PROJECT_SOURCE_DIR}/models -v)
+  set_tests_properties(model_profile_tool_test PROPERTIES TIMEOUT 60)
 endif()
 
 # Kernel Geneve interop (oar-net task 4): the codec against the Linux geneve

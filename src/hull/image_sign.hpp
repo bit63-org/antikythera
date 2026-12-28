@@ -48,11 +48,13 @@
 #include <expected>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include "hull/signature_verifier.hpp"
 #include "proto/host_image.hpp"
+#include "proto/model_profile.hpp"
 #include "proto/host_release.hpp"
 #include "proto/service_vm.hpp"
 
@@ -75,6 +77,9 @@ enum class SignError : std::uint8_t {
     wrong_service,        // the marker names another service than the descriptor
     root_too_large,       // a compressed root inflates past the limit
     no_zstd,              // a compressed root, and built without libzstd
+    bad_profile,          // a model profile does not decode
+    profile_digest,       // a model profile section does not match its digest
+    bad_profile_section,  // a model profile section its reader would refuse
 };
 
 [[nodiscard]] auto to_string(SignError e) noexcept -> const char*;
@@ -123,5 +128,37 @@ struct CheckedImage {
                                       std::span<const std::byte> data,
                                       const SignatureVerifier& image_keys)
     -> std::expected<CheckedImage, SignError>;
+
+// --- Model profiles (.kiro/specs/host-model-profiles/ Requirement 2.5,
+// task 4) ---------------------------------------------------------------
+//
+// A profile is one record (proto/model_profile.hpp) whose first 0xA0
+// bytes the image key signs, so the pipeline signs it like a descriptor:
+// --signed-bytes profile hands the signer those bytes, and the 64 it
+// returns go in with place_profile_signature(). check_signed_profile()
+// then checks it as hull-init will (hull::verify_model_profile: the
+// header under the image keys, every section against its digest), and
+// also that every section parses with the parser that will read it, so
+// a release never signs a profile hull would refuse at boot.
+
+// Each section through its reader: the hull section as hull.conf
+// (hull::parse_host_config), the card section as ak-card-init's lines
+// (card::parse_init_config). The helm section is checked as text only
+// until the helm guest reads it (task 6). The error names the section
+// and line.
+[[nodiscard]] auto check_profile_sections(const proto::ModelProfile& profile)
+    -> std::expected<void, std::string>;
+
+// Writes `signature` into a copy of the unsigned record, which must
+// decode and carry a zero signature. Does not verify.
+[[nodiscard]] auto place_profile_signature(
+    std::span<const std::byte> profile_unsigned,
+    std::span<const std::byte, proto::ed25519_signature_size> signature)
+    -> std::expected<std::vector<std::byte>, SignError>;
+
+// The record verifies, its sections match their digests, and each parses.
+[[nodiscard]] auto check_signed_profile(std::span<const std::byte> profile,
+                                        const SignatureVerifier& image_keys)
+    -> std::expected<proto::ModelProfile, SignError>;
 
 }  // namespace ak::hull::image_sign

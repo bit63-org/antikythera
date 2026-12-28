@@ -11,11 +11,16 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "card/init_config.hpp"
 #include "common/wire.hpp"
 #include "hull/helm_supervisor.hpp"
+#include "hull/host_setup.hpp"
+#include "hull/model_profile.hpp"
 #include "objstore/host_image_pack.hpp"
 #include "objstore/image_manifest.hpp"
 
@@ -299,6 +304,12 @@ auto to_string(SignError e) noexcept -> const char* {
             return "the image's compressed root inflates past the limit";
         case SignError::no_zstd:
             return "the image's root is zstd-compressed and this build has no libzstd";
+        case SignError::bad_profile:
+            return "the model profile does not decode";
+        case SignError::profile_digest:
+            return "a model profile section does not match its digest";
+        case SignError::bad_profile_section:
+            return "a model profile section does not parse";
     }
     return "unknown error";
 }
@@ -413,6 +424,60 @@ auto check_signed_image(std::span<const std::byte> descriptor, std::span<const s
         }
     }
     return CheckedImage{.descriptor = *verified, .release = *r};
+}
+
+auto check_profile_sections(const proto::ModelProfile& profile)
+    -> std::expected<void, std::string> {
+    if (auto h = parse_host_config(profile.hull); !h) {
+        return std::unexpected("hull section line " + std::to_string(h.error().line) + ": " +
+                               h.error().reason);
+    }
+    if (!profile.card.empty()) {
+        if (auto c = card::parse_init_config(profile.card); !c) {
+            return std::unexpected("card section line " + std::to_string(c.error().line) + ": " +
+                                   std::string{card::to_string(c.error().error)});
+        }
+    }
+    return {};
+}
+
+auto place_profile_signature(std::span<const std::byte> profile_unsigned,
+                             std::span<const std::byte, proto::ed25519_signature_size> signature)
+    -> std::expected<std::vector<std::byte>, SignError> {
+    const auto p = proto::decode_model_profile(profile_unsigned);
+    if (!p) {
+        return std::unexpected(SignError::bad_profile);
+    }
+    if (!std::ranges::all_of(p->signature, [](std::byte b) { return b == std::byte{0}; })) {
+        return std::unexpected(SignError::already_signed);
+    }
+    std::vector<std::byte> out{profile_unsigned.begin(), profile_unsigned.end()};
+    proto::set_model_profile_signature(out, signature);
+    return out;
+}
+
+auto check_signed_profile(std::span<const std::byte> profile, const SignatureVerifier& image_keys)
+    -> std::expected<proto::ModelProfile, SignError> {
+    auto checked = verify_model_profile(profile, image_keys, std::nullopt);
+    if (!checked) {
+        switch (checked.error()) {
+            case ProfileError::unknown_key:
+                return std::unexpected(SignError::unknown_key);
+            case ProfileError::bad_signature:
+            case ProfileError::crypto_failure:
+                return std::unexpected(SignError::bad_signature);
+            case ProfileError::section_digest:
+                return std::unexpected(SignError::profile_digest);
+            case ProfileError::wrong_profile:
+            case ProfileError::bad_record:
+                return std::unexpected(SignError::bad_profile);
+        }
+        return std::unexpected(SignError::bad_profile);
+    }
+    if (!check_profile_sections(checked->profile)) {
+        return std::unexpected(SignError::bad_profile_section);
+    }
+    return std::move(checked->profile);
 }
 
 }  // namespace ak::hull::image_sign

@@ -3,9 +3,10 @@
 
 // ak-image-sign: fills in a packed host image's signatures and checks the
 // signed image as helm and hull will (kythira
-// .kiro/specs/image-release-pipeline/ task 5, design "Sign" step 3).
+// .kiro/specs/image-release-pipeline/ task 5, design "Sign" step 3), and
+// the same for a model profile (.kiro/specs/host-model-profiles/ task 4).
 //
-//   ak-image-sign --signed-bytes descriptor|release DIR
+//   ak-image-sign --signed-bytes descriptor|release|profile DIR
 //       writes the bytes the image key signs ([0, 0x40) of
 //       DIR/descriptor.unsigned, [0, 0x60) of DIR/release.unsigned) to
 //       stdout, for the signer (AWS KMS Sign, ED25519_SHA_512, RAW)
@@ -16,6 +17,16 @@
 //
 //   ak-image-sign --image-keys KEYS DIR
 //       checks DIR's signed image only
+//
+//   ak-image-sign --image-keys KEYS --sig-profile FILE DIR
+//       for a profile directory (DIR/profile.unsigned, as ak-model-profile
+//       writes it): writes the signature into DIR/profile, then checks it
+//       as below; with only --image-keys, checks DIR/profile. A profile
+//       passes when its header verifies, every section matches its
+//       SHA-256, and every section parses with the reader that will read
+//       it (hull.conf, ak-card-init's lines). On success the profile's
+//       SHA-256 (what frame v4 and v1/profiles/<digest> name) goes to
+//       stdout.
 //
 // DIR is one image as `ak-image-pack --host` wrote it: DIR/data,
 // DIR/manifest, DIR/descriptor.unsigned and DIR/release.unsigned. KEYS is
@@ -58,8 +69,10 @@
 #include "hull/image_sign.hpp"
 #include "hull/signature_verifier.hpp"
 #include "objstore/file_io.hpp"
+#include "hull/model_profile.hpp"
 #include "proto/host_image.hpp"
 #include "proto/host_release.hpp"
+#include "proto/model_profile.hpp"
 
 namespace {
 
@@ -72,14 +85,17 @@ constexpr std::string_view arg_signed_bytes = "--signed-bytes";
 constexpr std::string_view arg_image_keys = "--image-keys";
 constexpr std::string_view arg_sig_descriptor = "--sig-descriptor";
 constexpr std::string_view arg_sig_release = "--sig-release";
+constexpr std::string_view arg_sig_profile = "--sig-profile";
 constexpr int exit_usage = 2;
 // manifest_header_size + one digest per 1 MiB chunk of the largest image.
 constexpr std::size_t max_manifest_size = std::size_t{64} << 10;
 
 auto usage() -> int {
-    std::println(stderr, "usage: {} {} descriptor|release DIR", log_name, arg_signed_bytes);
+    std::println(stderr, "usage: {} {} descriptor|release|profile DIR", log_name, arg_signed_bytes);
     std::println(stderr, "       {} {} KEYS [{} FILE {} FILE] DIR", log_name, arg_image_keys,
                  arg_sig_descriptor, arg_sig_release);
+    std::println(stderr, "       {} {} KEYS [{} FILE] PROFILE-DIR", log_name, arg_image_keys,
+                 arg_sig_profile);
     return exit_usage;
 }
 
@@ -207,6 +223,13 @@ auto print_signed_bytes(std::string_view which, const fs::path& dir) -> int {
             return EXIT_FAILURE;
         }
         part = proto::host_release_signed_bytes(*frame);
+    } else if (which == "profile") {
+        frame = read_file(dir / "profile.unsigned", proto::max_model_profile_size);
+        if (!frame || !proto::decode_model_profile(*frame)) {
+            std::println(stderr, "{}: {}", log_name, sign::to_string(sign::SignError::bad_profile));
+            return EXIT_FAILURE;
+        }
+        part = proto::model_profile_signed_bytes(*frame);
     } else {
         return usage();
     }
@@ -222,6 +245,7 @@ struct Options {
     std::optional<std::string> image_keys;
     std::string sig_descriptor;
     std::string sig_release;
+    std::string sig_profile;
     std::string dir;
 };
 
@@ -238,14 +262,18 @@ auto parse_args(std::span<char*> args) -> std::optional<Options> {
             o.sig_descriptor = args[++i];
         } else if (a == arg_sig_release && has_value) {
             o.sig_release = args[++i];
+        } else if (a == arg_sig_profile && has_value) {
+            o.sig_profile = args[++i];
         } else if (!a.starts_with("-") && o.dir.empty()) {
             o.dir = a;
         } else {
             return std::nullopt;
         }
     }
-    const bool signing = !o.sig_descriptor.empty() || !o.sig_release.empty();
-    if (o.dir.empty() || (o.sig_descriptor.empty() != o.sig_release.empty())) {
+    const bool signing =
+        !o.sig_descriptor.empty() || !o.sig_release.empty() || !o.sig_profile.empty();
+    if (o.dir.empty() || (o.sig_descriptor.empty() != o.sig_release.empty()) ||
+        (!o.sig_profile.empty() && !o.sig_descriptor.empty())) {
         return std::nullopt;
     }
     // --signed-bytes stands alone; everything else needs the keys.
@@ -253,6 +281,60 @@ auto parse_args(std::span<char*> args) -> std::optional<Options> {
         return std::nullopt;
     }
     return o;
+}
+
+// A profile directory: signs (with --sig-profile) and checks DIR/profile.
+auto sign_and_check_profile(const Options& o, const ak::hull::SignatureVerifier& verifier) -> int {
+    const fs::path dir{o.dir};
+    const auto report = [&o](sign::SignError e, const std::optional<proto::ModelProfile>& p) {
+        std::println(stderr, "{}: {}: {}", log_name, o.dir, sign::to_string(e));
+        // Say which section and line, so a model file is easy to fix.
+        if (e == sign::SignError::bad_profile_section && p) {
+            if (auto why = sign::check_profile_sections(*p); !why) {
+                std::println(stderr, "{}: {}: {}", log_name, o.dir, why.error());
+            }
+        }
+        return EXIT_FAILURE;
+    };
+    const auto decoded = [](std::span<const std::byte> b) -> std::optional<proto::ModelProfile> {
+        auto p = proto::decode_model_profile(b);
+        return p ? std::optional{std::move(*p)} : std::nullopt;
+    };
+    if (!o.sig_profile.empty()) {
+        const auto unsigned_profile =
+            read_file(dir / "profile.unsigned", proto::max_model_profile_size);
+        const auto sig = read_signature(o.sig_profile);
+        if (!unsigned_profile || !sig) {
+            return EXIT_FAILURE;
+        }
+        const auto record = sign::place_profile_signature(*unsigned_profile, *sig);
+        if (!record) {
+            return report(record.error(), std::nullopt);
+        }
+        // Checked before it is written, as for images.
+        if (auto checked = sign::check_signed_profile(*record, verifier); !checked) {
+            return report(checked.error(), decoded(*record));
+        }
+        if (const int rc = install(dir / "profile", *record); rc != EXIT_SUCCESS) {
+            return rc;
+        }
+    }
+    const auto record = read_file(dir / "profile", proto::max_model_profile_size);
+    if (!record) {
+        return EXIT_FAILURE;
+    }
+    const auto checked = sign::check_signed_profile(*record, verifier);
+    if (!checked) {
+        return report(checked.error(), decoded(*record));
+    }
+    const auto digest = ak::hull::model_profile_digest(*record);
+    if (!digest) {
+        return report(sign::SignError::bad_signature, std::nullopt);
+    }
+    std::println(stderr, "{}: {}: model {}, release {}, key {}, {} bytes: verified", log_name,
+                 o.dir, checked->model, checked->release, checked->key_id, record->size());
+    std::println("{}", proto::digest_hex(*digest));
+    return EXIT_SUCCESS;
 }
 
 auto sign_and_check(const Options& o) -> int {
@@ -267,6 +349,11 @@ auto sign_and_check(const Options& o) -> int {
         std::println(stderr, "{}: {}: {}", log_name, arg_image_keys,
                      ak::hull::to_string(verifier.error()));
         return EXIT_FAILURE;
+    }
+    // A profile directory is one ak-model-profile wrote.
+    std::error_code ec;
+    if (!o.sig_profile.empty() || fs::exists(dir / "profile.unsigned", ec)) {
+        return sign_and_check_profile(o, *verifier);
     }
 
     if (!o.sig_descriptor.empty()) {

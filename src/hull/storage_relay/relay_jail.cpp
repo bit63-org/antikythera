@@ -26,6 +26,8 @@ auto relay_jail_spec(const RelayJail& jail) -> JailSpec {
         .stderr_fd = jail.stderr_fd,
         // No guest memory: the relay maps nothing of the tenant's.
         .memlock_bytes = 0,
+        // Each tenant's irqfds, one per MSI-X vector it sets, come here.
+        .open_files = 65536,
     };
 }
 

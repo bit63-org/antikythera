@@ -116,6 +116,10 @@ struct JailSpec {
     // charges it here, so the supervisor sets it to the guest's memory plus
     // a margin. std::nullopt leaves the inherited limit.
     std::optional<std::uint64_t> memlock_bytes;
+    // RLIMIT_NOFILE (soft and hard) for the child, capped at the agent's
+    // own hard limit when it may not raise it. std::nullopt leaves the
+    // inherited limit.
+    std::optional<std::uint64_t> open_files;
 
     bool mount_proc{true};       // a fresh /proc for the new PID namespace
     bool die_with_parent{true};  // SIGKILL the VMM if the agent dies

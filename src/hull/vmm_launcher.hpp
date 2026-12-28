@@ -136,6 +136,13 @@ public:
 // run directory.
 [[nodiscard]] auto default_vmm_paths() -> std::vector<PathRule>;
 
+// RLIMIT_NOFILE for every VMM. Cloud Hypervisor holds an eventfd (and
+// clones it) for each MSI-X vector a device offers once the guest enables
+// MSI-X, besides one fd per memory zone and device socket: an emulated NVMe
+// controller from a storage VM offers more vectors than the default soft
+// limit of 1024 leaves room for, and the VMM panicked with EMFILE.
+inline constexpr std::uint64_t vmm_open_files = 65536;
+
 struct VmmLaunchConfig {
     std::filesystem::path cloud_hypervisor{"/usr/bin/cloud-hypervisor"};
     BootPayload payload;  // its files become read-only rules

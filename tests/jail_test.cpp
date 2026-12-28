@@ -19,6 +19,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -26,6 +27,7 @@
 #include <array>
 #include <cerrno>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -574,6 +576,29 @@ BOOST_AUTO_TEST_CASE(jail_sets_memlock_from_outside,
     const auto r = run(spec);
     BOOST_TEST_REQUIRE(r.status.has_value(), (r.status ? "" : describe(r.status.error())));
     BOOST_TEST(fields(r.output)["memlock"] == "65536");
+}
+
+// A VMM holds an eventfd per MSI-X vector: hull raises its open-file
+// limit, as far as it may.
+BOOST_AUTO_TEST_CASE(jail_sets_the_open_file_limit,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    AK_REQUIRE_JAIL();
+    const TempDir dir;
+    auto spec = base_spec(dir.path());
+    spec.open_files = 256;  // lowering works unprivileged too
+    auto r = run(spec);
+    BOOST_TEST_REQUIRE(r.status.has_value(), (r.status ? "" : describe(r.status.error())));
+    BOOST_TEST(fields(r.output)["nofile"] == "256");
+    BOOST_TEST(fields(r.output)["nofile_max"] == "256");
+
+    // More than any kernel allows: capped at the agent's own hard limit.
+    rlimit own{};
+    BOOST_TEST_REQUIRE(::getrlimit(RLIMIT_NOFILE, &own) == 0);
+    spec = base_spec(dir.path());
+    spec.open_files = std::uint64_t{1} << 40U;
+    r = run(spec);
+    BOOST_TEST_REQUIRE(r.status.has_value(), (r.status ? "" : describe(r.status.error())));
+    BOOST_TEST(fields(r.output)["nofile"] == std::to_string(own.rlim_max));
 }
 
 BOOST_AUTO_TEST_CASE(jail_reports_the_failing_step,

@@ -16,6 +16,10 @@
 // are never sent twice, and put() stores an object. Stores that only read
 // (oar-blk's) answer both with `denied`, as a read-only key would.
 //
+// Lineage sweeps (kythira khold-block-service task 27a) list a prefix one
+// page at a time and remove objects no snapshot names any more. A store
+// that cannot answers both with `denied`, as for writes.
+//
 // Implementations must be safe to call from several threads at once: the
 // fetcher's workers share one store.
 
@@ -27,6 +31,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "objstore/list_objects.hpp"
 
 namespace ak::objstore {
 
@@ -75,6 +81,20 @@ public:
     // Stores `bytes` as the whole object, replacing any object of that key.
     [[nodiscard]] virtual auto put(std::string_view /*key*/, std::span<const std::byte> /*bytes*/,
                                    Clock::time_point /*deadline*/)
+        -> std::expected<void, FetchError> {
+        return std::unexpected(FetchError::denied);
+    }
+    // One page of the keys under `prefix` after `start_after` (empty: from
+    // the start), in increasing order; continue after the last key while
+    // the page says it is truncated.
+    [[nodiscard]] virtual auto list(std::string_view /*prefix*/, std::string_view /*start_after*/,
+                                    Clock::time_point /*deadline*/)
+        -> std::expected<ListPage, FetchError> {
+        return std::unexpected(FetchError::denied);
+    }
+    // Deletes the object; deleting one that is not there succeeds, so a
+    // retried delete is safe.
+    [[nodiscard]] virtual auto remove(std::string_view /*key*/, Clock::time_point /*deadline*/)
         -> std::expected<void, FetchError> {
         return std::unexpected(FetchError::denied);
     }

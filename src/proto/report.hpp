@@ -119,7 +119,9 @@
 //       volume_id u64 | group_id u64 | epoch u64 (applied layout epoch)
 //       term u64 | commit_index u64 | applied_index u64 (<= commit_index)
 //       kind u8 (MemberKind) | state u8 (GroupMemberState) | lagging u8
-//       (members the group has recorded as lagging) | drive u8 | rsvd u32
+//       (members the group has recorded as lagging) | drive u8
+//       unhydrated_chunks u32 (column chunks still awaiting their source,
+//       kythira khold task 27a; 0 for a witness and an unsourced volume)
 //       allocated_bytes u64 (0 for a witness)
 //   capacity  -- the role's drives and link, whole (Requirements 4.6, 12.1)
 //     slot u8 | storage_vm u8 (0 for a khold, hold or card role; n for
@@ -1339,6 +1341,7 @@ struct GroupStatusEntry {
     GroupMemberState state{GroupMemberState::follower};
     std::uint8_t lagging{0};
     std::uint8_t drive{0};
+    std::uint32_t unhydrated_chunks{0};
     std::uint64_t allocated_bytes{0};
     friend auto operator==(const GroupStatusEntry&, const GroupStatusEntry&) -> bool = default;
 };
@@ -3836,7 +3839,7 @@ inline auto write_edge_body(wire::Writer& w, const EdgeUsage& u) -> void {
         e.state = static_cast<GroupMemberState>(in.u8());
         e.lagging = in.u8();
         e.drive = in.u8();
-        zero = in.zeros(4) && zero;
+        e.unhydrated_chunks = in.le32();
         e.allocated_bytes = in.le64();
     }
     if (!zero) {
@@ -4502,7 +4505,7 @@ inline auto write_khold_body(wire::Writer& w, const GroupStatus& s) -> void {
         w.u8(static_cast<std::uint8_t>(e.state));
         w.u8(e.lagging);
         w.u8(e.drive);
-        w.le32(0);
+        w.le32(e.unhydrated_chunks);
         w.le64(e.allocated_bytes);
     }
 }

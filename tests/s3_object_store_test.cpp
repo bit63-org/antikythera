@@ -300,6 +300,9 @@ public:
     std::atomic<int> requests{0};
     std::atomic<int> bad_signatures{0};
     std::atomic<int> puts{0};
+    std::atomic<int> deletes{0};
+    std::atomic<int> lists{0};
+    std::size_t page_keys{1000};  // keys per listing page
 
     [[nodiscard]] auto last_range() -> std::string {
         const std::scoped_lock lock{_mutex};
@@ -311,6 +314,16 @@ public:
         if (!signature_ok(r)) {
             ++bad_signatures;
             return reply("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        }
+        const auto q = r.target.find('?');
+        if (q != std::string::npos) {
+            return list(r.target.substr(0, q), r.target.substr(q + 1));
+        }
+        if (r.method == "DELETE") {
+            const std::scoped_lock lock{_mutex};
+            objects.erase(r.target);
+            ++deletes;
+            return reply("HTTP/1.1 204 No Content\r\n\r\n");
         }
         if (r.method == "PUT") {
             const std::scoped_lock lock{_mutex};
@@ -355,6 +368,68 @@ private:
     std::mutex _mutex;
     std::string _last_range;
 
+    static auto decode(std::string_view v) -> std::string {
+        std::string out;
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            if (v[i] == '%' && i + 2 < v.size()) {
+                out.push_back(
+                    static_cast<char>(std::stoi(std::string{v.substr(i + 1, 2)}, nullptr, 16)));
+                i += 2;
+            } else {
+                out.push_back(v[i]);
+            }
+        }
+        return out;
+    }
+
+    // ListObjectsV2 of the bucket at `path` ("/images/").
+    auto list(const std::string& path, const std::string& query) -> Reply {
+        ++lists;
+        std::map<std::string, std::string> params;
+        std::size_t pos = 0;
+        while (pos <= query.size()) {
+            const auto amp = std::min(query.find('&', pos), query.size());
+            const std::string kv = query.substr(pos, amp - pos);
+            const auto eq = kv.find('=');
+            params[decode(kv.substr(0, eq))] = decode(kv.substr(eq + 1));
+            pos = amp + 1;
+        }
+        if (params["list-type"] != "2") {
+            return reply("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+        }
+        const std::string prefix = params["prefix"];
+        const std::string after = params["start-after"];
+        std::string body;
+        std::size_t n = 0;
+        bool truncated = false;
+        {
+            const std::scoped_lock lock{_mutex};
+            for (const auto& [name, bytes] : objects) {
+                if (!name.starts_with(path)) {
+                    continue;
+                }
+                const std::string key = name.substr(path.size());
+                if (!key.starts_with(prefix) || key <= after) {
+                    continue;
+                }
+                if (n == page_keys) {
+                    truncated = true;
+                    break;
+                }
+                ++n;
+                body += "<Contents><Key>" + key + "</Key><ETag>&quot;x&quot;</ETag><Size>" +
+                        std::to_string(bytes.size()) + "</Size></Contents>";
+            }
+        }
+        body = R"(<?xml version="1.0" encoding="UTF-8"?>)"
+               R"(<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">)"
+               "<Name>images</Name><IsTruncated>" +
+               std::string{truncated ? "true" : "false"} + "</IsTruncated>" + body +
+               "</ListBucketResult>";
+        return reply("HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) +
+                     "\r\n\r\n" + body);
+    }
+
     static auto signature_ok(const Request& r) -> bool {
         const auto auth = r.headers.find("authorization");
         if (auth == r.headers.end()) {
@@ -376,8 +451,12 @@ private:
         if (!body_hash || *body_hash != hash->second) {
             return false;
         }
+        const auto q = r.target.find('?');
+        const std::string uri = r.target.substr(0, q);
+        const std::string query = q == std::string::npos ? "" : r.target.substr(q + 1);
         const auto expect = objstore::sigv4_authorization({.method = r.method,
-                                                           .canonical_uri = r.target,
+                                                           .canonical_uri = uri,
+                                                           .canonical_query = query,
                                                            .headers = signed_headers,
                                                            .payload_hash = hash->second,
                                                            .amz_date = date->second,
@@ -498,6 +577,94 @@ BOOST_AUTO_TEST_CASE(holds_head_and_put_answers_to_the_rules,
     BOOST_TEST(store->put("k", body, soon()).has_value());  // the connection was kept
     answer_with("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
     BOOST_TEST(store->put("k", body, soon()).error() == objstore::FetchError::bad_response);
+}
+
+// kythira khold task 27a: lineage sweeps list a prefix page by page and
+// delete what no snapshot names.
+BOOST_AUTO_TEST_CASE(lists_pages_and_deletes, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Emulator emu;
+    emu.page_keys = 2;
+    for (const char* k : {"lineage-1/chunks/aa", "lineage-1/chunks/bb", "lineage-1/chunks/cc",
+                          "lineage-1/chunks/d d", "lineage-1/parts/x", "lineage-2/chunks/aa"}) {
+        emu.objects[std::string{"/images/"} + k] = pattern(5);
+    }
+    MockServer server{std::ref(emu)};
+    auto store = plain_store(server.port());
+    std::vector<std::string> keys;
+    std::string after;
+    for (int pages = 0;; ++pages) {
+        BOOST_REQUIRE(pages < 10);
+        auto page = store->list("lineage-1/chunks/", after, soon());
+        BOOST_REQUIRE(page.has_value());
+        for (const auto& o : page->objects) {
+            BOOST_TEST(o.size == 5U);
+            keys.push_back(o.key);
+        }
+        if (!page->truncated) {
+            break;
+        }
+        after = page->objects.back().key;
+    }
+    BOOST_TEST(keys == (std::vector<std::string>{"lineage-1/chunks/aa", "lineage-1/chunks/bb",
+                                                 "lineage-1/chunks/cc", "lineage-1/chunks/d d"}),
+               boost::test_tools::per_element());
+    BOOST_TEST(emu.lists.load() == 2);
+
+    BOOST_REQUIRE(store->remove("lineage-1/chunks/bb", soon()).has_value());
+    BOOST_REQUIRE(store->remove("lineage-1/chunks/bb", soon()).has_value());  // already gone
+    BOOST_TEST(emu.objects.count("/images/lineage-1/chunks/bb") == 0U);
+    BOOST_TEST(store->head("lineage-1/chunks/bb", soon()).error() ==
+               objstore::FetchError::not_found);
+    const auto rest = store->list("lineage-1/", "", soon());
+    BOOST_REQUIRE(rest.has_value());
+    BOOST_TEST(rest->objects.size() == 2U);  // aa, cc (page of 2), truncated
+    BOOST_TEST(rest->truncated);
+    BOOST_TEST(store->remove("", soon()).error() == objstore::FetchError::bad_response);
+    BOOST_TEST(emu.bad_signatures.load() == 0);
+}
+
+BOOST_AUTO_TEST_CASE(holds_list_and_delete_answers_to_the_rules,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    std::string answer;
+    std::mutex m;
+    MockServer server{[&](const Request&) {
+        const std::scoped_lock lock{m};
+        return reply(answer);
+    }};
+    auto store = plain_store(server.port());
+    auto answer_with = [&](std::string a) {
+        const std::scoped_lock lock{m};
+        answer = std::move(a);
+    };
+    auto listing = [](std::string_view xml) {
+        return "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(xml.size()) + "\r\n\r\n" +
+               std::string{xml};
+    };
+    // A page off the prefix, or truncated with nothing in it, is refused.
+    answer_with(
+        listing("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>q/a"
+                "</Key><Size>1</Size></Contents></ListBucketResult>"));
+    BOOST_TEST(store->list("p/", "", soon()).error() == objstore::FetchError::bad_response);
+    answer_with(listing("<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"));
+    BOOST_TEST(store->list("p/", "", soon()).error() == objstore::FetchError::bad_response);
+    answer_with("HTTP/1.1 200 OK\r\nContent-Length: 9000000\r\n\r\n");
+    BOOST_TEST(store->list("p/", "", soon()).error() == objstore::FetchError::bad_response);
+    answer_with("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+    BOOST_TEST(store->list("p/", "", soon()).error() == objstore::FetchError::denied);
+    BOOST_TEST(store->remove("k", soon()).error() == objstore::FetchError::denied);
+    // DELETE: 204 with no body (with or without Content-Length: 0), 200, or 404.
+    answer_with("HTTP/1.1 204 No Content\r\n\r\n");
+    BOOST_TEST(store->remove("k", soon()).has_value());
+    answer_with("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+    BOOST_TEST(store->remove("k", soon()).has_value());
+    answer_with("HTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\n");
+    BOOST_TEST(store->remove("k", soon()).error() == objstore::FetchError::bad_response);
+    answer_with("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    BOOST_TEST(store->remove("k", soon()).has_value());
+    answer_with("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    BOOST_TEST(store->remove("k", soon()).has_value());
+    answer_with("HTTP/1.1 503 Slow Down\r\nContent-Length: 0\r\n\r\n");
+    BOOST_TEST(store->remove("k", soon()).error() == objstore::FetchError::io);
 }
 
 BOOST_AUTO_TEST_CASE(maps_statuses, *boost::unit_test::timeout(unit_timeout_seconds)) {

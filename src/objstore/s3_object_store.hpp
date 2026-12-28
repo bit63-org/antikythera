@@ -34,6 +34,13 @@
 // none; anything up to 64 KiB is read and dropped so the connection can be
 // reused). A PUT replaces the object, so retrying one is safe.
 //
+// A listing is a ListObjectsV2 GET of the bucket (list-type=2, prefix,
+// start-after, the query signed too); it must answer 200 with a
+// Content-Length body of at most max_list_body bytes, which
+// parse_list_objects() checks against the request (list_objects.hpp). A
+// DELETE must answer 204 with no body or 200 with a short one; 404 counts
+// as deleted, as S3 itself answers 204 for a missing key.
+//
 // Connections are kept alive in a small pool shared by all callers, so the
 // fetcher's workers each reuse one. A pooled connection the server closed
 // while idle is retried once on a new connection. Every socket operation
@@ -109,6 +116,11 @@ public:
         -> std::expected<std::uint64_t, FetchError> override;
     [[nodiscard]] auto put(std::string_view key, std::span<const std::byte> bytes,
                            Clock::time_point deadline) -> std::expected<void, FetchError> override;
+    [[nodiscard]] auto list(std::string_view prefix, std::string_view start_after,
+                            Clock::time_point deadline)
+        -> std::expected<ListPage, FetchError> override;
+    [[nodiscard]] auto remove(std::string_view key, Clock::time_point deadline)
+        -> std::expected<void, FetchError> override;
 
     [[nodiscard]] auto counters() const -> S3Counters;
 
@@ -130,15 +142,18 @@ private:
         get,
         head,
         put,
+        remove,
     };
     // One request: GET (a range into `sink.fixed`, or the whole object
-    // into `sink.grow`), HEAD (the size into `size`) or PUT of `body`.
+    // into `sink.grow`), HEAD (the size into `size`), PUT of `body` or
+    // DELETE. A listing is a whole-object GET with `query` set.
     struct Call {
         Method method{Method::get};
         std::optional<Range> range;
         Sink sink;
         std::span<const std::byte> body;
         std::uint64_t* size{nullptr};
+        std::string query;  // canonical query string; empty: none
     };
 
     S3ObjectStore(S3Config config, std::unique_ptr<TlsContext> tls);

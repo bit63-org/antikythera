@@ -34,9 +34,15 @@
 
 namespace ak::hull {
 
+class ServiceVmCommands;
+
 class AgentHandler final : public CommandHandler {
 public:
     explicit AgentHandler(VmSupervisor& supervisor) noexcept : _supervisor{&supervisor} {}
+
+    // SERVICE_VM goes here on a storage host (hull-host-agent task 12c);
+    // without it the command answers unsupported.
+    auto set_service_vms(ServiceVmCommands* commands) noexcept -> void { _service = commands; }
 
     auto handle(const helm::mailbox::Message& msg, const helm::mailbox::Body& body)
         -> CommandOutcome override;
@@ -46,6 +52,7 @@ private:
     auto dispatch(const helm::mailbox::Body& body) -> CommandOutcome;
 
     VmSupervisor* _supervisor;
+    ServiceVmCommands* _service{nullptr};
 };
 
 }  // namespace ak::hull

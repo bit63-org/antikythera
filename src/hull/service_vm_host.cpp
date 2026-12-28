@@ -16,6 +16,7 @@
 #include <variant>
 
 #include "helm/mctp.hpp"
+#include "hull/service_vm_commands.hpp"
 
 namespace ak::hull {
 
@@ -205,6 +206,16 @@ auto ServiceVmHost::step() -> void {
             _relays.clear();
         }
     }
+    if (_commands != nullptr) {
+        (void)_commands->poll();
+        for (auto& e : _commands->take_events()) {
+            say(name(static_cast<proto::ServiceKind>(e.service)) +
+                " service VM drive sanitized, result " +
+                std::to_string(static_cast<int>(e.result)) + ", action " +
+                std::to_string(e.action));
+            _events.push_back(e);
+        }
+    }
     accept_sideband();
     std::erase_if(_relays, [](const std::unique_ptr<SidebandRelay>& r) { return !r->pump(); });
 }
@@ -226,7 +237,15 @@ auto ServiceVmHost::fds() const -> std::vector<int> {
     return fds;
 }
 
+auto ServiceVmHost::take_events() -> std::vector<mb::DriveSanitized> {
+    return std::exchange(_events, {});
+}
+
 auto ServiceVmHost::timeout(std::chrono::milliseconds idle) const -> std::chrono::milliseconds {
+    // A sanitize is followed by reading the drive's log: no fd wakes it.
+    if (_commands != nullptr && _commands->sanitizing()) {
+        idle = std::min(idle, std::chrono::milliseconds{1000});
+    }
     const auto at = _vms->deadline();
     if (!at) {
         return idle;

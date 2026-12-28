@@ -183,7 +183,11 @@
     hull-agent `--provisioning-frame`). A layout that does not fit is
     logged and runs nothing, the host still dedicated; `service-vm-mixed`
     runs dedicated until 12d. Reporting the refusal to helm is 12e.
-  - [ ] 12c. The `SERVICE_VM` handler: stop, start, sanitize.
+  - [x] 12c. The `SERVICE_VM` handler: status, stop, start, sanitize
+    (`hull/service_vm_commands.hpp`). Sanitize stops the VM and runs
+    NVMe Sanitize on each of its drives over hull's admin queue, one
+    `DRIVE_SANITIZED` event per drive by serial; the VM stays stopped.
+    While it runs, stop, start and sanitize answer `conflict`.
   - [ ] 12d. `service-vm-mixed` socket split checks in hull-init.
   - [ ] 12e. helm: image delivery in the helm disk slot, service VMs in
     `hardware_identity` and capacity, relaying `SERVICE_VM`.

@@ -103,6 +103,7 @@
 #include "hull/standing_starts.hpp"
 #include "hull/initrd_cpio.hpp"
 #include "hull/nvme_admin.hpp"
+#include "hull/service_vm_commands.hpp"
 #include "hull/service_vm_config.hpp"
 #include "hull/service_vm_host.hpp"
 #include "hull/service_vm_supervisor.hpp"
@@ -304,6 +305,7 @@ auto say(const std::string& line) -> void {
 // fit is logged and runs nothing; the host stays dedicated either way.
 struct ServicePlan {
     std::vector<ServiceVmPlan> plans;
+    std::vector<ServiceDrive> drives;  // the allow-listed drives' serials
     std::vector<std::byte> frame;
     bool dedicated{false};
     std::uint32_t hugepages{0};
@@ -348,6 +350,7 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const std::vector<C
         }
         drives.push_back({.bdf = bdf, .serial = *serial});
     }
+    out.drives = drives;
     auto plans = plan_service_vms(*layout, kvm.service_vms, drives, cpus, opt.sysfs);
     if (!plans) {
         say("service layout line " + std::to_string(plans.error().line) +
@@ -566,6 +569,16 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const std::vector<C
     const auto service_count = service_plans.size();
     ServiceVmSupervisor service_vms{{.vms = std::move(service_plans)}, service_launcher};
     ServiceVmHost service_host{{.log = say}, service_vms};
+    // SERVICE_VM (task 12c): sanitize over hull's own admin queue.
+    NvmeDriveSanitizer sanitizer{{.sysfs = opt.sysfs.string(),
+                                  .dev = "/dev",
+                                  .admin = {},
+                                  .deadline = std::chrono::hours{12}}};
+    ServiceVmCommands service_commands{service_vms, sanitizer, service.drives};
+    if (service_count > 0) {
+        handler.set_service_vms(&service_commands);
+        service_host.set_commands(&service_commands);
+    }
 
     SequenceTracker sequence{opt.sequence_floor};
     SupervisorPowerTargets targets{&tenants, &boards, &helm};

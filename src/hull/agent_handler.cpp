@@ -8,6 +8,7 @@
 #include <variant>
 
 #include "helm/oar_protocol.hpp"
+#include "hull/service_vm_commands.hpp"
 
 namespace ak::hull {
 
@@ -74,6 +75,9 @@ auto AgentHandler::dispatch(const mb::Body& body) -> CommandOutcome {
             [](const mb::ConvertVolume&) { return just(mb::Status::ok); },
             [](const mb::CreateNetwork&) { return just(mb::Status::ok); },
             [](const mb::DeleteNetwork&) { return just(mb::Status::ok); },
+            [&](const mb::ServiceVmCommand& c) {
+                return _service != nullptr ? _service->command(c) : just(mb::Status::unsupported);
+            },
             // Responses and events never reach a handler (the client only
             // passes commands); answer defensively all the same.
             [](const auto&) { return just(mb::Status::malformed); },

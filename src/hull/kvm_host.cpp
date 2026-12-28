@@ -286,6 +286,13 @@ auto KvmHost::step() -> void {
                 (void)_client->send_event(f);
             }
         }
+        // A drive's result with no mailbox up is lost; helm asks SERVICE_VM
+        // status, sees the VM stopped rather than sanitizing, and asks again.
+        for (const auto& e : _service->take_events()) {
+            if (_client) {
+                (void)_client->send_event(e);
+            }
+        }
     }
     _tenants->poll_exits();
     _tenants->poll_detaches();

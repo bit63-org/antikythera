@@ -147,7 +147,7 @@
   block layer), and with it a PCR 15 boot test; a run as harbor's L1 on
   reliant. See `docs/hull-image.md`.
 - [ ] 11. Host overhead measurement and documentation. _Requirements: 8.2_
-- [ ] 12. Service VMs: `service-vm` provisioning lines matched against
+- [x] 12. Service VMs: `service-vm` provisioning lines matched against
   the allow-list; `HostImageKind::service_vm = 8`; start before the
   mailbox with pinned cores, VFIO drives, the storage function, vsock
   (khold) or vTPM on the TPM proxy (S3); held devices refused in
@@ -208,11 +208,23 @@
     the other service. ak-khold takes `--sideband vsock:2050` and
     `--heartbeat` (`khold/service_vm_link.hpp`); helm needs only its
     `slot S vsock:1057 ...` line.
-  - [ ] 12f. harbor case (runs need Clark's go). Waits on the real
-    images: kythira's khold service VM image (khold task 32: kernel,
-    init, ak-khold, `khold_node`) and its S3 service VM image, both
-    packed with `ak-image-pack --kind service-vm --service ...`. A case
-    on stand-in images would only retest the unit tests.
+  - [x] 12f. harbor case: `harbor/kvm.sh build --service-vms` and its
+    smoke, the `service-vms` job of `harbor-kvm.yml` (Clark's go for up
+    to 10 reliant runs, 2026-12-28). kythira's real images (khold task
+    32a and metal task 7c), built per run by kythira's
+    `images/uki/build.sh` with the run's keys and packed with
+    `ak-image-pack --kind service-vm --service ...`; the node binaries
+    from kythira's Metal Module `service-vm-nodes` artifact. hull-init
+    reads the layout from a v3 frame baked into the image (`server-id
+    file`, now measured into PCR 15 like the partition's); the installer
+    writes both images into the slots; ak-test-controller's new
+    `issue-role-certificate` answers khold's request through helm. The
+    khold VM runs to a serving node with helm's certificate and its
+    heartbeat; the S3 VM reads the frame and hull's PCR 15 through the
+    TPM proxy, then cannot enroll (kythira metal task 16 takes an
+    antikythera host's PCR 15) and is fenced and restarted, which the
+    case checks. See design "Decisions made building task 12f". Passed
+    on reliant in run 6 of the 10 (2026-12-29).
 - [ ] 13. Provisioning a `kvm` host from helm (design "Where a cardless
   host's frame comes from"). Re-check link type 36 and event 0x0207
   against `main` first. _Requirements: 11.1, 12_

@@ -10,6 +10,8 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <algorithm>
 #include <array>
@@ -1793,6 +1795,90 @@ auto sha256_of_file(const std::string& path) -> std::optional<proto::ImageDigest
 
 }  // namespace
 
+// The storage CA's answer to a role's certificate request
+// (issue-role-certificate): a leaf for the CSR's key with its subject and
+// every extension it asks for (the role's server URI and IP SANs), signed
+// by the CA, then the CA itself, both DER. harbor's stand-in for the
+// controller's storage CA; the role checks what comes back
+// (tls/role_identity.hpp) as it checks the real one's.
+auto sign_role_csr(std::span<const std::byte> csr_der, const std::string& ca_path,
+                   const std::string& key_path, std::uint64_t lifetime_s, std::uint64_t serial)
+    -> std::expected<std::vector<std::byte>, std::string> {
+    const auto slurp = [](const std::string& path) -> std::optional<std::string> {
+        std::ifstream in{path, std::ios::binary};
+        if (!in) {
+            return std::nullopt;
+        }
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        return ss.str();
+    };
+    const auto ca_pem = slurp(ca_path);
+    const auto key_pem = slurp(key_path);
+    if (!ca_pem || !key_pem) {
+        return std::unexpected("cannot read " + (ca_pem ? key_path : ca_path));
+    }
+    const auto bio = [](const std::string& text) {
+        return std::unique_ptr<BIO, decltype(&BIO_free)>{
+            BIO_new_mem_buf(text.data(), static_cast<int>(text.size())), &BIO_free};
+    };
+    const std::unique_ptr<X509, decltype(&X509_free)> ca{
+        PEM_read_bio_X509(bio(*ca_pem).get(), nullptr, nullptr, nullptr), &X509_free};
+    const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> ca_key{
+        PEM_read_bio_PrivateKey(bio(*key_pem).get(), nullptr, nullptr, nullptr), &EVP_PKEY_free};
+    const auto* p = reinterpret_cast<const unsigned char*>(csr_der.data());
+    const std::unique_ptr<X509_REQ, decltype(&X509_REQ_free)> req{
+        d2i_X509_REQ(nullptr, &p, static_cast<long>(csr_der.size())), &X509_REQ_free};
+    ERR_clear_error();
+    if (!ca || !ca_key) {
+        return std::unexpected("the storage CA or its key does not parse");
+    }
+    if (!req) {
+        return std::unexpected("the CSR does not parse");
+    }
+    const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pub{X509_REQ_get_pubkey(req.get()),
+                                                                  &EVP_PKEY_free};
+    if (!pub || X509_REQ_verify(req.get(), pub.get()) != 1) {
+        ERR_clear_error();
+        return std::unexpected("the CSR's signature does not verify");
+    }
+    const std::unique_ptr<X509, decltype(&X509_free)> leaf{X509_new(), &X509_free};
+    bool ok =
+        leaf && X509_set_version(leaf.get(), X509_VERSION_3) == 1 &&
+        ASN1_INTEGER_set_uint64(X509_get_serialNumber(leaf.get()), serial) == 1 &&
+        X509_set_subject_name(leaf.get(), X509_REQ_get_subject_name(req.get())) == 1 &&
+        X509_set_issuer_name(leaf.get(), X509_get_subject_name(ca.get())) == 1 &&
+        X509_set_pubkey(leaf.get(), pub.get()) == 1 &&
+        X509_gmtime_adj(X509_getm_notBefore(leaf.get()), -60) != nullptr &&
+        X509_gmtime_adj(X509_getm_notAfter(leaf.get()), static_cast<long>(lifetime_s)) != nullptr;
+    if (ok) {
+        const std::unique_ptr<STACK_OF(X509_EXTENSION), void (*)(STACK_OF(X509_EXTENSION)*)> exts{
+            X509_REQ_get_extensions(req.get()), [](STACK_OF(X509_EXTENSION) * e) {
+                sk_X509_EXTENSION_pop_free(e, X509_EXTENSION_free);
+            }};
+        for (int i = 0; ok && exts && i < sk_X509_EXTENSION_num(exts.get()); ++i) {
+            ok = X509_add_ext(leaf.get(), sk_X509_EXTENSION_value(exts.get(), i), -1) == 1;
+        }
+    }
+    ok = ok && X509_sign(leaf.get(), ca_key.get(), EVP_sha256()) > 0;
+    if (!ok) {
+        ERR_clear_error();
+        return std::unexpected("could not make the leaf");
+    }
+    std::vector<std::byte> chain;
+    for (X509* c : {leaf.get(), ca.get()}) {
+        const int n = i2d_X509(c, nullptr);
+        if (n <= 0) {
+            return std::unexpected("could not encode the chain");
+        }
+        const auto at = chain.size();
+        chain.resize(at + static_cast<std::size_t>(n));
+        auto* out = reinterpret_cast<unsigned char*>(chain.data() + at);
+        (void)i2d_X509(c, &out);
+    }
+    return chain;
+}
+
 auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, std::string> {
     const auto words = split(line);
     if (words.empty()) {
@@ -1975,6 +2061,22 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
             a.cell_id = *cell;
         }
         return std::optional<Action>{a};
+    }
+    if (verb == "issue-role-certificate") {
+        if (args.size() < 2 || args.size() > 3) {
+            return std::unexpected("issue-role-certificate: want CA_PEM CA_KEY_PEM [LIFETIME_S]");
+        }
+        IssueRoleCertificate a{.ca_path = std::string{args[0]}, .key_path = std::string{args[1]}};
+        if (args.size() == 3) {
+            auto lifetime = number<std::uint64_t>(args[2], "lifetime");
+            if (!lifetime || *lifetime == 0) {
+                return std::unexpected(lifetime
+                                           ? "issue-role-certificate: lifetime must be non-zero"
+                                           : lifetime.error());
+            }
+            a.lifetime_s = *lifetime;
+        }
+        return std::optional<Action>{std::move(a)};
     }
     if (verb == "frame-notice") {
         if (args.size() != 4) {
@@ -2743,6 +2845,27 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                 }
                 ++_next_serial;
                 return send(proto::RecordType::vtep_credential, *frame);
+            } else if constexpr (std::is_same_v<T, IssueRoleCertificate>) {
+                auto r = pump([](const proto::Report& rep) {
+                    return std::holds_alternative<proto::CertRequest>(rep.body);
+                });
+                if (!r) {
+                    return std::unexpected("issue-role-certificate: " + r.error());
+                }
+                const auto& req = std::get<proto::CertRequest>(r->body);
+                auto chain =
+                    sign_role_csr(req.csr, a.ca_path, a.key_path, a.lifetime_s, _next_serial);
+                if (!chain) {
+                    return std::unexpected("issue-role-certificate: " + chain.error());
+                }
+                ++_next_serial;
+                const proto::RoleCertificate c{
+                    .server_id = _options.server_id, .slot = req.slot, .chain = std::move(*chain)};
+                auto frame = proto::encode_role_certificate(c);
+                if (!frame) {
+                    return std::unexpected("could not encode the role certificate");
+                }
+                return send(proto::RecordType::role_certificate, *frame);
             } else if constexpr (std::is_same_v<T, SendRevocations>) {
                 const proto::CredentialRevocations l{.key_id = _options.key_id,
                                                      .cell_id = a.cell_id,

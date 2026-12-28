@@ -123,6 +123,16 @@
 //                        LIFETIME_S (default 86400) in CELL (default 0);
 //                        serials count up from 1 (fleet-scale-networking
 //                        task 2)
+//   issue-role-certificate CA_PEM CA_KEY_PEM [LIFETIME_S]
+//                        waits for helm's next cert_request (a khold or
+//                        hold role asking through helm for its storage
+//                        identity, tls/role_identity.hpp) and answers it
+//                        with a role_certificate for that slot: the CSR's
+//                        key, subject and extensions (its server URI and
+//                        IP SANs) in a leaf the CA_PEM/CA_KEY_PEM storage
+//                        CA signs, valid from now for LIFETIME_S (default
+//                        86400), chained leaf then CA (hull-host-agent
+//                        task 12f)
 //   credential-revocations CELL VERSION [SERIAL,NOT_AFTER ...]
 //                        a cell's signed revocation list; NOT_AFTER is the
 //                        revoked credential's, in Unix seconds
@@ -342,6 +352,11 @@ struct IssueCredential {
     std::uint64_t lifetime_s{86400};
     std::uint32_t cell_id{0};
 };
+struct IssueRoleCertificate {
+    std::string ca_path;   // the storage CA's certificate (PEM), read when the action runs
+    std::string key_path;  // its private key (PEM)
+    std::uint64_t lifetime_s{86400};
+};
 struct SendRevocations {
     std::uint32_t cell_id{0};
     std::uint64_t list_version{0};
@@ -403,9 +418,9 @@ struct LastOutcome {
 using Action =
     std::variant<SendCommand, SendMapUpdate, SendGroupPolicy, SendTunnelPeers, SendVpcConfig,
                  SendGroupMembers, SendInstanceMetadata, SendSecurityPolicy, SendEdgeMapping,
-                 IssueCredential, SendRevocations, SendFrameNotice, SendBootImage, SendPowerPolicy,
-                 SendDecommission, SendHostPower, SendCardPlacement, ExpectOutcome, WaitReport,
-                 SleepFor, WaitFile, WaitReconnect>;
+                 IssueCredential, IssueRoleCertificate, SendRevocations, SendFrameNotice,
+                 SendBootImage, SendPowerPolicy, SendDecommission, SendHostPower, SendCardPlacement,
+                 ExpectOutcome, WaitReport, SleepFor, WaitFile, WaitReconnect>;
 
 // One script line: an action, nothing (blank or comment), or a message
 // saying what is wrong with it.
@@ -413,6 +428,15 @@ using Action =
     -> std::expected<std::optional<Action>, std::string>;
 
 [[nodiscard]] auto to_string(const proto::Report& report) -> std::string;
+
+// issue-role-certificate's signing: a leaf for the DER PKCS#10 `csr`
+// (its key, subject and requested extensions) from the storage CA in the
+// PEM files `ca_path` and `key_path`, then the CA, both DER, leaf first,
+// as role_certificate carries them.
+[[nodiscard]] auto sign_role_csr(std::span<const std::byte> csr, const std::string& ca_path,
+                                 const std::string& key_path, std::uint64_t lifetime_s,
+                                 std::uint64_t serial)
+    -> std::expected<std::vector<std::byte>, std::string>;
 
 // ---- Controller -----------------------------------------------------------
 

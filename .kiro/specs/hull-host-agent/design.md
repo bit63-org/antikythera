@@ -546,3 +546,36 @@ provisioning frame version 3.
   kythira's khold task 32.
 
 
+
+### Decisions made building task 12f
+
+- **The frame is baked into the image, for now.** On a kvm host hull
+  boots first and helm runs in hull's guest, so there is no boot
+  function whose `ak-provisioning` partition helm could have written.
+  harbor's case bakes the frame into the hull image (`build-image.sh
+  --provisioning`, hull.conf `server-id file /etc/hull/provisioning`),
+  and `server-id file` now measures a frame into PCR 15 and hands it on
+  exactly as the partition does (with no TPM it decodes the frame
+  unmeasured, as the boot itself is). The production carrier is task 13
+  ("Where a cardless host's frame comes from"), whose harbor case 13e
+  replaces this baked frame.
+- **The TPM proxy is served during vm.boot.** Run 1 showed the VMM
+  builds its TPM device inside vm.boot and waits on hull's proxy, which
+  only the agent's loop pumped after the launch returned: the two waited
+  on each other until the API call timed out. A `TpmProxyServer` pumps
+  the proxy on a helper thread around `api.boot()` in the helm and
+  service VM launchers.
+- **Service VM CPUs are isolated.** hull gives a service VM only
+  isolated CPUs no seat holds, so the case's L1 boots hull with
+  `isolcpus=2-3` (khold on CPU 2, S3 on CPU 3).
+- **The S3 VM stops at enrollment.** kythira metal pins an antikythera
+  host's PCR 15 only once its helm driver (metal task 16) takes it from
+  the host's own attested enrollment, so the S3 VM's enrollment cannot
+  succeed in harbor yet. The case checks what does run: the VM reads
+  hull's frame, quotes the PCR 15 hull-init left through hull's TPM
+  proxy, and, never beating, is fenced and started again.
+- **Images built per run.** Both images bake in the run's own inputs
+  (the storage CA and a controller key in the khold one, the boot node's
+  URL and CA in the S3 one), so harbor builds them with kythira's own
+  script rather than taking prebuilt ones; only kythira's node binaries,
+  which need its vcpkg tree, come from its CI.

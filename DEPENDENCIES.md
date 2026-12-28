@@ -371,6 +371,22 @@ dependencies. `harbor/check-host.sh` checks them all.
   `busybox-static`, `cpio`, `zstd` (to unpack Ubuntu's kernel) and Python
   3. CI runs both in `.github/workflows/storage-vm-cloud-hypervisor.yml`.
 
+### kythira's service VM images — harbor's kvm service VM case
+- **Status**: needed only by `harbor/kvm.sh build --service-vms`
+  (hull-host-agent task 12f, the `service-vms` job of
+  `.github/workflows/harbor-kvm.yml`); not a build dependency.
+- **What**: a kythira checkout (its `services/metal/images/uki/build.sh`,
+  kernel config and image init source) and its `khold_node` and
+  `s3_gateway_node`, which need kythira's vcpkg tree, so they come from
+  the `service-vm-nodes` artifact of a kythira Metal Module run (kept 30
+  days from main). The job takes the newest successful main run, or the
+  one `KYTHIRA_METAL_RUN` names, and checks kythira out at that run's
+  commit (or at `KYTHIRA_REF`, while both sides are in review), so the
+  init, the script and the nodes match.
+- **Prerequisites**: `g++-14` (the init is C++23), `libboost-json-dev`,
+  `liblzma-dev` and the hull kernel source below (each image is a kernel
+  with its root built in).
+
 ### hull kernel source
 - **Status**: needed only to resolve or build the hull kernel
   (`harbor/kernel/build.sh`); not a build dependency of the C++ tree.

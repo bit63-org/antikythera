@@ -15,7 +15,9 @@
 #                       build-image.sh), helm-guest.raw and its signed
 #                       descriptor helm-guest.raw.akhi.raw, and with
 #                       --storage-vm storage-vm.raw and
-#                       storage-vm.raw.akhi.raw
+#                       storage-vm.raw.akhi.raw, and with each
+#                       --service-vm service-vm-<service>.raw and its
+#                       descriptor (hull-host-agent task 12e-2)
 #
 # so the installer needs no network of its own. The kernel is
 # harbor/kernel/build.sh --variant host-installer (x86_64).
@@ -23,6 +25,7 @@
 # Usage: hull/build-installer.sh --bin-dir DIR --hull-image-dir DIR
 #            --helm-guest IMAGE --helm-guest-descriptor FILE --out DIR
 #            [--storage-vm IMAGE --storage-vm-descriptor FILE]
+#            [--service-vm khold|s3_storage IMAGE DESCRIPTOR]...
 #            [--kernel BZIMAGE] [--sysroot DIR] [--mkfs-fat PATH]
 #            [--mke2fs PATH] [--stub EFI_STUB]
 #            [--key KEY --cert CERT | --unsigned] [--initramfs-only]
@@ -66,6 +69,7 @@ cert=""
 unsigned=0
 initramfs_only=0
 installer_args=()
+service_vms=()  # SERVICE IMAGE DESCRIPTOR, repeated
 # Read by card/lib.sh's install_bin and copy_libs.
 # shellcheck disable=SC2034
 sysroot="/" triple=x86_64-linux-gnu arch=x86_64 elf_machine="X86-64"
@@ -77,6 +81,13 @@ while [[ $# -gt 0 ]]; do
         --helm-guest-descriptor) helm_guest_descriptor="$2"; shift 2 ;;
         --storage-vm) storage_vm="$2"; shift 2 ;;
         --storage-vm-descriptor) storage_vm_descriptor="$2"; shift 2 ;;
+        --service-vm)
+            [[ $# -ge 4 ]] || die "--service-vm SERVICE IMAGE DESCRIPTOR"
+            case "$2" in khold | s3_storage) ;; *) die "--service-vm: no service $2" ;; esac
+            [[ -f "$3" && -f "$4" ]] || die "--service-vm $2: $3 or $4 missing"
+            service_vms+=("$2" "$3" "$4")
+            shift 4
+            ;;
         --kernel) kernel="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
         --sysroot) sysroot="$2"; shift 2 ;;
@@ -124,6 +135,10 @@ if [[ -n "${storage_vm}" ]]; then
     cp "${storage_vm}" "${root}/payload/storage-vm.raw"
     cp "${storage_vm_descriptor}" "${root}/payload/storage-vm.raw.akhi.raw"
 fi
+for ((i = 0; i < ${#service_vms[@]}; i += 3)); do
+    cp "${service_vms[i + 1]}" "${root}/payload/service-vm-${service_vms[i]}.raw"
+    cp "${service_vms[i + 2]}" "${root}/payload/service-vm-${service_vms[i]}.raw.akhi.raw"
+done
 initramfs="${out}/installer.cpio.gz"
 (cd "${root}" && find . -print0 | LC_ALL=C sort -z |
     cpio --null -o -H newc --quiet --reproducible) | gzip -n -6 >"${initramfs}"

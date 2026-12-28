@@ -107,6 +107,7 @@ public:
     }
 
     [[nodiscard]] auto cert_pem() const -> std::string { return detail::to_pem(_cert.get()); }
+    [[nodiscard]] auto key_pem() const -> std::string { return detail::to_pem(_key.get()); }
 
     // A leaf for `cn` with subjectAltName `san` (e.g. "DNS:controller" or
     // "IP:127.0.0.1"), usable for both TLS client and server auth.

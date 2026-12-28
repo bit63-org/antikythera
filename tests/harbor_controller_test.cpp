@@ -34,6 +34,7 @@
 #include "oar/net/bulk_fetch.hpp"
 #include "proto/test_vectors.hpp"
 #include "test_support.hpp"
+#include "tls/role_identity.hpp"
 #include "tls_test_support.hpp"
 
 namespace harbor = ak::harbor;
@@ -686,6 +687,54 @@ BOOST_AUTO_TEST_CASE(frame_notices_parse) {
     BOOST_TEST(parse_error("frame-notice vpc_stream 5 1").find("want KIND") != std::string::npos);
     BOOST_TEST(parse_error("frame-notice bogus 5 1 f").find("KIND is") != std::string::npos);
     BOOST_TEST(parse_error("frame-notice vpc_stream 5 0 f").find("non-zero") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(role_certificates_parse) {
+    auto a = action("issue-role-certificate /tmp/ca.pem /tmp/ca.key 3600");
+    const auto& r = std::get<harbor::IssueRoleCertificate>(a);
+    BOOST_TEST(r.ca_path == "/tmp/ca.pem");
+    BOOST_TEST(r.key_path == "/tmp/ca.key");
+    BOOST_TEST(r.lifetime_s == 3600U);
+    BOOST_TEST(
+        std::get<harbor::IssueRoleCertificate>(action("issue-role-certificate a b")).lifetime_s ==
+        86400U);
+    BOOST_TEST(parse_error("issue-role-certificate a").find("want CA_PEM") != std::string::npos);
+    BOOST_TEST(parse_error("issue-role-certificate a b 0").find("non-zero") != std::string::npos);
+}
+
+// What issue-role-certificate sends is what a storage role installs: the
+// role's own checks (its key, its one server, its addresses, the storage
+// CA) pass on the chain, and a CSR that is not one is refused.
+BOOST_AUTO_TEST_CASE(signed_role_certificates_install_in_the_role) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("ak-harbor-role-cert-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    ak::test::TestCa ca{"harbor storage CA"};
+    {
+        std::ofstream{dir / "ca.pem"} << ca.cert_pem();
+        std::ofstream{dir / "ca.key"} << ca.key_pem();
+    }
+    auto id = ak::tls::RoleIdentity::open({.key_path = dir / "role.key",
+                                           .cert_path = dir / "role.pem",
+                                           .ca_pem = ca.cert_pem(),
+                                           .server_id = 7,
+                                           .common_name = "khold",
+                                           .addresses = {"10.0.3.15"}});
+    BOOST_TEST_REQUIRE(id.has_value());
+    const auto csr = id->request();
+    auto chain =
+        harbor::sign_role_csr(csr, (dir / "ca.pem").string(), (dir / "ca.key").string(), 86400, 5);
+    BOOST_TEST_REQUIRE(chain.has_value());
+    BOOST_TEST(id->install(*chain).has_value());
+    BOOST_TEST(id->ready());
+    const std::vector<std::byte> junk(16, std::byte{0x30});
+    BOOST_TEST(
+        !harbor::sign_role_csr(junk, (dir / "ca.pem").string(), (dir / "ca.key").string(), 86400, 6)
+             .has_value());
+    BOOST_TEST(!harbor::sign_role_csr(csr, (dir / "none.pem").string(), (dir / "ca.key").string(),
+                                      86400, 7)
+                    .has_value());
+    std::filesystem::remove_all(dir);
 }
 
 BOOST_AUTO_TEST_CASE(boot_images_parse) {

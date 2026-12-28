@@ -172,6 +172,27 @@ build also works against system packages. See
   storage VM's SPDK carries its own DPDK; the two are not linked
   together.
 
+### libzstd — ak-image-sign's compressed service VM roots
+- **Status**: Optional, QUIET. Found through zstd's CMake package (the
+  vcpkg `zstd` feature, or Ubuntu's `libzstd-dev`), or `libzstd.pc`
+  (pkg-config). `AK_ZSTD=OFF` skips the search.
+- **Purpose**: kythira's service VM images are a vmlinux whose built-in
+  root is a zstd-compressed newc cpio
+  (`CONFIG_INITRAMFS_COMPRESSION_ZSTD`). `ak-image-sign` inflates each
+  zstd frame in the image that is a newc archive to read
+  `/etc/kythira/service-vm` and check it names the service the
+  descriptor claims (kythira image-release-pipeline task 5).
+- **Version**: 1.4 or later (`ZSTD_decompressStream`); CI and the tests
+  use Ubuntu 24.04's 1.5.5.
+- **Notes**: linked only into `ak_image_sign`, a library of its own, so
+  hull's host binaries never carry a decompressor. Inflation stops at
+  512 MiB (`root_too_large`), and a frame that does not start with a
+  newc header is dropped after its first block. Without libzstd,
+  `AK_HAS_ZSTD` is 0 and a service VM image whose marker is not in its
+  plain bytes but which holds a zstd frame is refused (`no_zstd`), never
+  passed unchecked. The release pipeline must build ak-image-sign with
+  it.
+
 ### ipmitool — BMC power fallback
 - **Status**: Optional, runtime only, on the DPU card that runs helm.
   `IpmiPower` (`src/helm/host_power.hpp`, dpu-profiles task 4) runs it

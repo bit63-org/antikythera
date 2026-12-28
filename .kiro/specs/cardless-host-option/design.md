@@ -102,6 +102,8 @@ the two options combine like this:
 | n | y | cardless hosts with oar-blk as a software board, no storage VM |
 | y | y | everything on `main` today, plus Requirement 19 |
 
+`AK_DIRECT_DRIVES` (Requirement 6) is orthogonal to all four rows.
+
 `ak_storage_vm` (relay, windows, supervisor, `ak-storage-vm`) is linked
 when `AK_HOST_STORAGE_VM` is on. Its helm-side interface has two ends:
 the host-port end, built with `AK_HOST_STORAGE_VM`, and the vsock end
@@ -111,6 +113,38 @@ to a helm guest, built only when both options are on, inside
 both. kythira's `ANTIKYTHERA_HOST_STORAGE_VM` (depends on EC2) gates
 EC2 choosing `host_storage` and the placement rule for tenants that
 require card-held keys.
+
+## Direct drives and EC2's acceptance policy (Requirements 6-7)
+
+`AK_DIRECT_DRIVES` is the third symbol in "Host profiles", independent of
+the other two. It gates `storage-vm-nvme` Requirement 20 (the allow-list
+lines, the `nvme_drive` device, the release path) in `ak_hull_direct`.
+The `nvme_admin` sanitize it uses stays outside every gate.
+
+On the kythira side, the build options decide what EC2 can accept, and
+the operator settings decide what it does accept:
+
+```
+hello / hardware_identity ─► data layer: modes = {direct_drive bit, storage_vms>0 or host_storage}
+                                         settings (ec2 profile, admin API, default false)
+   mode refused, new server     ─► refuse like an unknown server, status "refused: ..."
+   mode refused, server in use  ─► cordon: no new placements, operator told, normal drain
+   all modes accepted           ─► admitted as today
+```
+
+- The settings live in the EC2 profile beside `throttling`, and the
+  data layer holds them in its Raft state, so every fleet node applies
+  the same decision. A change goes through the admin API and is audited.
+- A build without `ANTIKYTHERA_DIRECT_DRIVES` or
+  `ANTIKYTHERA_HOST_STORAGE_VM` pins the matching setting to `false`.
+  The check itself is always built, so even a default kythira refuses
+  such hosts.
+- Trust: the modes come from bytes helm reports, but they mirror
+  `hull.conf`, which sits in the signed UKI that PCR 11 measures. When
+  the release pipeline spec records each hull release's allow-list
+  modes, EC2 can also check the reported modes against the attested
+  release. Until then, a lying helm could hide a mode, but no host can
+  use a mode its image does not allow.
 
 ## What the kythira option gates (Requirement 3)
 

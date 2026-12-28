@@ -583,3 +583,14 @@ oar-blk's block layer.
     Clark's go), then the bench card when one exists.
   - _Requirements: 19_
 
+- [ ] 20. Direct-attached drives (design "Direct-attached drives"). Builds
+  with `AK_DIRECT_DRIVES` only; re-check the numbers against `main`.
+  - [ ] 20a. `direct-drive` allow-list lines, `DeviceType::nvme_drive`,
+    `GuestBlockInterface::direct_drive`, CREATE_VM only, ATTACH/DETACH
+    refused; parser tests and fuzz.
+  - [ ] 20b. Release path: sanitize, firmware check, `DRIVE_SANITIZED`,
+    then `DEVICE_RELEASED`; failed drives kept out of the pool.
+  - [ ] 20c. helm: capacity rows and the `block_interfaces` bit.
+  - [ ] 20d. harbor case on an emulated NVMe drive (runs need Clark's go).
+  - _Requirements: 20_
+

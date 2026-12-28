@@ -493,3 +493,34 @@ storage stack runs on host cores beside the host's own NVMe drives
    (`cardless-host-option` Requirement 5), and SHALL NOT need
    `AK_CARDLESS_HOSTS`.
 
+### Requirement 20: Direct-attached drives (instance store)
+
+**User Story:** As a tenant who wants raw local speed for scratch data, I
+want a whole host NVMe drive passed straight into my VM, as EC2's
+instance store, accepting that it has no encryption under my keys, no
+snapshots and no moves, and that its data is lost when the instance
+stops (Clark, 2026-12-28).
+
+#### Acceptance Criteria
+
+1. hull SHALL be able to give a tenant VM whole NVMe drives by VFIO, with
+   no storage oar in the path, when `hull.conf` names them in
+   `direct-drive` allow-list lines. A drive SHALL be alone in its IOMMU
+   group and SHALL NOT also be a storage VM's or a service VM's drive.
+2. A direct drive SHALL be given only at `CREATE_VM`, as a device of new
+   type `nvme_drive`, and SHALL go back to hull's pool only when the VM
+   is destroyed. It SHALL NOT be hot-plugged, moved, snapshotted or
+   attached to two VMs.
+3. Before a drive goes back to the pool, hull SHALL sanitize it over its
+   own NVMe admin queue (crypto erase, else block erase), as for a
+   service VM's drive, report the result as `DRIVE_SANITIZED`, and keep a
+   drive whose sanitize failed out of the pool.
+4. helm SHALL report the host's direct drives in capacity and set the
+   `direct_drive` bit (interface 5) in `hardware_identity`'s
+   `block_interfaces`, so the controller can see and refuse the mode
+   (`cardless-host-option` Requirement 7).
+5. This SHALL build only with the `AK_DIRECT_DRIVES` option
+   (`cardless-host-option` Requirement 6). It needs neither
+   `AK_HOST_STORAGE_VM` nor `AK_CARDLESS_HOSTS`, and works on card and
+   cardless hosts alike.
+

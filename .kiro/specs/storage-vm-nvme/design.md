@@ -715,6 +715,48 @@ BlueField-2 card (Arm)                   host (x86, hull)
   bluefield2-control-card budget) to oar-net and helm. The host gives
   the storage VM its three cores per VM (see "CPU and memory").
 
+## Direct-attached drives (Requirement 20)
+
+Added 2026-12-28. Clark compared the storage oar with direct connections
+between host drives and VMs, and asked for the direct option as well,
+behind its own switch. It is EC2's instance store: a whole drive goes to
+one tenant by VFIO, fast and plain, and nothing else goes with it.
+
+| | storage oar (storage VM, card oar-blk) | direct drive |
+|---|---|---|
+| Speed | close to the drive; 3 host cores per storage VM | the drive's own, no host cores |
+| Encryption | per volume, helm's keys, XTS | only the drive's own, if any |
+| Network volumes, S3 images, snapshots, moves, multi-attach | yes | no; the instance is pinned to the host |
+| Guest sees | the same NVMe on every server | that drive's model and firmware |
+| Tenant reaches | its own volumes | the drive's controller and firmware |
+
+- **Allow-list.** `direct-drive pci <port> nvme <vendor>:<device>`
+  lines in `hull.conf` (inside the signed UKI) name the drives. hull-init
+  binds them to `vfio-pci` with the other slots and checks each IOMMU
+  group. A function named by a `storage-vm-drive` or service VM line
+  cannot also be a direct drive.
+- **Device.** `DeviceType::nvme_drive = 5` in the device pool, taken only
+  by `CREATE_VM`. The VM gets the drive's VFIO group as Cloud
+  Hypervisor's `--device`, exactly like a NIC VF. `ATTACH_DEVICE` and
+  `DETACH_DEVICE` refuse the type, so a drive never changes hands while a
+  VM runs.
+- **Release.** On `DESTROY_VM`, the VMM is gone and the group is back
+  with root. hull then runs `hull/nvme_admin`'s sanitize (crypto erase,
+  else block erase) and waits for Sanitize Status. It reports
+  `DRIVE_SANITIZED` and only then sends `DEVICE_RELEASED`. A failed
+  sanitize keeps the drive out of the pool and raises a host fault. The
+  tenant held the drive's admin queue, so hull also checks that the
+  firmware slot and revision match what it read at boot before it
+  returns the drive. A mismatch keeps the drive out and reports it.
+- **Reporting.** Capacity lists the direct drives (model, size, health)
+  as for storage VM drives. `hardware_identity`'s `block_interfaces`
+  gets bit 4 (`GuestBlockInterface::direct_drive = 5`). The bit comes
+  from `hull.conf`, which PCR 11 covers, so a host cannot claim less
+  than its image allows.
+- **Not in this mode:** encryption under the tenant's or helm's keys,
+  khold or hold behind the drive, snapshots and live moves. A tenant that
+  needs any of those uses a volume.
+
 ## harbor `storage-vm` mode
 
 ```
@@ -800,6 +842,9 @@ on 2026-12-25 against `main` and `helm-kvm-guests` task 1 (which took
 | `CardPlacementKind` (Requirement 19) | 3 `host_storage` |
 | helm.conf (Requirement 19) | `slot S host-storage-vm N` |
 | hull UKI variants | `hull-storage` (hull plus the storage VM image) |
+| `GuestBlockInterface` (Requirement 20) | 5 `direct_drive` |
+| Mailbox `DeviceType` (Requirement 20) | 5 `nvme_drive` |
+| `hull.conf` directives (Requirement 20) | `direct-drive` |
 
 helm leaves `interface` unnamed until the controller chooses one per
 attachment, so a helm with this field still talks to an oar-blk without

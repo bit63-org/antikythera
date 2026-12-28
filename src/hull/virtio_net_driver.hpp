@@ -135,6 +135,14 @@ public:
         -> std::expected<std::unique_ptr<VirtioNetDriver>, VirtioNetError>;
     // The same, for raw frames of every ethertype (task 8b). The window
     // must hold dma_window_for(config.queue_size).
+    // The function's MAC, or nullopt if it offers none, without bringing
+    // it up: reset, ACKNOWLEDGE, DRIVER, feature negotiation, a read of
+    // the device configuration, and a reset again. No queue is set up and
+    // nothing in the DMA window is used, so hull-init can probe
+    // candidates for the mailbox (host_setup.hpp find_mailbox) before
+    // the agent drives the one it picks.
+    [[nodiscard]] static auto probe_mac(HostFunction& function)
+        -> std::expected<std::optional<std::array<std::uint8_t, 6>>, VirtioNetError>;
     [[nodiscard]] static auto create_raw(HostFunction& function, VirtioNetRawConfig config = {})
         -> std::expected<std::unique_ptr<VirtioNetDriver>, VirtioNetError>;
 
@@ -197,6 +205,7 @@ private:
     auto clear_irq() -> void;
 
     auto init() -> std::expected<void, VirtioNetError>;
+    auto reset() -> std::expected<void, VirtioNetError>;
     auto find_capabilities() -> std::expected<void, VirtioNetError>;
     auto negotiate() -> std::expected<void, VirtioNetError>;
     auto setup_queue(Queue& q, std::size_t at, std::uint16_t vector)

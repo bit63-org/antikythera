@@ -119,6 +119,39 @@ On the boot function and boot disk paths the frame and profile arrive
 in the partition, so the table only has to agree with what the profile
 would have said; the `mailbox` line is gone from profiles everywhere.
 
+The table (`hull/host_setup.hpp`, `find_mailbox`):
+
+| Transport | Function | Driven by |
+|---|---|---|
+| bar0 | `1de5:a010`, helm's emulated mailbox | vfio-pci, BAR0 |
+| ethernet | virtio-net (`1af4:1041` or `1af4:1000`) whose MAC is the mailbox MAC | vfio-pci, hull's virtio-net driver |
+| ethernet, none with that MAC | BlueField-2 host port `15b3:a2d6`, function 0 | kernel NIC driver, AF_PACKET |
+
+**Telling the mailbox from guest NICs (chosen 2026-12-28).** On a
+BlueField-2 the emulated mailbox function and the emulated guest NIC
+functions share their IDs, so the IDs alone are ambiguous. helm gives
+the mailbox function a reserved MAC, `02:41:4b:4d:42:01` ("AKMB" then 1;
+`proto::mailbox_function_mac`), with `virtnet modify -p PF device -m`
+at start (helm config `mailbox-virtnet PF`); hull-init reads each
+virtio-net candidate's MAC without bringing it up
+(`VirtioNetDriver::probe_mac`) and takes the one with that MAC. Zero or
+several matches stop the boot; a candidate whose MAC cannot be read
+stops it too, rather than falling back past what may be the mailbox.
+No guest NIC may carry the MAC: oar-net refuses it in `prepare_function`,
+and kythira's MAC allocator must never hand it out. Other ways
+considered: a dedicated vendor ID (not something the card's virtio-net
+emulation is documented to allow, and the host's virtio-net driver
+keys on the standard IDs), and the PCI position of the
+function (differs by server model, which is what the table must not
+depend on). To change the choice, change `mailbox_function_mac` and
+`find_mailbox`.
+
+The `mailbox` line stays accepted in a baked `hull.conf` (harbor and
+the AK_BAKED_HOST_CONFIG fallback), and wins over the table there. A
+baked file with no `mailbox` line has no frame read before discovery
+unless it boots over the mailbox (server-id mailbox: Ethernet row), so
+hull-init refuses it.
+
 ## HTTP Boot
 
 UEFI HTTP Boot loads one file, the UKI, so there is no partition. The
@@ -173,6 +206,9 @@ whose ports are fixed needs none.
   profile digest per (release, model), `boot_image` naming both, and
   frame v4 rendering; the expected PCR 15 follows from the frame.
   `boot_image` version 2 is 0x100 bytes, signed over [0, 0xC0) (above).
+- EC2 (or whatever allocates guest NIC MACs): never allocate
+  `02:41:4b:4d:42:01`, the BlueField-2 mailbox function's MAC (the card
+  refuses a NIC with it).
 
 ## Testing
 

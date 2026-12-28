@@ -591,6 +591,29 @@ BOOST_AUTO_TEST_CASE(split_sideband_parses) {
                         "split-sideband with profile harbor"));
 }
 
+// host-model-profiles task 3: helm gives the emulated mailbox function
+// the mailbox MAC, so hull's table can tell it from guest NICs.
+BOOST_AUTO_TEST_CASE(mailbox_virtnet_parses) {
+    const std::string bf2 =
+        "profile bluefield2\nstore /s\nstore-anchor /a\nmailbox-link pf0vf0\n"
+        "http-boot pf0hpf\nhttp-boot-mac 02:00:5e:10:00:0a\n"
+        "bmc-redfish 10.0.0.2:443\n"
+        "bmc-pin sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    auto c = helm::parse_helm_config(base + bf2 + "card-device /dev/mst/x\nmailbox-virtnet 0\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST(*c->mailbox_virtnet == 0U);
+    BOOST_TEST((helm::mailbox_mac_command(0) == std::vector<std::string>{"virtnet", "modify", "-p",
+                                                                         "0", "device", "-m",
+                                                                         "02:41:4b:4d:42:01"}));
+    BOOST_TEST(
+        contains(error_of(base + bf2 + "card-facts /f\ncard-restriction /r\nmailbox-virtnet 0\n"),
+                 "mailbox-virtnet without card-device"));
+    BOOST_TEST(
+        contains(error_of(base + "mailbox-virtnet 0\n"), "mailbox-virtnet with profile harbor"));
+    BOOST_TEST(contains(error_of(base + bf2 + "card-device /d\nmailbox-virtnet x\n"),
+                        "mailbox-virtnet needs an emulated PF number"));
+}
+
 // dpu-profiles tasks 3-5 and bluefield2-control-card tasks 3-4: a
 // BlueField-2's host is powered through its BMC, talks to helm in frames
 // and boots by HTTP Boot from helm; each piece is required.

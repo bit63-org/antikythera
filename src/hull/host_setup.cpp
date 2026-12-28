@@ -376,9 +376,6 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
         return std::unexpected(
             ParseFailure{.line = 0, .reason = "profile kvm has no mailbox line"});
     }
-    if (!cfg.kvm && !have_mailbox) {
-        return std::unexpected(ParseFailure{.line = 0, .reason = "no mailbox line"});
-    }
     if (cfg.kvm) {
         for (const auto& b : cfg.kvm->boards) {
             for (const auto& s : cfg.slots) {
@@ -447,7 +444,7 @@ auto server_id_from_cmdline(std::string_view cmdline) -> std::optional<mb::Serve
     return server_id_from_text(*last);
 }
 
-auto discover(const HostConfig& config, const fs::path& sysfs)
+auto discover(const HostConfig& config, const fs::path& sysfs, const std::string& mailbox_bdf)
     -> std::expected<HostDiscovery, SetupFailure> {
     const auto devices = sysfs / "bus" / "pci" / "devices";
     std::error_code ec;
@@ -457,6 +454,9 @@ auto discover(const HostConfig& config, const fs::path& sysfs)
     }
 
     HostDiscovery out;
+    if (!config.mailbox) {
+        out.mailbox_bdf = mailbox_bdf;
+    }
     std::map<std::uint8_t, std::uint16_t> next_function;
     for (const auto& bdf : bdfs) {
         const auto dir = devices / bdf;
@@ -466,6 +466,9 @@ auto discover(const HostConfig& config, const fs::path& sysfs)
             continue;
         }
         const PciId id{.vendor = *vendor, .device = *device};
+        if (!config.mailbox && bdf == mailbox_bdf) {
+            continue;
+        }
         if (id == config.mailbox) {
             if (!out.mailbox_bdf.empty()) {
                 return fail("mailbox", "two mailbox functions: " + out.mailbox_bdf + " and " + bdf);
@@ -499,6 +502,88 @@ auto discover(const HostConfig& config, const fs::path& sysfs)
         return fail("mailbox", "no function with the mailbox's ID");
     }
     return out;
+}
+
+auto to_string(MailboxKind k) noexcept -> const char* {
+    switch (k) {
+        case MailboxKind::bar0:
+            return "bar0";
+        case MailboxKind::ethernet:
+            return "ethernet";
+        case MailboxKind::packet:
+            return "packet";
+    }
+    return "unknown";
+}
+
+auto find_mailbox(proto::MailboxTransport transport, const fs::path& sysfs, const MacProbe& probe)
+    -> std::expected<FoundMailbox, SetupFailure> {
+    const auto devices = sysfs / "bus" / "pci" / "devices";
+    std::error_code ec;
+    const auto bdfs = pci_devices(sysfs, ec);
+    if (ec) {
+        return fail("enumerate", devices.string(), ec.value());
+    }
+    const auto id_of = [&](const std::string& bdf) -> std::optional<PciId> {
+        const auto vendor = sysfs_hex16(devices / bdf / "vendor");
+        const auto device = sysfs_hex16(devices / bdf / "device");
+        if (!vendor || !device) {
+            return std::nullopt;
+        }
+        return PciId{.vendor = *vendor, .device = *device};
+    };
+    // Exactly one, or why not.
+    const auto one = [](const std::vector<std::string>& found, MailboxKind kind,
+                        const std::string& what) -> std::expected<FoundMailbox, SetupFailure> {
+        if (found.empty()) {
+            return fail("mailbox", "no " + what);
+        }
+        if (found.size() > 1) {
+            return fail("mailbox", "several " + what + ": " + found[0] + " and " + found[1]);
+        }
+        return FoundMailbox{.bdf = found[0], .kind = kind};
+    };
+
+    if (transport == proto::MailboxTransport::bar0) {
+        std::vector<std::string> found;
+        for (const auto& bdf : bdfs) {
+            if (id_of(bdf) == bar0_mailbox_id) {
+                found.push_back(bdf);
+            }
+        }
+        return one(found, MailboxKind::bar0, "BAR0 mailbox function (1de5:a010)");
+    }
+
+    std::vector<std::string> with_mac;
+    std::vector<std::string> host_ports;
+    for (const auto& bdf : bdfs) {
+        const auto id = id_of(bdf);
+        if (!id) {
+            continue;
+        }
+        if (std::ranges::find(virtio_net_mailbox_ids, *id) != virtio_net_mailbox_ids.end()) {
+            // Fail closed: a function whose MAC cannot be read may be the
+            // mailbox, and guessing past it could pick the fallback.
+            auto mac = probe ? probe(bdf)
+                             : std::expected<std::optional<std::array<std::byte, 6>>, std::string>{
+                                   std::nullopt};
+            if (!mac) {
+                return fail("mailbox", "cannot read the MAC of virtio-net function " + bdf + ": " +
+                                           mac.error());
+            }
+            if (*mac && proto::is_mailbox_function_mac(**mac)) {
+                with_mac.push_back(bdf);
+            }
+        } else if (*id == bluefield2_host_port_id && bdf.ends_with(".0")) {
+            host_ports.push_back(bdf);
+        }
+    }
+    if (!with_mac.empty()) {
+        return one(with_mac, MailboxKind::ethernet, "virtio-net function with the mailbox MAC");
+    }
+    return one(host_ports, MailboxKind::packet,
+               "virtio-net function with the mailbox MAC, nor BlueField-2 host port "
+               "(15b3:a2d6, function 0)");
 }
 
 auto find_sriov_pf(const SriovRule& rule, const fs::path& sysfs)

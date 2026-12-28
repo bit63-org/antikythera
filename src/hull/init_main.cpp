@@ -38,11 +38,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -329,6 +332,14 @@ auto load_allow_list(const Options& opt) -> AllowList {
         die("model profile " + profile.model +
             ": hull section:" + std::to_string(config.error().line) + ": " + config.error().reason);
     }
+    // The mailbox is found from the frame's transport and the compiled
+    // table (task 3): a profile cannot name the function hull needs before
+    // it can fetch a profile over the mailbox.
+    if (config->mailbox) {
+        die("model profile " + profile.model +
+            ": its hull section has a mailbox line; a profile has none (hull-init finds the "
+            "mailbox from the provisioning frame's transport)");
+    }
     // The frame came from the partition, so the profile must say so: a
     // profile naming another source would have the agent run on a server
     // ID hull did not read.
@@ -435,7 +446,54 @@ auto main(int argc, char** argv) -> int {
         std::printf("hull-init: PF %s has %u VF(s)\n", pf->c_str(), unsigned{rule.vfs});
     }
 
-    auto found = discover(*config, opt.sysfs);
+    // The mailbox: the baked configuration's `mailbox` line, or the
+    // compiled table, whose row the measured frame's transport picks
+    // (host-model-profiles task 3). An HTTP-booted host has no frame yet,
+    // and only a BlueField-2 HTTP-boots, so its row is Ethernet.
+    bool packet = config->mailbox_packet;
+    std::string table_mailbox;
+    if (!config->mailbox && !config->kvm) {
+        std::optional<ak::proto::MailboxTransport> row;
+        if (allow_list.provisioning) {
+            row = allow_list.provisioning->mailbox;
+        } else if (config->server_id_source == ServerIdSource::mailbox) {
+            row = ak::proto::MailboxTransport::ethernet;
+        }
+        if (!row) {
+            die("hull.conf has no mailbox line, and no frame read yet to pick the mailbox table's "
+                "row (use server-id partition with a model profile, or add a mailbox line)");
+        }
+        const MacProbe probe = [&opt](const std::string& bdf)
+            -> std::expected<std::optional<std::array<std::byte, 6>>, std::string> {
+            if (auto b = bind_to_vfio(bdf, opt.sysfs); !b || !bound_to_vfio(bdf, opt.sysfs)) {
+                return std::unexpected("vfio-pci did not take it");
+            }
+            auto fn = VfioPciFunction::open(bdf, opt.sysfs.string(), opt.dev.string());
+            if (!fn) {
+                return std::unexpected(to_string(fn.error()));
+            }
+            auto mac = VirtioNetDriver::probe_mac(**fn);
+            if (!mac) {
+                return std::unexpected(std::string{"virtio-net: "} + to_string(mac.error()));
+            }
+            if (!*mac) {
+                return std::optional<std::array<std::byte, 6>>{};
+            }
+            std::array<std::byte, 6> out{};
+            std::ranges::transform(**mac, out.begin(), [](std::uint8_t b) { return std::byte{b}; });
+            return out;
+        };
+        auto m = find_mailbox(*row, opt.sysfs, probe);
+        if (!m) {
+            die(m.error().step + ": " + m.error().detail);
+        }
+        std::printf("hull-init: mailbox table: %s (%s)\n", m->bdf.c_str(), to_string(m->kind));
+        std::fflush(stdout);
+        table_mailbox = m->bdf;
+        packet = m->kind == MailboxKind::packet;
+    }
+
+    auto found = discover(*config, opt.sysfs, table_mailbox);
     if (!found) {
         die(found.error().step + ": " + found.error().detail);
     }
@@ -444,7 +502,7 @@ auto main(int argc, char** argv) -> int {
     // (dpu-profiles Requirement 2, fallback): not vfio-pci's, and not in
     // the inventory, so its IOMMU group is the kernel's business.
     std::vector<std::string> all;
-    if (!config->mailbox_packet && !config->kvm) {
+    if (!packet && !config->kvm) {
         all.push_back(found->mailbox_bdf);
     }
     for (const auto& f : found->functions) {
@@ -496,7 +554,7 @@ auto main(int argc, char** argv) -> int {
         f.iommu_group = *g;
     }
     std::string mailbox_interface;
-    if (config->mailbox_packet) {
+    if (packet) {
         if (auto b = bind_to_kernel(found->mailbox_bdf, opt.sysfs); !b) {
             die(b.error().step + " " + b.error().detail + ": " +
                 std::strerror(b.error().sys_errno));
@@ -609,13 +667,13 @@ auto main(int argc, char** argv) -> int {
     // A `packet` mailbox carries the same frames over the kernel's NIC.
     const bool frames =
         config->kvm || provisioning->mailbox == ak::proto::MailboxTransport::ethernet;
-    if (config->mailbox_packet && !frames) {
+    if (packet && !frames) {
         die("mailbox " + found->mailbox_bdf + " is a packet port, but helm's mailbox is BAR0");
     }
-    const char* const transport = config->kvm              ? "vsock"
-                                  : config->mailbox_packet ? "packet"
-                                  : frames                 ? "ethernet"
-                                                           : "bar0";
+    const char* const transport = config->kvm ? "vsock"
+                                  : packet    ? "packet"
+                                  : frames    ? "ethernet"
+                                              : "bar0";
     const auto server_id = provisioning->server_id;
 
     std::error_code ec;

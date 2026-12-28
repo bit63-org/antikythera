@@ -617,6 +617,21 @@ auto run(const helm::HelmConfig& cfg) -> int {
         card_checks = std::make_unique<helm::FileCardChecks>(*cfg.card_facts);
         card_restriction = std::make_unique<helm::FileHostRestriction>(*cfg.card_restriction);
     }
+    // The mailbox function's MAC (host-model-profiles task 3): before hull
+    // can boot, so a hull with no mailbox line finds this function and not
+    // a guest NIC. A card that refuses it would leave hull on the
+    // fallback port while helm listens here, so helm stops instead.
+    if (cfg.mailbox_virtnet) {
+        const auto argv = helm::mailbox_mac_command(*cfg.mailbox_virtnet);
+        const auto r = card_runner.run(argv, {}, std::chrono::seconds{30});
+        if (!r || r->exit_code != 0) {
+            std::println(stderr, "{}: mailbox-virtnet {}: {} failed", log_name,
+                         *cfg.mailbox_virtnet, argv.front());
+            return exit_failed;
+        }
+        std::println(stderr, "{}: mailbox-virtnet {}: mailbox MAC {}", log_name,
+                     *cfg.mailbox_virtnet, argv.back());
+    }
     std::optional<helm::CardGate> card_gate;
     if (card_checks) {
         card_gate = helm::run_card_gate(*card_checks, *card_restriction);

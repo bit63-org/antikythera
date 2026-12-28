@@ -272,6 +272,26 @@ BOOST_AUTO_TEST_CASE(destroying_the_driver_resets_the_function) {
     BOOST_TEST(f.model().pci().status() == 0);
 }
 
+// host-model-profiles task 3: hull-init reads a candidate's MAC to tell
+// the mailbox function from guest NICs with the same IDs, without
+// bringing it up, and leaves it reset for the agent.
+BOOST_AUTO_TEST_CASE(probes_the_mac_without_bringing_the_function_up) {
+    ModelFunction f{{.mac = {0x02, 'A', 'K', 'M', 'B', 0x01}}};
+    const auto mac = VirtioNetDriver::probe_mac(f);
+    BOOST_REQUIRE(mac.has_value());
+    BOOST_REQUIRE(mac->has_value());
+    BOOST_TEST((**mac == std::array<std::uint8_t, 6>{0x02, 'A', 'K', 'M', 'B', 0x01}));
+    BOOST_TEST(!f.model().pci().live());
+    BOOST_TEST(f.model().pci().status() == 0);
+    BOOST_TEST(f.access_errors == 0);
+    // The agent brings it up afterwards as usual.
+    const auto d = make_driver(f);
+    BOOST_TEST(d->healthy());
+
+    ModelFunction other{{.vendor = 0x8086}};
+    BOOST_TEST((VirtioNetDriver::probe_mac(other).error() == VirtioNetError::not_virtio_net));
+}
+
 // The whole mailbox: helm's EthernetMailbox on the representor side,
 // hull's EthernetTransport and MailboxClient over the driver.
 BOOST_AUTO_TEST_CASE(carries_the_ethernet_mailbox) {

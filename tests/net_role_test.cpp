@@ -55,6 +55,7 @@
 #include "proto/group_policy.hpp"
 #include "proto/instance_metadata.hpp"
 #include "proto/map_update.hpp"
+#include "proto/provisioning.hpp"
 #include "proto/tunnel_peers.hpp"
 #include "proto/vpc_config.hpp"
 #include "test_support.hpp"
@@ -753,6 +754,16 @@ BOOST_FIXTURE_TEST_CASE(prepare_checks_requests, One,
                      .vm_id = vm_one,
                      .config = oar::NicConfig{.nic_id = nic_a, .vni = vpc, .mac = {}}}) ==
                 Status::bad_request));
+    // host-model-profiles task 3: never the BlueField-2 mailbox function's MAC.
+    BOOST_TEST((role->prepare_function(
+                    {.fn = fn0,
+                     .type = ak::helm::FunctionType::nic_vf,
+                     .vm_id = vm_one,
+                     .config = oar::NicConfig{.nic_id = nic_a,
+                                              .vni = vpc,
+                                              .mac = ak::proto::mailbox_function_mac}}) ==
+                Status::bad_request));
+    BOOST_TEST(!role->attached(fn0).has_value());
 
     BOOST_TEST((prepare(fn0, nic_a) == Status::ok));
     BOOST_TEST((role->attached(fn0) == NicId{nic_a}));

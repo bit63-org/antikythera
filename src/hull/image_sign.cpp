@@ -428,9 +428,16 @@ auto check_signed_image(std::span<const std::byte> descriptor, std::span<const s
 
 auto check_profile_sections(const proto::ModelProfile& profile)
     -> std::expected<void, std::string> {
-    if (auto h = parse_host_config(profile.hull); !h) {
+    auto h = parse_host_config(profile.hull);
+    if (!h) {
         return std::unexpected("hull section line " + std::to_string(h.error().line) + ": " +
                                h.error().reason);
+    }
+    // hull-init refuses these, so a profile carrying one is refused
+    // before it is signed: the mailbox comes from the compiled table
+    // (host-model-profiles task 3) and the frame from the partition.
+    if (h->mailbox) {
+        return std::unexpected("hull section: a model profile has no mailbox line");
     }
     if (!profile.card.empty()) {
         if (auto c = card::parse_init_config(profile.card); !c) {

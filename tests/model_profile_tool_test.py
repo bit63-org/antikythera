@@ -93,13 +93,15 @@ class ModelProfileToolTest(unittest.TestCase):
                 run(SIGN, "--image-keys", self.keys, "--sig-profile", sig, out)
 
     def test_sections_are_checked_by_their_readers(self):
-        good = "server-id partition\nmailbox 1af4:1041\n"
+        good = "server-id partition\nslot 0 port 0000:00:02.0 type nic_vf id 1af4:1041\n"
         out, _ = self.build(self.model("good", good, card="link 02:00:00:00:00:01 oob\n"))
         self.assertTrue((out / "profile.unsigned").is_file())
         for name, hull, card in (
             ("bad-hull", "server-id partition\nmailbox nonsense\n", None),
             ("bad-card", good, "link nonsense\n"),
-            ("tab", "server-id\tpartition\nmailbox 1af4:1041\n", None),
+            ("tab", "server-id\tpartition\n", None),
+            # host-model-profiles task 3: the mailbox comes from hull's table.
+            ("mailbox", "server-id partition\nmailbox 1af4:1041\n", None),
         ):
             with self.subTest(name=name):
                 out, p = self.build(self.model(name, hull, card=card), ok=False)
@@ -114,7 +116,7 @@ class ModelProfileToolTest(unittest.TestCase):
         self.assertIn(b"missing", p.stderr)
 
     def test_wrong_key_or_tampering_leaves_nothing_signed(self):
-        out, _ = self.build(self.model("m1", "server-id partition\nmailbox 1af4:1041\n"))
+        out, _ = self.build(self.model("m1", "server-id partition\nslot 0 port 0000:00:02.0 type nic_vf id 1af4:1041\n"))
         other = Key(self.tmp, "other")
         p = run(SIGN, "--image-keys", self.keys, "--sig-profile", self.sign(out, other), out,
                 ok=False)
@@ -132,16 +134,16 @@ class ModelProfileToolTest(unittest.TestCase):
         self.assertIn(b"digest", p.stderr)
 
     def test_an_existing_different_profile_is_kept(self):
-        model = self.model("m2", "server-id partition\nmailbox 1af4:1041\n")
+        model = self.model("m2", "server-id partition\nslot 0 port 0000:00:02.0 type nic_vf id 1af4:1041\n")
         out, _ = self.build(model)
         before = (out / "profile.unsigned").read_bytes()
-        (model / "hull.conf").write_text("server-id partition\nmailbox 1af4:1042\n")
+        (model / "hull.conf").write_text("server-id partition\nslot 0 port 0000:00:02.0 type nic_vf id 1af4:1042\n")
         _, p = self.build(model, ok=False)
         self.assertEqual(p.returncode, 1)
         self.assertEqual((out / "profile.unsigned").read_bytes(), before)
 
     def test_usage_errors(self):
-        model = self.model("m3", "server-id partition\nmailbox 1af4:1041\n")
+        model = self.model("m3", "server-id partition\nslot 0 port 0000:00:02.0 type nic_vf id 1af4:1041\n")
         for args in (
             [],
             ["--release", "0", "--key-id", "2", model, self.tmp / "o"],

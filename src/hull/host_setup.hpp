@@ -11,7 +11,9 @@
 // not something a running system can change. It names:
 //
 //   mailbox <vendor>:<device> [packet]
-//       the control mailbox function (exactly one line). With `packet`
+//       the control mailbox function (at most one line; a model profile
+//       has none, and without one hull-init finds the mailbox from the
+//       compiled mailbox table, find_mailbox() below). With `packet`
 //       it is a NIC the kernel drives (a BlueField-2's ConnectX host port
 //       when the card has no virtio-net emulation): init leaves it to its
 //       kernel driver, gives it no address, and the agent reaches helm
@@ -73,9 +75,12 @@
 // Every sysfs path is relative to a root argument so the whole sequence
 // runs against a fake tree in tests.
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -119,8 +124,8 @@ enum class ServerIdSource : std::uint8_t {
 };
 
 struct HostConfig {
-    PciId mailbox;
-    bool mailbox_packet{false};  // `packet`: the kernel's NIC, not vfio-pci's
+    std::optional<PciId> mailbox;  // the `mailbox` line; unset = the mailbox table
+    bool mailbox_packet{false};    // `packet`: the kernel's NIC, not vfio-pci's
     std::vector<SlotRule> slots;
     std::vector<SriovRule> sriov;
     ServerIdSource server_id_source{ServerIdSource::cmdline};
@@ -172,8 +177,63 @@ struct SetupFailure {
 
 // Finds the mailbox and each slot's functions under <sysfs>/bus/pci/devices.
 // A VF (it has a physfn link) is reset by FLR, anything else by a bus reset.
-[[nodiscard]] auto discover(const HostConfig& config, const std::filesystem::path& sysfs)
+// With no `mailbox` line, `mailbox_bdf` is the function find_mailbox()
+// chose: it is skipped by the slot rules and reported as the mailbox.
+[[nodiscard]] auto discover(const HostConfig& config, const std::filesystem::path& sysfs,
+                            const std::string& mailbox_bdf = {})
     -> std::expected<HostDiscovery, SetupFailure>;
+
+// --- The mailbox table (.kiro/specs/host-model-profiles/ Requirement 4.3,
+// task 3) ---------------------------------------------------------------------
+//
+// hull needs the mailbox before it can ask helm for anything, so a model
+// profile cannot name it: the functions antikythera supports are compiled
+// in, and the Provisioning frame's (measured) transport picks the row.
+//
+//   bar0      helm's emulated BAR0 mailbox function, bar0_mailbox_id
+//   ethernet  a virtio-net function (modern or transitional ID) whose MAC
+//             is proto::mailbox_function_mac, which helm gives the
+//             BlueField-2 function carrying the mailbox; hull reads each
+//             candidate's MAC (VirtioNetDriver::probe_mac) because a
+//             BlueField-2's guest NIC functions have the same IDs. None
+//             with that MAC: the packet fallback, function 0 of the
+//             BlueField-2 host port (bluefield2_host_port_id), driven by
+//             the kernel's NIC driver (dpu-profiles design "Ethernet
+//             mailbox", fallback).
+//
+// Zero or several matches in the chosen row stop the boot, as an
+// ambiguous `mailbox` line does. A new mailbox device is a code change,
+// as a new transport is. The MAC choice is recorded in the design
+// ("Finding the mailbox without the profile") so it can be changed in one
+// place: proto::mailbox_function_mac.
+
+inline constexpr PciId bar0_mailbox_id{.vendor = 0x1de5, .device = 0xa010};
+inline constexpr std::array<PciId, 2> virtio_net_mailbox_ids{
+    PciId{.vendor = 0x1af4, .device = 0x1041}, PciId{.vendor = 0x1af4, .device = 0x1000}};
+inline constexpr PciId bluefield2_host_port_id{.vendor = 0x15b3, .device = 0xa2d6};
+
+enum class MailboxKind : std::uint8_t {
+    bar0,      // vfio-pci, BAR0 registers
+    ethernet,  // vfio-pci, hull's virtio-net driver
+    packet,    // the kernel's NIC driver, AF_PACKET
+};
+
+[[nodiscard]] auto to_string(MailboxKind k) noexcept -> const char*;
+
+struct FoundMailbox {
+    std::string bdf;
+    MailboxKind kind{MailboxKind::bar0};
+};
+
+// A virtio-net function's MAC, or nullopt if it offers none; an error
+// (text) if it cannot be read. In production: bind to vfio-pci, open it,
+// VirtioNetDriver::probe_mac().
+using MacProbe = std::function<std::expected<std::optional<std::array<std::byte, 6>>, std::string>(
+    const std::string& bdf)>;
+
+[[nodiscard]] auto find_mailbox(proto::MailboxTransport transport,
+                                const std::filesystem::path& sysfs, const MacProbe& probe)
+    -> std::expected<FoundMailbox, SetupFailure>;
 
 // The one function with the rule's PF ID below the rule's port; refuses
 // none or more than one.

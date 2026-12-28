@@ -7,6 +7,7 @@
 #include <array>
 #include <charconv>
 #include <cstddef>
+#include <format>
 #include <limits>
 #include <set>
 #include <system_error>
@@ -285,6 +286,11 @@ public:
         }
         // The Ethernet mailbox is a BlueField-2's (dpu-profiles Requirement
         // 2.1) and harbor's stand-in for it on a veth pair.
+        if (_config.mailbox_virtnet && _config.profile != proto::Profile::bluefield2) {
+            return std::unexpected("mailbox-virtnet with profile " +
+                                   std::string{profile_name(_config.profile)} +
+                                   " (the emulated function is a BlueField-2's)");
+        }
         if (_config.mailbox_link) {
             if (_config.mailbox) {
                 return std::unexpected("mailbox and mailbox-link together");
@@ -378,6 +384,9 @@ private:
         }
         if (!_config.mailbox_link) {
             return std::unexpected("profile bluefield2 without mailbox-link");
+        }
+        if (_config.mailbox_virtnet && !_config.card_device) {
+            return std::unexpected("mailbox-virtnet without card-device");
         }
         if (!_config.http_boot) {
             return std::unexpected("profile bluefield2 without http-boot");
@@ -543,6 +552,12 @@ private:
                 return fail("mailbox-link needs an interface name");
             }
             _config.mailbox_link = std::string{value};
+        } else if (name == "mailbox-virtnet") {
+            const auto pf = parse_uint<std::uint32_t>(value, 0xFFFF);
+            if (!pf) {
+                return fail("mailbox-virtnet needs an emulated PF number");
+            }
+            _config.mailbox_virtnet = pf;
         } else if (name == "mailbox-vsock") {
             const auto port = parse_uint<std::uint32_t>(value, max_vsock_port);
             if (!port || *port == 0) {
@@ -742,6 +757,17 @@ auto parse_helm_config(std::string_view text) -> std::expected<HelmConfig, std::
         }
     }
     return parser.finish();
+}
+
+auto mailbox_mac_command(std::uint32_t pf) -> std::vector<std::string> {
+    std::string mac;
+    for (const auto b : proto::mailbox_function_mac) {
+        if (!mac.empty()) {
+            mac += ':';
+        }
+        mac += std::format("{:02x}", std::to_integer<unsigned>(b));
+    }
+    return {"virtnet", "modify", "-p", std::to_string(pf), "device", "-m", mac};
 }
 
 auto mailbox_transport(const HelmConfig& config) -> proto::MailboxTransport {

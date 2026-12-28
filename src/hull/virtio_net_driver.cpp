@@ -324,6 +324,54 @@ auto VirtioNetDriver::setup_queue(Queue& q, std::size_t at, std::uint16_t vector
     return at + (3 * page);
 }
 
+// Reset, and wait until the function says it is done (spec 4.1.4.3.2).
+auto VirtioNetDriver::reset() -> std::expected<void, VirtioNetError> {
+    if (!set_status(0)) {
+        return std::unexpected(VirtioNetError::access_failed);
+    }
+    for (int n = 0; n < reset_polls; ++n) {
+        const auto s = common_read(common::device_status, 1);
+        if (!s) {
+            return std::unexpected(VirtioNetError::access_failed);
+        }
+        if (*s == 0) {
+            return {};
+        }
+    }
+    return std::unexpected(VirtioNetError::access_failed);
+}
+
+auto VirtioNetDriver::probe_mac(HostFunction& function)
+    -> std::expected<std::optional<std::array<std::uint8_t, 6>>, VirtioNetError> {
+    // The window is never touched: a probe sets up no queue.
+    VirtioNetDriver d{function, std::uint16_t{0}, vn::max_queue_size};
+    if (auto ok = d.find_capabilities(); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (auto ok = d.reset(); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (!d.set_status(status_acknowledge) || !d.set_status(status_acknowledge | status_driver)) {
+        return std::unexpected(VirtioNetError::access_failed);
+    }
+    if (auto ok = d.negotiate(); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (!d._have_mac) {
+        return std::optional<std::array<std::uint8_t, 6>>{};
+    }
+    std::array<std::uint8_t, 6> mac{};
+    for (std::size_t i = 0; i < mac_size; ++i) {
+        const auto b = function.bar_read(d._device.bar, d._device.offset + i, 1);
+        if (!b) {
+            return std::unexpected(VirtioNetError::access_failed);
+        }
+        mac.at(i) = static_cast<std::uint8_t>(*b);
+    }
+    // The destructor resets the function again.
+    return mac;
+}
+
 auto VirtioNetDriver::init() -> std::expected<void, VirtioNetError> {
     if (_dma.memory.size() < _window_needed) {
         return std::unexpected(VirtioNetError::dma_window_too_small);
@@ -331,20 +379,8 @@ auto VirtioNetDriver::init() -> std::expected<void, VirtioNetError> {
     if (auto ok = find_capabilities(); !ok) {
         return ok;
     }
-    // Reset, and wait until the function says it is done (spec 4.1.4.3.2).
-    if (!set_status(0)) {
-        return std::unexpected(VirtioNetError::access_failed);
-    }
-    bool reset = false;
-    for (int n = 0; n < reset_polls && !reset; ++n) {
-        const auto s = common_read(common::device_status, 1);
-        if (!s) {
-            return std::unexpected(VirtioNetError::access_failed);
-        }
-        reset = *s == 0;
-    }
-    if (!reset) {
-        return std::unexpected(VirtioNetError::access_failed);
+    if (auto ok = reset(); !ok) {
+        return ok;
     }
     std::ranges::fill(_dma.memory.first(_window_needed), std::byte{0});
     if (!set_status(status_acknowledge) || !set_status(status_acknowledge | status_driver)) {

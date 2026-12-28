@@ -89,6 +89,7 @@
 // magic is this frame.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -128,6 +129,21 @@ enum class MailboxTransport : std::uint8_t {
 
 [[nodiscard]] constexpr auto known(MailboxTransport t) noexcept -> bool {
     return t == MailboxTransport::bar0 || t == MailboxTransport::ethernet;
+}
+
+// The MAC helm gives the BlueField-2 host-facing virtio-net function that
+// carries the Ethernet mailbox, so hull can tell it from the guest NIC
+// functions that share its PCI IDs (.kiro/specs/host-model-profiles/
+// task 3, design "Finding the mailbox without the profile"): locally
+// administered, "AKMB" then 1 (hull's own source MAC when a function
+// offers none ends in 0). No guest NIC may be given it.
+inline constexpr std::array<std::byte, 6> mailbox_function_mac{std::byte{0x02}, std::byte{'A'},
+                                                               std::byte{'K'},  std::byte{'M'},
+                                                               std::byte{'B'},  std::byte{0x01}};
+
+[[nodiscard]] constexpr auto is_mailbox_function_mac(std::span<const std::byte, 6> mac) noexcept
+    -> bool {
+    return std::ranges::equal(mac, mailbox_function_mac);
 }
 
 struct Provisioning {

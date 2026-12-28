@@ -234,6 +234,64 @@ BOOST_AUTO_TEST_CASE(a_service_layout_makes_version_3) {
     BOOST_TEST((proto::encode_provisioning(big).error() == DecodeError::bad_service_vm));
 }
 
+// .kiro/specs/host-model-profiles/ Requirement 3.1: a frame that names a
+// model profile is version 4, with or without a service layout.
+BOOST_AUTO_TEST_CASE(a_model_profile_makes_version_4) {
+    proto::ImageDigest digest{};
+    for (std::size_t i = 0; i < digest.size(); ++i) {
+        digest.at(i) = static_cast<std::byte>(0xA0 + i);
+    }
+    const proto::Provisioning p{
+        .server_id = 7, .boot_epoch = 3, .sequence_floor = 9, .profile_sha256 = digest};
+    const auto bytes = proto::encode_provisioning(p);
+    BOOST_TEST_REQUIRE(bytes.has_value());
+    BOOST_TEST(bytes->size() == proto::provisioning_profile_size);
+    BOOST_TEST(bytes->size() == 0x48U);
+    BOOST_TEST((bytes->at(4) == std::byte{4}));
+    BOOST_TEST((bytes->at(0x28) == std::byte{0xA0}));
+    BOOST_TEST((bytes->at(0x47) == std::byte{0xBF}));
+    // The length word is zero: a version 4 frame need not carry a layout.
+    BOOST_TEST((bytes->at(0x24) == std::byte{0}));
+    BOOST_TEST(proto::provisioning_frame_size(*bytes) == bytes->size());
+    BOOST_TEST(proto::provisioning_frame_size(std::span{*bytes}.first(0x28)) == bytes->size());
+    BOOST_TEST(proto::provisioning_frame_size(std::span{*bytes}.first(0x20)) ==
+               proto::provisioning_profile_size);
+    BOOST_TEST((*proto::decode_provisioning(*bytes) == p));
+
+    // With a layout and a cell: the layout follows the digest.
+    proto::Provisioning q = p;
+    q.layout = "service-vm khold cpus 8-10 mem 8192M drives S1 net vf 0000:41:00.0/3\n";
+    q.cell_id = 5;
+    const auto with = proto::encode_provisioning(q);
+    BOOST_TEST_REQUIRE(with.has_value());
+    BOOST_TEST(with->size() == proto::provisioning_profile_size + q.layout.size());
+    BOOST_TEST((with->at(0x26) == std::byte{1}));
+    BOOST_TEST((with->at(0x48) == std::byte{'s'}));
+    BOOST_TEST(proto::provisioning_frame_size(std::span{*with}.first(0x28)) == with->size());
+    BOOST_TEST((*proto::decode_provisioning(*with) == q));
+
+    // An all-zero digest is no profile, and is refused both ways.
+    proto::Provisioning zero = p;
+    zero.profile_sha256 = proto::ImageDigest{};
+    BOOST_TEST((proto::encode_provisioning(zero).error() == DecodeError::bad_model_profile));
+    auto raw = *bytes;
+    std::fill(raw.begin() + 0x28, raw.begin() + 0x48, std::byte{0});
+    BOOST_TEST((proto::decode_provisioning(raw).error() == DecodeError::bad_model_profile));
+    // A layout length past the limit leaves just the fixed part.
+    raw = *bytes;
+    raw.at(0x24) = static_cast<std::byte>((proto::max_layout_size + 1) & 0xFFU);
+    raw.at(0x25) = static_cast<std::byte>((proto::max_layout_size + 1) >> 8U);
+    BOOST_TEST(proto::provisioning_frame_size(raw) == proto::provisioning_profile_size);
+    BOOST_TEST((proto::decode_provisioning(raw).error() == DecodeError::bad_service_vm));
+    // Cut short, or with a byte too many (the profile is not part of the frame).
+    auto shorter = *bytes;
+    shorter.pop_back();
+    BOOST_TEST((proto::decode_provisioning(shorter).error() == DecodeError::truncated));
+    auto longer = *bytes;
+    longer.push_back(std::byte{'A'});
+    BOOST_TEST((proto::decode_provisioning(longer).error() == DecodeError::trailing_bytes));
+}
+
 BOOST_AUTO_TEST_CASE(a_zero_floor_is_valid) {
     const auto bytes = proto::encode_provisioning({.server_id = 1, .boot_epoch = 1});
     BOOST_TEST_REQUIRE(bytes.has_value());
@@ -257,8 +315,11 @@ BOOST_AUTO_TEST_CASE(refuses_bad_frames) {
     BOOST_TEST((error(b) == DecodeError::bad_magic));
     BOOST_TEST(!proto::is_provisioning_frame(b));
     b = good;
-    b.at(4) = std::byte{4};
+    b.at(4) = std::byte{5};
     BOOST_TEST((error(b) == DecodeError::bad_version));
+    b = good;
+    b.at(4) = std::byte{4};  // version 4 is longer too
+    BOOST_TEST((error(b) == DecodeError::truncated));
     b = good;
     b.at(4) = std::byte{3};  // version 3 is longer too
     BOOST_TEST((error(b) == DecodeError::truncated));

@@ -178,7 +178,8 @@ REQUIRED_HOST_INSTALLER = [
 # A kvm host's helm guest (helm-kvm-guests task 12): the x86_64 card
 # installer's initramfs kernel plus Cloud Hypervisor's PVH entry, the vsock
 # its mailbox and sidebands use, the CRB its vTPM appears as, and the
-# NVMe helm disk the active guest is given.
+# NVMe helm disk the active guest is given, and ACPI PCI hot-plug, by
+# which Cloud Hypervisor adds the helm disk and control port on promotion.
 REQUIRED_HELM_GUEST = [
     "CONFIG_PVH",
     "CONFIG_VSOCKETS",
@@ -186,6 +187,8 @@ REQUIRED_HELM_GUEST = [
     "CONFIG_TCG_TPM",
     "CONFIG_TCG_CRB",
     "CONFIG_BLK_DEV_NVME",
+    "CONFIG_HOTPLUG_PCI",
+    "CONFIG_HOTPLUG_PCI_ACPI",
 ]
 
 # The storage VM (storage-vm-nvme task 6): its own x86_64 fragment, not

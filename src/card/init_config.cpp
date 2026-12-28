@@ -338,6 +338,19 @@ auto parse_init_config(std::string_view text) -> std::expected<InitConfig, InitC
             config.addresses.push_back(std::move(a));
             continue;
         }
+        if (f[0] == "hotplug-wait") {
+            if (f.size() != 2) {
+                return fail(InitConfigError::missing_field);
+            }
+            if (!good_name(f[1])) {
+                return fail(InitConfigError::bad_name);
+            }
+            if (config.hotplug_partition) {
+                return fail(InitConfigError::duplicate_name);
+            }
+            config.hotplug_partition = std::string{f[1]};
+            continue;
+        }
         if (f[0] == "roles") {
             if (f.size() < 2) {
                 return fail(InitConfigError::missing_field);

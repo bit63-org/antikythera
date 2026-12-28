@@ -16,6 +16,7 @@
 // keeps the host parked until it can.
 
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -28,5 +29,10 @@ namespace ak::card {
                                      const std::filesystem::path& sysfs = "/sys",
                                      std::chrono::milliseconds wait = std::chrono::seconds{5})
     -> std::vector<std::string>;
+
+// How many of the config's `link` MACs no interface under
+// <sysfs>/class/net has yet (init.conf's hotplug-wait waits for 0).
+[[nodiscard]] auto missing_links(const InitConfig& config,
+                                 const std::filesystem::path& sysfs = "/sys") -> std::size_t;
 
 }  // namespace ak::card

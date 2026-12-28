@@ -70,6 +70,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "card/card_profile.hpp"
@@ -529,6 +530,31 @@ auto card_part(const Options& o) -> std::string {
     return std::string{ak::helm::to_string(ak::helm::CardRunAs::combined)};
 }
 
+// init.conf's hotplug-wait: a kvm helm guest's helm disk and control
+// port arrive by hot-plug when hull promotes it (a standby waits here
+// for good). Only then can the partitions, ak-state and the links be
+// set up, and helm started.
+auto await_hotplug(const InitConfig& config) -> void {
+    const auto& name = *config.hotplug_partition;
+    const auto ready = [&] {
+        return missing_links(config) == 0 &&
+               std::ranges::any_of(list_partitions(),
+                                   [&](const BlockPartition& p) { return p.name == name; });
+    };
+    if (ready()) {
+        return;
+    }
+    log("waiting for hot-plugged devices: partition " + name + " and " +
+        std::to_string(config.links.size()) + " link(s)");
+    const auto start = std::chrono::steady_clock::now();
+    while (!ready()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    log("hot-plugged devices arrived after " + std::to_string(waited.count()) + " ms");
+}
+
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
@@ -547,6 +573,15 @@ auto main(int argc, char** argv) -> int {
     auto opts = options;
     if (options.mount) {
         mount_all();
+    }
+    if (options.mount) {
+        // The image's own init.conf says what to wait for: the model
+        // profile that may amend it is on a partition that may not be
+        // there yet.
+        const auto base = parse_init_config(slurp(options.config));
+        if (base && base->hotplug_partition) {
+            await_hotplug(*base);
+        }
         // The partitions by name, and helm's files. Logged, not fatal: a
         // helm without them says so and stops, and the console shows why.
         const auto parts = list_partitions();

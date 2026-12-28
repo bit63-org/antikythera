@@ -398,7 +398,9 @@ auto StorageAttach::open(const InventoryEntry& entry, VmId vm_id, std::span<cons
     }
     auto ids = _storage_vms->open_window(r->number, vm_id, zones);
     if (!ids) {
-        say(what + ": its memory windows could not be opened");
+        say(what + ": its memory windows could not be opened: " + to_string(ids.error()) +
+            (ids.error() == WindowError::vmm ? ", " + _storage_vms->last_window_failure()
+                                             : std::string{}));
         return std::unexpected(ids.error() == WindowError::full ? mb::Status::insufficient_resources
                                                                 : mb::Status::internal_error);
     }

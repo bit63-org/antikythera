@@ -45,6 +45,10 @@ readonly timeout_s=20
 # Pings every 0.2 s for the whole run; a fallback or a probe never touches
 # the data plane, so nothing should be lost beyond noise.
 readonly ping_count=400 loss_max=4
+# A pass takes about 85 s. Past this the watchdog prints what every
+# process of the test is doing and kills them, so a stall fails with its
+# stacks instead of running into the job's timeout with no log at all.
+readonly watchdog_s=${BULK_NETNS_WATCHDOG:-240}
 
 skip_test() {
     echo "SKIP: $*"
@@ -70,16 +74,99 @@ namespaces=("$ul" "$r1" "$r2" "$st" "$ga" "$gb")
 workdir=$(mktemp -d)
 role_pids=()
 ping_pid=
+watchdog_pid=
+
+# One process's threads: state, kernel wait channel and kernel stack,
+# and with gdb the user stacks of a debug build.
+diagnose_pid() {  # pid
+    local - pid=$1 task
+    set +e
+    [[ -d /proc/$pid ]] || { echo "--- pid $pid: gone"; return 0; }
+    echo "--- pid $pid: $(tr '\0' ' ' <"/proc/$pid/cmdline")"
+    for task in /proc/"$pid"/task/*; do
+        echo "thread ${task##*/} $(<"$task/comm") state $(awk '{print $3}' "$task/stat")" \
+            "wchan $(cat "$task/wchan" 2>/dev/null)"
+        sed 's/^/    /' "$task/stack" 2>/dev/null
+    done
+    if command -v gdb >/dev/null; then
+        timeout 60 gdb -p "$pid" -batch -ex 'thread apply all bt' </dev/null 2>&1 |
+            grep -Ev '^\[(New LWP|Thread debugging|Inferior)' || true
+    fi
+}
+
+# Every child of this script but `self`, the roles and ping above all.
+diagnose() {  # self
+    local - pid
+    set +e
+    echo "--- processes"
+    ps -o pid,ppid,stat,wchan:30,etime,args --ppid "$$" 2>&1
+    for pid in $(pgrep -P "$$"); do
+        [[ $pid == "$1" ]] || diagnose_pid "$pid"
+    done
+}
+
+# Its report goes to stderr as it is written, not only to cleanup: a
+# process stuck in the kernel ignores SIGKILL and may keep cleanup from
+# ever printing anything.
+watchdog() {
+    set +e
+    local self=$BASHPID
+    sleep "$watchdog_s"
+    {
+        echo "WATCHDOG: the test was still running after $watchdog_s s"
+        date -u +%T.%N
+        diagnose "$self"
+        # A process in uninterruptible sleep anywhere on the host (an
+        # ip command waiting on the RTNL, say) and the kernel's own
+        # hung-task reports.
+        echo "--- D-state processes"
+        for pid in $(ps -eo pid=,stat= | awk '$2 ~ /^D/ {print $1}'); do
+            diagnose_pid "$pid"
+        done
+        echo "--- dmesg"
+        dmesg | tail -n 200
+    } 2>&1 | tee "$workdir/watchdog.log" >&2
+    for pid in $(pgrep -P "$$"); do
+        [[ $pid == "$self" ]] || kill -KILL "$pid" 2>/dev/null
+    done
+}
+
+# Stops a role: SIGTERM, five seconds to exit, then its stacks and
+# SIGKILL, so a role that stalls on its way out cannot hang the test.
+# Returns the role's exit status.
+stop_role() {  # pid
+    local - pid=$1
+    set +e
+    kill -TERM "$pid" 2>/dev/null || { wait "$pid" 2>/dev/null; return; }
+    for ((i = 0; i < 50; ++i)); do
+        [[ $(ps -o stat= -p "$pid") == Z* ]] && break
+        sleep 0.1
+    done
+    if [[ -n $(ps -o stat= -p "$pid") && $(ps -o stat= -p "$pid") != Z* ]]; then
+        echo "role pid $pid still running 5 s after SIGTERM"
+        diagnose_pid "$pid"
+        kill -KILL "$pid"
+    fi
+    wait "$pid"
+}
 
 cleanup() {
     local status=$?
     set +e
+    if [[ -n $watchdog_pid ]]; then
+        # The watchdog first: killing its sleep first would wake it.
+        kill "$watchdog_pid" 2>/dev/null
+        pkill -P "$watchdog_pid" 2>/dev/null
+        wait "$watchdog_pid" 2>/dev/null
+    fi
     [[ -n $ping_pid ]] && kill "$ping_pid" 2>/dev/null
     for pid in "${role_pids[@]}"; do
-        kill -TERM "$pid" 2>/dev/null && wait "$pid" 2>/dev/null
+        stop_role "$pid"
     done
+    [[ -s $workdir/watchdog.log ]] && status=1
     if [[ $status -ne 0 ]]; then
-        for log in "$workdir"/*.out "$workdir"/*.err "$workdir"/*.ping; do
+        for log in "$workdir"/watchdog.log "$workdir"/trace "$workdir"/*.out "$workdir"/*.err \
+            "$workdir"/*.ping; do
             [[ -f $log ]] && { echo "--- $(basename "$log")"; cat "$log"; }
         done
     fi
@@ -90,9 +177,12 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT
+watchdog </dev/null >/dev/null &
+watchdog_pid=$!
 
+# To stderr: control() runs in $(...), which would swallow stdout.
 fail() {
-    echo "FAIL: $*"
+    echo "FAIL: $*" >&2
     exit 1
 }
 
@@ -180,6 +270,7 @@ control() {  # role verb [argument]
     id=$(($(<"$workdir/control_seq") + 1))
     echo "$id" >"$workdir/control_seq"
     local out=$workdir/r$1.out
+    echo "$(date -u +%T.%N) r$role <- $verb $id" >>"$workdir/trace"
     # Opening the fifo blocks until the role reads it: a role that has
     # exited would hang the job until its timeout, with no logs.
     # shellcheck disable=SC2016 # expanded by the inner shell
@@ -188,7 +279,7 @@ control() {  # role verb [argument]
     local answer="^(done|refused|mode|unknown|sent|resent|bulk) $id( |$)"
     for ((i = 0; i < timeout_s * 10; ++i)); do
         if grep -Eq "$answer" "$out"; then
-            grep -E "$answer" "$out"
+            grep -E "$answer" "$out" | tee -a "$workdir/trace"
             return 0
         fi
         sleep 0.1
@@ -285,8 +376,7 @@ sent=$(awk '/packets transmitted/ {print $1}' "$workdir/ga.ping")
 echo "ok: traffic ran throughout"
 
 for pid in "${role_pids[@]}"; do
-    kill -TERM "$pid"
-    wait "$pid" || fail "a role exited with an error"
+    stop_role "$pid" || fail "a role exited with an error"
 done
 role_pids=()
 cat "$workdir"/r*.err

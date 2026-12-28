@@ -496,6 +496,31 @@ oar-blk's block layer.
     interrupt injection, which is what the comparison measures. Linux
     and Windows guests and fio across a restart follow from the same
     scenario.
+  - 14b built (12-28, the latency comparison's scenario):
+    `harbor/kvm.sh latency` on a `build --storage-vm` run. Pieces:
+    hull.conf's `storage-vm` line takes `interrupts relay|direct`
+    (StorageAttachConfig.relay_interrupts; direct by default) and
+    `blank-drives format` (`ak.format_blank=1`: the storage VM gives a
+    drive with no ak-volumes store a new one, only on SPDK's -EILSEQ, so
+    a restart keeps its volumes). Formatting stays the controller's
+    decision on real servers; this stands in for the assignment, which
+    has no OarLink request yet. kvm.sh adds helm's `slot 4 vsock:1041`
+    line for storage VM 1, builds the tenant kernel (helm-guest variant)
+    and ak-harbor-tenant initramfs, isolates L1's cores 1-5 and one more
+    1 GiB page for the tenant, and builds two hull images and installers,
+    one per mode. `latency` starts ak-test-controller on L0's
+    127.0.0.1:7443 (helm.conf's 10.0.2.2:7443), and per mode creates VM
+    1, volume 0x51 (1 GiB) and attaches it as NVMe (`attach-volume ...
+    nvme`, the test controller's new interface argument) on slot 4
+    function 0. hull logs the attach and its interrupt mode, and each
+    vector it wires to the notify device; a debug image's tenants get a
+    serial console on L1's. ak-harbor-tenant, given an NVMe namespace,
+    runs three rounds: fill 64 MiB, then 4 KiB random reads and writes
+    there and reads of never-written space (the blobstore answers those
+    with no drive I/O, so they measure the path alone), each with the
+    NVMe queues' interrupt count. `harbor/latency_summary.py` writes the
+    medians over the rounds; the harbor kvm workflow's storage VM job
+    runs it after the smoke and puts the table in the job summary.
 
 - [ ] 15. reliant direct run (deferred: needs a PCIe NVMe adapter and
   drive fitted to reliant, then Clark's typed go)

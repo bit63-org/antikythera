@@ -9,7 +9,10 @@
 # The storage-vm job does the same with storage VM 1 beside it
 # (storage-vm-nvme task 13): hull boots it from the slot's signed storage
 # VM image with L1's NVMe drive, oar-blk serves inside it and its
-# heartbeat reaches hull.
+# heartbeat reaches hull. It then runs the interrupt latency comparison
+# (storage-vm-nvme task 12, `harbor/kvm.sh latency`): a tenant on a volume
+# the storage VM serves, timed with completions through the relay and
+# then through the notify device; the job summary has the table.
 # The service-vms job is a storage host's case (hull-host-agent task 12f):
 # hull boots kythira's real khold and S3 service VM images, built here by
 # kythira's images/uki/build.sh with this run's keys, from the kythira
@@ -36,6 +39,8 @@ on:
       - "src/card/**"
       - "src/oar/blk/**"
       - "src/proto/storage_vm_*"
+      - "src/harbor/**"
+      - "harbor/latency_summary.py"
       - "vcpkg-overlays/libvfio-user/**"
       - "vcpkg-overlays/spdk/**"
       - ".github/scripts/build-libvfio-user.sh"
@@ -112,7 +117,7 @@ jobs:
     name: kvm storage VM smoke
     if: vars.AK_HARBOR_RUNNER == 'true'
     runs-on: [self-hosted, harbor]
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -153,7 +158,8 @@ jobs:
           grep -q '^AK_HAS_SPDK:INTERNAL=ON' build/CMakeCache.txt
           grep -q '^AK_HAS_VFU_DIRECT:INTERNAL=1' build/CMakeCache.txt
           cmake --build build --parallel "$AK_JOBS" --target hull-init hull-agent \
-            ak-host-install ak-card-init ak-helm ak-image-pack ak-storage-vm ak-storage-relay
+            ak-host-install ak-card-init ak-helm ak-image-pack ak-storage-vm ak-storage-relay \
+            ak-harbor-tenant ak-test-controller
 
       - name: Images
         run: |
@@ -163,19 +169,35 @@ jobs:
       - name: Smoke
         run: harbor/kvm.sh --run "$RUNNER_TEMP/kvm" smoke
 
+      # Phase 1 (relay) against phase 2 (notify device) interrupts, one L1
+      # boot each; the table goes to the job summary.
+      - name: Interrupt latency
+        run: |
+          harbor/kvm.sh --run "$RUNNER_TEMP/kvm" latency
+          {
+            echo "## Storage VM interrupt latency (queue depth 1, 4 KiB)"
+            echo
+            cat "$RUNNER_TEMP/kvm/latency-summary.md"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/kvm/latency-relay.txt" "$RUNNER_TEMP/kvm/latency-direct.txt"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
       - name: Stop
         if: always()
         run: harbor/kvm.sh --run "$RUNNER_TEMP/kvm" down || true
 
       - name: Logs
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: harbor-kvm-storage-vm-logs
           path: |
             ${{ runner.temp }}/kvm/*.log
             ${{ runner.temp }}/kvm/kvm.env
-            ${{ runner.temp }}/kvm/hull.conf
+            ${{ runner.temp }}/kvm/hull*.conf
+            ${{ runner.temp }}/kvm/latency-*
 
   service-vms:
     name: kvm service VMs (khold, S3)

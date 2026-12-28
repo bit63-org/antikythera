@@ -254,6 +254,15 @@ BOOST_AUTO_TEST_CASE(commands_parse_to_their_bodies) {
                     .volume_id = 9,
                     .vm_id = 7,
                     .device = {.slot = 2, .type = mb::DeviceType::blk_fn, .function = 1}}}));
+    // The guest interface (harbor/kvm.sh latency attaches NVMe).
+    BOOST_TEST((body_of("attach-volume 0x51 1 4 0 nvme") ==
+                mb::Body{mb::AttachVolume{
+                    .volume_id = 0x51,
+                    .vm_id = 1,
+                    .device = {.slot = 4, .type = mb::DeviceType::blk_fn, .function = 0},
+                    .interface = mb::volume_interface_nvme}}));
+    BOOST_TEST(parse_error("attach-volume 9 7 2 1 scsi").find("interface must be") !=
+               std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(map_updates_parse_and_sort) {

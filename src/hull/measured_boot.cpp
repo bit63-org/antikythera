@@ -210,7 +210,8 @@ auto extend_pcr(const fs::path& device, std::uint32_t pcr, const Sha256Digest& d
     return {};
 }
 
-auto read_measured_provisioning(const fs::path& sysfs, const fs::path& dev, const fs::path& tpm)
+auto read_measured_provisioning(const fs::path& sysfs, const fs::path& dev, const fs::path& tpm,
+                                std::vector<std::byte>* frame_out)
     -> std::expected<proto::Provisioning, SetupFailure> {
     const auto name = find_partition(sysfs, provisioning_partition);
     if (!name) {
@@ -240,7 +241,11 @@ auto read_measured_provisioning(const fs::path& sysfs, const fs::path& dev, cons
             return std::unexpected(failure("provisioning", "cannot read " + path.string()));
         }
     }
-    return measure_provisioning(frame, tpm);
+    auto p = measure_provisioning(frame, tpm);
+    if (p && frame_out != nullptr) {
+        *frame_out = std::move(frame);
+    }
+    return p;
 }
 
 auto measure_provisioning(std::span<const std::byte> frame, const fs::path& tpm)

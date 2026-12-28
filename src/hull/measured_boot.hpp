@@ -77,9 +77,12 @@ using Sha256Digest = std::array<std::byte, 32>;
 // Finds the provisioning partition, reads its first
 // proto::provisioning_size bytes from <dev>/<DEVNAME>, extends
 // provisioning_pcr with their digest through `tpm`, then decodes them.
+// With `frame_out`, the measured bytes are left there too (a service VM's
+// initrd carries them, hull-host-agent task 12b).
 [[nodiscard]] auto read_measured_provisioning(const std::filesystem::path& sysfs,
                                               const std::filesystem::path& dev,
-                                              const std::filesystem::path& tpm)
+                                              const std::filesystem::path& tpm,
+                                              std::vector<std::byte>* frame_out = nullptr)
     -> std::expected<proto::Provisioning, SetupFailure>;
 
 // Releasing the boot function (server-provisioning Requirement 4.2, design

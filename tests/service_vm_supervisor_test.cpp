@@ -369,6 +369,7 @@ public:
     [[nodiscard]] auto vsock_socket() const -> fs::path override {
         return "/run/hull/vm-" + std::string{proto::to_string(_s)} + "/vsock";
     }
+    [[nodiscard]] auto gid() const noexcept -> gid_t override { return 4000; }
     auto revoke_all() -> void override { _log->calls.emplace_back("revoke"); }
     auto kill() -> void override { _log->calls.emplace_back("kill"); }
     [[nodiscard]] auto wait() -> std::expected<int, int> override {

@@ -38,6 +38,7 @@ public:
     }
 
     [[nodiscard]] auto vsock_socket() const -> fs::path override { return _socket; }
+    [[nodiscard]] auto gid() const noexcept -> gid_t override { return _vmm->gid(); }
     [[nodiscard]] auto tpm() noexcept -> TpmProxy* override { return _tpm.get(); }
     [[nodiscard]] auto tpm() const noexcept -> const TpmProxy* override { return _tpm.get(); }
 
@@ -411,6 +412,14 @@ auto ServiceVmSupervisor::restarts(proto::ServiceKind s) const -> std::uint16_t 
 auto ServiceVmSupervisor::plan(proto::ServiceKind s) const -> const ServiceVmPlan* {
     const auto* v = find(s);
     return v == nullptr ? nullptr : &v->plan;
+}
+
+auto ServiceVmSupervisor::vmm_gid(proto::ServiceKind s) const -> std::optional<gid_t> {
+    const auto* v = find(s);
+    if (v == nullptr || !v->vm) {
+        return std::nullopt;
+    }
+    return v->vm->gid();
 }
 
 auto ServiceVmSupervisor::plans() const -> std::vector<const ServiceVmPlan*> {

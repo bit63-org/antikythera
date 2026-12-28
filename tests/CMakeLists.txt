@@ -160,6 +160,7 @@ ak_add_test(hull_kvm_test SOURCES hull_kvm_test.cpp LIBS ak::hull)
 ak_add_test(service_vm_config_test SOURCES service_vm_config_test.cpp LIBS ak::hull)
 ak_add_test(nvme_admin_test SOURCES nvme_admin_test.cpp LIBS ak::host_pci)
 ak_add_test(service_vm_supervisor_test SOURCES service_vm_supervisor_test.cpp LIBS ak::hull)
+ak_add_test(service_vm_host_test SOURCES service_vm_host_test.cpp LIBS ak::hull)
 # storage-vm-nvme task 5: the storage VM supervisor.
 ak_add_test(storage_vm_supervisor_test SOURCES storage_vm_supervisor_test.cpp LIBS ak::hull)
 ak_add_test(tenant_memory_test SOURCES tenant_memory_test.cpp LIBS ak::hull)

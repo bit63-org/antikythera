@@ -47,7 +47,11 @@
 // hull.conf's storage VMs (storage-vm-nvme task 5) start from their images,
 // verified against the same keys, each with an ak-storage-relay
 // (--storage-relay names it); tenants' `vfio-user storage-vm` functions
-// attach through them.
+// attach through them. With --provisioning-frame (hull-init's copy of the
+// measured frame, when it has a service layout: hull-host-agent task 12)
+// the agent reads each allow-listed drive's serial, plans the service VMs,
+// starts them from their images with the frame as their initrd, keeps
+// what they hold from tenants, and takes no tenants itself (dedicated).
 //
 // --cell-id (kythira fleet-cells Requirement 5; hull-init passes the one in
 // helm's provisioning file) also trusts the keys the compiled-in root keys
@@ -60,6 +64,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -96,12 +101,18 @@
 #include "hull/resource_allocator.hpp"
 #include "hull/sequence_tracker.hpp"
 #include "hull/standing_starts.hpp"
+#include "hull/initrd_cpio.hpp"
+#include "hull/nvme_admin.hpp"
+#include "hull/service_vm_config.hpp"
+#include "hull/service_vm_host.hpp"
+#include "hull/service_vm_supervisor.hpp"
 #include "hull/storage_attach.hpp"
 #include "hull/storage_vm_host.hpp"
 #include "hull/storage_vm_supervisor.hpp"
 #include "hull/signature_verifier.hpp"
 #include "hull/vfio_mailbox.hpp"
 #include "hull/vfio_pci_function.hpp"
+#include "proto/provisioning.hpp"
 #include "hull/virtio_net_driver.hpp"
 #include "hull/vm_cgroup.hpp"
 #include "hull/vm_supervisor.hpp"
@@ -141,6 +152,7 @@ struct Options {
     fs::path hull_conf;  // kvm
     BoardLaunchConfig boards;
     fs::path storage_relay{"/usr/sbin/ak-storage-relay"};  // kvm with storage VMs
+    fs::path provisioning_frame;  // kvm with a service layout (hull-init's copy)
 };
 
 [[noreturn]] auto die(const std::string& what) -> void {
@@ -222,6 +234,8 @@ auto parse_args(int argc, char** argv) -> Options {
             o.boards.oar_blk = value();
         } else if (a == "--storage-relay") {
             o.storage_relay = value();
+        } else if (a == "--provisioning-frame") {
+            o.provisioning_frame = value();
         } else if (a == "--vmm-stderr") {
             o.vmm_stderr = true;
         } else if (a == cell_id_option) {
@@ -238,6 +252,9 @@ auto parse_args(int argc, char** argv) -> Options {
     // A kvm host's mailbox is a guest's vsock: hull.conf instead.
     if (o.hull_conf.empty() == !valid_bdf(o.mailbox)) {
         die("exactly one of --mailbox and --hull-conf");
+    }
+    if (!o.provisioning_frame.empty() && o.hull_conf.empty()) {
+        die("--provisioning-frame goes with --hull-conf");
     }
     if (o.packet == o.mailbox_interface.empty()) {
         die("--mailbox-interface goes with --mailbox-transport packet, and only with it");
@@ -277,6 +294,73 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     return fd;
 }
 
+auto say(const std::string& line) -> void {
+    std::fprintf(stderr, "hull-agent: %s\n", line.c_str());
+}
+
+// A storage host's service VMs (hull-host-agent task 12b): the layout in
+// hull-init's copy of the measured frame, each allow-listed drive's
+// serial read over VFIO, and the plans those make. A layout that does not
+// fit is logged and runs nothing; the host stays dedicated either way.
+struct ServicePlan {
+    std::vector<ServiceVmPlan> plans;
+    std::vector<std::byte> frame;
+    bool dedicated{false};
+    std::uint32_t hugepages{0};
+};
+
+auto plan_services(const Options& opt, const KvmConfig& kvm, const std::vector<CpuId>& cpus)
+    -> ServicePlan {
+    ServicePlan out;
+    if (opt.provisioning_frame.empty()) {
+        return out;
+    }
+    const auto text = slurp(opt.provisioning_frame);
+    const auto bytes = std::as_bytes(std::span{text});
+    out.frame.assign(bytes.begin(), bytes.end());
+    const auto frame = ak::proto::decode_provisioning(out.frame);
+    if (!frame) {
+        die(opt.provisioning_frame.string() + ": " + ak::proto::to_string(frame.error()));
+    }
+    const auto layout = parse_service_layout(frame->layout);
+    if (!layout) {
+        die("service layout line " + std::to_string(layout.error().line) + ": " +
+            layout.error().reason);
+    }
+    if (layout->empty()) {
+        return out;
+    }
+    out.dedicated = true;
+    if (layout->mixed) {
+        say("service-vm-mixed: the socket split checks are not built (task 12d); dedicated");
+    }
+    std::vector<ServiceDrive> drives;
+    for (const auto& bdf : kvm.service_vms.drives) {
+        auto fn = VfioPciFunction::open(bdf, opt.sysfs.string(), "/dev", nvme::window_bytes);
+        if (!fn) {
+            say("service VM drive " + bdf + ": cannot open it over VFIO");
+            continue;
+        }
+        const auto serial = read_drive_serial(**fn);
+        if (!serial) {
+            say("service VM drive " + bdf + ": no serial (" + to_string(serial.error()) + ")");
+            continue;
+        }
+        drives.push_back({.bdf = bdf, .serial = *serial});
+    }
+    auto plans = plan_service_vms(*layout, kvm.service_vms, drives, cpus, opt.sysfs);
+    if (!plans) {
+        say("service layout line " + std::to_string(plans.error().line) +
+            " refused: " + plans.error().reason + "; no service VM runs");
+        return out;
+    }
+    out.plans = std::move(*plans);
+    for (const auto& p : out.plans) {
+        out.hugepages += service_vm_allocation(p).hugepages;
+    }
+    return out;
+}
+
 // The kvm host (helm-kvm-guests task 5b): the helm group, the boards and
 // the tenants, with the mailbox following the active guest. Never returns.
 [[noreturn]] auto run_kvm(const Options& opt, SignatureVerifier& verifier) -> void {
@@ -314,7 +398,6 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     for (auto& e : kvm_board_inventory(kvm)) {
         entries->push_back(std::move(e));
     }
-    const DeviceInventory inventory{*entries};
 
     // Tenants get what the helm seats and boards leave.
     const auto topology = load_cpu_topology(opt.sysfs);
@@ -323,12 +406,26 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     if (!topology || !isolated || !pages) {
         die("cannot read the CPU topology, isolated CPUs or 1 GiB pages from sysfs");
     }
-    const auto reserved_pages = kvm_helm_hugepages(kvm) + kvm_storage_vm_hugepages(kvm);
+    // The service VMs (hull-host-agent task 12): the frame's layout,
+    // planned against the allow-list and the serials read here.
+    const auto service = plan_services(opt, kvm, kvm_tenant_cpus(*isolated, kvm));
+    const auto reserved_pages =
+        kvm_helm_hugepages(kvm) + kvm_storage_vm_hugepages(kvm) + service.hugepages;
     if (*pages < reserved_pages) {
-        die("fewer free 1 GiB pages than the helm seats and storage VMs need");
+        die("fewer free 1 GiB pages than the helm seats, storage VMs and service VMs need");
     }
-    ResourceAllocator allocator{*topology, kvm_tenant_cpus(*isolated, kvm),
-                                *pages - reserved_pages};
+    // A host with service VMs is dedicated (Requirement 11.9): no tenant
+    // CPUs or pages, so every CREATE_VM is refused and capacity is zero.
+    ResourceAllocator allocator{
+        *topology, service.dedicated ? std::vector<CpuId>{} : kvm_tenant_cpus(*isolated, kvm),
+        service.dedicated ? 0U : *pages - reserved_pages};
+    // What a service VM holds is no tenant's (Requirement 11.4): a command
+    // naming it finds no such device.
+    const auto held = held_functions(service.plans);
+    std::erase_if(*entries, [&held](const InventoryEntry& e) {
+        return !e.bdf.empty() && std::ranges::find(held, e.bdf) != held.end();
+    });
+    const DeviceInventory inventory{*entries};
 
     const int cgroup_parent = vm_cgroup_parent(opt.cgroup);
     std::error_code ec;
@@ -431,6 +528,45 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
         tenants.set_storage_functions(&storage_attach);
     }
 
+    // The service VMs, each from its service's verified image as a kernel
+    // and the measured frame as its initrd.
+    std::vector<ServiceVmPlan> service_plans;
+    std::map<ak::proto::ServiceKind, BootPayload> service_payloads;
+    VmmLaunchConfig service_launch = tenant_launch;
+    service_launch.payload = {};
+    service_launch.stdout_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
+    if (!service.plans.empty()) {
+        const auto initrd = opt.run_dir / "service-vm-initrd";
+        const auto archive = service_vm_initrd(service.frame);
+        std::ofstream out{initrd, std::ios::binary | std::ios::trunc};
+        out.write(reinterpret_cast<const char*>(archive.data()),
+                  static_cast<std::streamsize>(archive.size()));
+        out.flush();
+        if (!out || ::chmod(initrd.c_str(), 0644) != 0) {
+            die("cannot write " + initrd.string());
+        }
+        service_launch.extra_paths.push_back({.path = initrd, .access = PathAccess::read_only});
+        for (const auto& p : service.plans) {
+            const std::string name{ak::proto::to_string(p.service())};
+            if (const auto img = load_service_vm_image(p.image, *image_verifier); !img) {
+                say(name + " service VM image " + p.image.string() + ": " + to_string(img.error()) +
+                    "; it does not run");
+                continue;
+            }
+            service_payloads[p.service()] = service_vm_payload(p, initrd);
+            service_launch.extra_paths.push_back(
+                {.path = p.image, .access = PathAccess::read_only});
+            service_plans.push_back(p);
+        }
+    }
+    JailedVmmLauncher service_vmms{service_launch, uids};
+    JailedServiceVmLauncher service_launcher{
+        service_vmms, std::move(service_payloads), opt.run_dir,
+        kvm.tpm ? kvm.tpm->device : std::filesystem::path{"/dev/tpmrm0"}, opt.vmm_stderr};
+    const auto service_count = service_plans.size();
+    ServiceVmSupervisor service_vms{{.vms = std::move(service_plans)}, service_launcher};
+    ServiceVmHost service_host{{.log = say}, service_vms};
+
     SequenceTracker sequence{opt.sequence_floor};
     SupervisorPowerTargets targets{&tenants, &boards, &helm};
     SystemPowerSwitch power_switch;
@@ -467,16 +603,20 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     if (!storage_numbers.empty()) {
         host.set_storage_vms(&storage_host);
     }
+    if (service_count > 0) {
+        host.set_service_vms(&service_host);
+    }
 
     if (auto d = drop_capabilities_except(kvm_agent_capabilities()); !d) {
         die(std::string{"dropping capabilities: "} + std::strerror(d.error()));
     }
     std::printf(
         "hull-agent: kvm, server %llu, helm guest image version %llu, %u seat(s), %zu board(s), "
-        "%zu storage VM(s), %zu guest core(s), %u page(s)\n",
+        "%zu storage VM(s), %zu service VM(s)%s, %zu guest core(s), %u page(s)\n",
         static_cast<unsigned long long>(opt.server_id),
         static_cast<unsigned long long>(image->image_version), unsigned{kvm.helm.max()},
-        kvm.boards.size(), kvm.storage_vms.size(), allocator.guest_cores(),
+        kvm.boards.size(), kvm.storage_vms.size(), service_count,
+        service.dedicated ? " (dedicated)" : "", allocator.guest_cores(),
         allocator.total_hugepages());
     std::fflush(stdout);
 

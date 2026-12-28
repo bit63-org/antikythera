@@ -47,6 +47,8 @@
 // Single-threaded: the agent's loop calls poll() whenever a VM's pidfd or
 // its TPM proxy is readable, or its retry deadline has come.
 
+#include <sys/types.h>
+
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -157,6 +159,8 @@ public:
     [[nodiscard]] virtual auto booted() -> bool = 0;
     // The host end of its vsock: the VM's port P is `<socket>_<P>`.
     [[nodiscard]] virtual auto vsock_socket() const -> std::filesystem::path = 0;
+    // The VMM's GID: what the agent's listeners on its vsock are shared with.
+    [[nodiscard]] virtual auto gid() const noexcept -> gid_t = 0;
     // Its virtual TPM's proxy (s3_storage).
     [[nodiscard]] virtual auto tpm() noexcept -> TpmProxy* { return nullptr; }
     [[nodiscard]] virtual auto tpm() const noexcept -> const TpmProxy* { return nullptr; }
@@ -266,6 +270,8 @@ public:
     // How many times it has been restarted (saturating).
     [[nodiscard]] auto restarts(proto::ServiceKind s) const -> std::uint16_t;
     [[nodiscard]] auto plan(proto::ServiceKind s) const -> const ServiceVmPlan*;
+    // Its VMM's GID while it runs.
+    [[nodiscard]] auto vmm_gid(proto::ServiceKind s) const -> std::optional<gid_t>;
     [[nodiscard]] auto plans() const -> std::vector<const ServiceVmPlan*>;
 
     // Stops the VM now and keeps it down until start(). Once it returns,

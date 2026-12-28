@@ -334,6 +334,7 @@ add_library(ak_hull
   hull/sequence_tracker.cpp
   hull/service_vm_config.cpp
   hull/service_vm_supervisor.cpp
+  hull/service_vm_host.cpp
   hull/initrd_cpio.cpp
   hull/cell_keys.cpp
   hull/sideband_relay.cpp

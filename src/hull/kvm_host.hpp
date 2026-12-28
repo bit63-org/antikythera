@@ -67,6 +67,7 @@ class BoardSupervisor;
 class CellKeyReceiver;
 class HelmSupervisor;
 class HullPower;
+class ServiceVmHost;
 class StorageVmHost;
 class VmSupervisor;
 
@@ -93,6 +94,7 @@ struct KvmHostStats {
     std::uint64_t listen_failures{0};
     std::uint64_t board_restarts{0};
     std::uint64_t storage_vm_restarts{0};  // exits, fences and planned restarts
+    std::uint64_t service_vm_restarts{0};  // exits, fences and stops
 };
 
 class KvmHost {
@@ -126,6 +128,9 @@ public:
     // The storage VMs to step and to join to the active guest; null (the
     // default) on a host without them. Outlives the host.
     auto set_storage_vms(StorageVmHost* storage) -> void { _storage = storage; }
+    // The service VMs (hull-host-agent task 12), stepped after the storage
+    // VMs; null (the default) on a host without them.
+    auto set_service_vms(ServiceVmHost* service) -> void { _service = service; }
     [[nodiscard]] auto relays() const noexcept -> std::size_t { return _relays.size(); }
     [[nodiscard]] auto epoch() const noexcept -> std::uint32_t { return _epoch; }
     // HELM_DISK_BOOT goes here (not owned; null: answered unsupported).
@@ -154,6 +159,7 @@ private:
     CellKeyReceiver* _cell_keys;
     HelmDiskBootHandler* _disk_boot{nullptr};
     StorageVmHost* _storage{nullptr};
+    ServiceVmHost* _service{nullptr};
 
     std::uint32_t _epoch{0};
     std::unique_ptr<helm::VsockListener> _mailbox_listener;

@@ -60,6 +60,8 @@
 #include "hull/measured_boot.hpp"
 #include "hull/packet_port.hpp"
 #include "hull/provision_fetch.hpp"
+#include "hull/service_vm_config.hpp"
+#include "hull/service_vm_supervisor.hpp"
 #include "hull/vfio_pci_function.hpp"
 #include "hull/virtio_net_driver.hpp"
 
@@ -376,6 +378,13 @@ auto main(int argc, char** argv) -> int {
                 all.push_back(sv.net.bdf);
             }
         }
+        // Every drive and whole port a service VM may own (hull-host-agent
+        // task 12): the agent reads each drive's serial over VFIO to match
+        // the layout, and hands the layout's to the VMs by group. The VFs
+        // a layout names are bound once the frame is read, below.
+        const auto& allow = config->kvm->service_vms;
+        all.insert(all.end(), allow.drives.begin(), allow.drives.end());
+        all.insert(all.end(), allow.ports.begin(), allow.ports.end());
     }
     for (const auto& bdf : all) {
         if (auto b = bind_to_vfio(bdf, opt.sysfs); !b) {
@@ -424,7 +433,8 @@ auto main(int argc, char** argv) -> int {
     // the sequence floor (.kiro/specs/cold-start/ Requirement 6). A server
     // ID from the command line comes with neither.
     std::optional<ak::proto::Provisioning> provisioning;
-    std::string boot_function;  // the released boot function, if read from one
+    std::vector<std::byte> frame_bytes;  // the measured frame, when there is one
+    std::string boot_function;           // the released boot function, if read from one
     if (config->server_id_source == ServerIdSource::cmdline) {
         if (const auto id = server_id_from_cmdline(slurp(opt.cmdline))) {
             provisioning = ak::proto::Provisioning{.server_id = *id};
@@ -432,7 +442,7 @@ auto main(int argc, char** argv) -> int {
     } else if (config->server_id_source == ServerIdSource::partition) {
         // Measured into the TPM before it is read (server-provisioning
         // Requirement 4); a frame that cannot be measured stops the boot.
-        auto p = read_measured_provisioning(opt.sysfs, opt.dev, opt.tpm);
+        auto p = read_measured_provisioning(opt.sysfs, opt.dev, opt.tpm, &frame_bytes);
         if (!p) {
             die(p.error().step + ": " + p.error().detail +
                 (p.error().sys_errno != 0 ? std::string{": "} + std::strerror(p.error().sys_errno)
@@ -480,6 +490,8 @@ auto main(int argc, char** argv) -> int {
             die("helm's provisioning frame names a BAR0 mailbox, but it came over frames");
         }
         provisioning = *p;
+        const auto measured = std::as_bytes(std::span{frame});
+        frame_bytes.assign(measured.begin(), measured.end());
     } else {
         const auto text = slurp(config->server_id_file);
         provisioning = provisioning_from_file(std::as_bytes(std::span{text}));
@@ -523,6 +535,46 @@ auto main(int argc, char** argv) -> int {
         static_cast<unsigned long long>(provisioning->sequence_floor));
     std::fflush(stdout);
 
+    // A service layout (hull-host-agent task 12): the agent plans and starts
+    // the VMs from the frame itself, which each VM also gets as its initrd,
+    // so it is handed over byte for byte. The VFs the layout names go to
+    // vfio-pci now; whatever else does not fit, the agent refuses.
+    fs::path frame_file;
+    if (!provisioning->layout.empty()) {
+        if (!config->kvm || config->kvm->service_vms.empty()) {
+            die("the provisioning frame has service-vm lines, but hull.conf has no service-vm "
+                "allow-list (profile kvm)");
+        }
+        const auto layout = ak::hull::parse_service_layout(provisioning->layout);
+        if (!layout) {
+            die("service layout line " + std::to_string(layout.error().line) + ": " +
+                layout.error().reason);
+        }
+        for (const auto& vm : layout->vms) {
+            if (vm.net.kind != ak::hull::ServiceNetKind::vf) {
+                continue;
+            }
+            const auto vf = ak::hull::vf_function(vm.net.bdf, vm.net.vf_index, opt.sysfs);
+            if (!vf) {
+                die(vf.error());
+            }
+            if (auto b = bind_to_vfio(*vf, opt.sysfs); !b || !bound_to_vfio(*vf, opt.sysfs)) {
+                die("bind " + *vf + ": vfio-pci did not take it");
+            }
+        }
+        frame_file = opt.run_dir / "provisioning-frame";
+        std::ofstream out{frame_file, std::ios::binary | std::ios::trunc};
+        out.write(reinterpret_cast<const char*>(frame_bytes.data()),
+                  static_cast<std::streamsize>(frame_bytes.size()));
+        out.flush();
+        if (!out || ::chmod(frame_file.c_str(), 0600) != 0) {
+            die("cannot write " + frame_file.string());
+        }
+        std::printf("hull-init: %zu service VM(s)%s\n", layout->vms.size(),
+                    layout->mixed ? ", mixed" : "");
+        std::fflush(stdout);
+    }
+
     std::vector<std::string> args{opt.agent.string()};
     if (config->kvm) {
         // The agent reads the kvm lines itself, from the same file.
@@ -540,6 +592,9 @@ auto main(int argc, char** argv) -> int {
     }
     if (!boot_function.empty()) {
         args.insert(args.end(), {"--boot-function", boot_function});
+    }
+    if (!frame_file.empty()) {
+        args.insert(args.end(), {"--provisioning-frame", frame_file.string()});
     }
     if (provisioning->cell_id) {
         args.emplace_back(ak::hull::cell_id_option);

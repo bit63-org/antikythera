@@ -15,6 +15,7 @@
 #include "hull/helm_supervisor.hpp"
 #include "hull/hull_power.hpp"
 #include "hull/software_board.hpp"
+#include "hull/service_vm_host.hpp"
 #include "hull/storage_vm_host.hpp"
 #include "hull/vm_supervisor.hpp"
 
@@ -70,6 +71,9 @@ auto KvmHost::drop_guest() -> void {
     if (_storage != nullptr) {
         _storage->drop_guest();
     }
+    if (_service != nullptr) {
+        _service->drop_guest();
+    }
 }
 
 namespace {
@@ -111,6 +115,9 @@ auto KvmHost::on_promoted(std::uint32_t epoch, const fs::path& vsock) -> void {
     }
     if (_storage != nullptr) {
         _storage->on_promoted(vsock);
+    }
+    if (_service != nullptr) {
+        _service->on_promoted(vsock);
     }
 }
 
@@ -269,6 +276,17 @@ auto KvmHost::step() -> void {
             }
         }
     }
+    if (_service != nullptr) {
+        _service->step();
+        // Each service VM loss is a host fault (hull-host-agent 11.5).
+        for (const auto& f : _service->take_faults()) {
+            ++_stats.service_vm_restarts;
+            note("service VM down (fault detail " + std::to_string(f.detail) + ")");
+            if (_client) {
+                (void)_client->send_event(f);
+            }
+        }
+    }
     _tenants->poll_exits();
     _tenants->poll_detaches();
     _tenants->poll_replugs();
@@ -306,6 +324,9 @@ auto KvmHost::fds() const -> std::vector<int> {
     if (_storage != nullptr) {
         add(_storage->fds());
     }
+    if (_service != nullptr) {
+        add(_service->fds());
+    }
     std::erase(fds, -1);
     return fds;
 }
@@ -314,7 +335,8 @@ auto KvmHost::timeout() const -> std::chrono::milliseconds {
     // The mailbox resends on a short timer; the rest (launch retries,
     // heartbeats, a power order's grace, pending detaches) is coarser.
     const auto idle = _client ? _config.resend : std::chrono::milliseconds{250};
-    return _storage != nullptr ? _storage->timeout(idle) : idle;
+    auto t = _storage != nullptr ? _storage->timeout(idle) : idle;
+    return _service != nullptr ? _service->timeout(t) : t;
 }
 
 }  // namespace ak::hull

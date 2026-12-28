@@ -172,9 +172,40 @@ done
 echo "PASS: the role set each guest port's MAC"
 
 # 2. DHCP from the role on each guest port, and the TAP guest.
+#
+# dhclient runs with this script instead of dhclient-script, as in
+# vpc_netns.sh. Ubuntu's dhclient-script runs its enter hooks, and the
+# systemd-resolved one hands the lease's DNS server (the role, inside a
+# namespace) to the host's resolver: from then on the host resolves
+# nothing, and a CI runner that cannot resolve GitHub's hosts stops
+# reporting, so its job hangs in a later step until the job timeout,
+# with no log. It runs from a copy: AppArmor confines /sbin/dhclient by
+# path, and its profile allows neither this script nor lease files in
+# $workdir.
+cp "$(command -v dhclient)" "$workdir/dhclient"
+cat >"$workdir/dhclient-script" <<'EOF'
+#!/bin/sh
+case "$reason" in
+    PREINIT)
+        ip link set dev "$interface" up
+        ;;
+    BOUND | RENEW | REBIND | REBOOT)
+        ip -4 addr replace "$new_ip_address/$new_subnet_mask" dev "$interface"
+        [ -n "$new_interface_mtu" ] && ip link set dev "$interface" mtu "$new_interface_mtu"
+        for router in $new_routers; do
+            ip -4 route replace default via "$router" dev "$interface"
+        done
+        ;;
+esac
+exit 0
+EOF
+chmod +x "$workdir/dhclient-script"
+printf 'timeout %s;\nretry 1;\nrequest subnet-mask, routers, interface-mtu;\n' "$timeout_s" \
+    >"$workdir/dhclient.conf"
 dhcp() {
     local ns=$1 dev=$2
-    in_ns "$ns" dhclient -4 -1 -v -pf "$workdir/$ns.pid" -lf "$workdir/$ns.lease" \
+    in_ns "$ns" "$workdir/dhclient" -4 -1 -v -cf "$workdir/dhclient.conf" \
+        -sf "$workdir/dhclient-script" -pf "$workdir/$ns.pid" -lf "$workdir/$ns.lease" \
         "$dev" >"$workdir/$ns.log" 2>&1
 }
 dhcp "$ga" guest_a || fail "no DHCPv4 lease on guest_a"

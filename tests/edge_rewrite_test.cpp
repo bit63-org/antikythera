@@ -264,6 +264,25 @@ BOOST_AUTO_TEST_CASE(fragmentation) {
     const auto bad =
         ep::ethernet(ep::ipv4_packet(priv, remote, pk::ipproto_udp, l4, 64, 0, bad_options));
     BOOST_TEST(edge::fragment_ipv4(bad, 1500).empty());
+
+    // A fragment whose data would run past byte 65,535 of its datagram:
+    // refused. At offset 8186 (65,488 bytes) the second 48-byte piece's
+    // offset would be 8192, which wraps the 13-bit field to zero and sets
+    // MF, so the piece read as a first fragment whose zero bytes are a bad
+    // TCP header (found by fuzz_edge_rewrite).
+    const auto tail = ep::ethernet(ep::ipv4_packet(
+        priv, remote, pk::ipproto_tcp, std::vector<std::byte>(100), 64, 8186, {}, false));
+    BOOST_TEST(edge::fragment_ipv4(tail, 68).empty());
+    // The last offsets that still fit: data ending at byte 65,535 splits.
+    const auto last = ep::ethernet(ep::ipv4_packet(
+        priv, remote, pk::ipproto_tcp, std::vector<std::byte>(95), 64, 8180, {}, false));
+    const auto last_parts = edge::fragment_ipv4(last, 68);
+    BOOST_REQUIRE(last_parts.size() == 2U);
+    for (const auto& f : last_parts) {
+        BOOST_TEST(pk::parse(f).has_value());
+    }
+    BOOST_TEST(ep::get16(ip_of(last_parts[0]), 6) == (0x2000U | 8180U));
+    BOOST_TEST(ep::get16(ip_of(last_parts[1]), 6) == 8186U);  // last: no MF
 }
 
 BOOST_AUTO_TEST_CASE(icmp_errors_built) {

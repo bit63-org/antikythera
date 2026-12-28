@@ -78,8 +78,9 @@ auto decrement_hop_limit(std::span<std::byte> frame) -> bool;
 // Splits the IPv4 packet in `frame` (DF clear) into frames whose IP packets
 // are at most `mtu` bytes, each with `frame`'s Ethernet header. Empty if
 // the packet is not IPv4, has DF set, fits already, has malformed options,
-// or `mtu` leaves no room for eight bytes of payload after its header or
-// for the whole L4 header in the first fragment (RFC 1858).
+// is a fragment whose data runs past byte 65,535 of its datagram, or `mtu`
+// leaves no room for eight bytes of payload after its header or for the
+// whole L4 header in the first fragment (RFC 1858).
 [[nodiscard]] auto fragment_ipv4(std::span<const std::byte> frame, std::size_t mtu)
     -> std::vector<std::vector<std::byte>>;
 

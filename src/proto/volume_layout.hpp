@@ -53,6 +53,13 @@
 //   then  attachments       attachment_count x 24, IDs strictly ascending (as ReplicaConfig):
 //           +0x00 attachment_id u64 | +0x08 server_id u64
 //           +0x10 generation u32 | +0x14 mode u8 | +0x15 reserved [3]
+//   then  source            present exactly when flags has `sourced`
+//                           (kythira khold-block-service task 28a, design
+//                           "Phase 2: restore, hydration and clones"), 64 bytes:
+//           +0x00 kind u8 (LayoutSourceKind) | +0x01 chunk_shift u8 (16..22)
+//           +0x02 source_flags u8 | +0x03 reserved u8 | +0x04 store_id u32
+//           +0x08 hydrate_mib_per_s u32 | +0x0C reserved u32
+//           +0x10 manifest_name [32] | +0x30 source_volume u64 | +0x38 cut_id u64
 //   then  signature         64 bytes, Ed25519 over every byte before it
 //
 // Rules the decoder checks beyond reserved bytes and known enum values:
@@ -65,18 +72,27 @@
 // multi_attach); QoS limits non-zero with each burst at least its
 // baseline and the skew at most 100 %; member_deadline_ms and
 // election_min_ms non-zero; mirror_source and mirror_target never both
-// set, and a peer backend and peer volume exactly when one is.
+// set, and a peer backend and peer volume exactly when one is. A source:
+// a known kind, a chunk shift of 16 to 22 no larger than the stripe
+// unit's, a non-zero rate, and only its kind's fields: a snapshot or image
+// names a non-zero manifest and store and no source volume or cut; a
+// volume cut names a non-zero source volume and cut and no manifest or
+// store. An image is always foreign-keyed (khold cannot re-encrypt, so
+// oar-blk hydrates it), a volume cut never is, and `fast` never goes with
+// `foreign_key` (only khold's own walker can fill a volume before use).
 //
 // Failure-domain spread, which drive a member's replica lives on, and
 // whether server_id appears in the layout are the controller's and the
-// receiver's business, not the decoder's. The phase 2 `source` (snapshot
-// or image hydration) is not in format 1; it arrives with a new version.
+// receiver's business, not the decoder's. The phase 2 source rides in
+// format 1 behind its flag, so frames without it are unchanged; a decoder
+// older than the flag refuses a sourced frame (an unknown flag bit).
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -107,8 +123,9 @@ inline constexpr std::uint32_t impaired = 0x4;           // reported to the tena
 inline constexpr std::uint32_t mirror_source = 0x8;      // this volume is a migration's source
 inline constexpr std::uint32_t mirror_target = 0x10;     // this volume is a migration's target
 inline constexpr std::uint32_t no_space_warning = 0x20;  // an overcommitted drive is near full
-inline constexpr std::uint32_t all =
-    multi_attach | io_suspended | impaired | mirror_source | mirror_target | no_space_warning;
+inline constexpr std::uint32_t sourced = 0x40;           // made from a snapshot, image or volume
+inline constexpr std::uint32_t all = multi_attach | io_suspended | impaired | mirror_source |
+                                     mirror_target | no_space_warning | sourced;
 }  // namespace layout_flags
 
 // Values are part of the wire protocol: never renumber.
@@ -134,6 +151,36 @@ enum class MirrorPhase : std::uint8_t {
     prepare = 1,  // target created, fenced to the copier and the attachments
     mirror = 2,   // writes go to both backends
     copy = 3,     // the copier fills the target with hydrate writes
+};
+
+// What a sourced volume hydrates from. Values are part of the wire
+// protocol: never renumber.
+enum class LayoutSourceKind : std::uint8_t {
+    snapshot = 1,    // a version 2 snapshot manifest in the object store
+    image = 2,       // a public or K_img image manifest (version 1 or 2)
+    volume_cut = 3,  // another khold volume's open cut (a clone)
+};
+
+namespace source_flags {
+inline constexpr std::uint8_t fast = 0x1;         // fast snapshot restore: fill before use
+inline constexpr std::uint8_t foreign_key = 0x2;  // not under the volume's key: oar-blk hydrates
+inline constexpr std::uint8_t all = fast | foreign_key;
+}  // namespace source_flags
+
+inline constexpr std::size_t layout_source_size = 64;
+inline constexpr std::uint8_t min_source_chunk_shift = 16;
+inline constexpr std::uint8_t max_source_chunk_shift = 22;
+
+struct LayoutSource {
+    LayoutSourceKind kind{LayoutSourceKind::snapshot};
+    std::uint8_t chunk_shift{20};
+    std::uint8_t flags{0};  // source_flags
+    std::uint32_t store_id{0};
+    std::uint32_t hydrate_mib_per_s{0};
+    ManifestName manifest_name{};
+    std::uint64_t source_volume{0};
+    std::uint64_t cut_id{0};
+    friend auto operator==(const LayoutSource&, const LayoutSource&) -> bool = default;
 };
 
 struct LayoutTimings {
@@ -190,6 +237,7 @@ struct VolumeLayout {
     std::vector<StripeGroup> groups;            // stripe order
     std::vector<LayoutGateway> gateways;        // server IDs strictly ascending
     std::vector<VolumeAttachment> attachments;  // attachment IDs strictly ascending
+    std::optional<LayoutSource> source;         // exactly when flags has `sourced`
     Ed25519Signature signature{};
 
     friend auto operator==(const VolumeLayout&, const VolumeLayout&) -> bool = default;
@@ -201,14 +249,15 @@ struct VolumeLayout {
         n += layout_group_fixed_size + (g.members.size() * layout_member_size);
     }
     return n + (l.gateways.size() * layout_gateway_size) +
-           (l.attachments.size() * volume_attachment_size) + ed25519_signature_size;
+           (l.attachments.size() * volume_attachment_size) + (l.source ? layout_source_size : 0) +
+           ed25519_signature_size;
 }
 
 inline constexpr std::size_t max_volume_layout_size =
     volume_layout_header_size +
     (max_stripe_width * (layout_group_fixed_size + (max_group_members * layout_member_size))) +
     (max_layout_gateways * layout_gateway_size) +
-    (max_volume_attachments * volume_attachment_size) + ed25519_signature_size;
+    (max_volume_attachments * volume_attachment_size) + layout_source_size + ed25519_signature_size;
 
 // The bytes a VolumeLayout signature covers: all but the trailing 64.
 [[nodiscard]] inline auto volume_layout_signed_bytes(std::span<const std::byte> frame) noexcept
@@ -259,6 +308,37 @@ namespace detail {
 }
 [[nodiscard]] constexpr auto known(MirrorPhase p) noexcept -> bool {
     return p <= MirrorPhase::copy;
+}
+[[nodiscard]] constexpr auto known(LayoutSourceKind k) noexcept -> bool {
+    return k >= LayoutSourceKind::snapshot && k <= LayoutSourceKind::volume_cut;
+}
+
+[[nodiscard]] inline auto check_source(const LayoutSource& s, std::uint32_t stripe_unit) noexcept
+    -> std::expected<void, DecodeError> {
+    if (!known(s.kind)) {
+        return std::unexpected(DecodeError::unknown_value);
+    }
+    if ((s.flags & ~source_flags::all) != 0) {
+        return std::unexpected(DecodeError::reserved_not_zero);
+    }
+    const bool foreign = (s.flags & source_flags::foreign_key) != 0;
+    const bool fast = (s.flags & source_flags::fast) != 0;
+    const bool named =
+        std::ranges::any_of(s.manifest_name, [](std::byte b) { return b != std::byte{0}; });
+    const bool ok_shift = s.chunk_shift >= min_source_chunk_shift &&
+                          s.chunk_shift <= max_source_chunk_shift &&
+                          (std::uint64_t{1} << s.chunk_shift) <= stripe_unit;
+    const bool from_store = s.kind != LayoutSourceKind::volume_cut;
+    const bool fields = from_store
+                            ? (named && s.store_id != 0 && s.source_volume == 0 && s.cut_id == 0)
+                            : (!named && s.store_id == 0 && s.source_volume != 0 && s.cut_id != 0);
+    const bool keys = (s.kind == LayoutSourceKind::image ? foreign : true) &&
+                      (s.kind == LayoutSourceKind::volume_cut ? !foreign : true) &&
+                      !(fast && foreign);
+    if (!ok_shift || s.hydrate_mib_per_s == 0 || !fields || !keys) {
+        return std::unexpected(DecodeError::bad_source);
+    }
+    return {};
 }
 
 [[nodiscard]] inline auto check_endpoint(std::uint64_t server_id, const StorageEndpoint& endpoint,
@@ -346,6 +426,14 @@ namespace detail {
                    : (l.mirror.peer_backend != MirrorBackend::none || l.mirror.peer_volume != 0 ||
                       l.mirror.phase != MirrorPhase::none))) {
         return std::unexpected(DecodeError::bad_mirror);
+    }
+    if (((l.flags & layout_flags::sourced) != 0) != l.source.has_value()) {
+        return std::unexpected(DecodeError::bad_source);
+    }
+    if (l.source) {
+        if (auto ok = check_source(*l.source, l.stripe_unit); !ok) {
+            return ok;
+        }
     }
 
     for (const auto& g : l.groups) {
@@ -498,8 +586,10 @@ namespace detail {
             zero = r.le32().value_or(1) == 0 && zero;
         }
     }
+    const bool sourced = (l.flags & layout_flags::sourced) != 0;
     const std::size_t want = (gateway_count * layout_gateway_size) +
-                             (attachment_count * volume_attachment_size) + ed25519_signature_size;
+                             (attachment_count * volume_attachment_size) +
+                             (sourced ? layout_source_size : 0) + ed25519_signature_size;
     if (r.remaining() < want) {
         return std::unexpected(DecodeError::truncated);
     }
@@ -521,6 +611,20 @@ namespace detail {
         a.generation = r.le32().value_or(0);
         a.mode = static_cast<AttachMode>(r.u8().value_or(0));
         zero = detail::all_zero(r.bytes(3).value_or(std::span<const std::byte>{})) && zero;
+    }
+    if (sourced) {
+        LayoutSource& src = l.source.emplace();
+        src.kind = static_cast<LayoutSourceKind>(r.u8().value_or(0));
+        src.chunk_shift = r.u8().value_or(0);
+        src.flags = r.u8().value_or(0);
+        zero = r.u8().value_or(1) == 0 && zero;
+        src.store_id = r.le32().value_or(0);
+        src.hydrate_mib_per_s = r.le32().value_or(0);
+        zero = r.le32().value_or(1) == 0 && zero;
+        std::ranges::copy(r.bytes(manifest_name_size).value_or(std::span<const std::byte>{}),
+                          src.manifest_name.begin());
+        src.source_volume = r.le64().value_or(0);
+        src.cut_id = r.le64().value_or(0);
     }
     std::ranges::copy(r.bytes(ed25519_signature_size).value_or(std::span<const std::byte>{}),
                       l.signature.begin());
@@ -597,6 +701,18 @@ namespace detail {
         w.le32(a.generation);
         w.u8(static_cast<std::uint8_t>(a.mode));
         w.bytes(std::array<std::byte, 3>{});
+    }
+    if (const auto& src = l.source) {
+        w.u8(static_cast<std::uint8_t>(src->kind));
+        w.u8(src->chunk_shift);
+        w.u8(src->flags);
+        w.u8(0);
+        w.le32(src->store_id);
+        w.le32(src->hydrate_mib_per_s);
+        w.le32(0);
+        w.bytes(src->manifest_name);
+        w.le64(src->source_volume);
+        w.le64(src->cut_id);
     }
     w.bytes(l.signature);
     return out;

@@ -8,7 +8,8 @@
 // with unique non-zero IDs, 1 to 5 members per group on distinct servers
 // with at least one data member and at most one witness, every block
 // mapping to a group, and a single read-write attachment unless
-// multi-attach is set.
+// multi-attach is set, and a source section exactly when its flag is set
+// (kythira khold task 28a).
 
 #include <algorithm>
 #include <cstddef>
@@ -51,6 +52,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const auto writers =
         std::ranges::count(l->attachments, proto::AttachMode::rw, &proto::VolumeAttachment::mode);
     if (writers > 1 && (l->flags & proto::layout_flags::multi_attach) == 0) {
+        std::abort();
+    }
+    // A source exactly with its flag, never fast and foreign-keyed at once.
+    if (((l->flags & proto::layout_flags::sourced) != 0) != l->source.has_value() ||
+        (l->source && (l->source->flags & proto::source_flags::fast) != 0 &&
+         (l->source->flags & proto::source_flags::foreign_key) != 0)) {
         std::abort();
     }
     return 0;

@@ -420,6 +420,7 @@ BOOST_AUTO_TEST_CASE(layout6_reproduces_and_verifies) {
                          .server_id = 7,
                          .generation = 2,
                          .mode = proto::AttachMode::rw}},
+        .source = std::nullopt,
         .signature = {}};
     check_signed_vector(
         vec::layout6, vec::layout6_signature, fields, TestSigner{vec::key1_secret},

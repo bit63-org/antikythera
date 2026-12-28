@@ -1,0 +1,128 @@
+# Requirements Document — A build option for cardless hosts
+
+## Introduction
+
+Clark (2026-12-28): "This mechanism along with all the code that allows a
+bare metal host without a PCI card to run Hull on to interoperate with
+the control plane should have a menu-config option to disable. The
+option should default to disabled."
+
+"This mechanism" is hull-host-agent Requirement 12, the cardless host's
+provisioning frame (antikythera #366). "All the code" is everything that
+lets a host with no helm card run hull: the `kvm` profile of
+`helm-kvm-guests`, the storage VM of `storage-vm-nvme`, and the service
+VMs of hull-host-agent Requirement 11, which today run only on `kvm`
+hosts. Each of these needs a counterpart in kythira's control plane, and
+those counterparts sit behind the same switch.
+
+antikythera has no Kconfig today, only CMake `option()`s. kythira
+has Kconfig (`kconfig-integration`), so this spec brings kythira's
+Kconfig to antikythera, adds the option to both repositories, and says
+how CI and harbor turn it on.
+
+## Glossary
+
+- **Cardless host**: a server whose helm runs in KVM guests on the host
+  itself (`Profile::kvm`), with no BlueField or backplane card.
+- **The option**: `CONFIG_AK_CARDLESS_HOSTS` in antikythera and
+  `CONFIG_ANTIKYTHERA_CARDLESS_HOSTS` in kythira.
+
+## Requirements
+
+### Requirement 1: Kconfig in antikythera
+
+**User Story:** As a builder of antikythera, I want `make menuconfig` /
+`cmake --build build --target menuconfig` as in kythira, so that build
+features are chosen the same way in both repositories.
+
+#### Acceptance Criteria
+
+1. antikythera SHALL have a top-level `Kconfig`, a `configs/` directory of
+   defconfigs, and the `menuconfig`, `guiconfig`, `savedefconfig` and
+   `kconfig-check` targets, following kythira's `kconfig-integration`
+   (kconfiglib from `scripts/kconfig/requirements.txt`, the generated
+   header under the build tree).
+2. A configure without kconfiglib SHALL use every symbol's Kconfig
+   default, so "default" means the same thing with or without it. A
+   CMake cache variable of the same name (`-DAK_CARDLESS_HOSTS=ON`)
+   SHALL override the default, and SHALL be a configure error if it
+   contradicts a `.config` or defconfig that sets the symbol.
+3. The existing CMake options (`AK_WERROR`, `AK_SANITIZE`, `AK_FUZZ`,
+   `AK_TESTS`, `AK_XDP`, `AK_DPDK`, `AK_VFIO_USER`) SHALL keep working
+   unchanged. Moving them into Kconfig is out of scope.
+
+### Requirement 2: The option in antikythera
+
+**User Story:** As an operator who runs only card hosts, I want the
+cardless code left out of my build, so that it cannot be reached on my
+fleet.
+
+#### Acceptance Criteria
+
+1. `CONFIG_AK_CARDLESS_HOSTS` SHALL default to `n`.
+2. With the option off, the cardless code SHALL NOT be compiled or
+   linked into any binary or image: hull's `kvm` profile, helm guest
+   supervisor, software boards, sideband relay, TPM proxy, helm disk
+   boot, storage VM and service VM hosts; helm's `kvm` profile (vsock
+   mailbox and sidebands, helm disk, relayed boot control and host
+   power); the storage VM's SPDK service; ak-khold's service VM link;
+   `ak-host-install`; and hull-host-agent Requirement 12 except the
+   chunked `provision` codec, which also serves HTTP-booted
+   BlueField-2 hosts.
+3. With the option off, a `hull.conf` or `helm.conf` that says `profile
+   kvm`, a `storage-vm` or `service-vm` line, or a provisioning frame
+   with a service VM layout SHALL be refused with an error that names
+   the option, and the same build-time checks that reject any other bad
+   configuration SHALL reject it.
+4. Wire formats SHALL NOT depend on the option. Codecs, number
+   reservations, signing vectors and fuzz targets for kvm records stay
+   in every build. A helm or hull built without the option SHALL answer
+   a kvm-only command or record (`HELM_GROUP` 0x0061, `HELM_DISK_BOOT`
+   0x0063, `boot_image` of kind `helm_guest` or `storage_vm`, link
+   `helm_group` 27, `service_vm_layout` 36) as unsupported, never act
+   on it.
+5. A build with the option on SHALL behave exactly as `main` does
+   before this spec.
+
+### Requirement 3: The option in kythira
+
+**User Story:** As an operator of kythira's control plane, I want the
+support for cardless antikythera hosts left out unless I choose it, to
+match the antikythera build.
+
+#### Acceptance Criteria
+
+1. `CONFIG_ANTIKYTHERA_CARDLESS_HOSTS` SHALL default to `n` and be in
+   the "Service Modules" menu, used by the metal, EC2 and khold modules.
+2. With it off, metal SHALL refuse to enroll an antikythera host that
+   reports the `kvm` profile or custody `hosted_tpm` /
+   `hosted_software`, naming the option. It SHALL compile out the
+   service VM support for antikythera hosts: the S3 service VM's
+   enrollment through the host's TPM, the host PCR 15 record and check
+   (metal task 16a), service VM reports (kinds 43, 44), the
+   `service_vm_layout` record and the antikythera service VM images.
+   EC2 SHALL compile out the relay of `host_power` to hull. khold SHALL
+   compile out its service VM image.
+3. kythira's own storage hosts (the `linux` host image and its `khold` /
+   `s3_storage` roles) and antikythera card hosts SHALL NOT be
+   affected.
+
+### Requirement 4: CI and harbor build the code that is off by default
+
+**User Story:** As a maintainer, I want CI to keep building and testing
+the cardless code, so that defaulting it off does not let it rot.
+
+#### Acceptance Criteria
+
+1. Each repository SHALL have a defconfig with the option on, which
+   every CI job that builds or tests cardless code uses. Every other
+   job, and one build leg made for the purpose, SHALL use the default,
+   so that both settings compile and pass on every PR.
+2. Tests of cardless code SHALL be registered only when the option is
+   on. The option-off leg SHALL run a test showing that each refusal
+   in Requirement 2.3 and 3.2 happens.
+3. harbor's `kvm` mode, the storage VM and helm guest smoke tests, and
+   the kythira jobs that build antikythera service VM images SHALL
+   build with the option on, and say so in their logs.
+4. Release builds SHALL use the default unless an operator's defconfig
+   turns the option on.

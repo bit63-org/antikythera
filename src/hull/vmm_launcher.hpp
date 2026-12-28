@@ -149,6 +149,9 @@ struct VmmLaunchConfig {
     int cgroup_parent_fd{-1};                 // -1: no per-VM cgroup (tests)
     std::uint32_t pids_extra{64};             // pids.max = vcpus + this
     std::optional<std::uint64_t> memory_max;  // memory.max: the VMM's own memory
+    // cpuset.mems: the NUMA nodes its pages come from. A mixed storage
+    // host splits them (hull-host-agent task 12d); one pool otherwise.
+    std::string mems{"0"};
     std::uint64_t memlock_margin{std::uint64_t{256} << 20U};
     bool set_memlock{true};  // false when unprivileged (tests)
 

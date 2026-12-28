@@ -188,7 +188,12 @@
     NVMe Sanitize on each of its drives over hull's admin queue, one
     `DRIVE_SANITIZED` event per drive by serial; the VM stays stopped.
     While it runs, stop, start and sanitize answer `conflict`.
-  - [ ] 12d. `service-vm-mixed` socket split checks in hull-init.
+  - [x] 12d. `service-vm-mixed` socket split checks
+    (`hull/socket_split.hpp`, run by hull-agent before anything starts):
+    two NUMA nodes, one drive node, whole cores on it, its free pages,
+    a strict IOMMU, tenant CPUs left on another node. Passing gives
+    tenants only the other nodes' CPUs and pages (`cpuset.mems`);
+    failing runs dedicated with the check logged (reported in 12e).
   - [ ] 12e. helm: image delivery in the helm disk slot, service VMs in
     `hardware_identity` and capacity, relaying `SERVICE_VM`.
   - [ ] 12f. harbor case (runs need Clark's go).

@@ -258,8 +258,9 @@ auto JailedVmmLauncher::launch(const Allocation& allocation)
     }
 
     if (_config.cgroup_parent_fd >= 0) {
-        const auto limits =
+        auto limits =
             limits_for(allocation, allocation.vcpus + _config.pids_extra, _config.memory_max);
+        limits.mems = _config.mems;
         auto cg = VmCgroup::create(_config.cgroup_parent_fd, allocation.vm_id, limits);
         if (!cg) {
             return std::unexpected(LaunchFailure{.error = LaunchError::cgroup,

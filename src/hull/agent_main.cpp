@@ -52,6 +52,8 @@
 // the agent reads each allow-listed drive's serial, plans the service VMs,
 // starts them from their images with the frame as their initrd, keeps
 // what they hold from tenants, and takes no tenants itself (dedicated).
+// A mixed layout runs tenants only when the socket split passes (task 12d,
+// hull/socket_split.hpp): tenants on the other node(s), else dedicated.
 //
 // --cell-id (kythira fleet-cells Requirement 5; hull-init passes the one in
 // helm's provisioning file) also trusts the keys the compiled-in root keys
@@ -105,6 +107,7 @@
 #include "hull/nvme_admin.hpp"
 #include "hull/service_vm_commands.hpp"
 #include "hull/service_vm_config.hpp"
+#include "hull/socket_split.hpp"
 #include "hull/service_vm_host.hpp"
 #include "hull/service_vm_supervisor.hpp"
 #include "hull/storage_attach.hpp"
@@ -153,7 +156,8 @@ struct Options {
     fs::path hull_conf;  // kvm
     BoardLaunchConfig boards;
     fs::path storage_relay{"/usr/sbin/ak-storage-relay"};  // kvm with storage VMs
-    fs::path provisioning_frame;  // kvm with a service layout (hull-init's copy)
+    fs::path provisioning_frame;        // kvm with a service layout (hull-init's copy)
+    fs::path cmdline{"/proc/cmdline"};  // the measured kernel command line (task 12d)
 };
 
 [[noreturn]] auto die(const std::string& what) -> void {
@@ -309,10 +313,14 @@ struct ServicePlan {
     std::vector<std::byte> frame;
     bool dedicated{false};
     std::uint32_t hugepages{0};
+    // service-vm-mixed (task 12d): the split when every check passed, else
+    // the check that failed (none when the host is not mixed).
+    std::optional<SocketSplit> split;
+    SplitRefusal refusal;
 };
 
-auto plan_services(const Options& opt, const KvmConfig& kvm, const std::vector<CpuId>& cpus)
-    -> ServicePlan {
+auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& topology,
+                   const std::vector<CpuId>& cpus) -> ServicePlan {
     ServicePlan out;
     if (opt.provisioning_frame.empty()) {
         return out;
@@ -333,9 +341,6 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const std::vector<C
         return out;
     }
     out.dedicated = true;
-    if (layout->mixed) {
-        say("service-vm-mixed: the socket split checks are not built (task 12d); dedicated");
-    }
     std::vector<ServiceDrive> drives;
     for (const auto& bdf : kvm.service_vms.drives) {
         auto fn = VfioPciFunction::open(bdf, opt.sysfs.string(), "/dev", nvme::window_bytes);
@@ -361,6 +366,25 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const std::vector<C
     for (const auto& p : out.plans) {
         out.hugepages += service_vm_allocation(p).hugepages;
     }
+    if (!layout->mixed) {
+        return out;
+    }
+    // Mixed: tenants only with the socket split (Requirement 11.10),
+    // checked before anything starts; else dedicated, with the check.
+    const auto host = load_host_numa(opt.sysfs, held_functions(out.plans), opt.cmdline);
+    if (!host) {
+        out.refusal = {.check = SplitCheck::numa_nodes, .detail = host.error()};
+    } else if (auto split = check_socket_split(*host, topology, out.plans, cpus); !split) {
+        out.refusal = std::move(split.error());
+    } else {
+        out.split = std::move(*split);
+        out.dedicated = false;
+        say("service-vm-mixed: service VMs on node " + std::to_string(out.split->service_node) +
+            ", tenants on node(s) " + format_node_list(out.split->tenant_nodes));
+        return out;
+    }
+    say(std::string{"service-vm-mixed refused, check "} + to_string(out.refusal.check) + ": " +
+        out.refusal.detail + "; dedicated");
     return out;
 }
 
@@ -411,7 +435,7 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const std::vector<C
     }
     // The service VMs (hull-host-agent task 12): the frame's layout,
     // planned against the allow-list and the serials read here.
-    const auto service = plan_services(opt, kvm, kvm_tenant_cpus(*isolated, kvm));
+    const auto service = plan_services(opt, kvm, *topology, kvm_tenant_cpus(*isolated, kvm));
     const auto reserved_pages =
         kvm_helm_hugepages(kvm) + kvm_storage_vm_hugepages(kvm) + service.hugepages;
     if (*pages < reserved_pages) {
@@ -419,9 +443,22 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const std::vector<C
     }
     // A host with service VMs is dedicated (Requirement 11.9): no tenant
     // CPUs or pages, so every CREATE_VM is refused and capacity is zero.
-    ResourceAllocator allocator{
-        *topology, service.dedicated ? std::vector<CpuId>{} : kvm_tenant_cpus(*isolated, kvm),
-        service.dedicated ? 0U : *pages - reserved_pages};
+    // A mixed one that passed the split gives tenants only the other
+    // nodes' CPUs and pages, counting the helm seats', boards' and storage
+    // VMs' pages as if all came from there.
+    auto tenant_cpus = kvm_tenant_cpus(*isolated, kvm);
+    auto tenant_pages = *pages - reserved_pages;
+    if (service.split) {
+        tenant_cpus = service.split->tenant_cpus;
+        const auto others = reserved_pages - service.hugepages;
+        tenant_pages = std::min(tenant_pages, service.split->tenant_pages > others
+                                                  ? service.split->tenant_pages - others
+                                                  : 0U);
+    } else if (service.dedicated) {
+        tenant_cpus.clear();
+        tenant_pages = 0;
+    }
+    ResourceAllocator allocator{*topology, tenant_cpus, tenant_pages};
     // What a service VM holds is no tenant's (Requirement 11.4): a command
     // naming it finds no such device.
     const auto held = held_functions(service.plans);
@@ -442,7 +479,11 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const std::vector<C
     tenant_launch.run_dir = opt.run_dir;
     tenant_launch.cgroup_parent_fd = cgroup_parent;
     tenant_launch.stderr_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
+    if (service.split) {
+        tenant_launch.mems = format_node_list(service.split->tenant_nodes);
+    }
     JailedVmmLauncher tenant_vmms{tenant_launch, uids};
+    tenant_launch.mems = "0";  // what the helm group, boards and storage VMs copy
     SysfsFunctionResetter resetter{opt.sysfs};
     VmSupervisor tenants{allocator, tenant_vmms, resetter, inventory, opt.payload};
     AgentHandler handler{tenants};
@@ -537,6 +578,9 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const std::vector<C
     std::map<ak::proto::ServiceKind, BootPayload> service_payloads;
     VmmLaunchConfig service_launch = tenant_launch;
     service_launch.payload = {};
+    if (service.split) {
+        service_launch.mems = std::to_string(service.split->service_node);
+    }
     service_launch.stdout_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
     if (!service.plans.empty()) {
         const auto initrd = opt.run_dir / "service-vm-initrd";
@@ -629,8 +673,8 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const std::vector<C
         static_cast<unsigned long long>(opt.server_id),
         static_cast<unsigned long long>(image->image_version), unsigned{kvm.helm.max()},
         kvm.boards.size(), kvm.storage_vms.size(), service_count,
-        service.dedicated ? " (dedicated)" : "", allocator.guest_cores(),
-        allocator.total_hugepages());
+        service.dedicated ? " (dedicated)" : (service.split ? " (mixed)" : ""),
+        allocator.guest_cores(), allocator.total_hugepages());
     std::fflush(stdout);
 
     for (;;) {

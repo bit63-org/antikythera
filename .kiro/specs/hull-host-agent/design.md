@@ -342,5 +342,21 @@ provisioning frame version 3.
   guest-side helper serves both. A `net vf <pf>/<n>` names the kernel's
   `virtfn<n>`, counted from 0. Restarts back off from 1 s, doubling to a
   minute, and start over once a VM has stayed up five minutes.
+- **The socket split is checked in hull-agent** (task 12d,
+  `hull/socket_split.hpp`), not hull-init: which drive is whose comes from
+  the serials, which only the agent reads over VFIO. Nothing has started
+  when it runs, so the effect is the one Requirement 11.10 asks for. All
+  service VMs must share one node (with two VMs on two nodes there is no
+  "other node" for tenants). Tenant CPUs on the service node are dropped
+  from the pool rather than refused; a pool left empty fails
+  `tenant_node`. Placement is cgroup `cpuset.mems`: the service VMs' is
+  their node, the tenants' the other nodes; the helm guests, boards and
+  storage VMs keep node 0 as before. Tenant pages are the other nodes'
+  free 1 GiB pages less every non-service reservation, as if the helm
+  seats, boards and storage VMs all drew from there. An unreadable node
+  directory counts as `numa_nodes`. The IOMMU check reads
+  `/proc/cmdline` (the UKI's measured line, which sets `iommu.strict=1`):
+  the last `iommu.strict` word must be 1, with no passthrough or IOMMU
+  off. Reporting the failed check to helm is task 12e.
 
 

@@ -328,7 +328,8 @@ struct Harness {
         endpoints = sb::StorageVmEndpoints::create({.pci_root = root / "pci",
                                                     .notify_fd = -1,
                                                     .vsock = false,
-                                                    .socket_dir = root / "sock"});
+                                                    .socket_dir = root / "sock",
+                                                    .log = {}});
         BOOST_TEST_REQUIRE(endpoints != nullptr);
         make_file(endpoints->doorbell_path(1), ak::proto::storage_vm_doorbell_size);
         make_file(endpoints->records_path(), ak::proto::storage_vm_record_table_size);

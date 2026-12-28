@@ -17,6 +17,7 @@
 #include <cstring>
 #include <expected>
 #include <optional>
+#include <string>
 #include <span>
 #include <string_view>
 #include <system_error>
@@ -300,16 +301,29 @@ auto StorageVmEndpoints::on_attach(void* vfu_ctx, std::string_view traddr) -> vo
         }
         ::munmap(table.base, table.size);
     }
+    const auto say = [&](const std::string& line) {
+        if (_config.log) {
+            _config.log("function " + std::to_string(*function) + ": " + line);
+        }
+    };
     if (!record) {
         ++_stats.bad_records;
+        say("no window record from hull");
         return;
     }
     for (const auto w : *record) {
         Mapping* m = map(w);
-        if (m == nullptr ||
-            vfu_add_dma_window(static_cast<vfu_ctx_t*>(vfu_ctx), w, m->base, m->size) != 0) {
+        if (m == nullptr) {
             ++_stats.map_failures;
-            if (m != nullptr && m->holders == 0) {
+            say("window " + std::to_string(w) + ": mapping " + window_path(w).string() +
+                " failed: " + std::strerror(errno));
+            continue;
+        }
+        if (vfu_add_dma_window(static_cast<vfu_ctx_t*>(vfu_ctx), w, m->base, m->size) != 0) {
+            ++_stats.map_failures;
+            say("window " + std::to_string(w) +
+                ": vfu_add_dma_window failed: " + std::strerror(errno));
+            if (m->holders == 0) {
                 ::munmap(m->base, m->size);
                 _mapped.erase(w);
             }
@@ -318,6 +332,8 @@ auto StorageVmEndpoints::on_attach(void* vfu_ctx, std::string_view traddr) -> vo
         ++m->holders;
         h.windows.push_back(w);
     }
+    say(std::to_string(h.windows.size()) + " of " + std::to_string(record->size()) +
+        " memory window(s) added");
 }
 
 auto StorageVmEndpoints::release(std::uint16_t function) -> void {

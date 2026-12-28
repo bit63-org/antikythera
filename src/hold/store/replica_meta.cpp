@@ -37,10 +37,7 @@ auto all_zero(std::span<const std::byte> b) noexcept -> bool {
 auto valid_fields(const ReplicaMeta& m) noexcept -> bool {
     const bool role_ok =
         m.role >= proto::ReplicaRole::primary && m.role <= proto::ReplicaRole::leaving;
-    const bool source_ok = m.source.kind == proto::SourceKind::none
-                               ? m.source == proto::VolumeSource{}
-                               : (m.source.kind == proto::SourceKind::snapshot ||
-                                  m.source.kind == proto::SourceKind::image);
+    const bool source_ok = proto::well_formed(m.source);
     const bool block_ok =
         m.block_size == proto::block_size_512 || m.block_size == proto::block_size_4096;
     const bool limit_ok = m.source.kind == proto::SourceKind::none

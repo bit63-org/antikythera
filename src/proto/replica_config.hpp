@@ -52,8 +52,9 @@
 // every member has a non-zero server ID, a unicast endpoint, a port and a
 // replica_gen; every attachment has non-zero IDs and generation; more than
 // one read-write attachment only with multi_attach; QoS limits non-zero
-// with each burst at least its baseline; a source of kind none is all zero
-// and any other kind names a store, a manifest and a hydration rate.
+// with each burst at least its baseline; a source of kind none or mirror
+// is all zero past its kind, and a snapshot or image names a store, a
+// manifest and a hydration rate (well_formed()).
 //
 // Whether server_id appears among the members or attachments is not
 // checked: a server dropped from a volume may still be sent the epoch that
@@ -115,6 +116,13 @@ enum class SourceKind : std::uint8_t {
     none = 0,      // starts empty
     snapshot = 1,  // same-lineage snapshot: hold hydrates (design "Restore")
     image = 2,     // foreign-key image: oar-blk hydrates
+    // A mirror migration's target (kythira .kiro/specs/khold-block-service/
+    // task 19): every block starts unhydrated, the migration's copier fills
+    // it with hydrate writes and the guest's mirrored writes clear the bits
+    // they cover, so a copied block never overwrites a guest write. Names
+    // no store. At cut-over the controller sends kind none, and the replica
+    // forgets the bits: a block nobody stored reads as zeros.
+    mirror = 3,
 };
 
 struct VolumeQos {
@@ -149,6 +157,23 @@ struct VolumeSource {
     ManifestName manifest_name{};
     friend auto operator==(const VolumeSource&, const VolumeSource&) -> bool = default;
 };
+
+// A source of kind none or mirror is all zero past its kind; a snapshot
+// or image names a store, a manifest and a hydration rate. An unknown
+// kind is not well formed.
+[[nodiscard]] constexpr auto well_formed(const VolumeSource& s) noexcept -> bool {
+    const bool named =
+        std::ranges::any_of(s.manifest_name, [](std::byte b) { return b != std::byte{0}; });
+    switch (s.kind) {
+        case SourceKind::none:
+        case SourceKind::mirror:
+            return s.store_id == 0 && s.hydrate_mib_per_s == 0 && !named;
+        case SourceKind::snapshot:
+        case SourceKind::image:
+            return s.store_id != 0 && s.hydrate_mib_per_s != 0 && named;
+    }
+    return false;
+}
 
 struct ReplicaConfig {
     KeyId key_id{no_key_id};
@@ -208,7 +233,7 @@ namespace detail {
     return m == AttachMode::rw || m == AttachMode::ro;
 }
 [[nodiscard]] constexpr auto known(SourceKind k) noexcept -> bool {
-    return k <= SourceKind::image;
+    return k <= SourceKind::mirror;
 }
 
 [[nodiscard]] inline auto check_replica_config(const ReplicaConfig& c) noexcept
@@ -238,10 +263,7 @@ namespace detail {
     if (!known(c.source.kind)) {
         return std::unexpected(DecodeError::unknown_value);
     }
-    const bool named = !all_zero(c.source.manifest_name);
-    if (c.source.kind == SourceKind::none
-            ? (c.source.store_id != 0 || c.source.hydrate_mib_per_s != 0 || named)
-            : (c.source.store_id == 0 || c.source.hydrate_mib_per_s == 0 || !named)) {
+    if (!well_formed(c.source)) {
         return std::unexpected(DecodeError::bad_source);
     }
 

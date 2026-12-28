@@ -223,6 +223,22 @@ auto HoldServer::apply_config(const proto::ReplicaConfig& c, Clock::time_point n
             restore();
             return std::unexpected(ConfigError::store);
         }
+        // A mirror target's cut-over (kythira khold task 19): the copier is
+        // done, so blocks nobody stored stop awaiting it. Recorded before the
+        // epoch, so a replica at the cut-over epoch is never still a target.
+        // A replica that is not a target never becomes one.
+        const auto kind = next.store->meta().source.kind;
+        if (kind == proto::SourceKind::mirror && c.source.kind == proto::SourceKind::none) {
+            if (!next.store->end_mirror()) {
+                next.store.reset();
+                restore();
+                return std::unexpected(ConfigError::store);
+            }
+        } else if (c.source.kind == proto::SourceKind::mirror &&
+                   kind != proto::SourceKind::mirror) {
+            restore();
+            return std::unexpected(ConfigError::mismatch);
+        }
         if (next.store->meta().epoch < c.epoch || next.store->meta().role != me->role) {
             if (!next.store->set_epoch(c.epoch, me->role)) {
                 next.store.reset();

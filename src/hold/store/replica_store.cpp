@@ -310,6 +310,27 @@ auto ReplicaStore::set_epoch(std::uint64_t epoch, proto::ReplicaRole role)
     return write_header(next);
 }
 
+auto ReplicaStore::end_mirror() -> std::expected<void, StoreError> {
+    if (_meta.source.kind == proto::SourceKind::none) {
+        return {};
+    }
+    if (_meta.source.kind != proto::SourceKind::mirror) {
+        return std::unexpected(StoreError::bad_request);
+    }
+    if (auto r = flush(); !r) {
+        return r;
+    }
+    ReplicaMeta next = _meta;
+    next.source = {};
+    next.source_blocks = 0;
+    ++next.header_seq;
+    if (auto r = write_header(next); !r) {
+        return r;
+    }
+    _unhydrated_blocks = 0;
+    return {};
+}
+
 auto ReplicaStore::set_commit(std::uint64_t seq) noexcept -> void {
     _commit_seq = std::max(_commit_seq, std::min(seq, _last_seq));
 }

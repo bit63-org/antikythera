@@ -201,6 +201,17 @@ public:
     // Whether a never-written block may sit at `lba`: always without a
     // source, and in the capacity a grow() added past one.
     [[nodiscard]] auto past_source(std::uint64_t lba) const noexcept -> bool;
+    // A mirror migration's cut-over (source kind mirror, kythira
+    // .kiro/specs/khold-block-service/ task 19): the replica stops
+    // awaiting the copier and forgets its unhydrated bits, so a block
+    // neither the copier nor the guest stored reads as zeros, as on a
+    // volume without a source. Everything written so far is made durable
+    // first, then the header records source kind none: a crash before
+    // the header leaves the replica still a target (the controller sends
+    // the cut-over config again), and none after it can find a checksum
+    // that the header outlived. A no-op without a source; bad_request for
+    // any other source kind.
+    [[nodiscard]] auto end_mirror() -> std::expected<void, StoreError>;
     // Raises the capacity to `capacity_blocks` (see above); the same
     // capacity again is a no-op, a smaller one bad_request.
     [[nodiscard]] auto grow(std::uint64_t capacity_blocks) -> std::expected<void, StoreError>;

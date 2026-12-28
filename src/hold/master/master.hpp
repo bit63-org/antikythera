@@ -372,6 +372,39 @@ public:
     [[nodiscard]] auto attach(std::uint64_t volume, std::uint64_t attachment_id,
                               std::uint64_t server, proto::AttachMode mode, Time now)
         -> std::expected<std::uint32_t, Error>;
+    // ---- mirror migrations (kythira khold task 19) ----------------------
+    //
+    // A volume moving between hold and khold (kythira .kiro/specs/
+    // khold-block-service/ design "Mirror migration between backends")
+    // has one hold end, driven by the host through these calls:
+    //   hold target  create_volume() with source kind mirror (every block
+    //                awaits the copier), adopt_attachments() with the
+    //                source's attachments for the mirror phase, then
+    //                end_mirror() at cut-over, or detach() and
+    //                delete_volume() at a stop;
+    //   hold source  nothing during the copy; detach() of each attachment
+    //                at cut-over, then delete_volume();
+    //   either end   attach_copier() for the copier's session (reads on a
+    //                source, hydrate writes on a target), detach() after.
+    //
+    // The volume's attachments, verbatim (IDs, servers, generations and
+    // modes): a mirror target takes its source's, so the initiator's one
+    // attachment and generation open both ends. No key is granted: each
+    // server already holds the lineage key for the attachment. bad_spec
+    // unless the volume's source kind is mirror (or for a malformed list);
+    // an attachment the list drops retires its generation as detach() does.
+    [[nodiscard]] auto adopt_attachments(std::uint64_t volume,
+                                         std::span<const proto::VolumeAttachment> attachments,
+                                         Time now) -> std::expected<void, Error>;
+    // The cut-over: the volume stops being a mirror target (its source
+    // becomes none at a new epoch) and its replicas forget what they still
+    // awaited. bad_spec unless the source kind is mirror.
+    [[nodiscard]] auto end_mirror(std::uint64_t volume, Time now) -> std::expected<void, Error>;
+    // A read-only attachment for the migration's copier on `server`, with
+    // no key grant (the copier moves ciphertext); returns its generation.
+    [[nodiscard]] auto attach_copier(std::uint64_t volume, std::uint64_t attachment_id,
+                                     std::uint64_t server, Time now)
+        -> std::expected<std::uint32_t, Error>;
     // Retires the attachment's generation (detach, forced detach, replace).
     [[nodiscard]] auto detach(std::uint64_t volume, std::uint64_t attachment_id, Time now)
         -> std::expected<void, Error>;
@@ -485,6 +518,9 @@ private:
         -> std::optional<std::vector<std::uint64_t>>;
 
     auto commit(Volume& v, Time now, const std::vector<std::uint64_t>& also = {}) -> void;
+    [[nodiscard]] auto add_attachment(std::uint64_t volume, std::uint64_t attachment_id,
+                                      std::uint64_t server, proto::AttachMode mode, bool grant,
+                                      Time now) -> std::expected<std::uint32_t, Error>;
     auto publish(const Volume& v, std::uint64_t server) -> void;
     // Returns the op_id.
     auto send_op(const Volume& v, std::uint64_t server, proto::VolumeOpArgs args, Time now)

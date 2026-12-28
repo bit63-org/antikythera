@@ -138,7 +138,7 @@ constexpr auto role_lo = static_cast<std::uint8_t>(proto::ReplicaRole::primary);
 constexpr auto role_hi = static_cast<std::uint8_t>(proto::ReplicaRole::leaving);
 constexpr auto mode_lo = static_cast<std::uint8_t>(proto::AttachMode::rw);
 constexpr auto mode_hi = static_cast<std::uint8_t>(proto::AttachMode::ro);
-constexpr auto source_hi = static_cast<std::uint8_t>(proto::SourceKind::image);
+constexpr auto source_hi = static_cast<std::uint8_t>(proto::SourceKind::mirror);
 constexpr auto status_hi = static_cast<std::uint8_t>(SnapshotStatus::failed);
 
 // Collections are counted with u16 (a volume's members, attachments,

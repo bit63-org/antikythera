@@ -383,10 +383,7 @@ auto Master::live(std::uint64_t volume) -> std::expected<Volume*, Error> {
 
 auto Master::create_volume(const VolumeSpec& spec, Time now) -> std::expected<void, Error> {
     const VolumeClass& cls = spec.volume_class;
-    const bool source_ok = spec.source.kind == proto::SourceKind::none
-                               ? spec.source == proto::VolumeSource{}
-                               : (spec.source.kind == proto::SourceKind::snapshot ||
-                                  spec.source.kind == proto::SourceKind::image);
+    const bool source_ok = proto::well_formed(spec.source);
     if (spec.volume_id == 0 || spec.lineage_id == 0 || spec.capacity_blocks == 0 ||
         (spec.block_size != proto::block_size_512 && spec.block_size != proto::block_size_4096) ||
         spec.capacity_blocks > std::numeric_limits<std::uint64_t>::max() / spec.block_size ||
@@ -453,6 +450,17 @@ auto Master::delete_volume(std::uint64_t volume, Time now) -> std::expected<void
 
 auto Master::attach(std::uint64_t volume, std::uint64_t attachment_id, std::uint64_t server,
                     proto::AttachMode mode, Time now) -> std::expected<std::uint32_t, Error> {
+    return add_attachment(volume, attachment_id, server, mode, true, now);
+}
+
+auto Master::attach_copier(std::uint64_t volume, std::uint64_t attachment_id, std::uint64_t server,
+                           Time now) -> std::expected<std::uint32_t, Error> {
+    return add_attachment(volume, attachment_id, server, proto::AttachMode::ro, false, now);
+}
+
+auto Master::add_attachment(std::uint64_t volume, std::uint64_t attachment_id, std::uint64_t server,
+                            proto::AttachMode mode, bool grant, Time now)
+    -> std::expected<std::uint32_t, Error> {
     auto r = live(volume);
     if (!r) {
         return std::unexpected(r.error());
@@ -482,13 +490,74 @@ auto Master::attach(std::uint64_t volume, std::uint64_t attachment_id, std::uint
                              .generation = generation,
                              .mode = mode});
     std::ranges::sort(v.attachments, {}, &proto::VolumeAttachment::attachment_id);
-    _transport->send_volume_key({.server_id = server,
-                                 .volume_id = volume,
-                                 .lineage_id = v.spec.lineage_id,
-                                 .attachment_id = attachment_id,
-                                 .generation = generation});
+    if (grant) {
+        _transport->send_volume_key({.server_id = server,
+                                     .volume_id = volume,
+                                     .lineage_id = v.spec.lineage_id,
+                                     .attachment_id = attachment_id,
+                                     .generation = generation});
+    }
     commit(v, now);
     return generation;
+}
+
+auto Master::adopt_attachments(std::uint64_t volume,
+                               std::span<const proto::VolumeAttachment> attachments, Time now)
+    -> std::expected<void, Error> {
+    auto r = live(volume);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    Volume& v = **r;
+    if (v.spec.source.kind != proto::SourceKind::mirror ||
+        attachments.size() > proto::max_volume_attachments) {
+        return std::unexpected(Error::bad_spec);
+    }
+    std::vector<proto::VolumeAttachment> next{attachments.begin(), attachments.end()};
+    std::ranges::sort(next, {}, &proto::VolumeAttachment::attachment_id);
+    std::size_t rw = 0;
+    for (std::size_t i = 0; i < next.size(); ++i) {
+        const auto& a = next[i];
+        if (a.attachment_id == 0 || a.server_id == 0 || a.generation == 0 ||
+            (a.mode != proto::AttachMode::rw && a.mode != proto::AttachMode::ro) ||
+            (i > 0 && next[i - 1].attachment_id == a.attachment_id)) {
+            return std::unexpected(Error::bad_spec);
+        }
+        rw += a.mode == proto::AttachMode::rw ? 1 : 0;
+    }
+    if (rw > 1 && (v.flags & proto::replica_flags::multi_attach) == 0) {
+        return std::unexpected(Error::multi_attach_needed);
+    }
+    if (next == v.attachments) {
+        return {};
+    }
+    std::vector<std::uint64_t> gone;
+    for (const auto& a : v.attachments) {
+        if (std::ranges::find(next, a) == next.end()) {
+            v.retired[a.generation] = v.epoch + 1;
+            gone.push_back(a.server_id);
+        }
+    }
+    for (const auto& a : next) {
+        v.next_generation = std::max(v.next_generation, a.generation + 1);
+    }
+    v.attachments = std::move(next);
+    commit(v, now, gone);
+    return {};
+}
+
+auto Master::end_mirror(std::uint64_t volume, Time now) -> std::expected<void, Error> {
+    auto r = live(volume);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    Volume& v = **r;
+    if (v.spec.source.kind != proto::SourceKind::mirror) {
+        return std::unexpected(Error::bad_spec);
+    }
+    v.spec.source = {};
+    commit(v, now);
+    return {};
 }
 
 auto Master::key_allowed(std::uint64_t server, std::uint64_t volume, std::uint64_t attachment_id,

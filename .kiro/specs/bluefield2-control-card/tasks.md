@@ -146,6 +146,43 @@ because its answers decide details in them.
     refuses while a guest runs; helm restart in place with guests
     running in both placements, with no interruption of guest traffic
   - _Requirements: 8.1-8.5_
+  - Built 2026-12-28 (open until both PRs' harbor runs pass):
+    - helm restarted in place keeps running guests (AK #350): a data
+      role reports the functions that still serve a VM (OarLink
+      `held_functions`, vendor type 0x2A; oar-net answers, block roles
+      do not yet, so theirs are still cleaned), helm adopts them as
+      assigned and confirms their VMs with hull's `vm_census` (mailbox
+      0x0064, helm-originated and unsigned). A VM the census does not
+      list is cleaned as on a host reset. `hull-boot --guests` checks
+      the drain (a power-off refused while the guests run), crashes helm
+      under them, and checks that no ping waited more than 3 s.
+    - the split placement: helm.conf `split-sideband IFACE` and
+      `sideband-key PATH`. When AkPlacement says control, every slot
+      init would run opens its sideband on that port instead, as an
+      `EthernetSideband`. The data role's key is pinned in the sealed
+      store as `helm.sideband-pin.N` at its first session and forgotten
+      with every new card_placement. ak-oar-net takes `--sideband
+      ether:IFNAME` with `--sideband-slot`, `--sideband-key` and
+      `--sideband-pin` (a file: the first key is pinned). harbor's data
+      card is a second card VM on a copy of the installed eMMC, whose
+      variables say AkPlacement=data; the guest NICs move to it, with a
+      direct cable (a socket pair) to the card's p1. `bluefield2.sh
+      split` runs both directions with no guests (passed locally under
+      TCG). `hull-boot --guests --migrate` runs the guests in each
+      placement: same MACs and addresses, drain, and a helm restart over
+      the cable.
+    - Found while building it: helm could create AkPlacement but not
+      rewrite it on efivarfs, because an immutable variable does not open
+      for writing. The flag now comes off through a read-only descriptor
+      first, and helm logs when the next boot's part could not be set.
+    - Open: guests' disks (no harbor guest has a volume yet); restart
+      detection for a data role over the cable (a restarted oar-net on
+      the data card re-keys the session, and helm does not yet see that
+      it lost its state, the same as for a role restarted between two
+      checks in the combined placement); the data card's host
+      restriction without helm (task 9's follow-up); harbor's data card
+      runs the same image as the card, its part set by harbor rather than
+      by a card_placement it received while combined.
 
 - [ ] 13. Bench run 1: hardware facts (needs Clark's typed go)
   - on the R640 with the card on NVIDIA's stock BlueField OS: card power

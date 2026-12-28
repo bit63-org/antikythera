@@ -43,6 +43,8 @@ on:
       - "src/helm/power_sequencer*"
       - "src/helm/helm_config*"
       - "src/oar/net/guest_port*"
+      - "src/helm/sideband_*"
+      - "src/oar/net/oar_net_main.cpp"
   schedule:
     - cron: "41 8 * * *"
   workflow_dispatch:
@@ -151,6 +153,18 @@ jobs:
             --cert "$RUNNER_TEMP/bf2/db.crt" --pki "$RUNNER_TEMP/bf2/pki" --oob-bridge none
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" role-faults
 
+      # The move to the split placement and back (task 12): a second card
+      # VM as the data card, the card sideband over a direct cable between
+      # the two. Needs the card's oar-net, as above.
+      - name: Split placement
+        if: matrix.arch == 'x86_64'
+        run: |
+          harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" prepare --arch x86_64 \
+            --image-dir "$RUNNER_TEMP/bf2/image" --installer "$RUNNER_TEMP/bf2/installer/installer.efi" \
+            --cert "$RUNNER_TEMP/bf2/db.crt" --pki "$RUNNER_TEMP/bf2/pki" --oob-bridge none
+          harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" split --pki "$RUNNER_TEMP/bf2/pki" \
+            --controller build/src/ak-test-controller
+
       # The card's own image update, applied at a host power cycle and
       # promoted by keep_image, then the decommission. Prepared afresh.
       - name: Card update
@@ -166,12 +180,14 @@ jobs:
       # and the packet mailbox hull's image is built for. On x86_64 the
       # card is on QEMU's user network, for the fault agent the load test
       # drives, and the host runs tenants (nested KVM) on the card's oar-net,
-      # which the arm64 build has none of.
+      # which the arm64 build has none of, then on the data card's after the
+      # move to the split placement, and on the card's again after the move
+      # back.
       - name: Hull boot
         run: |
           extra=() load=()
           if [[ "${{ matrix.arch }}" == x86_64 ]]; then
-            extra=(--oob-bridge none) load=(--guests --load)
+            extra=(--oob-bridge none) load=(--guests --migrate --load)
           fi
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" prepare --arch "${{ matrix.arch }}" \
             --image-dir "$RUNNER_TEMP/bf2/image" --installer "$RUNNER_TEMP/bf2/installer/installer.efi" \

@@ -181,7 +181,7 @@ BOOST_AUTO_TEST_CASE(reads_the_allow_list) {
                                          "service-vm-net vf 0000:41:00.0\n"
                                          "service-vm-net port 0000:42:00.1\n"
                                          "service-vm-tpm nv-range 0x01c20000-0x01c200ff\n"
-                                         "service-vm-image /.extra/sysext/sv.raw\n"));
+                                         "service-vm-image s3_storage /.extra/sysext/sv.raw\n"));
     BOOST_TEST_REQUIRE(c.has_value(), (c ? "" : c.error().reason));
     const auto& a = c->kvm->service_vms;
     BOOST_TEST((a.drives == std::vector<std::string>{"0000:5e:00.0", "0000:5f:00.0"}));
@@ -190,12 +190,14 @@ BOOST_AUTO_TEST_CASE(reads_the_allow_list) {
     BOOST_TEST_REQUIRE(a.tpm_nv.has_value());
     BOOST_TEST(a.tpm_nv->first == 0x01c20000U);
     BOOST_TEST(a.tpm_nv->second == 0x01c200ffU);
-    BOOST_TEST(a.image == "/.extra/sysext/sv.raw");
+    BOOST_TEST(a.image(ak::proto::ServiceKind::s3_storage) == "/.extra/sysext/sv.raw");
+    BOOST_TEST(a.image(ak::proto::ServiceKind::khold) == "/.extra/sysext/service-vm-khold.raw");
 
     const auto plain = ak::hull::parse_host_config(minimal);
     BOOST_TEST_REQUIRE(plain.has_value());
     BOOST_TEST(plain->kvm->service_vms.empty());
-    BOOST_TEST(plain->kvm->service_vms.image == ak::hull::default_service_vm_image);
+    BOOST_TEST(plain->kvm->service_vms.image(ak::proto::ServiceKind::s3_storage) ==
+               "/.extra/sysext/service-vm-s3_storage.raw");
 }
 
 BOOST_AUTO_TEST_CASE(refuses_bad_allow_lists) {
@@ -209,7 +211,7 @@ BOOST_AUTO_TEST_CASE(refuses_bad_allow_lists) {
                    .find("already in use") != std::string::npos);  // the control port
     BOOST_TEST(refusal(with("service-vm-net port 0000:42:00.1\n")).find("needs service-vm-drive") !=
                std::string::npos);
-    BOOST_TEST(refusal(with("service-vm-image /x.raw\n")).find("needs service-vm-drive") !=
+    BOOST_TEST(refusal(with("service-vm-image khold /x.raw\n")).find("needs service-vm-drive") !=
                std::string::npos);
     BOOST_TEST(refusal(with("service-vm-drive pci 0000:5e:00.0\nservice-vm-tpm nv-range "
                             "0x01c20000-0x01c200ff\n"))
@@ -222,9 +224,13 @@ BOOST_AUTO_TEST_CASE(refuses_bad_allow_lists) {
          {"service-vm-drive 0000:5e:00.0\n", "service-vm-drive pci 0000:5e:00\n",
           "service-vm-net vlan 10\n", "service-vm-net vf 0000:41:00.0/3\n",
           "service-vm-tpm nv-range 0x00c20000-0x01c200ff\n", "service-vm-tpm nv-range 0x01c20000\n",
-          "service-vm-image relative.raw\n", "service-vm-image /a/../b.raw\n"}) {
+          "service-vm-image khold relative.raw\n", "service-vm-image khold /a/../b.raw\n",
+          "service-vm-image /x.raw\n", "service-vm-image ebs /x.raw\n"}) {
         BOOST_TEST(!refusal(with(bad)).empty(), bad);
     }
+    const std::string twice = "service-vm-drive pci 0000:5e:00.0\nservice-vm-image khold /a.raw\n";
+    BOOST_TEST(refusal(with(twice + "service-vm-image khold /b.raw\n")).find("second") !=
+               std::string::npos);
     BOOST_TEST(refusal("server-id cmdline\nservice-vm-drive pci 0000:5e:00.0\n")
                    .find("need profile kvm") != std::string::npos);
 }

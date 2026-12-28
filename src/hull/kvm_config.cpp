@@ -269,6 +269,15 @@ auto KvmConfigParser::helm_disk(std::span<const std::string_view> w) -> Result {
     return {};
 }
 
+auto default_service_vm_image(proto::ServiceKind s) -> std::filesystem::path {
+    return "/.extra/sysext/service-vm-" + std::string{proto::to_string(s)} + ".raw";
+}
+
+auto ServiceVmAllowList::image(proto::ServiceKind s) const -> std::filesystem::path {
+    const auto it = images.find(s);
+    return it != images.end() ? it->second : default_service_vm_image(s);
+}
+
 auto KvmConfigParser::service_vm_line(std::span<const std::string_view> w) -> Result {
     auto& a = _service_vms;
     if (w[0] == "service-vm-drive") {
@@ -299,14 +308,13 @@ auto KvmConfigParser::service_vm_line(std::span<const std::string_view> w) -> Re
         return {};
     }
     // service-vm-image
-    if (_service_vm_image) {
-        return bad("second service-vm-image line");
+    const auto service = w.size() == 3 ? proto::parse_service_kind(w[1]) : std::nullopt;
+    if (!service || !absolute_normal(w[2])) {
+        return bad("service-vm-image <khold|s3_storage> <absolute path>");
     }
-    if (w.size() != 2 || !absolute_normal(w[1])) {
-        return bad("service-vm-image <absolute path>");
+    if (!a.images.emplace(*service, std::string{w[2]}).second) {
+        return bad("second service-vm-image line for " + std::string{proto::to_string(*service)});
     }
-    a.image = std::string{w[1]};
-    _service_vm_image = true;
     return {};
 }
 
@@ -683,7 +691,7 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
             return std::unexpected("service-vm-tpm's nv-range overlaps helm's tpm-proxy range");
         }
     }
-    if (_service_vm_image && sv.empty()) {
+    if (!sv.images.empty() && sv.empty()) {
         return std::unexpected("service-vm-image needs service-vm-drive lines");
     }
     if (!sv.empty() && sv.drives.empty()) {

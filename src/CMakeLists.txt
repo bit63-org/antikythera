@@ -336,6 +336,7 @@ add_library(ak_hull
   hull/service_vm_supervisor.cpp
   hull/service_vm_host.cpp
   hull/service_vm_commands.cpp
+  hull/socket_split.cpp
   hull/initrd_cpio.cpp
   hull/cell_keys.cpp
   hull/sideband_relay.cpp

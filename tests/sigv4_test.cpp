@@ -78,6 +78,34 @@ BOOST_AUTO_TEST_CASE(aws_documented_put_object_example,
                "Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd");
 }
 
+// AWS's documented GET Bucket (List Objects) example: a signed query
+// string (kythira khold task 27a, lineage sweeps). Checked against
+// botocore's S3SigV4Auth as well.
+BOOST_AUTO_TEST_CASE(aws_documented_list_objects_example,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const objstore::SigV4Credentials creds{.access_key = "AKIAIOSFODNN7EXAMPLE",
+                                           .secret_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                                           .session_token = ""};
+    const std::string query = objstore::canonical_query({{"prefix", "J"}, {"max-keys", "2"}});
+    BOOST_TEST(query == "max-keys=2&prefix=J");
+    const auto auth = objstore::sigv4_authorization(
+        {.method = "GET",
+         .canonical_uri = "/",
+         .canonical_query = query,
+         .headers = {{"host", "examplebucket.s3.amazonaws.com"},
+                     {"x-amz-date", "20130524T000000Z"},
+                     {"x-amz-content-sha256", std::string{objstore::empty_payload_sha256}}},
+         .payload_hash = objstore::empty_payload_sha256,
+         .amz_date = "20130524T000000Z",
+         .region = "us-east-1"},
+        creds);
+    BOOST_REQUIRE(auth.has_value());
+    BOOST_TEST(*auth ==
+               "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/"
+               "aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, "
+               "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7");
+}
+
 BOOST_AUTO_TEST_CASE(refuses_incomplete_requests,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     const objstore::SigV4Credentials creds{
@@ -114,4 +142,10 @@ BOOST_AUTO_TEST_CASE(dates_hashes_and_paths, *boost::unit_test::timeout(unit_tim
                "/bucket/images/ab12/data");
     BOOST_TEST(objstore::s3_uri_encode_path("/b/a b+c%d~e_f.g-h") == "/b/a%20b%2Bc%25d~e_f.g-h");
     BOOST_TEST(objstore::s3_uri_encode_path("/\xC3\xA9") == "/%C3%A9");
+    BOOST_TEST(objstore::s3_uri_encode_value("a/b c") == "a%2Fb%20c");
+    // Sorted by encoded name, then value.
+    BOOST_TEST(
+        objstore::canonical_query(
+            {{"start-after", "x/2"}, {"list-type", "2"}, {"prefix", "lineage-00/chunks/"}}) ==
+        "list-type=2&prefix=lineage-00%2Fchunks%2F&start-after=x%2F2");
 }

@@ -80,17 +80,19 @@ auto amz_date(std::chrono::system_clock::time_point t) -> std::string {
     return {buf.data(), n};
 }
 
-auto s3_uri_encode_path(std::string_view path) -> std::string {
+namespace {
+
+auto uri_encode(std::string_view in, bool keep_slash) -> std::string {
     static constexpr std::string_view digits = "0123456789ABCDEF";
     constexpr unsigned nibble_bits = 4;
     constexpr unsigned nibble_mask = 0xF;
     std::string out;
-    out.reserve(path.size());
-    for (const char ch : path) {
+    out.reserve(in.size());
+    for (const char ch : in) {
         const auto c = static_cast<unsigned char>(ch);
         const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                                 (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
-                                c == '~' || c == '/';
+                                c == '~' || (keep_slash && c == '/');
         if (unreserved) {
             out.push_back(ch);
         } else {
@@ -98,6 +100,32 @@ auto s3_uri_encode_path(std::string_view path) -> std::string {
             out.push_back(digits[c >> nibble_bits]);
             out.push_back(digits[c & nibble_mask]);
         }
+    }
+    return out;
+}
+
+}  // namespace
+
+auto s3_uri_encode_path(std::string_view path) -> std::string {
+    return uri_encode(path, true);
+}
+
+auto s3_uri_encode_value(std::string_view value) -> std::string {
+    return uri_encode(value, false);
+}
+
+auto canonical_query(std::vector<std::pair<std::string, std::string>> params) -> std::string {
+    for (auto& [name, value] : params) {
+        name = s3_uri_encode_value(name);
+        value = s3_uri_encode_value(value);
+    }
+    std::ranges::sort(params);
+    std::string out;
+    for (const auto& [name, value] : params) {
+        if (!out.empty()) {
+            out.push_back('&');
+        }
+        out.append(name).append("=").append(value);
     }
     return out;
 }
@@ -131,7 +159,7 @@ auto sigv4_authorization(const SigV4Request& request, const SigV4Credentials& cr
     std::string canonical;
     canonical.append(request.method).append("\n");
     canonical.append(request.canonical_uri).append("\n");
-    canonical.append("\n");  // no query string
+    canonical.append(request.canonical_query).append("\n");
     canonical.append(canonical_headers).append("\n");
     canonical.append(signed_headers).append("\n");
     canonical.append(request.payload_hash);

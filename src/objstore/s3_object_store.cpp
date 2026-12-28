@@ -30,6 +30,7 @@ namespace {
 constexpr std::uint16_t http_port = 80;
 constexpr std::uint16_t https_port = 443;
 constexpr unsigned status_ok = 200;
+constexpr unsigned status_no_content = 204;
 constexpr unsigned status_partial = 206;
 constexpr unsigned status_unauthorized = 401;
 constexpr unsigned status_forbidden = 403;
@@ -78,6 +79,11 @@ auto is_ip_literal(const std::string& host) -> bool {
     std::array<unsigned char, sizeof(in6_addr)> buf{};
     return ::inet_pton(AF_INET, host.c_str(), buf.data()) == 1 ||
            ::inet_pton(AF_INET6, host.c_str(), buf.data()) == 1;
+}
+
+// Response bytes read past the head.
+auto extra_after(const ResponseHead& head, std::size_t have) -> std::size_t {
+    return have - head.head_bytes;
 }
 
 // Lowercase letters, digits, hyphens and dots: safe as a DNS name.
@@ -286,7 +292,8 @@ auto S3ObjectStore::get_range(std::string_view key, std::uint64_t offset, std::s
                     .range = Range{.offset = offset, .length = out.size()},
                     .sink = Sink{.fixed = out, .grow = nullptr, .max = 0},
                     .body = {},
-                    .size = nullptr},
+                    .size = nullptr,
+                    .query = {}},
                    deadline);
 }
 
@@ -298,7 +305,8 @@ auto S3ObjectStore::get(std::string_view key, std::size_t max_bytes, Clock::time
                           .range = std::nullopt,
                           .sink = Sink{.fixed = {}, .grow = &out, .max = max_bytes},
                           .body = {},
-                          .size = nullptr},
+                          .size = nullptr,
+                          .query = {}},
                          deadline);
         !r) {
         return std::unexpected(r.error());
@@ -309,9 +317,14 @@ auto S3ObjectStore::get(std::string_view key, std::size_t max_bytes, Clock::time
 auto S3ObjectStore::head(std::string_view key, Clock::time_point deadline)
     -> std::expected<std::uint64_t, FetchError> {
     std::uint64_t size = 0;
-    if (auto r = request(
-            key, {.method = Method::head, .range = {}, .sink = {}, .body = {}, .size = &size},
-            deadline);
+    if (auto r = request(key,
+                         {.method = Method::head,
+                          .range = {},
+                          .sink = {},
+                          .body = {},
+                          .size = &size,
+                          .query = {}},
+                         deadline);
         !r) {
         return std::unexpected(r.error());
     }
@@ -321,8 +334,57 @@ auto S3ObjectStore::head(std::string_view key, Clock::time_point deadline)
 auto S3ObjectStore::put(std::string_view key, std::span<const std::byte> bytes,
                         Clock::time_point deadline) -> std::expected<void, FetchError> {
     return request(key,
-                   {.method = Method::put, .range = {}, .sink = {}, .body = bytes, .size = nullptr},
+                   {.method = Method::put,
+                    .range = {},
+                    .sink = {},
+                    .body = bytes,
+                    .size = nullptr,
+                    .query = {}},
                    deadline);
+}
+
+auto S3ObjectStore::list(std::string_view prefix, std::string_view start_after,
+                         Clock::time_point deadline) -> std::expected<ListPage, FetchError> {
+    std::vector<std::pair<std::string, std::string>> params{{"list-type", "2"},
+                                                            {"prefix", std::string{prefix}}};
+    if (!start_after.empty()) {
+        params.emplace_back("start-after", std::string{start_after});
+    }
+    std::vector<std::byte> body;
+    Call call{.method = Method::get,
+              .range = std::nullopt,
+              .sink = Sink{.fixed = {}, .grow = &body, .max = max_list_body},
+              .body = {},
+              .size = nullptr,
+              .query = canonical_query(std::move(params))};
+    if (auto r = request("", call, deadline); !r) {
+        return std::unexpected(r.error() == FetchError::too_large ? FetchError::bad_response
+                                                                  : r.error());
+    }
+    auto page = parse_list_objects(body, prefix, start_after);
+    if (!page) {
+        return std::unexpected(FetchError::bad_response);
+    }
+    return std::move(*page);
+}
+
+auto S3ObjectStore::remove(std::string_view key, Clock::time_point deadline)
+    -> std::expected<void, FetchError> {
+    if (key.empty()) {
+        return std::unexpected(FetchError::bad_response);
+    }
+    auto r = request(key,
+                     {.method = Method::remove,
+                      .range = {},
+                      .sink = {},
+                      .body = {},
+                      .size = nullptr,
+                      .query = {}},
+                     deadline);
+    if (!r && r.error() == FetchError::not_found) {
+        return {};
+    }
+    return r;
 }
 
 auto S3ObjectStore::build_request(std::string_view key, const Call& call) const
@@ -332,6 +394,8 @@ auto S3ObjectStore::build_request(std::string_view key, const Call& call) const
     std::string payload_hash{empty_payload_sha256};
     if (call.method == Method::head) {
         method = "HEAD";
+    } else if (call.method == Method::remove) {
+        method = "DELETE";
     } else if (call.method == Method::put) {
         method = "PUT";
         // Signed, so the store refuses a body that does not match it.
@@ -363,13 +427,18 @@ auto S3ObjectStore::build_request(std::string_view key, const Call& call) const
     if (_config.credentials && !_config.credentials->session_token.empty()) {
         headers.emplace_back("x-amz-security-token", _config.credentials->session_token);
     }
-    std::string text = std::string{method} + " " + uri + " HTTP/1.1\r\n";
+    std::string text = std::string{method} + " " + uri;
+    if (!call.query.empty()) {
+        text.append("?").append(call.query);
+    }
+    text.append(" HTTP/1.1\r\n");
     for (const auto& [name, value] : headers) {
         text.append(name).append(": ").append(value).append("\r\n");
     }
     if (_config.credentials) {
         const auto auth = sigv4_authorization({.method = method,
                                                .canonical_uri = uri,
+                                               .canonical_query = call.query,
                                                .headers = headers,
                                                .payload_hash = payload_hash,
                                                .amz_date = date,
@@ -465,6 +534,15 @@ auto S3ObjectStore::exchange(Connection& c, const std::string& text, const Call&
     if (status == status_too_many || status >= status_server_error) {
         return std::unexpected(FetchError::io);
     }
+    if (call.method == Method::remove && status == status_no_content) {
+        // No body follows a 204, whether or not it says Content-Length: 0.
+        if (head->content_range || extra_after(*head, have) != 0 ||
+            (head->content_length && *head->content_length != 0)) {
+            return std::unexpected(FetchError::bad_response);
+        }
+        reusable = !head->close;
+        return {};
+    }
     if (!head->content_length) {
         return std::unexpected(FetchError::bad_response);
     }
@@ -481,7 +559,7 @@ auto S3ObjectStore::exchange(Connection& c, const std::string& text, const Call&
     }
     std::vector<std::byte> dropped;
     std::span<std::byte> target;
-    if (call.method == Method::put) {
+    if (call.method == Method::put || call.method == Method::remove) {
         if (status != status_ok || head->content_range || length > max_put_reply) {
             return std::unexpected(FetchError::bad_response);
         }

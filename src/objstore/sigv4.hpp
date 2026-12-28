@@ -9,10 +9,10 @@
 // body, so the payload hash is the SHA-256 of the empty string and goes in
 // x-amz-content-sha256 as S3 requires.
 //
-// Only what S3 GETs need: no query string (the canonical query is empty),
-// header values without internal runs of spaces, header names already
-// lowercase. The secret key never leaves this module except as derived
-// HMAC keys on the stack, which are cleansed.
+// Only what S3 needs: a canonical query built by canonical_query() (the
+// listing's parameters; empty for object requests), header values without internal runs of spaces,
+// header names already lowercase. The secret key never leaves this module except as derived HMAC
+// keys on the stack, which are cleansed.
 
 #include <chrono>
 #include <cstdint>
@@ -31,8 +31,9 @@ struct SigV4Credentials {
 };
 
 struct SigV4Request {
-    std::string_view method;         // "GET"
-    std::string_view canonical_uri;  // already URI-encoded: s3_uri_encode_path
+    std::string_view method;             // "GET"
+    std::string_view canonical_uri;      // already URI-encoded: s3_uri_encode_path
+    std::string_view canonical_query{};  // canonical_query(); empty: none
     // Every header to sign, names lowercase; must include host,
     // x-amz-content-sha256 and x-amz-date. Sorted by the signer.
     std::vector<std::pair<std::string, std::string>> headers;
@@ -66,5 +67,13 @@ inline constexpr std::string_view empty_payload_sha256 =
 // S3's encoding of an object path: every byte except unreserved characters
 // (A-Z a-z 0-9 - . _ ~) and '/' as %XX, uppercase hex.
 [[nodiscard]] auto s3_uri_encode_path(std::string_view path) -> std::string;
+
+// The same for a query parameter's name or value, which encodes '/' too.
+[[nodiscard]] auto s3_uri_encode_value(std::string_view value) -> std::string;
+
+// A canonical query string: each name and value encoded, sorted by name
+// then value, joined with '&'. The request line sends the same string.
+[[nodiscard]] auto canonical_query(std::vector<std::pair<std::string, std::string>> params)
+    -> std::string;
 
 }  // namespace ak::objstore

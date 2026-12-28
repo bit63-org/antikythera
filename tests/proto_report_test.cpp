@@ -1533,7 +1533,16 @@ BOOST_AUTO_TEST_CASE(khold_report_layouts) {
     BOOST_TEST(le64_at(b, e + 32) == 90U);
     BOOST_TEST(std::to_integer<int>(b[e + 48]) == 1);  // kind data
     BOOST_TEST(std::to_integer<int>(b[e + 49]) == 1);  // leader
+    BOOST_TEST(std::to_integer<int>(b[e + 51]) == 2);  // drive
     BOOST_TEST(le64_at(b, e + 56) == (1U << 30));
+    // unhydrated_chunks (kythira khold task 27a) fills the old reserved word.
+    auto sourced = sample_group_status();
+    sourced.entries[0].unhydrated_chunks = 0x01020304;
+    b = encoded(make_report(sourced));
+    BOOST_TEST(le64_at(b, e + 48) == 0x0102'0304'0201'0101ULL);
+    auto back = proto::decode_report(b);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((std::get<proto::GroupStatus>(back->body) == sourced));
 
     b = encoded(make_report(sample_capacity()));
     BOOST_TEST(b.size() == body + proto::capacity_fixed_size + (2 * proto::capacity_entry_size));
@@ -1600,7 +1609,7 @@ BOOST_AUTO_TEST_CASE(khold_rules_are_enforced_both_ways) {
     b[body + 1] = std::byte{1};
     BOOST_TEST((proto::decode_report(b).error() == DecodeError::reserved_not_zero));
     b = encoded(make_report(sample_group_status()));
-    b[body + proto::group_status_fixed_size + 52] = std::byte{1};
+    b[body + 4] = std::byte{1};  // the fixed part's reserved word
     BOOST_TEST((proto::decode_report(b).error() == DecodeError::reserved_not_zero));
     b = encoded(make_report(sample_capacity()));
     // Byte 2 of a drive is its SMART critical warning (storage-vm-nvme).

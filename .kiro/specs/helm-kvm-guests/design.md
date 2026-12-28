@@ -215,7 +215,9 @@ tpm-proxy /dev/tpmrm0 nv-range 0x01c10000-0x01c100ff
 - As built (task 5b, `hull/kvm_host.hpp`): hull-init on `kvm` refuses
   to go on without helm image keys compiled in (AK_HELM_IMAGE_KEYS,
   the keys ak-helm checks boot images with) and with `server-id
-  mailbox`, which would need the vsock before the agent exists; it
+  mailbox`, which would need the vsock before the agent exists (to be
+  lifted by hull-host-agent Requirement 12, where the agent asks the
+  active guest for the frame instead); it
   binds the helm disk, a PCI control port and a VFIO uplink to
   vfio-pci and execs hull-agent with `--hull-conf`. The agent verifies
   the image, starts the group and the boards, and its loop is KvmHost:

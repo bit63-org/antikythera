@@ -271,6 +271,150 @@ cores, node-local locked memory and a strict IOMMU, leaving tenants the
 other socket. That removes shared-core, SMT and L3 side channels and the
 IOMMU's lazy-flush window; the hypervisor remains the boundary.
 
+### Where a cardless host's frame comes from (Requirement 12)
+
+Added 2026-12-28. Found by the task 12f harbor case: on a `kvm` host
+nothing writes hull's `AKPV` frame, so nothing tells hull which service
+VMs to run.
+
+**The gap.** On a card, helm boots first, chooses the boot, advances the
+boot epoch and puts this boot's frame where hull-init reads it: the
+`ak-provisioning` partition of the boot function, or the mailbox
+`provision` answer on an HTTP-booted BlueField-2 (dpu-profiles design,
+Clark 2026-12-25). On `kvm` the order is reversed. The host's UEFI loads
+hull from the helm disk, and helm runs only later, in hull's own guest.
+hull-init refuses `server-id mailbox` on `kvm` (helm-kvm-guests task 5b),
+so a `kvm` host today boots with `server-id cmdline` or `file`. That
+means a fixed server ID, boot epoch 0, sequence floor 0, no cell and no
+layout. So the gap is wider than service VMs: a `kvm` host also has no
+replay protection across power cycles (cold-start Requirement 6), and
+its PCR 15 does not change from boot to boot.
+
+**The design: hull asks the active helm guest, before anything else.**
+This is the HTTP-boot path Clark chose for the BlueField-2, moved from
+hull-init to hull-agent, because on `kvm` the link to helm is the agent's
+vsock and exists only after the helm group has started.
+
+```
+hull-init: allow-list, bind, IOMMU checks; exec agent (no frame yet)
+   │
+hull-agent: verify images, start helm group and boards
+   │        (none of them needs the server ID, epoch or layout)
+   │
+   │  provision_request (chunk n, "no frame yet") ──► active helm guest
+   │                                                   opens sealed store
+   │                                                   1st request this boot:
+   │                                                   begin_host_boot()
+   │                                                   (epoch+1, floor, cell,
+   │                                                   layout → v3 frame)
+   │  ◄── provision (chunk n of N, 64 bytes each)
+   │
+   │  reassemble; extend PCR 15 with SHA-256(frame); decode
+   │  PROVISIONED event (epoch, SHA-256 of frame) ──► helm
+   │                                                   attest again (renew):
+   │                                                   the quote's PCR 15 is final
+   ▼
+start service VMs from the layout; open the command path (server ID, floor, cell)
+```
+
+- **Configuration.** `server-id mailbox` becomes legal on `kvm`, and is
+  how a production `kvm` host is built. hull-init then passes
+  `--provision-from-helm` to the agent instead of a frame. `server-id
+  file` (a frame baked into the image, as harbor's case 12f does) stays
+  for tests.
+- **Chunks.** The `provision` body stays 64 bytes, so the codec and the
+  Ethernet link do not change. The header's `chunk` and `chunks` words,
+  which are 0 and 1 today, number the pieces of the frame: hull asks for
+  chunk `n` and helm answers with chunk `n` of `chunks`. A v3 frame is at
+  most 0x28 + 2048 bytes, which is 33 chunks. hull asks in order and
+  repeats an unanswered request every 250 ms. Every answer must carry the
+  same `chunks` and total length, or hull starts over from chunk 0. The
+  same change lifts the 64-byte limit of the HTTP-booted BlueField-2, so
+  such a host can have a layout too. That is the follow-up noted in task
+  12a and in `proto/provisioning.hpp`.
+- **The body's spare word becomes a status.** 0 means not yet (an empty
+  answer, as today: hull keeps asking). 1 means this chunk. 2 means
+  unprovisioned: helm has no server ID yet, because this is the host's
+  first boot after install and it has not enrolled. hull then goes on
+  with server ID 0 (every command refused, no service VMs, no tenants)
+  and keeps asking every 5 s. When helm enrolls and has a frame, hull
+  takes it as if it had come first. So the first enrollment needs no
+  reboot, which matters because an unprovisioned hull cannot accept the
+  signed `host_power` that would order one.
+- **One frame per boot, and one epoch per boot.** hull takes exactly one
+  frame per boot. PCR 15 cannot be un-extended, so a second frame would
+  leave the PCR and the agent out of step. Once it has a frame, hull's
+  `hello` carries its epoch and hull stops asking. helm advances the
+  epoch only when hull asks with no frame (`begin_host_boot`, the call a
+  card makes before releasing the host). A failover or in-place restart
+  before hull has every chunk may advance it again. That is harmless,
+  because epochs need only be unique and rising. A restart after hull has
+  the frame finds the epoch in the hello and spends none, which is the
+  rule `helm/host_boot.hpp` already uses for a card's helm restarting
+  in place.
+- **Measurement.** The agent extends PCR 15 itself through the host TPM,
+  with the code hull-init uses for the partition (`measured_boot.hpp`).
+  The TPM proxy already refuses PCR extends from guests, so helm can
+  choose the frame but cannot measure anything of its own. Nothing helm
+  needs to build the frame may be bound to PCR 15 (its store key, any
+  sealed object): helm opens them before PCR 15 holds this boot's value.
+- **Attestation order.** `PROVISIONED` (event 0x0207: boot epoch u64,
+  SHA-256 of the frame) tells helm that PCR 15 is final. helm checks the
+  digest against the frame it sent, and then renews its attestation, so
+  that kythira metal's recorded PCR 15 (metal task 16a: the value from
+  the host's latest attested quote) is this boot's value before any
+  service VM quotes. A quote taken before `PROVISIONED` shows PCR 15 as
+  zeros. metal then refuses the S3 VM, which fails closed, as it should.
+- **Where the layout comes from.** helm needs the layout before it can
+  write a v3 frame. A new signed link record, `service_vm_layout`
+  (type 36), carries the server ID, a generation and the `service-vm`
+  lines exactly as kythira's `render_service_vm_lines` writes them. It
+  is signed with the controller key, and helm verifies it and keeps it
+  in its sealed store, as it does `helm_group`: signature, server ID,
+  and a generation above the stored one. The newest record goes into
+  the frame of the next host boot. Following Requirement 11, a layout
+  change is drain, sanitize, new record, then a reboot ordered with
+  `host_power`. hull does not verify the record again. The frame is
+  measured and quoted, and metal already checks the layout an S3 VM
+  reads against the host's record (metal task 16a), so a layout that
+  helm altered is caught end to end. kythira's helm driver (metal task
+  16c) sends the record.
+- **What a card host gets.** Nothing changes on a card host: the card's
+  helm already writes the frame before the host boots. The same record
+  gives a card's helm its layout, and the chunks give the HTTP-booted
+  card its carrier.
+
+Trade-offs:
+
+- **Storage waits for helm.** On `kvm`, service VMs start only once a
+  helm guest has booted and opened its store. That is a few seconds
+  after hull, with no controller needed, so the cold start is
+  unchanged. But a host whose helm guest image fails both slots runs no
+  storage either. On this profile helm is part of the host, and such a
+  host could not take commands or report anyway.
+- **helm chooses the frame.** helm chooses the frame on a `kvm` host,
+  exactly as it does on a card. The host is in helm's trusted computing
+  base on `kvm` (helm-kvm-guests Requirement 2.1), and the frame is
+  measured before use and quoted after it, so this design adds no
+  trust.
+
+Alternatives not taken:
+
+- **helm writes the next boot's frame onto its helm disk slot** (as a
+  `.cred` or `.raw` extra file, or a file on the ESP that hull-init
+  measures). The epoch has to be fixed before the boot it numbers. A
+  power cut, panic or watchdog reset boots with whatever was last
+  written, and power cuts are exactly the cold start that the epoch
+  protects. helm could write epoch+1 at each boot, but the floor would
+  then lag every command relayed since, which reopens the replay window
+  that the floor closes. Also, an extra file named `*.raw` would be
+  measured into PCR 13 and change it each boot, and PCR 13 is how the
+  controller attests the helm guest image.
+- **A per-host UKI with the frame on its command line.** This gives up
+  one signed image per fleet, and the epoch and floor are still fixed.
+- **hull reads metal's text file.** hull has no network, and on `kvm`
+  the boot layer serves only the installer.
+
 ### Number reservations
 
 Checked against `main` and open PRs on 2026-12-08:
@@ -280,6 +424,8 @@ Checked against `main` and open PRs on 2026-12-08:
 | Host image kinds | 8 `service_vm` (5 `card`, 6 `helm_guest`, 7 `storage_vm` reserved by earlier specs) |
 | Mailbox commands | 0x0062 `service_vm` (0x0060 `host_power`, 0x0061 `helm_group`, 0x0063 `helm_disk_boot` reserved by `helm-kvm-guests`) |
 | Provisioning file keys | `service-vm`, `service-vm-mixed` |
+| Link types (Requirement 12) | 36 `service_vm_layout` |
+| Mailbox events (Requirement 12) | 0x0207 `provisioned` |
 
 The first task re-checks them against `main`.
 

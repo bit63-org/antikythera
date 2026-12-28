@@ -45,6 +45,8 @@
 
 namespace ak::hull {
 
+class ServiceVmCommands;
+
 // The top 16 bits of a service VM fault's detail: "SV".
 inline constexpr std::uint64_t service_vm_fault_tag = 0x5356;
 [[nodiscard]] auto service_vm_fault(const ServiceVmLost& lost) -> helm::mailbox::HostFault;
@@ -81,6 +83,10 @@ public:
     [[nodiscard]] auto fds() const -> std::vector<int>;
     [[nodiscard]] auto timeout(std::chrono::milliseconds idle) const -> std::chrono::milliseconds;
     [[nodiscard]] auto take_faults() -> std::vector<helm::mailbox::HostFault>;
+    // SERVICE_VM's sanitizes (task 12c), advanced in step(); their
+    // DRIVE_SANITIZED events come out of take_events(). Outlives this.
+    auto set_commands(ServiceVmCommands* commands) noexcept -> void { _commands = commands; }
+    [[nodiscard]] auto take_events() -> std::vector<helm::mailbox::DriveSanitized>;
 
     [[nodiscard]] auto supervisor() noexcept -> ServiceVmSupervisor& { return *_vms; }
     [[nodiscard]] auto vsock(proto::ServiceKind s) const -> std::optional<std::filesystem::path>;
@@ -101,6 +107,8 @@ private:
 
     ServiceVmHostConfig _config;
     ServiceVmSupervisor* _vms;
+    ServiceVmCommands* _commands{nullptr};
+    std::vector<helm::mailbox::DriveSanitized> _events;
     std::map<proto::ServiceKind, std::filesystem::path> _up;
     std::map<proto::ServiceKind, Heartbeat> _heartbeats;
     std::unique_ptr<helm::VsockListener> _sideband;  // khold's, for the active guest

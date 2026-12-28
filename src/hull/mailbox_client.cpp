@@ -23,7 +23,7 @@ constexpr std::size_t header_seq_offset = 0x08;
 
 auto takes_payload(mb::Type t) -> bool {
     return t == mb::Type::list_vms || t == mb::Type::vm_status || t == mb::Type::helm_disk_boot ||
-           t == mb::Type::vm_census;
+           t == mb::Type::vm_census || t == mb::Type::service_vm;
 }
 
 // The type and sequence number a slot claims, read straight from their fixed

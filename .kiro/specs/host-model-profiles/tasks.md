@@ -1,0 +1,45 @@
+# Implementation Plan — One host image for every server model
+
+Build after antikythera #363 (it edits `hull/build-image.sh` and
+`build-installer.sh`) and the cardless option (`cardless-host-option`,
+whose gates the kvm parts sit behind). kythira's counterparts are in
+kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
+
+- [ ] 1. `proto/model_profile.hpp`: the `AKMP` record codec (design
+  "The record"), signed bytes, section accessors; `model_profile_test`
+  and `fuzz_model_profile`. _Requirements: 2.1, 2.2, 2.4_
+- [ ] 2. Provisioning frame v4 (`profile_sha256`) and the partition's
+  frame-then-profile layout; hull-init reads both, measures the frame
+  as today, checks digest and signature with the compiled image keys,
+  parses `hull.conf` from the profile; `AK_BAKED_HOST_CONFIG` fallback.
+  _Requirements: 1.3, 2.3, 3, 4.1_
+- [ ] 3. The mailbox table: hull-init finds the mailbox from the
+  frame's transport without a `mailbox` line; the line leaves
+  `hull.conf` (kept as a refusal with a message for old files).
+  _Requirements: 4.3_
+- [ ] 4. `ak-model-profile` (build and check a profile from
+  `models/<name>/`), `ak-image-sign --signed-bytes profile` /
+  `--sig-profile` / verify; `models/` with harbor's models first.
+  _Requirements: 2.5_
+- [ ] 5. helm: `boot_image` takes the profile digest; fetch
+  `v1/profiles/<digest>`, verify, write frame v4 and the profile into
+  the boot function's and the boot disk's partition.
+  _Requirements: 4.1, 5_
+- [ ] 6. kvm hosts: the helm guest's per-model `helm.conf` lines move
+  to the profile's helm section, which hull passes each guest as an
+  initrd file; the guest image builds without them.
+  _Requirements: 4.4_
+- [ ] 7. HTTP Boot: PROVISION_CHUNK (STANDING_CHUNK rules) carrying the
+  partition content after the provision answer; hull-init fetches,
+  measures and checks it; HTTP-booted hosts can then have service VMs.
+  _Requirements: 4.2_
+- [ ] 8. Card: the card section in the card's `ak-provisioning`
+  partition, read by `ak-card-init`; `--init-extra` only for harbor.
+  _Requirements: 6.1_
+- [ ] 9. Images without per-model files: `hull/build-image.sh`,
+  `build-installer.sh` and `build-helm-guest.sh` without `--hull-conf`
+  / model `--etc` lines in release builds; release build refuses to
+  start without a profile. _Requirements: 1.1, 1.2_
+- [ ] 10. harbor: cases boot with test-key profiles; one case boots two
+  models from one hull image; the HTTP Boot case with a profile.
+  _Requirements: 6.2_

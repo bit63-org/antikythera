@@ -1,0 +1,172 @@
+# Design Document — One host image for every server model
+
+## Overview
+
+A hull image today is the UKI plus everything a model needs. This
+design splits it into the UKI (one per release, signed for Secure Boot,
+measured into PCR 11) and a **model profile** (one per model per
+release, signed by the image key, named by the Provisioning frame and so
+measured into PCR 15 with it). hull-init reads the frame first, then the
+profile it names, checks the profile's signature and digest, and only
+then parses the allow-list it carries.
+
+```
+controller ── boot_image(image, profile digest) ──▶ helm
+helm ── fetch v1/images/<d>, v1/profiles/<p>, verify both with image keys
+helm ── writes ak-provisioning: frame v4 (…, profile_sha256) + profile
+hull-init ── extend PCR 15 with SHA-256(frame)   (unchanged)
+          ── read profile, SHA-256 == frame.profile_sha256?
+          ── verify header signature with compiled image keys
+          ── check each section's digest, parse hull.conf, carry on
+```
+
+What this changes about trust: the allow-list stops being covered by
+Secure Boot and starts being covered by the fleet's image key (offline,
+in KMS, used only after Clark approves a release) and by the attestation
+quote (PCR 15 names the profile). A helm that wanted to give a host
+another model's profile would have to name it in the frame, which
+changes PCR 15 and fails enrollment; one that wanted to forge a profile
+would need the image key, which also signs the images themselves.
+
+## The record
+
+`model-profile.raw`, little-endian, `proto/model_profile.hpp`:
+
+```
+0x00 magic          u32  'AKMP'
+0x04 version        u16  1
+0x06 key_id         u16  image key that signed it (non-zero)
+0x08 release        u64  the release's image_version it was built for
+0x10 model          [24] ASCII [a-z0-9-], NUL padded, non-empty
+0x28 hull_len       u32  bytes of the hull section (1 .. 64 KiB)
+0x2C helm_len       u32  bytes of the helm guest section (0 = none)
+0x30 card_len       u32  bytes of the card section (0 = none)
+0x34 reserved       u32  zero
+0x38 hull_sha256    [32]
+0x58 helm_sha256    [32] zero when helm_len is 0
+0x78 card_sha256    [32] zero when card_len is 0
+0x98 reserved       [8]  zero
+0xA0 signature      [64] Ed25519 over [0, 0xA0)
+0xE0 sections       hull, then helm, then card, back to back
+```
+
+Signing only the header keeps the signed bytes at 160, as for
+descriptors (64) and releases (96), so the pipeline signs profiles with
+the same KMS call. The sections are text in the formats hull and helm
+already parse; the codec checks lengths, digests and that each is
+printable ASCII lines ending in `\n`, and leaves meaning to the parsers.
+
+`release` lets the controller and an operator see which release a
+profile belongs to; hull does not compare it with anything (it has no
+state across boots), the attestation does.
+
+## Partition layout
+
+`ak-provisioning` today holds the frame and nothing else. It becomes a
+concatenation: the frame (its own length is in its header) followed, in
+frame v4, by the profile (its length follows from its header). hull-init
+extends PCR 15 with SHA-256 of the frame only, as now, so the expected
+PCR 15 is still a function of the frame the controller renders; the
+profile is bound through the frame's `profile_sha256`, not measured
+separately. A frame of version 1 to 3 is followed by nothing.
+
+Frame v4 = v3 plus `profile_sha256 [32]` after the fixed fields and
+before the layout; v4 always carries one (no profile is a v1-v3 frame).
+
+## Finding the mailbox without the profile
+
+The `mailbox <vendor>:<device> [packet]` line names the function hull
+talks to helm through. hull needs it before it can fetch anything over
+the mailbox, so on the HTTP Boot path it cannot come from the profile.
+It moves into the image as a table of the mailbox functions antikythera
+supports (helm's emulated mailbox function, the BlueField-2 ConnectX
+host port for `packet`), selected by the frame's `mailbox` transport
+(already measured, and the reason it is in the frame). hull-init scans
+for the table's IDs and refuses zero or several matches, as it refuses
+an ambiguous `mailbox` line today. A new mailbox device is a code
+change, as a new mailbox transport already is.
+
+On the boot function and boot disk paths the frame and profile arrive
+in the partition, so the table only has to agree with what the profile
+would have said; the `mailbox` line is gone from profiles everywhere.
+
+## HTTP Boot
+
+UEFI HTTP Boot loads one file, the UKI, so there is no partition. The
+frame already comes over the mailbox (`server-id mailbox`), in a 64-byte
+provision answer that cannot hold a v3 frame's layout. This spec adds a
+chunked transfer, PROVISION_CHUNK, in STANDING_CHUNK's layout and rules,
+which carries the whole partition content (frame v4 + profile) after the
+short answer, and hull-init measures and checks it exactly as it would
+the partition. That also lets HTTP-booted hosts have service VMs (the
+gap `proto/provisioning.hpp` records today).
+
+## kvm hosts
+
+hull runs the helm guests itself. Today each guest's image bakes its
+`helm.conf`; with profiles, hull passes the profile's helm section to
+every helm guest as an initrd file (`/etc/ak/helm.conf.d/model.conf`,
+merged after the image's generic `helm.conf`), the way it passes a
+service VM its frame, so the guest image is one image. hull has already
+checked the section (it is part of the profile the frame names), so the
+guest gets nothing hull's own measurement does not cover.
+
+## Card
+
+`ak-card-init` reads `/etc/ak-card/init.conf` from the card image, with
+per-machine `link` / `address` lines appended at build time. Those move
+to the profile's card section, which the card's installer writes into
+the card's own `ak-provisioning` partition, and `ak-card-init` reads
+and checks like hull-init. The card section is optional: a card model
+whose ports are fixed needs none.
+
+## Build and release
+
+- `hull/build-image.sh --hull-conf` becomes optional; without it the
+  image has no `hull.conf` and requires a profile. A
+  `AK_BAKED_HOST_CONFIG` option (off by default, on for harbor and
+  development builds) keeps the old behaviour.
+- `ak-model-profile` (new tool, beside `ak-image-pack`): builds
+  `model-profile.raw.unsigned` from a model directory
+  (`models/<name>/hull.conf`, `helm.conf`, `card-init.conf`), and
+  checks each section with the real parsers so a release never signs a
+  profile hull would refuse.
+- `ak-image-sign`: `--signed-bytes profile`, `--sig-profile`, and a
+  verify that decodes, checks the signature, digests and parsers.
+- antikythera keeps the model directories (`models/`), reviewed like
+  code; the fleet profile in kythira names which models a fleet has.
+
+## What kythira needs (its own spec changes)
+
+- Release pipeline: one profile per listed model per release, signed in
+  the sign stage, published at `v1/profiles/<digest>`, in the ledger.
+- metal: a model per host (set at registration or by an operator), the
+  profile digest per (release, model), `boot_image` naming both, and
+  frame v4 rendering; the expected PCR 15 follows from the frame.
+
+## Testing
+
+- `model_profile_test`: codec round trip, every refusal (magic,
+  version, key ID 0, model name characters, lengths, digests, trailing
+  bytes, non-text sections), signature check with the RFC 8032 keys.
+- `fuzz_model_profile`.
+- hull-init tests against a fake sysfs and partition: frame v4 with a
+  matching profile boots; a profile with another digest, a bad
+  signature or a section that does not parse stops init before any
+  device is bound; the mailbox table finds exactly one function.
+- PROVISION_CHUNK codec and transfer tests (chunk order, totals,
+  abort), and a harbor case that HTTP-boots a host with a profile.
+- harbor: every existing case moves to profiles (test key), plus one
+  case that boots two different models from one hull image.
+
+## Open questions
+
+1. Is the helm guest's `helm.conf` truly per model, or partly per
+   fleet? The split between the image's generic `helm.conf` and the
+   profile's section is decided when task 6 reads the current lines.
+2. Should a profile be per model per release (re-signed every release,
+   simplest) or carried over between releases while its text does not
+   change? Per release is the default here: signing is cheap and it
+   keeps "this release" one set of signatures in the ledger.
+3. Models whose service VM layout is per host already put it in the
+   frame (v3); nothing per host moves into the profile.

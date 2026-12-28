@@ -25,6 +25,7 @@ Steering that applies to all of them is in `../steering/`.
 | [helm-kvm-guests](helm-kvm-guests/) | Cardless hosts: the `kvm` profile, helm in one to three KVM guests started and fenced by hull, oar roles as jailed vfio-user software boards (harbor one level down), host TPM proxy, a boot disk helm writes, drain-based migration to and from cards | 0/15 |
 | [storage-vm-nvme](storage-vm-nvme/) | A small storage VM as a stand-in for a SNAP DPU: host NVMe drives by VFIO, SPDK and oar-blk inside, an emulated NVMe controller per volume for guests through a host relay and memory windows, local and khold back ends, NVMe/TCP and iSCSI to guests, a path onto BlueField SNAP | 0/18 |
 | [cardless-host-option](cardless-host-option/) | Kconfig in antikythera and two build options, off by default: one for cardless host support (`kvm` profile, service VMs), one for the host storage VM (also on BlueField-2 hosts), one for direct-attached drives, and EC2 refusing hosts by storage mode | 0/8 |
+| [host-model-profiles](host-model-profiles/) | One hull, installer and helm guest image for every server model: the per-model allow-list moves into a model profile signed by the image key and named by the measured Provisioning frame; mailbox found without it; chunked provisioning for HTTP Boot | 0/10 |
 | [backplane-hardware](backplane-hardware/) | Physical PCIe backplane requirements | deferred |
 | [build-and-ci](build-and-ci/) | Toolchain, vcpkg, caching and CI, following kythira | 10/11 |
 

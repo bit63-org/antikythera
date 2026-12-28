@@ -373,8 +373,8 @@ BOOST_AUTO_TEST_CASE(decode_is_strict) {
     BOOST_TEST((std::get<proto::HardwareIdentity>(proto::decode_report(b)->body).profile ==
                 proto::Profile::bluefield2));
     b = good;
-    b[body + 96 + 23] = std::byte{1};  // fixed part reserved
-    BOOST_TEST((decoded_error(b) == DecodeError::reserved_not_zero));
+    b[body + 96 + 23] = std::byte{1};  // a split with no service VM
+    BOOST_TEST((decoded_error(b) == DecodeError::bad_service_vm));
     b = good;
     b[body + 96 + 13] = std::byte{17};
     BOOST_TEST((decoded_error(b) == DecodeError::too_many_entries));

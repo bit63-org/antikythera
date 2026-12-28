@@ -279,11 +279,15 @@ BOOST_AUTO_TEST_CASE(encode_refuses_what_decode_refuses) {
     b = good;
     b[off_block_interfaces + 1] = std::byte{0};
     BOOST_TEST((decoded_error(b) == DecodeError::bad_storage_vm));
-    for (const std::size_t off : {off_block_interfaces + 2, off_block_interfaces + 3}) {
-        b = good;
-        b[off] = std::byte{1};
-        BOOST_TEST((decoded_error(b) == DecodeError::reserved_not_zero));
-    }
+    // The two bytes after are hull-host-agent's service_vms and split
+    // (tests/proto_service_vm_test.cpp): three service VMs, or a split
+    // with none, break their rules.
+    b = good;
+    b[off_block_interfaces + 2] = std::byte{3};
+    BOOST_TEST((decoded_error(b) == DecodeError::bad_service_vm));
+    b = good;
+    b[off_block_interfaces + 3] = std::byte{1};
+    BOOST_TEST((decoded_error(b) == DecodeError::bad_service_vm));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

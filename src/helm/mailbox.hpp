@@ -133,9 +133,10 @@ enum class Type : std::uint16_t {
     vm_exited = 0x0200,
     device_released = 0x0201,  // slot/function reset done; control plane wipes or scrubs next
     host_fault = 0x0202,
-    scrub_done = 0x0203,       // reserved for GPU scrub
-    boot_released = 0x0204,    // hull is done with the boot function
-    drive_sanitized = 0x0205,  // one service VM drive's sanitize finished
+    scrub_done = 0x0203,        // reserved for GPU scrub
+    boot_released = 0x0204,     // hull is done with the boot function
+    drive_sanitized = 0x0205,   // one service VM drive's sanitize finished
+    service_vm_state = 0x0206,  // a service VM's state, on each change and each connect
 };
 
 [[nodiscard]] auto is_command(Type t) noexcept -> bool;
@@ -890,14 +891,44 @@ struct DriveSanitized {
 [[nodiscard]] auto drive_serial_field(std::string_view serial)
     -> std::array<std::byte, drive_serial_size>;
 
+// SERVICE_VM_STATE (hull-host-agent task 12e, Requirement 11.4): hull
+// sends one per service VM whenever its state changes and whenever helm's
+// mailbox connects, so helm can report each VM with no command.
+//   service u8 | state u8 (ServiceVmRunState) | restarts u16 |
+//   drives u8 | split u8 (the host's socket split, proto/service_vm.hpp) |
+//   cpus u8 (pinned, non-zero) | rsvd u8 | memory_mib u32 (non-zero) |
+//   rsvd u32 | network [16] (its storage network function's PCI address:
+//   printable ASCII, non-empty, padded with zero bytes)
+// (32 bytes).
+inline constexpr std::size_t service_vm_network_size = 16;
+inline constexpr std::size_t service_vm_state_event_len = 16 + service_vm_network_size;
+
+struct ServiceVmStateEvent {
+    std::uint8_t service{1};  // proto::ServiceKind
+    ServiceVmRunState state{ServiceVmRunState::running};
+    std::uint16_t restarts{0};
+    std::uint8_t drives{0};
+    std::uint8_t split{0};
+    std::uint8_t cpus{1};
+    std::uint32_t memory_mib{1};
+    std::array<std::byte, service_vm_network_size> network{};
+    friend auto operator==(const ServiceVmStateEvent&, const ServiceVmStateEvent&)
+        -> bool = default;
+};
+
+// The network field for a PCI address: its first 16 bytes, zero padded.
+[[nodiscard]] auto service_vm_network_field(std::string_view bdf)
+    -> std::array<std::byte, service_vm_network_size>;
+
 // ---- Any body -------------------------------------------------------------
 
-using Body = std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice,
-                          CreateVolume, DeleteVolume, AttachVolume, DetachVolume, RewrapVolume,
-                          WithdrawDetach, CreateNetwork, DeleteNetwork, Response, VmExited,
-                          DeviceReleased, HostFault, ScrubDone, BootReleased, ConvertVolume,
-                          StandingChunk, StandingStart, CellKeyChunk, HostPowerRelay,
-                          HelmGroupRelay, HelmDiskBoot, VmCensus, ServiceVmCommand, DriveSanitized>;
+using Body =
+    std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice, CreateVolume,
+                 DeleteVolume, AttachVolume, DetachVolume, RewrapVolume, WithdrawDetach,
+                 CreateNetwork, DeleteNetwork, Response, VmExited, DeviceReleased, HostFault,
+                 ScrubDone, BootReleased, ConvertVolume, StandingChunk, StandingStart, CellKeyChunk,
+                 HostPowerRelay, HelmGroupRelay, HelmDiskBoot, VmCensus, ServiceVmCommand,
+                 DriveSanitized, ServiceVmStateEvent>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

@@ -88,6 +88,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::scrub_done:
         case Type::boot_released:
         case Type::drive_sanitized:
+        case Type::service_vm_state:
             return true;
     }
     return false;
@@ -679,6 +680,42 @@ auto decode_drive_sanitized(const Message& msg) noexcept
     return out;
 }
 
+auto decode_service_vm_state_event(const Message& msg) noexcept
+    -> std::expected<ServiceVmStateEvent, BodyError> {
+    auto r = check_shape(msg, Type::service_vm_state, service_vm_state_event_len);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    ServiceVmStateEvent out;
+    out.service = *r->u8();
+    const std::uint8_t state = *r->u8();
+    out.restarts = *r->le16();
+    out.drives = *r->u8();
+    out.split = *r->u8();
+    out.cpus = *r->u8();
+    const std::uint8_t rsvd0 = *r->u8();
+    out.memory_mib = *r->le32();
+    const std::uint32_t rsvd1 = *r->le32();
+    const auto network = *r->bytes(service_vm_network_size);
+    std::ranges::copy(network, out.network.begin());
+    // Printable, then zero padding only, and not empty.
+    const auto end = std::ranges::find(network, std::byte{0});
+    const bool text =
+        end != network.begin() &&
+        std::all_of(network.begin(), end,
+                    [](std::byte b) { return b >= std::byte{0x20} && b <= std::byte{0x7E}; }) &&
+        std::all_of(end, network.end(), [](std::byte b) { return b == std::byte{0}; });
+    if (!proto::known(static_cast<proto::ServiceKind>(out.service)) ||
+        state < std::to_underlying(ServiceVmRunState::running) ||
+        state > std::to_underlying(ServiceVmRunState::sanitizing) ||
+        !proto::split_byte_valid(out.split) || out.cpus == 0 || out.memory_mib == 0 || rsvd0 != 0 ||
+        rsvd1 != 0 || !text) {
+        return invalid();
+    }
+    out.state = static_cast<ServiceVmRunState>(state);
+    return out;
+}
+
 // Widens expected<T> to expected<Body>.
 template<typename T>
 auto to_body(std::expected<T, BodyError> r) noexcept -> std::expected<Body, BodyError> {
@@ -923,6 +960,8 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
             return to_body(decode_service_vm(msg));
         case Type::drive_sanitized:
             return to_body(decode_drive_sanitized(msg));
+        case Type::service_vm_state:
+            return to_body(decode_service_vm_state_event(msg));
         case Type::response:
             return to_body(decode_response(msg));
         case Type::vm_exited:
@@ -972,6 +1011,7 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const VmCensus&) { return Type::vm_census; },
                           [](const ServiceVmCommand&) { return Type::service_vm; },
                           [](const DriveSanitized&) { return Type::drive_sanitized; },
+                          [](const ServiceVmStateEvent&) { return Type::service_vm_state; },
                       },
                       body);
 }
@@ -1131,6 +1171,18 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                        w.u8(b.action);
                        w.u8(0);
                        w.bytes(b.serial);
+                   },
+                   [&](const ServiceVmStateEvent& b) {
+                       w.u8(b.service);
+                       w.u8(std::to_underlying(b.state));
+                       w.le16(b.restarts);
+                       w.u8(b.drives);
+                       w.u8(b.split);
+                       w.u8(b.cpus);
+                       w.u8(0);
+                       w.le32(b.memory_mib);
+                       w.le32(0);
+                       w.bytes(b.network);
                    },
                },
                body);
@@ -1341,6 +1393,16 @@ auto drive_serial_field(std::string_view serial) -> std::array<std::byte, drive_
     out.fill(std::byte{' '});
     for (std::size_t i = 0; i < std::min(serial.size(), drive_serial_size); ++i) {
         const auto c = static_cast<unsigned char>(serial[i]);
+        out.at(i) = std::byte{c >= 0x20 && c <= 0x7E ? c : static_cast<unsigned char>('?')};
+    }
+    return out;
+}
+
+auto service_vm_network_field(std::string_view bdf)
+    -> std::array<std::byte, service_vm_network_size> {
+    std::array<std::byte, service_vm_network_size> out{};
+    for (std::size_t i = 0; i < std::min(bdf.size(), service_vm_network_size); ++i) {
+        const auto c = static_cast<unsigned char>(bdf[i]);
         out.at(i) = std::byte{c >= 0x20 && c <= 0x7E ? c : static_cast<unsigned char>('?')};
     }
     return out;

@@ -283,6 +283,11 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
                   router.on_storage_ports = [this](VmId vm, std::uint8_t ports) {
                       set_storage_ports(vm, ports);
                   };
+                  router.on_service_vm = [this](const mailbox::ServiceVmStateEvent& e) {
+                      if (_config.identity != nullptr) {
+                          _config.identity->set_service_vm(e.service, e.split);
+                      }
+                  };
                   return router;
               }(),
               _pool,

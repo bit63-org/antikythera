@@ -149,6 +149,9 @@ auto KvmHost::accept_mailbox() -> void {
              ")");
         (void)_client->send_event(mb::HostFault{
             .code = mb::FaultCode::agent_restarted, .slot = mb::no_slot, .detail = 0});
+        if (_service != nullptr) {
+            _service->resend_states();
+        }
     }
 }
 
@@ -291,6 +294,13 @@ auto KvmHost::step() -> void {
         for (const auto& e : _service->take_events()) {
             if (_client) {
                 (void)_client->send_event(e);
+            }
+        }
+        // Each VM's state (task 12e), taken only with a mailbox up so none
+        // is lost; every VM's again after each connect.
+        if (_client) {
+            for (const auto& s : _service->take_states()) {
+                (void)_client->send_event(s);
             }
         }
     }

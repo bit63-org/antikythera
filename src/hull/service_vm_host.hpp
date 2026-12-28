@@ -55,6 +55,9 @@ struct ServiceVmHostConfig {
     std::chrono::milliseconds connect_timeout{std::chrono::seconds{2}};
     // One line per service VM event (hull-agent's log; harbor waits on them).
     std::function<void(const std::string&)> log{};
+    // The host's socket split byte (proto/service_vm.hpp), in every
+    // SERVICE_VM_STATE (task 12e).
+    std::uint8_t split{0};
 };
 
 struct ServiceVmHostStats {
@@ -87,6 +90,13 @@ public:
     // DRIVE_SANITIZED events come out of take_events(). Outlives this.
     auto set_commands(ServiceVmCommands* commands) noexcept -> void { _commands = commands; }
     [[nodiscard]] auto take_events() -> std::vector<helm::mailbox::DriveSanitized>;
+    // SERVICE_VM_STATE (task 12e): one per VM whose state, restarts or
+    // sanitize changed since the last take, and every VM's after
+    // resend_states() (the mailbox connected).
+    [[nodiscard]] auto take_states() -> std::vector<helm::mailbox::ServiceVmStateEvent>;
+    auto resend_states() noexcept -> void { _sent.clear(); }
+    [[nodiscard]] auto state_of(proto::ServiceKind s) const
+        -> std::optional<helm::mailbox::ServiceVmStateEvent>;
 
     [[nodiscard]] auto supervisor() noexcept -> ServiceVmSupervisor& { return *_vms; }
     [[nodiscard]] auto vsock(proto::ServiceKind s) const -> std::optional<std::filesystem::path>;
@@ -109,6 +119,7 @@ private:
     ServiceVmSupervisor* _vms;
     ServiceVmCommands* _commands{nullptr};
     std::vector<helm::mailbox::DriveSanitized> _events;
+    std::map<proto::ServiceKind, helm::mailbox::ServiceVmStateEvent> _sent;
     std::map<proto::ServiceKind, std::filesystem::path> _up;
     std::map<proto::ServiceKind, Heartbeat> _heartbeats;
     std::unique_ptr<helm::VsockListener> _sideband;  // khold's, for the active guest

@@ -150,6 +150,30 @@ BOOST_AUTO_TEST_CASE(a_helm_guest_reports_its_key_custody) {
         proto::encode_report({.server_id = server, .report_seq = 1, .body = plain}).has_value());
 }
 
+BOOST_AUTO_TEST_CASE(a_storage_host_reports_its_service_vms_but_not_as_hardware) {
+    auto h = helm_identity();
+    h.profile = proto::Profile::kvm;
+    helm::HardwareIdentityTracker t{server, h, nullptr};
+    BOOST_TEST(t.poll(true).has_value());  // the baseline, with none
+    t.set_service_vm(1, proto::split_refused | 2);
+    t.set_service_vm(2, proto::split_refused | 2);
+    t.set_service_vm(1, proto::split_refused | 2);  // again: still two
+    const auto update = t.poll(true);
+    BOOST_REQUIRE(update.has_value());
+    BOOST_TEST(update->report.service_vms == 2U);
+    BOOST_TEST(update->report.split == (proto::split_refused | 2U));
+    BOOST_TEST(!update->changed);  // the layout's, not a hardware change
+    BOOST_TEST(proto::encode_report({.server_id = server, .report_seq = 1, .body = update->report})
+                   .has_value());
+    BOOST_TEST(!t.poll(true).has_value());
+
+    // Not on a card: the report refuses service VMs there.
+    h.profile = proto::Profile::harbor;
+    helm::HardwareIdentityTracker card{server, h, nullptr};
+    card.set_service_vm(1, proto::split_not_mixed);
+    BOOST_TEST(card.current().service_vms == 0U);
+}
+
 BOOST_AUTO_TEST_CASE(a_report_is_sent_first_and_then_only_on_change) {
     helm::HardwareIdentityTracker t{server, helm_identity(), nullptr};
     t.set_slot(1, oar::Role::blk, board("BLK-1"));

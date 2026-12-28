@@ -321,6 +321,50 @@ BOOST_AUTO_TEST_CASE(the_state_answer_round_trips) {
     BOOST_TEST(std::get<mb::Response>(*back).payload_len == 8U);
 }
 
+BOOST_AUTO_TEST_CASE(the_state_event_round_trips) {
+    BOOST_TEST(std::to_underlying(mb::Type::service_vm_state) == 0x0206U);
+    const mb::ServiceVmStateEvent e{.service = 2,
+                                    .state = mb::ServiceVmRunState::running,
+                                    .restarts = 3,
+                                    .drives = 4,
+                                    .split = 0x83,
+                                    .cpus = 8,
+                                    .memory_mib = 65536,
+                                    .network = mb::service_vm_network_field("0000:43:00.2")};
+    const auto m = message_of(e, false);
+    BOOST_TEST(m.header.body_len == mb::service_vm_state_event_len);
+    BOOST_TEST(m.header.body_len == 32U);
+    BOOST_TEST((m.body.at(16) == std::byte{'0'}));
+    BOOST_TEST((m.body.at(28) == std::byte{0}));
+    const auto back = mb::decode_body(m);
+    BOOST_TEST_REQUIRE(back.has_value());
+    BOOST_TEST((std::get<mb::ServiceVmStateEvent>(*back) == e));
+    // Each field that breaks its rule.
+    for (const auto& [at, v] : {std::pair{0, 0},
+                                {1, 0},
+                                {1, 5},
+                                {5, 2},
+                                {5, 0x80},
+                                {5, 0x87},
+                                {6, 0},
+                                {7, 1},
+                                {12, 1},
+                                {16, 0},
+                                {16, 1},
+                                {30, 'x'}}) {
+        auto bad = m;
+        bad.body.at(static_cast<std::size_t>(at)) = static_cast<std::byte>(v);
+        BOOST_TEST(!mb::decode_body(bad).has_value(), "byte " << at);
+    }
+    auto zero_memory = m;
+    std::fill_n(zero_memory.body.begin() + 8, 4, std::byte{0});
+    BOOST_TEST(!mb::decode_body(zero_memory).has_value());
+    // The split bytes that are valid.
+    for (const auto b : std::array<std::uint8_t, 4>{0x00, 0x01, 0x81, 0x86}) {
+        BOOST_TEST(ak::proto::split_byte_valid(b));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(the_sanitize_event_round_trips) {
     const mb::DriveSanitized e{.service = 1,
                                .result = mb::SanitizeResult::ok,

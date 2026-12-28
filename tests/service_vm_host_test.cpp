@@ -89,6 +89,9 @@ auto plan_of(Kind s) -> ServiceVmPlan {
     p.line.service = s;
     p.line.cpus = {8};
     p.line.memory_mib = 1024;
+    p.line.drives = {"SN-1"};
+    p.functions = {{.device_id = "d", .bdf = "0000:41:00.0", .iommu_group = 1},
+                   {.device_id = "n", .bdf = "0000:43:00.2", .iommu_group = 2}};
     return p;
 }
 
@@ -179,5 +182,37 @@ BOOST_AUTO_TEST_CASE(no_khold_vm_means_no_sideband,
     ak::hull::ServiceVmHost host{{}, supervisor};
     host.on_promoted(dir / "helm-vsock");
     BOOST_TEST(!fs::exists((dir / "helm-vsock").string() + "_1057"));
+    fs::remove_all(dir);
+}
+
+BOOST_AUTO_TEST_CASE(reports_each_vm_state_on_change_and_on_connect,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const fs::path dir =
+        fs::temp_directory_path() / ("service_vm_host_st_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    FakeLauncher launcher{dir};
+    ak::hull::ServiceVmSupervisor supervisor{{.vms = {plan_of(Kind::khold)}}, launcher};
+    ak::hull::ServiceVmHost host{{.split = 0x85}, supervisor};
+    auto states = host.take_states();
+    BOOST_REQUIRE(states.size() == 1U);
+    BOOST_TEST(states[0].service == 1U);
+    BOOST_TEST((states[0].state == mb::ServiceVmRunState::restarting));
+    BOOST_TEST(states[0].split == 0x85U);
+    BOOST_TEST(states[0].cpus == 1U);
+    BOOST_TEST(states[0].drives == 1U);
+    BOOST_TEST(states[0].memory_mib == 1024U);
+    BOOST_TEST((states[0].network == mb::service_vm_network_field("0000:43:00.2")));
+    BOOST_TEST(host.take_states().empty());  // nothing changed
+    for (int i = 0; i < 200 && !host.vsock(Kind::khold); ++i) {
+        host.step();
+        ::usleep(5'000);
+    }
+    states = host.take_states();
+    BOOST_REQUIRE(states.size() == 1U);
+    BOOST_TEST((states[0].state == mb::ServiceVmRunState::running));
+    host.resend_states();
+    BOOST_TEST(host.take_states().size() == 1U);
+    BOOST_TEST(!host.state_of(Kind::s3_storage).has_value());
     fs::remove_all(dir);
 }

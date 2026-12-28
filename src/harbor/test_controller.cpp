@@ -2378,6 +2378,17 @@ auto to_string(const proto::Report& report) -> std::string {
                     os << " vni=" << v.vni << ":inc=" << v.incarnation << ",seq=" << v.sequence
                        << ",flags=" << int{v.flags} << ",hold_ms=" << v.oldest_hold_ms;
                 }
+            } else if constexpr (std::is_same_v<T, proto::ServiceVmStateReport>) {
+                const auto end = std::ranges::find(b.network, '\0');
+                os << " service=" << proto::to_string(b.service)
+                   << " state=" << static_cast<int>(b.state) << " restarts=" << b.restarts
+                   << " drives=" << int{b.drives} << " split=" << int{b.split}
+                   << " cpus=" << int{b.cpus} << " memory_mib=" << b.memory_mib
+                   << " network=" << std::string_view{b.network.begin(), end};
+            } else if constexpr (std::is_same_v<T, proto::DriveSanitizedReport>) {
+                os << " service=" << proto::to_string(b.service)
+                   << " result=" << static_cast<int>(b.result) << " action=" << int{b.action}
+                   << " serial=" << proto::identity_text_view(b.serial);
             } else {
                 static_assert(std::is_same_v<T, proto::SnapshotProgress>);
                 os << " volume=" << b.volume_id << " cut=" << b.cut_id

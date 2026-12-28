@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -235,6 +236,43 @@ auto ServiceVmHost::fds() const -> std::vector<int> {
     }
     std::erase(fds, -1);
     return fds;
+}
+
+auto ServiceVmHost::state_of(proto::ServiceKind s) const -> std::optional<mb::ServiceVmStateEvent> {
+    const auto* plan = _vms->plan(s);
+    const auto state = _vms->state(s);
+    if (plan == nullptr || !state) {
+        return std::nullopt;
+    }
+    const auto& fns = plan->functions;
+    return mb::ServiceVmStateEvent{
+        .service = static_cast<std::uint8_t>(s),
+        .state = _commands != nullptr && _commands->sanitizing(s)
+                     ? mb::ServiceVmRunState::sanitizing
+                     : *state,
+        .restarts = _vms->restarts(s),
+        .drives = static_cast<std::uint8_t>(plan->line.drives.size()),
+        .split = _config.split,
+        .cpus = static_cast<std::uint8_t>(std::min<std::size_t>(plan->line.cpus.size(), 255)),
+        .memory_mib =
+            static_cast<std::uint32_t>(std::min<std::uint64_t>(plan->line.memory_mib, UINT32_MAX)),
+        .network = mb::service_vm_network_field(fns.empty() ? std::string{} : fns.back().bdf)};
+}
+
+auto ServiceVmHost::take_states() -> std::vector<mb::ServiceVmStateEvent> {
+    std::vector<mb::ServiceVmStateEvent> out;
+    for (const auto s : {proto::ServiceKind::khold, proto::ServiceKind::s3_storage}) {
+        const auto now = state_of(s);
+        if (!now) {
+            continue;
+        }
+        const auto last = _sent.find(s);
+        if (last == _sent.end() || last->second != *now) {
+            _sent[s] = *now;
+            out.push_back(*now);
+        }
+    }
+    return out;
 }
 
 auto ServiceVmHost::take_events() -> std::vector<mb::DriveSanitized> {

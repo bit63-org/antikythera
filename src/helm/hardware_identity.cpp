@@ -64,6 +64,11 @@ auto HardwareIdentityTracker::set_slot(SlotNumber slot, oar::Role role,
     _slots[slot] = Slot{.role = role, .identity = identity};
 }
 
+auto HardwareIdentityTracker::set_service_vm(std::uint8_t service, std::uint8_t split) -> void {
+    _service_vms.insert(service);
+    _split = split;
+}
+
 auto HardwareIdentityTracker::set_host(const HostIdentity& host) -> void {
     _host = host;
 }
@@ -97,6 +102,9 @@ auto hardware_part(proto::HardwareIdentity id) -> proto::HardwareIdentity {
         c.restriction = proto::HostRestriction::unknown;
         c.flags &= static_cast<std::uint8_t>(~proto::card_debug_image);
     }
+    // The service VMs are the layout's, which metal changes on purpose.
+    id.service_vms = 0;
+    id.split = proto::split_not_mixed;
     return id;
 }
 
@@ -113,6 +121,9 @@ auto HardwareIdentityTracker::current() const -> proto::HardwareIdentity {
     if (_helm.profile == proto::Profile::kvm) {
         id.key_custody = _helm.key_custody.value_or(proto::KeyCustody::software);
         id.guest_flags = _helm.guest_flags;
+        id.service_vms =
+            static_cast<std::uint8_t>(std::min(_service_vms.size(), proto::max_service_vms));
+        id.split = id.service_vms != 0 ? _split : proto::split_not_mixed;
     }
     if (_host) {
         id.memory_bytes = _host->memory_bytes;

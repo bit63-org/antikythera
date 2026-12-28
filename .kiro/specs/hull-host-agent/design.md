@@ -358,5 +358,21 @@ provisioning frame version 3.
   `/proc/cmdline` (the UKI's measured line, which sets `iommu.strict=1`):
   the last `iommu.strict` word must be 1, with no passthrough or IOMMU
   off. Reporting the failed check to helm is task 12e.
+- **How helm learns the service VMs** (task 12e). helm cannot ask: a
+  `SERVICE_VM` status is a signed controller command. So hull pushes
+  `SERVICE_VM_STATE` (event 0x0206, 32 bytes: service, state, restarts,
+  drives, split byte, cpus, memory, network function) for each VM when
+  anything in it changes and for every VM after each mailbox
+  connection, and helm reports it as `service_vm_state` (kind 43). A
+  `DRIVE_SANITIZED` becomes `drive_sanitized` (kind 44), its serial
+  trimmed of the NVMe field's space padding so it matches
+  `hardware_identity`'s drives. `hardware_identity` takes the last two
+  reserved bytes: `service_vms` (kvm only, at most 2) and the split
+  byte (`proto/service_vm.hpp`: 0 not mixed, 1 held, 0x80 | check
+  refused). These are the layout's, so they never count as a hardware
+  change against the enrollment baseline. "Capacity" in Requirement 11.4
+  is the khold role's own capacity report from inside its VM; helm adds
+  nothing to it. No signing vectors: reports are not signed, and
+  kythira's decoder comes with metal task 16.
 
 

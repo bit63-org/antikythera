@@ -122,7 +122,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            ${{ matrix.packages }} cmake ninja-build libboost-test-dev libssl-dev libbpf-dev libdpdk-dev pkg-config swtpm
+            ${{ matrix.packages }} cmake ninja-build libboost-test-dev libssl-dev libbpf-dev libdpdk-dev libzstd-dev pkg-config swtpm
 
       # sccache against kythira-cache, self-hosted runner only. Any missing
       # setting or a failed server start leaves the launcher at none.
@@ -280,7 +280,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            clang-19 clang-tidy-19 libstdc++-14-dev cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config
+            clang-19 clang-tidy-19 libstdc++-14-dev cmake ninja-build libboost-test-dev libssl-dev libbpf-dev libzstd-dev pkg-config
 
       - name: clang-tidy (shard ${{ matrix.shard }} of 4)
         run: |
@@ -319,7 +319,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            clang-19 clang-tidy-19 libstdc++-14-dev cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config shellcheck \
+            clang-19 clang-tidy-19 libstdc++-14-dev cmake ninja-build libboost-test-dev libssl-dev libbpf-dev libzstd-dev pkg-config shellcheck \
             python3-venv
           # A venv, not pip --user: the ARC runner image's Python is
           # externally managed (PEP 668) and has no pip of its own.

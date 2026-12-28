@@ -176,6 +176,12 @@ ak_add_test(kvm_host_test SOURCES kvm_host_test.cpp LIBS ak::hull)
 # helm-kvm-guests task 4: software boards under hull, the sideband relay.
 ak_add_test(hull_boards_test SOURCES hull_boards_test.cpp LIBS ak::hull)
 ak_add_test(hull_tpm_proxy_test SOURCES hull_tpm_proxy_test.cpp LIBS ak::hull)
+# kythira image-release-pipeline task 5: ak-image-sign's core.
+ak_add_test(image_sign_test SOURCES image_sign_test.cpp LIBS ak::image_sign ak::objstore OpenSSL::Crypto)
+if(AK_HAS_ZSTD)
+  # Compresses the marker fixtures the way kythira's kernel build does.
+  target_link_libraries(image_sign_test PRIVATE ${AK_ZSTD_TARGET})
+endif()
 target_compile_definitions(host_setup_test PRIVATE HULL_INIT_PATH="$<TARGET_FILE:hull-init>")
 add_dependencies(host_setup_test hull-init)
 ak_add_test(capabilities_test SOURCES capabilities_test.cpp LIBS ak::hull)
@@ -353,6 +359,12 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME hull_image_test
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/hull_image_test.py -v)
   set_tests_properties(hull_image_test PROPERTIES TIMEOUT 60)
+  # ak-image-pack and ak-image-sign with openssl as the external signer
+  # (kythira image-release-pipeline task 5).
+  add_test(NAME image_sign_tool_test
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/image_sign_tool_test.py
+                   $<TARGET_FILE:ak-image-pack> $<TARGET_FILE:ak-image-sign> -v)
+  set_tests_properties(image_sign_tool_test PROPERTIES TIMEOUT 60)
 endif()
 
 # Kernel Geneve interop (oar-net task 4): the codec against the Linux geneve

@@ -594,6 +594,54 @@ target_link_libraries(ak-image-pack
   PRIVATE ak::oar_blk_image ak::proto OpenSSL::Crypto ak::warnings ak::hardening)
 install(TARGETS ak-image-pack RUNTIME DESTINATION bin)
 
+# Writes the release pipeline's detached Ed25519 signatures into a packed
+# host image's records and checks the signed image as helm and hull will
+# (kythira .kiro/specs/image-release-pipeline/ task 5).
+# Its checks are a library of their own, not part of ak_hull, so that
+# hull's host binaries never link the zstd decoder the service marker
+# check needs. libzstd is a QUIET optional dependency (AK_HAS_ZSTD,
+# vcpkg feature `zstd`, Ubuntu libzstd-dev): without it the check refuses
+# a service VM image whose built-in root is compressed, rather than pass
+# it unchecked. AK_ZSTD=OFF skips the search.
+add_library(ak_image_sign hull/image_sign.cpp)
+add_library(ak::image_sign ALIAS ak_image_sign)
+target_link_libraries(ak_image_sign
+  PUBLIC ak::hull ak::proto PRIVATE ak::objstore ak::warnings ak::hardening)
+option(AK_ZSTD "Decode zstd-compressed service VM roots in ak-image-sign" ON)
+set(AK_HAS_ZSTD OFF CACHE INTERNAL "libzstd found")
+# The target found is GLOBAL so image_sign_test can compress its fixtures
+# with the same library (AK_ZSTD_TARGET).
+set(AK_ZSTD_TARGET "" CACHE INTERNAL "libzstd's imported target")
+if(AK_ZSTD)
+  find_package(zstd CONFIG QUIET GLOBAL)
+  foreach(t zstd::libzstd zstd::libzstd_shared zstd::libzstd_static)
+    if(TARGET ${t} AND NOT AK_ZSTD_TARGET)
+      set(AK_ZSTD_TARGET ${t} CACHE INTERNAL "libzstd's imported target")
+    endif()
+  endforeach()
+  if(NOT AK_ZSTD_TARGET)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+      pkg_check_modules(LIBZSTD QUIET IMPORTED_TARGET GLOBAL libzstd>=1.4)
+    endif()
+    if(LIBZSTD_FOUND)
+      set(AK_ZSTD_TARGET PkgConfig::LIBZSTD CACHE INTERNAL "libzstd's imported target")
+    endif()
+  endif()
+  if(AK_ZSTD_TARGET)
+    set(AK_HAS_ZSTD ON CACHE INTERNAL "libzstd found")
+    target_link_libraries(ak_image_sign PRIVATE ${AK_ZSTD_TARGET})
+    message(STATUS "libzstd found: ak-image-sign decodes compressed service VM roots")
+  else()
+    message(STATUS "libzstd not found: ak-image-sign refuses compressed service VM roots")
+  endif()
+endif()
+target_compile_definitions(ak_image_sign PUBLIC AK_HAS_ZSTD=$<BOOL:${AK_HAS_ZSTD}>)
+add_executable(ak-image-sign hull/image_sign_main.cpp)
+target_link_libraries(ak-image-sign
+  PRIVATE ak::image_sign ak::objstore ak::proto ak::warnings ak::hardening)
+install(TARGETS ak-image-sign RUNTIME DESTINATION bin)
+
 # The S3 client behind image volumes and snapshots: HTTP/1.1 range GETs,
 # HEADs and PUTs over TCP or TLS with Signature V4 (oar-blk task 11,
 # block-volume-service task 20).

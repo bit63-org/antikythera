@@ -47,6 +47,12 @@
           "platform": "linux"
         }
       ]
+    },
+    "zstd": {
+      "description": "Decode zstd-compressed service VM roots in ak-image-sign (kythira image-release-pipeline task 5). Pulls in zstd from the vcpkg registry. Backs AK_HAS_ZSTD.",
+      "dependencies": [
+        "zstd"
+      ]
     }
   }
 }

@@ -562,3 +562,24 @@ oar-blk's block layer.
     the front end and the card's own NVMe/TCP and iSCSI; harbor
     `bluefield2` mode first, then the bench card with Clark's typed go
   - _Requirements: 11.4, 14.5_
+
+- [ ] 19. The storage VM in place of the card's oar-blk on a BlueField-2
+  server (design "The storage VM on a BlueField-2 server"). Builds with
+  `AK_HOST_STORAGE_VM` only. Re-check the numbers against `main` first.
+  - [ ] 19a. `CardPlacementKind::host_storage = 3` (codec, vectors,
+    fuzz), `hardware_identity`'s placement, helm.conf `slot S
+    host-storage-vm N`; helm runs no oar-blk on the card in it.
+  - [ ] 19b. hull: the storage VM host's helm side as an interface with
+    vsock and host-port ends; `storage-vm*` lines under `profile
+    bluefield2`; frame forwarding between vsock 2050 and the host port
+    (ethertype and magic filter, storage VM numbers from `hull.conf`).
+  - [ ] 19c. ak-storage-vm: the `sideband_ethernet` session end inside
+    the VM, over vsock; helm's end on the host port's representor.
+  - [ ] 19d. oar-net: the storage VM's host function as an
+    infrastructure function (storage VLAN, guest storage address).
+  - [ ] 19e. `hull-storage` UKI variant (`hull/build-image.sh
+    --storage-vm`), its release line, installer and docs.
+  - [ ] 19f. harbor `bluefield2` mode with a storage VM (runs need
+    Clark's go), then the bench card when one exists.
+  - _Requirements: 19_
+

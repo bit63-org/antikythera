@@ -42,6 +42,9 @@ inline constexpr std::string_view ak_vendor_guid = "3c5e1a7d-8b42-4f6e-a1d9-5b0c
 inline constexpr std::string_view placement_variable =
     "AkPlacement-3c5e1a7d-8b42-4f6e-a1d9-5b0c7e2f9a14";
 inline constexpr std::string_view card_placement_object = "helm.card-placement";
+// helm.sideband-pin.N: the data card's sideband key pinned for slot N
+// (task 12). Keeping a new placement forgets them all.
+inline constexpr std::string_view sideband_pin_prefix = "helm.sideband-pin.";
 
 enum class CardRunAs : std::uint8_t {
     combined,

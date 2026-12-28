@@ -91,6 +91,15 @@
 // helm connection at a time. --addr/--eid are this board's bus address and
 // EID, --helm-addr/--helm-eid helm's.
 //
+// On the data card of the split placement (bluefield2-control-card
+// Requirement 7.4, task 12) PATH is ether:IFNAME, the card port the
+// direct cable to the control card joins, with --sideband-slot N (helm's
+// slot number for this role), --sideband-key FILE (this card's static
+// X25519 key, made when missing) and --sideband-pin FILE (helm's key,
+// pinned when the first session opens; remove the file to pair with
+// another control card). The sideband is then a session of sideband
+// frames (helm/sideband_ethernet.hpp) that helm opens; nothing listens.
+//
 // Edge mode (.kiro/specs/vpc-internet-gateways/ task 6, edge_role.hpp):
 //
 //   ak-oar-net --edge CONFIG --vtep ADDR --server-id N --underlay-mtu N
@@ -127,6 +136,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -152,6 +162,7 @@
 
 #include "helm/oar_link.hpp"
 #include "helm/sideband_binding.hpp"
+#include "helm/sideband_port.hpp"
 #include "hull/cell_keys.hpp"
 #include "hull/signature_verifier.hpp"
 #include "oar/net/edge/edge_config.hpp"
@@ -409,6 +420,10 @@ constexpr std::string_view arg_vtep = "--vtep";
 constexpr std::string_view arg_server_id = "--server-id";
 constexpr std::string_view arg_controller_key = "--controller-key";
 constexpr std::string_view arg_sideband = "--sideband";
+constexpr std::string_view arg_sideband_slot = "--sideband-slot";
+constexpr std::string_view arg_sideband_key = "--sideband-key";
+constexpr std::string_view arg_sideband_pin = "--sideband-pin";
+constexpr std::string_view ether_prefix = "ether:";
 constexpr std::string_view arg_addr = "--addr";
 constexpr std::string_view arg_helm_addr = "--helm-addr";
 constexpr std::string_view arg_eid = "--eid";
@@ -459,6 +474,8 @@ auto role_usage() -> int {
         "       [--guest-port REP,vf|REP,virtio-net,PF[.VF]|REP,veth,[NS:]IF ...\n"
         "        [--guest-port-io automatic|packet|xdp]] [--storage-target NETNS]\n"
         "       [{} ADDR {} FILE {} FILE {} FILE [{} HOST:PORT ...]]\n"
+        "       (PATH may be ether:IFNAME with --sideband-slot N --sideband-key FILE\n"
+        "        --sideband-pin FILE: the split placement's data card)\n"
         "       (or --edge CONFIG for the functions)\n"
         "   or: {} {} PATH {} ID {} MAC ({} N | {} N [{} N]) [{} IFNAME]",
         role_log, arg_vtep, arg_server_id, arg_underlay_mtu, arg_tunnel_overhead,
@@ -548,6 +565,9 @@ struct RoleOptions {
     std::vector<ak::hull::ControllerKey> keys;
     std::optional<std::uint32_t> cell;  // --cell-id: trust this cell's keys
     std::string sideband;
+    std::optional<std::uint64_t> sideband_slot;  // ether: helm's slot number
+    std::string sideband_key;
+    std::string sideband_pin;
     std::optional<std::uint64_t> addr;
     std::optional<std::uint64_t> helm_addr;
     std::optional<std::uint64_t> eid;
@@ -629,6 +649,12 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
             o.keys.push_back(*key);
         } else if (arg == arg_sideband) {
             o.sideband = value;
+        } else if (arg == arg_sideband_slot) {
+            o.sideband_slot = parse_bounded(value, std::numeric_limits<std::uint8_t>::max());
+        } else if (arg == arg_sideband_key) {
+            o.sideband_key = value;
+        } else if (arg == arg_sideband_pin) {
+            o.sideband_pin = value;
         } else if (arg == arg_addr) {
             o.addr = parse_bounded(value, max_bus_addr);
         } else if (arg == arg_helm_addr) {
@@ -775,6 +801,15 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
     }
     if (!o.vtep || !o.server_id || *o.server_id == 0 || !o.underlay_mtu || o.keys.empty() ||
         o.sideband.empty() || !o.addr || !o.helm_addr || !o.eid || !o.helm_eid) {
+        return std::nullopt;
+    }
+    // The card sideband: all three with ether:, none without; host roles
+    // only (an edge server has no data card).
+    const bool ether = o.sideband.starts_with(ether_prefix);
+    const bool ether_opts = o.sideband_slot || !o.sideband_key.empty() || !o.sideband_pin.empty();
+    if (ether ? (!o.sideband_slot || o.sideband_key.empty() || o.sideband_pin.empty() ||
+                 o.sideband.size() == ether_prefix.size() || o.edge)
+              : ether_opts) {
         return std::nullopt;
     }
     // A host role serves functions; an edge role serves none and no
@@ -1206,13 +1241,6 @@ auto run_role(const RoleOptions& opts) -> int {
         return EXIT_FAILURE;
     }
 
-    remove_stale_socket(opts.sideband);
-    auto listener = helm::SocketListener::bind(opts.sideband);
-    if (!listener) {
-        std::println(stderr, "{}: listen on {}: {}", role_log, opts.sideband,
-                     helm::to_string(listener.error()));
-        return EXIT_FAILURE;
-    }
     const helm::LinkConfig link{.address = {.local_addr = static_cast<std::uint8_t>(*opts.addr),
                                             .peer_addr = static_cast<std::uint8_t>(*opts.helm_addr),
                                             .local_eid = static_cast<std::uint8_t>(*opts.eid),
@@ -1221,6 +1249,39 @@ auto run_role(const RoleOptions& opts) -> int {
                                 .timeout = {}};
     std::unique_ptr<helm::SocketBinding> sideband;
     std::unique_ptr<helm::OarEndpoint> endpoint;
+    // The split placement's data card (task 12): one session over the
+    // card port for the life of the process, which re-keys by itself.
+    std::unique_ptr<helm::EthernetSideband> ether;
+    std::optional<helm::FilePin> pin;
+    std::unique_ptr<helm::SocketListener> listener;
+    if (opts.sideband.starts_with(ether_prefix)) {
+        auto key = helm::load_sideband_key(opts.sideband_key);
+        if (!key) {
+            std::println(stderr, "{}: {}: {}", role_log, arg_sideband_key, key.error());
+            return EXIT_FAILURE;
+        }
+        pin.emplace(opts.sideband_pin);
+        auto e = helm::EthernetSideband::open(
+            opts.sideband.substr(ether_prefix.size()), helm::sideband_frame::Role::data,
+            static_cast<std::uint8_t>(*opts.sideband_slot), *key,
+            [&pin](const helm::sideband_frame::PublicKey& k) { return pin->accept(k); });
+        if (!e) {
+            std::println(stderr, "{}: {}: {}", role_log, opts.sideband, helm::to_string(e.error()));
+            return EXIT_FAILURE;
+        }
+        ether = std::move(*e);
+        endpoint = std::make_unique<helm::OarEndpoint>(*ether, link);
+    } else {
+        remove_stale_socket(opts.sideband);
+        auto bound = helm::SocketListener::bind(opts.sideband);
+        if (!bound) {
+            std::println(stderr, "{}: listen on {}: {}", role_log, opts.sideband,
+                         helm::to_string(bound.error()));
+            return EXIT_FAILURE;
+        }
+        listener = std::move(*bound);
+    }
+    bool ether_open = false;
     std::println(stderr,
                  "{}: {} function(s), guest MTU {} (underlay {}, tunnel {}), {}, sideband {}",
                  role_log, transports.size() + raw_ports.size(), plan->guest_mtu,
@@ -1238,8 +1299,11 @@ auto run_role(const RoleOptions& opts) -> int {
         for (std::size_t i = 0; i < vlan_ports.size(); ++i) {
             fds[2 + i] = {.fd = vlan_ports[i]->binding->poll_fd(), .events = POLLIN, .revents = 0};
         }
-        fds[0] = {
-            .fd = sideband ? sideband->fd() : (*listener)->fd(), .events = POLLIN, .revents = 0};
+        fds[0] = {.fd = ether      ? ether->fd()
+                        : sideband ? sideband->fd()
+                                   : listener->fd(),
+                  .events = POLLIN,
+                  .revents = 0};
         fds[1] = {.fd = udp->poll_fd(), .events = POLLIN, .revents = 0};
         for (std::size_t i = 0; i < transports.size(); ++i) {
             fds[i + fixed] = {
@@ -1250,9 +1314,15 @@ auto run_role(const RoleOptions& opts) -> int {
         (*role)->bulk_poll_fds(fds);
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(next_tick - net::VtepClock::now());
-        const int timeout = more || udp->poll_fd() < 0
-                                ? poll_now
-                                : static_cast<int>(std::max<std::int64_t>(0, wait.count()));
+        int timeout = more || udp->poll_fd() < 0
+                          ? poll_now
+                          : static_cast<int>(std::max<std::int64_t>(0, wait.count()));
+        if (ether && !ether->binding().open()) {
+            // Hellos go out on time until helm answers.
+            timeout = std::min<int>(
+                timeout,
+                static_cast<int>(helm::EthernetSidebandBinding::default_hello_interval.count()));
+        }
         if (::poll(fds.data(), fds.size(), timeout) < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1262,9 +1332,18 @@ auto run_role(const RoleOptions& opts) -> int {
         }
         const auto now = net::VtepClock::now();
 
-        if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        if (ether) {
+            // Every pass: frames, and the hello while no session is open.
+            while (endpoint->serve_one(**role, no_wait)) {
+            }
+            if (ether->binding().open() != ether_open) {
+                ether_open = ether->binding().open();
+                std::println(stderr, "{}: helm sideband on {}: {}", role_log, opts.sideband,
+                             ether_open ? "session open" : "session closed");
+            }
+        } else if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
             if (!sideband) {
-                auto accepted = (*listener)->accept(no_wait);
+                auto accepted = listener->accept(no_wait);
                 if (accepted) {
                     sideband = std::move(*accepted);
                     endpoint = std::make_unique<helm::OarEndpoint>(*sideband, link);

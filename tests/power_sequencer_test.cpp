@@ -378,6 +378,23 @@ BOOST_AUTO_TEST_CASE(a_board_init_runs_is_ready_while_its_socket_listens,
     ::close(third);
 }
 
+// The split placement's data card (task 12): the board runs on another
+// card, so there is nothing here to power or watch; the daemon finds it up
+// when its sideband opens.
+BOOST_AUTO_TEST_CASE(a_board_on_the_data_card_is_always_ready,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    std::map<SlotNumber, ProcessSpec> slots;
+    slots.emplace(slot_a, ProcessSpec{});
+    ProcessBackplane backplane{std::move(slots), ProcessSpec{}, grace};
+    BOOST_TEST(backplane.link_ready(slot_a));
+    BOOST_TEST(backplane.set_slot_power(slot_a, true));
+    BOOST_TEST(backplane.set_slot_power(slot_a, false));
+    BOOST_TEST(backplane.link_ready(slot_a));
+    BOOST_TEST(!backplane.slot_pid(slot_a).has_value());
+    // The host is not a board: with no argv it still cannot be started.
+    BOOST_TEST(!backplane.set_host_power(true));
+}
+
 BOOST_AUTO_TEST_CASE(a_stale_ready_file_does_not_count,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     TempDir dir;

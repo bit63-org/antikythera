@@ -405,6 +405,11 @@ struct DaemonConfig {
     // card's running slot, whether it is now the primary. For helm's log.
     std::function<void(const std::expected<CardUpdateResult, PolicyVerdict>&)> on_card_image;
     std::function<void(bool primary)> on_card_kept;
+    // Called on the loop thread for each card_placement record (task 12):
+    // the keeper's verdict, when kept this card's part from its next boot
+    // on, and whether that part reached AkPlacement. For helm's log.
+    std::function<void(PolicyVerdict, std::optional<CardRunAs> next, bool written)>
+        on_card_placement;
     // The boot cache's state (cold-start Requirement 8.2), read on the loop
     // thread at construction and before every publish; boot_cache() hands
     // the newest to other threads. Empty: no boot_cache reports.

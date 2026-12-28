@@ -731,6 +731,24 @@ BOOST_AUTO_TEST_CASE(lifecycle_lines_parse) {
          {"host-power", "host-power sleep", "host-power off now", "host-power off force again"}) {
         BOOST_TEST(parse_error(bad).find("want on|off|cycle|hold") != std::string::npos, bad);
     }
+    // card-placement (task 12): the migration's record.
+    const auto split = std::get<harbor::SendCardPlacement>(
+        action("card-placement 2 split HARBOR-BF2-0 HARBOR-BF2-1"));
+    BOOST_TEST(split.placement_version == 2U);
+    BOOST_TEST((split.placement == ak::proto::CardPlacementKind::split));
+    BOOST_TEST(split.control_serial == "HARBOR-BF2-0");
+    BOOST_TEST(split.data_serial == "HARBOR-BF2-1");
+    const auto back =
+        std::get<harbor::SendCardPlacement>(action("card-placement 3 combined HARBOR-BF2-0"));
+    BOOST_TEST((back.placement == ak::proto::CardPlacementKind::combined));
+    BOOST_TEST(back.data_serial.empty());
+    for (const auto* bad : {"card-placement", "card-placement 1 split A",
+                            "card-placement 1 combined A B", "card-placement 1 both A"}) {
+        BOOST_TEST(parse_error(bad).find("want VERSION combined") != std::string::npos, bad);
+    }
+    BOOST_TEST(parse_error("card-placement 0 combined A").find("non-zero") != std::string::npos);
+    BOOST_TEST(parse_error("card-placement 1 combined 0123456789012345678901234567890123")
+                   .find("at most 32") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(mistakes_are_named) {

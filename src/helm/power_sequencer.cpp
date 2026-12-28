@@ -269,6 +269,12 @@ auto external(const ProcessSpec& spec) -> bool {
     return spec.argv.empty() && !spec.ready_path.empty();
 }
 
+// A board on another card (the split placement's data card): no process
+// here and no socket to watch.
+auto remote(const ProcessSpec& spec) -> bool {
+    return spec.argv.empty() && spec.ready_path.empty();
+}
+
 }  // namespace
 
 auto ProcessBackplane::start(Running& r) -> bool {
@@ -340,6 +346,9 @@ auto ProcessBackplane::set_slot_power(SlotNumber slot, bool on) -> bool {
     if (it == _slots.end()) {
         return false;
     }
+    if (remote(it->second.spec)) {
+        return true;
+    }
     if (on) {
         return start(it->second);
     }
@@ -350,6 +359,9 @@ auto ProcessBackplane::set_slot_power(SlotNumber slot, bool on) -> bool {
 auto ProcessBackplane::link_ready(SlotNumber slot) -> bool {
     const auto it = _slots.find(slot);
     std::error_code ec;
+    if (it != _slots.end() && remote(it->second.spec)) {
+        return true;  // up once its sideband opens, which attach() finds
+    }
     if (it != _slots.end() && external(it->second.spec)) {
         auto& r = it->second;
         std::ifstream in{_proc_net_unix, std::ios::binary};

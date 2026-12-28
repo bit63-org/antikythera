@@ -157,6 +157,11 @@
 //                        reads its outcome: helm refuses all but `on` with
 //                        conflict while VMs run, unless forced (drain
 //                        first; bluefield2-control-card Requirement 8.4)
+//   card-placement VERSION combined CONTROL | split CONTROL DATA
+//                        a signed card_placement (link record 26): the
+//                        cards by serial; helm keeps it and applies it at
+//                        the card's next boot (bluefield2-control-card
+//                        Requirement 8.2, task 12). No outcome comes back
 //   decommission SEQ     the signed decommission (server-provisioning
 //                        Requirement 5): helm sanitizes, reports and forgets
 //                        its identity
@@ -195,6 +200,7 @@
 #include <vector>
 
 #include "helm/mailbox.hpp"
+#include "proto/card_placement.hpp"
 #include "proto/boot_image.hpp"
 #include "proto/host_lifecycle.hpp"
 #include "proto/power_policy.hpp"
@@ -363,6 +369,12 @@ struct SendPowerPolicy {
 struct SendDecommission {
     std::uint64_t seq{0};
 };
+struct SendCardPlacement {
+    std::uint64_t placement_version{0};
+    proto::CardPlacementKind placement{proto::CardPlacementKind::combined};
+    std::string control_serial;
+    std::string data_serial;  // empty unless split
+};
 struct SendHostPower {
     proto::HostPowerAction action{proto::HostPowerAction::on};
     bool force{false};
@@ -392,8 +404,8 @@ using Action =
     std::variant<SendCommand, SendMapUpdate, SendGroupPolicy, SendTunnelPeers, SendVpcConfig,
                  SendGroupMembers, SendInstanceMetadata, SendSecurityPolicy, SendEdgeMapping,
                  IssueCredential, SendRevocations, SendFrameNotice, SendBootImage, SendPowerPolicy,
-                 SendDecommission, SendHostPower, ExpectOutcome, WaitReport, SleepFor, WaitFile,
-                 WaitReconnect>;
+                 SendDecommission, SendHostPower, SendCardPlacement, ExpectOutcome, WaitReport,
+                 SleepFor, WaitFile, WaitReconnect>;
 
 // One script line: an action, nothing (blank or comment), or a message
 // saying what is wrong with it.

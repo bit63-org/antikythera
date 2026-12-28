@@ -19,6 +19,9 @@
 #include <vector>
 
 #include "helm/card_placement.hpp"
+#include "helm/flash.hpp"
+#include "helm/sealed_store.hpp"
+#include "helm/store_anchor.hpp"
 #include "test_support.hpp"
 
 namespace helm = ak::helm;
@@ -127,6 +130,32 @@ BOOST_AUTO_TEST_CASE(only_newer_verified_records_for_this_server) {
     BOOST_TEST(k.current()->placement_version == 5U);
     helm::CardPlacementKeeper none{server, proto::identity_text("MT0001"), nullptr, nullptr, &efi};
     BOOST_TEST((none.offer(p, frame(p)) == PolicyVerdict::bad_signature));
+}
+
+// Task 12: a new placement may name a new data card, so keeping one
+// forgets every data card key helm pinned; other objects stay.
+BOOST_AUTO_TEST_CASE(a_new_placement_forgets_the_pinned_data_card_keys) {
+    const Verifier v;
+    helm::MemoryFlash flash{64 * 1024};
+    auto anchor = helm::SoftwareStoreAnchor::ephemeral();
+    BOOST_REQUIRE(anchor.has_value());
+    auto store = helm::SealedStore::open(flash, **anchor);
+    BOOST_REQUIRE(store.has_value());
+    const std::vector<std::byte> key(32, std::byte{7});
+    BOOST_REQUIRE(store->put("helm.sideband-pin.1", key).has_value());
+    BOOST_REQUIRE(store->put("helm.sideband-pin.2", key).has_value());
+    BOOST_REQUIRE(store->put("helm.other", key).has_value());
+    helm::CardPlacementKeeper k{server, proto::identity_text("MT0001"), &*store, &v, nullptr};
+    const auto p = record(1, proto::CardPlacementKind::split, "MT0001", "MT0002");
+    BOOST_TEST((k.offer(p, frame(p)) == PolicyVerdict::kept));
+    BOOST_TEST(!store->contains("helm.sideband-pin.1"));
+    BOOST_TEST(!store->contains("helm.sideband-pin.2"));
+    BOOST_TEST(store->contains("helm.other"));
+    BOOST_TEST(store->contains(helm::card_placement_object));
+    // A refused record forgets nothing.
+    BOOST_REQUIRE(store->put("helm.sideband-pin.1", key).has_value());
+    BOOST_TEST((k.offer(p, frame(p)) == PolicyVerdict::stale));
+    BOOST_TEST(store->contains("helm.sideband-pin.1"));
 }
 
 BOOST_AUTO_TEST_CASE(a_failed_variable_write_is_counted) {

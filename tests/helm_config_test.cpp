@@ -562,6 +562,35 @@ BOOST_AUTO_TEST_CASE(card_directives_parse) {
                         "card-slots without card-efivars and store"));
 }
 
+// Task 12: the split placement's card port and this card's sideband key.
+BOOST_AUTO_TEST_CASE(split_sideband_parses) {
+    const std::string bf2 =
+        "profile bluefield2\nstore /s\nstore-anchor /a\nmailbox-link pf0vf0\n"
+        "http-boot pf0hpf\nhttp-boot-mac 02:00:5e:10:00:0a\ncard-facts /etc/ak/card.facts\n"
+        "card-restriction /etc/ak/card.restriction\n"
+        "bmc-redfish 10.0.0.2:443\n"
+        "bmc-pin sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    const std::string efi = "card-efivars /sys/firmware/efi/efivars\n";
+    auto c = helm::parse_helm_config(base + bf2 + efi +
+                                     "split-sideband p1\nsideband-key /var/lib/ak/sideband.key\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST(*c->split_sideband == "p1");
+    BOOST_TEST(c->sideband_key->string() == "/var/lib/ak/sideband.key");
+    const auto plain = helm::parse_helm_config(base + bf2);
+    BOOST_REQUIRE(plain.has_value());
+    BOOST_TEST(!plain->split_sideband.has_value());
+    BOOST_TEST(contains(error_of(base + bf2 + efi + "split-sideband p1\n"),
+                        "split-sideband without card-efivars and sideband-key"));
+    BOOST_TEST(contains(error_of(base + bf2 + "split-sideband p1\nsideband-key /k\n"),
+                        "split-sideband without card-efivars and sideband-key"));
+    BOOST_TEST(contains(error_of(base + bf2 + efi + "sideband-key /k\n"),
+                        "sideband-key without split-sideband"));
+    BOOST_TEST(contains(error_of(base + bf2 + efi + "split-sideband p1\nsideband-key k\n"),
+                        "sideband-key must be an absolute path"));
+    BOOST_TEST(contains(error_of(base + "split-sideband p1\nsideband-key /k\n"),
+                        "split-sideband with profile harbor"));
+}
+
 // dpu-profiles tasks 3-5 and bluefield2-control-card tasks 3-4: a
 // BlueField-2's host is powered through its BMC, talks to helm in frames
 // and boots by HTTP Boot from helm; each piece is required.

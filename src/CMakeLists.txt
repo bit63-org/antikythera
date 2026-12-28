@@ -616,7 +616,7 @@ install(TARGETS ak-image-pack RUNTIME DESTINATION bin)
 add_library(ak_image_sign hull/image_sign.cpp)
 add_library(ak::image_sign ALIAS ak_image_sign)
 target_link_libraries(ak_image_sign
-  PUBLIC ak::hull ak::proto PRIVATE ak::objstore ak::warnings ak::hardening)
+  PUBLIC ak::hull ak::proto PRIVATE ak::card ak::objstore ak::warnings ak::hardening)
 option(AK_ZSTD "Decode zstd-compressed service VM roots in ak-image-sign" ON)
 set(AK_HAS_ZSTD OFF CACHE INTERNAL "libzstd found")
 # The target found is GLOBAL so image_sign_test can compress its fixtures
@@ -651,6 +651,13 @@ add_executable(ak-image-sign hull/image_sign_main.cpp)
 target_link_libraries(ak-image-sign
   PRIVATE ak::image_sign ak::objstore ak::proto ak::warnings ak::hardening)
 install(TARGETS ak-image-sign RUNTIME DESTINATION bin)
+# Builds an unsigned model profile from models/<name>/, checking each
+# section with the reader that will read it
+# (.kiro/specs/host-model-profiles/ task 4).
+add_executable(ak-model-profile hull/model_profile_main.cpp)
+target_link_libraries(ak-model-profile
+  PRIVATE ak::image_sign ak::proto ak::warnings ak::hardening)
+install(TARGETS ak-model-profile RUNTIME DESTINATION bin)
 
 # The S3 client behind image volumes and snapshots: HTTP/1.1 range GETs,
 # HEADs and PUTs over TCP or TLS with Signature V4 (oar-blk task 11,

@@ -40,10 +40,21 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
   frame's transport without a `mailbox` line; the line leaves
   `hull.conf` (kept as a refusal with a message for old files).
   _Requirements: 4.3_
-- [ ] 4. `ak-model-profile` (build and check a profile from
+- [x] 4. `ak-model-profile` (build and check a profile from
   `models/<name>/`), `ak-image-sign --signed-bytes profile` /
   `--sig-profile` / verify; `models/` with harbor's models first.
   _Requirements: 2.5_
+  - Done. `ak-model-profile --release N --key-id K models/<name> OUT`
+    writes `OUT/profile.unsigned`; a directory holding that file is a
+    profile directory to `ak-image-sign`, which signs it into
+    `OUT/profile` and prints its SHA-256. Both check the hull section
+    with `parse_host_config` and the card section with
+    `parse_init_config`; the helm section is text-checked only until
+    task 6 decides what it holds.
+  - `models/harbor-kvm` only: harbor's bf2 case boots over HTTP with
+    `server-id mailbox`, which profiles cannot do before task 7, and
+    the other harbor allow-lists are generated per run (task 10 moves
+    them here).
 - [ ] 5. helm: `boot_image` takes the profile digest; fetch
   `v1/profiles/<digest>`, verify, write frame v4 and the profile into
   the boot function's and the boot disk's partition.

@@ -12,7 +12,9 @@
 #include <bit>
 #include <cerrno>
 #include <cstddef>
+#include <cstring>
 #include <iterator>
+#include <string>
 #include <utility>
 
 #include "hull/device_inventory.hpp"
@@ -42,9 +44,15 @@ public:
     [[nodiscard]] auto add_window(std::uint32_t window, const fs::path& file, std::uint64_t size)
         -> bool override {
         const auto at = window_address(window);
-        return _vmm->api()
-            .add_ivshmem(window_device_id(window), file, size, at.segment, at.device)
-            .has_value();
+        const auto r =
+            _vmm->api().add_ivshmem(window_device_id(window), file, size, at.segment, at.device);
+        if (!r) {
+            _failure = "add-ivshmem " + file.string() + " (" + std::to_string(size) +
+                       " bytes) at " + std::to_string(at.segment) + ":" +
+                       std::to_string(at.device) + ": " + describe(r.error());
+            return false;
+        }
+        return true;
     }
 
     [[nodiscard]] auto remove_window(std::uint32_t window) -> bool override {
@@ -52,8 +60,14 @@ public:
     }
 
     [[nodiscard]] auto set_memlock(std::uint64_t bytes) -> bool override {
-        return _vmm->set_memlock(bytes);
+        if (!_vmm->set_memlock(bytes)) {
+            _failure = "memlock " + std::to_string(bytes) + " bytes: " + std::strerror(errno);
+            return false;
+        }
+        return true;
     }
+
+    [[nodiscard]] auto last_failure() const -> std::string override { return _failure; }
 
     [[nodiscard]] auto notify_set(std::uint32_t slot, int fd) -> bool override {
         return _vmm->api().notify_set(proto::storage_vm_notify_id, slot, fd).has_value();
@@ -77,6 +91,7 @@ public:
     [[nodiscard]] auto wait() -> std::expected<int, int> override { return _vmm->wait(); }
 
 private:
+    std::string _failure;
     std::unique_ptr<VmmHandle> _vmm;
     fs::path _socket;
     std::vector<HelmFunction> _functions;
@@ -452,6 +467,7 @@ auto StorageVmSupervisor::add(Vm& v, Window& w) -> bool {
     // The limit first: the VMM pins a window's pages as it maps it.
     if (!v.vm->set_memlock(memlock_for(v, missing))) {
         ++_stats.window_failures;
+        _window_failure = v.vm->last_failure();
         return false;
     }
     std::vector<std::size_t> added;
@@ -461,6 +477,7 @@ auto StorageVmSupervisor::add(Vm& v, Window& w) -> bool {
         }
         if (!v.vm->add_window(w.ids[i], w.zones[i].file, w.zones[i].size)) {
             ++_stats.window_failures;
+            _window_failure = "window " + std::to_string(w.ids[i]) + ": " + v.vm->last_failure();
             for (const auto j : added) {
                 if (v.vm->remove_window(w.ids[j])) {
                     w.in_vm[j] = false;

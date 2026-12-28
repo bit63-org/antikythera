@@ -59,8 +59,8 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <string_view>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -179,6 +179,9 @@ public:
     }
     // RLIMIT_MEMLOCK of the VMM.
     [[nodiscard]] virtual auto set_memlock(std::uint64_t bytes) -> bool = 0;
+    // Why the last add_window or set_memlock failed (the VMM's reason or
+    // the error), for hull-agent's log; empty if nothing says.
+    [[nodiscard]] virtual auto last_failure() const -> std::string { return {}; }
     // The VMM's GID, which the tenants' memory files are shared with.
     [[nodiscard]] virtual auto gid() const noexcept -> gid_t = 0;
     [[nodiscard]] virtual auto vsock_socket() const -> std::filesystem::path = 0;
@@ -366,6 +369,9 @@ public:
     };
     [[nodiscard]] auto take_launches() -> std::vector<LaunchAttempt>;
     [[nodiscard]] auto stats() const noexcept -> const StorageVmStats& { return _stats; }
+    // What the last refused window (open_window's WindowError::vmm) ran
+    // into: the step, the window and the VMM's reason.
+    [[nodiscard]] auto last_window_failure() const -> const std::string& { return _window_failure; }
 
     auto set_clock(std::function<Clock::time_point()> now) -> void { _now = std::move(now); }
 
@@ -411,6 +417,7 @@ private:
     std::deque<StorageVmEvent> _events;
     std::vector<LaunchAttempt> _launches;
     StorageVmStats _stats;
+    std::string _window_failure;
     std::function<Clock::time_point()> _now{[] { return Clock::now(); }};
 };
 

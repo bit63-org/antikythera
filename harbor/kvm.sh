@@ -19,6 +19,13 @@
 #         storage net virtio-net 00:06.0 } to storage VM 1
 #                     (.kiro/specs/storage-vm-nvme/ task 13), the NIC on
 #                     a user network of its own, 10.0.3.0/24
+#         khold drive QEMU nvme 00:07.0  } build --service-vms only: the
+#         khold net   virtio-net 00:08.0 } khold service VM's, its NIC on
+#                     10.0.3.0/24 with the node's hold port forwarded to
+#                     L0's 127.0.0.1:17460
+#         S3 drive    QEMU nvme 00:09.0  } and the S3 service VM's, its NIC
+#         S3 net      virtio-net 00:0a.0 } on 10.0.4.0/24
+#                     (.kiro/specs/hull-host-agent/ task 12f)
 #
 # Commands (all take --run DIR, default harbor/.run/kvm):
 #
@@ -30,6 +37,7 @@
 #                 [--seat-memory MIB] [--mem SIZE] [--cpus N]
 #                 [--storage-vm [--storage-vm-cpus LIST]
 #                  [--storage-vm-memory MIB]]
+#                 [--service-vms --kythira SRC --kythira-nodes DIR]
 #       everything L1 boots: a throwaway PKI and the helm guest's
 #       helm.conf (controller 10.0.2.2:7443), the helm guest image
 #       (hull/build-helm-guest.sh) with its descriptor signed by the image
@@ -42,7 +50,23 @@
 #       signed with the same image key, hull.conf's storage-vm lines with
 #       L1's NVMe drive and second NIC passed to it, the relay in the hull image and the
 #       image in both slots; L1 grows to 8G and 6 vCPUs unless --mem and
-#       --cpus say otherwise
+#       --cpus say otherwise.
+#       --service-vms instead adds a storage host's two service VMs
+#       (hull-host-agent task 12f), from kythira's real images: SRC is a
+#       kythira checkout and DIR holds its khold_node and s3_gateway_node
+#       (its Metal Module run's service-vm-nodes). The init and the TPM key
+#       provider are compiled from SRC, and SRC's images/uki/build.sh
+#       builds the khold image (with --bin-dir's ak-khold, trusting this
+#       run's storage CA, its helm slot 1 vsock:1057) and the S3 one
+#       (booting from a boot node at 10.0.4.2:9443 nobody serves); each is
+#       packed with ak-image-pack --kind service-vm --service and signed
+#       with the image key, and goes in both slots. hull.conf gets the
+#       allow-list (both drives and NICs, a TPM range for the S3 VM) and
+#       reads its server from a version 3 provisioning frame baked into
+#       the image (harbor/akpv_frame.py: server 7 with the two service-vm
+#       lines), which hull-init measures into PCR 15: a kvm host has no
+#       boot function to carry helm's. Needs ak-khold and
+#       ak-test-controller in --bin-dir, g++-14 and libboost-json-dev
 #   install       boot the installer against a blank helm disk: it writes
 #                 both slots and the ak-helm-a/b entries and powers off;
 #                 then the VM's firmware gets its Secure Boot keys
@@ -57,7 +81,24 @@
 #                 helm connected to the mailbox; with --storage-vm also
 #                 storage VM 1's image matched, booted under Cloud
 #                 Hypervisor with the drive, oar-blk serving inside it
-#                 and its heartbeat reaching hull; then down
+#                 and its heartbeat reaching hull; with --service-vms
+#                 the service VM case below instead of the storage VM's;
+#                 then down
+#
+# The service VM case (smoke after build --service-vms): ak-test-controller
+# on L0's 127.0.0.1:7443 answers helm's certificate request with this
+# run's storage CA, and on L1's console hull-init reads and measures the
+# frame and hull-agent starts both VMs from their slot images. The khold
+# VM's init takes the host from hull's frame, formats its drive and
+# starts ak-khold, whose certificate comes from the controller through
+# helm over the vsock sideband; then the node serves TLS on its hold port
+# with it, checked from L0 against the storage CA, and its heartbeat
+# reaches hull. The S3 VM's init reads the same frame and quotes hull's
+# PCRs through hull's TPM proxy (its PCR 15 must be the one hull-init
+# left), then tries to enroll with kythira metal, which needs metal's
+# helm driver (metal-host-lifecycle task 16) to take an antikythera host's
+# PCR 15 and cannot succeed yet: it never beats, so hull fences it and
+# starts it again, which the case checks too.
 #
 # Needs /dev/kvm on L0 with nested virtualization (harbor/check-host.sh):
 # without it L1 runs on TCG, which boots hull but cannot run its guests.
@@ -74,6 +115,11 @@ install_timeout_s="${KVM_INSTALL_TIMEOUT_S:-900}"
 # antikythera's vendor GUID (helm/card_placement.hpp) owns the enrolled keys.
 key_owner="3c5e1a7d-8b42-4f6e-a1d9-5b0c7e2f9a14"
 control_mac="52:54:00:4b:00:03"
+# The service VM case (task 12f): the controller helm.conf names (L0's
+# loopback is 10.0.2.2 on QEMU's user network) and the khold node's hold
+# port forwarded to L0.
+svc_controller_port=7443
+khold_hold_port=17460
 
 args=()
 while [[ $# -gt 0 ]]; do
@@ -133,9 +179,86 @@ cmd_keys() {
         "$(ed25519_hex "${keys}/image.pem")" "$(ed25519_hex "${keys}/controller.pem")"
 }
 
+# The two service VM images (build --service-vms; hull-host-agent task
+# 12f), built by kythira's own images/uki/build.sh from the kythira
+# checkout $4 with its node binaries in $5, then packed and signed as the
+# release would; also the provisioning frame naming them. $1 is the build
+# tree's src/, $2 the Linux tree, $3 the jobs.
+build_service_vms() {
+    local bin_dir="$1" linux="$2" jobs="$3" kythira="$4" nodes="$5" pki="${run}/pki" cxx=g++-14
+    command -v "${cxx}" >/dev/null || die "${cxx} not found (the kythira init is C++23)"
+    # The storage CA the controller answers khold's request from, and the
+    # CA the S3 image trusts boot nodes by (nothing serves one here).
+    if [[ ! -f "${pki}/storage-ca.pem" ]]; then
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
+            -subj "/CN=harbor kvm storage CA" -keyout "${pki}/storage-ca.key" \
+            -out "${pki}/storage-ca.pem" 2>/dev/null
+        chmod 0600 "${pki}/storage-ca.key"
+    fi
+    local kb="${run}/kythira-bin"
+    mkdir -p "${kb}"
+    # As kythira's Metal Module service-vm and khold-vm jobs build them:
+    # header-only kythira code against the system's Boost.JSON and OpenSSL.
+    "${cxx}" -std=c++23 -O2 -I"${kythira}/include" -I"${kythira}/generated" \
+        -I"${kythira}/services/metal/include" -DKYTHIRA_HAS_OPENSSL \
+        "${kythira}/services/metal/cmd/metal_image/main.cpp" -o "${kb}/kythira-metal-image" \
+        -lboost_json -lssl -lcrypto
+    "${cxx}" -std=c++23 -O2 -fPIC -shared -fvisibility=hidden -I"${kythira}/include" \
+        -I"${kythira}/generated" -I"${kythira}/services/metal/include" \
+        "${kythira}/services/metal/cmd/metal_tpm_provider/provider.cpp" \
+        -o "${kb}/kythira-metal-tpm.so" -lcrypto -Wl,--exclude-libs,ALL -Wl,-Bsymbolic
+    install -m 0755 "${nodes}/khold_node" "${nodes}/s3_gateway_node" "${kb}/"
+
+    # khold: ak-khold over khold_node, its settings matching helm.conf's
+    # slot 1 line; the controller key is any Ed25519 key (no khold
+    # controller signs layouts here).
+    cat >"${run}/khold.env" <<ENV
+KYTHIRA_KHOLD_CONTROLLER_KEYS=1:$(ed25519_hex "${keys}/controller.pem")
+KYTHIRA_KHOLD_VM_ADDR=20
+KYTHIRA_KHOLD_VM_HELM_ADDR=8
+KYTHIRA_KHOLD_VM_EID=30
+KYTHIRA_KHOLD_VM_HELM_EID=10
+KYTHIRA_KHOLD_VM_LINK_MBPS=1000
+KYTHIRA_KHOLD_BIND=0.0.0.0
+KYTHIRA_LOG_LEVEL=info
+ENV
+    local uki="${kythira}/services/metal/images/uki/build.sh"
+    "${uki}" --image service_vm --service-vm khold --init "${kb}/kythira-metal-image" \
+        --ca "${pki}/storage-ca.pem" --service "${kb}/khold_node" --ak-khold "${bin_dir}/ak-khold" \
+        --service-env "${run}/khold.env" --kernel-src "${linux}" --out "${run}/svc-khold" -j "${jobs}"
+    "${uki}" --image service_vm --service-vm s3_storage --init "${kb}/kythira-metal-image" \
+        --ca "${pki}/ca.pem" --service "${kb}/s3_gateway_node" --provider "${kb}/kythira-metal-tpm.so" \
+        --boot-url "https://10.0.4.2:9443" --kernel-src "${linux}" --out "${run}/svc-s3" -j "${jobs}"
+    local svc dir descriptors
+    for svc in khold s3_storage; do
+        dir="${run}/svc-khold"
+        [[ "${svc}" == s3_storage ]] && dir="${run}/svc-s3"
+        rm -rf "${dir}/packed"
+        mkdir -p "${dir}/packed"
+        "${bin_dir}/ak-image-pack" --host --out "${dir}/packed" --image-version 1 \
+            --signing-key-id 1 --kind service-vm --service "${svc}" "${dir}/service-vm.raw" >/dev/null
+        descriptors=("${dir}"/packed/*/descriptor.unsigned)
+        [[ ${#descriptors[@]} -eq 1 && -f "${descriptors[0]}" ]] ||
+            die "ak-image-pack wrote no ${svc} descriptor"
+        cp "${descriptors[0]}" "${dir}/service-vm.raw.akhi.raw"
+        sign_descriptor "${dir}/service-vm.raw.akhi.raw" "${keys}/image.pem"
+    done
+
+    # The host's layout as kythira's registry renders it: one VM a CPU and
+    # a 1 GiB page each, its drive by the serial l1_args gives it, its NIC
+    # a whole port.
+    cat >"${run}/layout" <<LAYOUT
+service-vm khold cpus 2 mem 1024M drives akkholddrive0 net port 0000:00:08.0
+service-vm s3_storage cpus 3 mem 1024M drives aks3drive0 net port 0000:00:0a.0
+LAYOUT
+    python3 -I "${REPO_DIR}/harbor/akpv_frame.py" --server-id 7 --boot-epoch 1 \
+        --layout "${run}/layout" --out "${run}/provisioning"
+}
+
 cmd_build() {
     local bin_dir="" linux="" jobs seat_cpus="1" seat_memory=1024 mem="" cpus=""
     local storage_vm=0 sv_cpus="2,3,4" sv_memory=2048
+    local service_vms=0 kythira="" kythira_nodes=""
     jobs="$(nproc)"
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -149,6 +272,9 @@ cmd_build() {
             --storage-vm) storage_vm=1; shift ;;
             --storage-vm-cpus) sv_cpus="$2"; shift 2 ;;
             --storage-vm-memory) sv_memory="$2"; shift 2 ;;
+            --service-vms) service_vms=1; shift ;;
+            --kythira) kythira="$2"; shift 2 ;;
+            --kythira-nodes) kythira_nodes="$2"; shift 2 ;;
             *) die "build: unknown argument: $1" ;;
         esac
     done
@@ -158,10 +284,19 @@ cmd_build() {
     local b
     local bins=(hull-init hull-agent ak-host-install ak-card-init ak-helm ak-image-pack)
     ((storage_vm)) && bins+=(ak-storage-vm ak-storage-relay)
+    if ((service_vms)); then
+        ((storage_vm)) && die "build: --storage-vm and --service-vms are separate cases"
+        [[ -f "${kythira}/services/metal/images/uki/build.sh" ]] ||
+            die "build: --service-vms needs --kythira SRC, a kythira checkout"
+        for b in khold_node s3_gateway_node; do
+            [[ -f "${kythira_nodes}/${b}" ]] || die "build: --kythira-nodes has no ${b}"
+        done
+        bins+=(ak-khold ak-test-controller)
+    fi
     for b in "${bins[@]}"; do
         [[ -f "${bin_dir}/${b}" ]] || die "${bin_dir}/${b} not built"
     done
-    if ((storage_vm)); then
+    if ((storage_vm || service_vms)); then
         mem="${mem:-8G}"
         cpus="${cpus:-6}"
     else
@@ -217,6 +352,10 @@ audit-log /run/helm-audit.log
 master-key ephemeral
 mailbox-vsock 1024
 CONF
+    # The khold service VM's sideband: hull joins vsock port 1056 + khold
+    # (1) to the VM's 2050. Bus addresses and EIDs as the khold image's
+    # service.env below says (helm's first).
+    ((service_vms)) && printf 'slot 1 vsock:1057 8 20 10 30\n' >>"${etc}/helm.conf"
     # The control port, by the MAC L1's QEMU gives it, on QEMU's user
     # network with L0 at 10.0.2.2.
     printf 'link %s ctl0\naddress ctl0 10.0.2.15/24 via 10.0.2.2\n' "${control_mac}" \
@@ -239,6 +378,16 @@ CONF
             --storage-vm-descriptor "${run}/storage-vm/storage-vm.raw.akhi.raw")
     fi
 
+    # --- the service VM images (--service-vms) ------------------------------
+    local installer_svc=()
+    if ((service_vms)); then
+        build_service_vms "${bin_dir}" "${linux}" "${jobs}" "${kythira}" "${kythira_nodes}"
+        installer_svc=(--service-vm khold "${run}/svc-khold/service-vm.raw"
+            "${run}/svc-khold/service-vm.raw.akhi.raw"
+            --service-vm s3_storage "${run}/svc-s3/service-vm.raw"
+            "${run}/svc-s3/service-vm.raw.akhi.raw")
+    fi
+
     # --- the hull image ----------------------------------------------------
     local db="${run}/db"
     if [[ ! -f "${db}.crt" ]]; then
@@ -247,8 +396,13 @@ CONF
     fi
     # The helm disk and the control port at fixed addresses on L1's root
     # bus (cmd_up), each alone in its IOMMU group.
+    local server_id_line="server-id cmdline" image_frame=() isolate=""
+    if ((service_vms)); then
+        server_id_line="server-id file /etc/hull/provisioning"
+        image_frame=(--provisioning "${run}/provisioning")
+    fi
     cat >"${run}/hull.conf" <<CONF
-server-id cmdline
+${server_id_line}
 profile kvm
 helm-guest cpus ${seat_cpus} memory ${seat_memory}
 helm-control-port pci 0000:00:03.0
@@ -266,13 +420,30 @@ storage-vm-net 1 pci 0000:00:06.0 address 10.0.3.15/24 gateway 10.0.3.2
 CONF
         pages=$((pages + (sv_memory + 1023) / 1024))
     fi
+    if ((service_vms)); then
+        # Both VMs' drives and NICs (l1_args), each alone in its IOMMU
+        # group on the root bus; the S3 VM's TPM range apart from helm's.
+        cat >>"${run}/hull.conf" <<CONF
+tpm-proxy /dev/tpmrm0 nv-range 0x01c10000-0x01c100ff
+service-vm-drive pci 0000:00:07.0
+service-vm-drive pci 0000:00:09.0
+service-vm-net port 0000:00:08.0
+service-vm-net port 0000:00:0a.0
+service-vm-tpm nv-range 0x01c20000-0x01c200ff
+CONF
+        pages=$((pages + 2))
+        # The layout's CPUs (2 for khold, 3 for S3) must be isolated:
+        # hull gives a service VM only isolated CPUs no seat holds.
+        isolate=" isolcpus=2-3"
+    fi
     "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --out "${run}/kernel-hull" --variant hull \
         --build -j "${jobs}"
     head -c 4096 /dev/zero >"${run}/guest-firmware"
     "${REPO_DIR}/hull/build-image.sh" --bin-dir "${bin_dir}" \
         --kernel "${run}/kernel-hull/arch/x86/boot/bzImage" --hull-conf "${run}/hull.conf" \
         --guest-firmware "${run}/guest-firmware" --key "${db}.key" --cert "${db}.crt" \
-        --cmdline-extra "hugepages=${pages} hull.server_id=7" --vmm-stderr --out "${run}/hull-image"
+        --cmdline-extra "hugepages=${pages} hull.server_id=7${isolate}" --vmm-stderr \
+        "${image_frame[@]+"${image_frame[@]}"}" --out "${run}/hull-image"
 
     # --- the installer -----------------------------------------------------
     "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --out "${run}/kernel-installer" \
@@ -280,7 +451,9 @@ CONF
     "${REPO_DIR}/hull/build-installer.sh" --bin-dir "${bin_dir}" \
         --hull-image-dir "${run}/hull-image" --helm-guest "${run}/helm-guest/helm-guest.raw" \
         --helm-guest-descriptor "${run}/helm-guest/helm-guest.raw.akhi.raw" \
-        "${installer_sv[@]+"${installer_sv[@]}"}" --out "${run}/installer" --initramfs-only
+        "${installer_sv[@]+"${installer_sv[@]}"}" "${installer_svc[@]+"${installer_svc[@]}"}" \
+        --out "${run}/installer" --initramfs-only
+    ((service_vms)) && install -m 0755 "${bin_dir}/ak-test-controller" "${run}/ak-test-controller"
 
     local qemu accel="tcg" fw_code fw_vars
     qemu="$(qemu_bin)"
@@ -295,6 +468,7 @@ CONF
         printf 'KVM_FW_CODE=%q\nKVM_FW_VARS=%q\n' "${fw_code}" "${fw_vars}"
         printf 'KVM_MEM=%q\nKVM_CPUS=%q\n' "${mem}" "${cpus}"
         printf 'KVM_STORAGE_VM=%q\n' "${storage_vm}"
+        printf 'KVM_SERVICE_VMS=%q\n' "${service_vms}"
     } >"$(env_file)"
     log "kvm mode built in ${run} (L1 on ${accel})"
 }
@@ -341,6 +515,20 @@ l1_args() {
             -netdev "user,id=sv1n,net=10.0.3.0/24,restrict=on"
             -device "virtio-net-pci,netdev=sv1n,bus=pcie.0,addr=0x6,disable-legacy=on,iommu_platform=on")
     fi
+    if [[ "${KVM_SERVICE_VMS:-0}" == 1 ]]; then
+        # The service VMs' drives and NICs (task 12f), passed through by
+        # VFIO as the storage VM's are. The khold node's hold port is
+        # forwarded to L0 for the TLS check; the S3 network reaches
+        # nothing.
+        a+=(-drive "file=${run}/khold-drive.img,format=raw,if=none,id=svkd"
+            -device "nvme,serial=akkholddrive0,drive=svkd,bus=pcie.0,addr=0x7"
+            -netdev "user,id=svkn,net=10.0.3.0/24,restrict=on,hostfwd=tcp:127.0.0.1:${khold_hold_port}-10.0.3.15:7460"
+            -device "virtio-net-pci,netdev=svkn,bus=pcie.0,addr=0x8,disable-legacy=on,iommu_platform=on"
+            -drive "file=${run}/s3-drive.img,format=raw,if=none,id=svsd"
+            -device "nvme,serial=aks3drive0,drive=svsd,bus=pcie.0,addr=0x9"
+            -netdev "user,id=svsn,net=10.0.4.0/24,restrict=on"
+            -device "virtio-net-pci,netdev=svsn,bus=pcie.0,addr=0xa,disable-legacy=on,iommu_platform=on")
+    fi
     a+=(
         -display none -no-reboot -monitor none
         -serial "file:${run}/console.log"
@@ -379,6 +567,10 @@ cmd_install() {
     rm -f "${run}/helm-disk.img" "${run}/storage-drive.img" "${run}/console.log"
     truncate -s 10G "${run}/helm-disk.img"
     [[ "${KVM_STORAGE_VM:-0}" == 1 ]] && truncate -s 1G "${run}/storage-drive.img"
+    if [[ "${KVM_SERVICE_VMS:-0}" == 1 ]]; then
+        rm -f "${run}/khold-drive.img" "${run}/s3-drive.img"
+        truncate -s 1G "${run}/khold-drive.img" "${run}/s3-drive.img"
+    fi
     cp "${KVM_FW_VARS}" "${run}/vars.fd"
     local a=()
     mapfile -t a < <(l1_args install)
@@ -432,7 +624,7 @@ cmd_up() {
 
 cmd_down() {
     local p
-    for p in l1 swtpm; do
+    for p in l1 swtpm svc-controller; do
         if pid_running "${p}"; then
             kill "$(cat "${run}/${p}.pid")" 2>/dev/null || true
         fi
@@ -452,7 +644,12 @@ smoke_exit() {
         # log can push the one that says why out of the tail.
         log "L1 console, every hull and storage relay line:"
         tr -d '\r' <"${run}/console.log" |
-            grep -aoE "(hull-init|hull-agent|ak-storage-relay): .*" | head -n 200 || true
+            grep -aoE "(hull-init|hull-agent|ak-storage-relay|kythira-metal-image|ak-khold): .*" |
+            head -n 300 || true
+        if [[ -f "${run}/svc-controller.log" ]]; then
+            log "controller log, last 40 lines:"
+            tail -n 40 "${run}/svc-controller.log" || true
+        fi
         log "L1 console, last 300 lines:"
         tr -d '\r' <"${run}/console.log" | grep -av "Could not get VFIO IRQ info" | tail -n 300
     fi
@@ -465,6 +662,7 @@ cmd_smoke() {
         die "smoke needs /dev/kvm with nested virtualization: L1's hull runs Cloud Hypervisor"
     trap smoke_exit EXIT
     cmd_install
+    [[ "${KVM_SERVICE_VMS:-0}" == 1 ]] && svc_controller_start
     cmd_up
     local pcr11
     pcr11="$(cat "${run}/hull-image/pcr11")"
@@ -496,7 +694,129 @@ cmd_smoke() {
         wait_console "hull-agent: storage VM 1 heartbeat"
         log "ok: its heartbeat reaches hull"
     fi
+    [[ "${KVM_SERVICE_VMS:-0}" == 1 ]] && smoke_service_vms
     log "kvm smoke passed"
+}
+
+# --- the service VM case (hull-host-agent task 12f) --------------------------
+
+# ak-test-controller on L0's 127.0.0.1:7443, the controller helm.conf
+# names, with the run's PKI and controller key: it answers helm's first
+# certificate request (the khold VM's, through helm) from the storage CA,
+# then keeps the link up until the case is done.
+svc_controller_start() {
+    printf '%s\n' "issue-role-certificate ${run}/pki/storage-ca.pem ${run}/pki/storage-ca.key" \
+        "wait-file ${run}/svc.done" >"${run}/svc-controller.script"
+    rm -f "${run}/svc.done"
+    "${run}/ak-test-controller" --listen "127.0.0.1:${svc_controller_port}" \
+        --ca "${run}/pki/ca.pem" --cert "${run}/pki/controller.pem" \
+        --key "${run}/pki/controller.key" --signing-key "${keys}/controller.pem" --key-id 1 \
+        --server-id 7 --client-name server-7 --timeout 1200 \
+        --script "${run}/svc-controller.script" >"${run}/svc-controller.log" 2>&1 &
+    printf '%s\n' "$!" >"${run}/svc-controller.pid"
+    local _
+    for _ in $(seq 1 100); do
+        grep -q "listening on" "${run}/svc-controller.log" && return 0
+        pid_running svc-controller || break
+        sleep 0.1
+    done
+    die "ak-test-controller did not start (see ${run}/svc-controller.log)"
+}
+
+wait_log() {
+    local file="$1" regex="$2" timeout="$3" deadline
+    deadline=$((SECONDS + timeout))
+    while ! grep -aEq -- "${regex}" "${file}" 2>/dev/null; do
+        ((SECONDS < deadline)) || die "no '${regex}' in ${file} after ${timeout} s"
+        sleep 2
+    done
+}
+
+# The khold node over TLS on its forwarded hold port, with a client
+# certificate of the storage CA: it must present the certificate helm
+# brought ak-khold, naming server 7 and the VM's address, verified
+# against the storage CA.
+svc_check_khold_tls() {
+    local pki="${run}/pki"
+    if [[ ! -f "${pki}/khold-client.pem" ]]; then
+        openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=khold-client" \
+            -keyout "${pki}/khold-client.key" -out "${pki}/khold-client.csr" 2>/dev/null
+        openssl x509 -req -in "${pki}/khold-client.csr" -CA "${pki}/storage-ca.pem" \
+            -CAkey "${pki}/storage-ca.key" -CAcreateserial -days 1 -out "${pki}/khold-client.pem" \
+            -extfile <(printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=clientAuth\n') 2>/dev/null
+        rm -f "${pki}/khold-client.csr"
+    fi
+    python3 -I - "${khold_hold_port}" "${pki}/storage-ca.pem" "${pki}/khold-client.pem" \
+        "${pki}/khold-client.key" <<'PY'
+import socket, ssl, sys, time
+port, ca, crt, key = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.load_verify_locations(ca)
+ctx.load_cert_chain(crt, key)
+want = "urn:antikythera:server:7"
+last = ""
+end = time.time() + 180
+while time.time() < end:
+    try:
+        with socket.create_connection(("127.0.0.1", port), 5) as s:
+            with ctx.wrap_socket(s) as t:
+                san = t.getpeercert().get("subjectAltName", ())
+                uris = [v for k, v in san if k == "URI"]
+                ips = [v for k, v in san if k == "IP Address"]
+                if uris != [want] or "10.0.3.15" not in ips:
+                    sys.exit(f"the khold node answered as {uris} {ips}, not {want} at 10.0.3.15")
+                print(f"{t.version()} as {uris[0]} at 10.0.3.15, verified against the storage CA")
+                sys.exit(0)
+    except (OSError, ssl.SSLError) as e:
+        last = str(e)
+        time.sleep(3)
+sys.exit(f"the khold node did not answer TLS on 127.0.0.1:{port}: {last}")
+PY
+}
+
+smoke_service_vms() {
+    local line pcr15 tls
+    # hull-init measured the baked-in frame into PCR 15, found the layout
+    # and handed it on.
+    wait_console "hull-init: provisioning sha256 [0-9a-f]{64}, PCR 15 sha256 [0-9a-f]{64}" 10
+    line="$(tr -d '\r' <"${run}/console.log" | grep -aoE "hull-init: provisioning sha256 .*" | head -n 1)"
+    pcr15="$(sed -E 's/.*PCR 15 sha256 ([0-9a-f]{64}).*/\1/' <<<"${line}")"
+    wait_console "hull-init: 2 service VM\\(s\\)" 10
+    log "ok: hull-init measured the frame (PCR 15 ${pcr15}) and read its two service-vm lines"
+    wait_console "hull-agent: .*khold service VM up" 300
+    wait_console "hull-agent: .*s3_storage service VM up" 300
+    log "ok: hull-agent booted both VMs from the slot's signed service VM images"
+
+    # khold: the init takes the host from the frame, readies the drive and
+    # starts ak-khold, which enrolls through helm.
+    wait_console "kythira-metal-image: service VM khold of host 7" 300
+    wait_console "kythira-metal-image: storage address 10.0.3.15, 1 drives" 300
+    wait_console "ak-khold: server 7 sideband vsock:2050" 300
+    log "ok: the khold VM's init started ak-khold over its formatted drive"
+    wait_log "${run}/svc-controller.log" "server 7 registered" 600
+    log "ok: helm registered with the controller"
+    wait_log "${run}/svc-controller.log" "kind=cert_request .*slot=1" 600
+    wait_console "ak-khold: storage certificate installed" 300
+    log "ok: ak-khold installed the certificate the controller signed, through helm's sideband"
+    tls="$(svc_check_khold_tls 2>&1)" || die "${tls}"
+    log "ok: the khold node serves TLS: ${tls}"
+    wait_console "hull-agent: .*khold service VM heartbeat" 300
+    log "ok: the khold VM's heartbeat reaches hull"
+
+    # S3: the init reads the same frame and quotes hull's PCRs through
+    # hull's TPM proxy; enrollment needs kythira metal task 16, so it never
+    # beats and hull starts it again.
+    wait_console "kythira-metal-image: service VM s3_storage of host 7" 300
+    wait_console "kythira-metal-image: PCR 15 sha256 ${pcr15}" 300
+    log "ok: the S3 VM read hull's frame and sees hull-init's PCR 15 through the TPM proxy"
+    wait_console "hull-agent: .*s3_storage service VM lost" 600
+    wait_console "hull-agent: .*s3_storage service VM up again" 300
+    log "ok: hull fenced the S3 VM that never beat and started it again"
+    if grep -aq "khold service VM lost" "${run}/console.log"; then
+        die "hull lost the khold VM, which beats"
+    fi
+    : >"${run}/svc.done"
 }
 
 case "${command}" in

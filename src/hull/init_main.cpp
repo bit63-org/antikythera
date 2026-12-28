@@ -723,7 +723,43 @@ auto main(int argc, char** argv) -> int {
         }
     } else {
         const auto text = slurp(config->server_id_file);
-        provisioning = provisioning_from_file(std::as_bytes(std::span{text}));
+        const auto bytes = std::as_bytes(std::span{text});
+        std::error_code tpm_error;
+        const bool have_tpm = fs::exists(opt.tpm, tpm_error);
+        if (ak::proto::is_provisioning_frame(bytes) && !have_tpm) {
+            // No TPM, as the boot itself said above: nothing to measure
+            // into, so the frame is decoded unmeasured (it still fails
+            // closed) and kept for the agent.
+            provisioning = provisioning_from_file(bytes);
+            if (provisioning) {
+                frame_bytes.assign(bytes.begin(), bytes.end());
+            }
+        } else if (ak::proto::is_provisioning_frame(bytes)) {
+            // A frame in a file (hull-host-agent task 12f: a kvm host has
+            // no boot function, so harbor bakes the frame into the image)
+            // is measured into PCR 15 as the partition's and the mailbox's
+            // are, and kept: a service layout in it is handed to the agent
+            // and to each service VM byte for byte, and the S3 VM's quote
+            // covers it. A decimal server ID stays unmeasured, as before.
+            auto p = measure_provisioning(bytes, opt.tpm);
+            if (!p) {
+                die(p.error().step + ": " + p.error().detail +
+                    (p.error().sys_errno != 0
+                         ? std::string{": "} + std::strerror(p.error().sys_errno)
+                         : std::string{}));
+            }
+            if (const auto digest = sha256(bytes)) {
+                const auto pcr = read_pcr_sha256(opt.sysfs, provisioning_pcr);
+                std::printf("hull-init: provisioning sha256 %s, PCR %u sha256 %s\n",
+                            ak::proto::digest_hex(*digest).c_str(), unsigned{provisioning_pcr},
+                            pcr ? pcr->c_str() : "unreadable");
+                std::fflush(stdout);
+            }
+            provisioning = *p;
+            frame_bytes.assign(bytes.begin(), bytes.end());
+        } else {
+            provisioning = provisioning_from_file(bytes);
+        }
     }
     if (!provisioning) {
         die("no valid server ID");

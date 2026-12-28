@@ -44,7 +44,9 @@
 //       (a measured one in production): helm's Provisioning frame
 //       (proto/provisioning.hpp), which also carries the boot epoch and
 //       the command sequence floor (.kiro/specs/cold-start/ Requirement
-//       6), or the older file holding only the server ID in decimal; or
+//       6), measured into the TPM as the partition's is (a kvm host has
+//       no boot function: harbor's service VM case, hull-host-agent task
+//       12f), or the older file holding only the server ID in decimal; or
 //       the "ak-provisioning" partition of helm's boot function, which
 //       init measures into the TPM before reading (measured_boot.hpp;
 //       .kiro/specs/server-provisioning/ Requirement 4), the production

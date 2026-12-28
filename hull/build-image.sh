@@ -32,6 +32,7 @@
 #            (--key KEY --cert CERT | --unsigned)
 #            [--cloud-hypervisor FILE] [--cmdline-extra TEXT]
 #            [--console DEV] [--stub EFI_STUB] [--sysroot DIR] [--vmm-stderr]
+#            [--provisioning FILE]
 #   --bin-dir          the build tree's src/ (hull-init, hull-agent;
 #                      ak-storage-relay for a hull.conf with storage VMs)
 #   --kernel           harbor/kernel/build.sh --variant hull --build's
@@ -46,6 +47,12 @@
 #   --unsigned         for tests only: Secure Boot refuses the image
 #   --vmm-stderr       the VMMs' errors, and each helm guest's serial, on
 #                      the console (harbor's kvm mode)
+#   --provisioning     a provisioning frame (proto/provisioning.hpp) as
+#                      /etc/hull/provisioning, for hull.conf's `server-id
+#                      file /etc/hull/provisioning`: harbor's kvm service VM
+#                      case (hull-host-agent task 12f), whose layout no boot
+#                      function can carry on a kvm host. hull-init
+#                      measures it into PCR 15 before reading it
 #
 # Output in --out: hull.efi (the image), initramfs.cpio.zst, cmdline,
 # pcr11 and SHA256SUMS. Same inputs and SOURCE_DATE_EPOCH give the same
@@ -80,6 +87,7 @@ unsigned=0
 cloud_hypervisor="${CH_DIR}/cloud-hypervisor"
 cmdline_extra=""
 vmm_stderr=0
+provisioning=""
 console="ttyS0,115200"
 stub="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
 # Read by card/lib.sh's install_bin and copy_libs.
@@ -101,6 +109,7 @@ while [[ $# -gt 0 ]]; do
         --cloud-hypervisor) cloud_hypervisor="$2"; shift 2 ;;
         --cmdline-extra) cmdline_extra="$2"; shift 2 ;;
         --vmm-stderr) vmm_stderr=1; shift ;;
+        --provisioning) provisioning="$2"; shift 2 ;;
         --console) console="$2"; shift 2 ;;
         --stub) stub="$2"; shift 2 ;;
         --sysroot) sysroot="$2"; shift 2 ;;
@@ -118,6 +127,8 @@ done
 [[ -n "${bin_dir}" && -d "${bin_dir}" ]] || die "--bin-dir DIR is required"
 [[ -f "${kernel}" ]] || die "--kernel BZIMAGE is required"
 [[ -f "${hull_conf}" ]] || die "--hull-conf FILE is required"
+[[ -z "${provisioning}" || -f "${provisioning}" ]] ||
+    die "--provisioning ${provisioning}: no such file"
 if [[ -n "${guest_kernel}" ]]; then
     [[ -z "${guest_firmware}" ]] || die "--guest-firmware and --guest-kernel are exclusive"
     [[ -f "${guest_kernel}" ]] || die "--guest-kernel ${guest_kernel}: no such file"
@@ -179,6 +190,7 @@ else
     agent_payload=" --firmware /usr/lib/hull/guest-firmware"
 fi
 install -m 0644 "${hull_conf}" "${root}/etc/hull/hull.conf"
+[[ -n "${provisioning}" ]] && install -m 0600 "${provisioning}" "${root}/etc/hull/provisioning"
 
 # Requirement 1.4, checked rather than trusted: nothing a shell, remote
 # login or package manager would need made it in.

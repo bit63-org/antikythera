@@ -34,7 +34,8 @@
 // a host's helm disk has no fixed name), --payload DIR (default
 // /payload: hull.efi, helm-guest.raw, helm-guest.raw.akhi.raw, and
 // storage-vm.raw with storage-vm.raw.akhi.raw for a host with storage
-// VMs),
+// VMs, and service-vm-<service>.raw with its .akhi.raw descriptor for each
+// service VM of a storage host, hull-host-agent task 12e-2),
 // --check-device BDF (repeatable), --keep-store, --no-mount,
 // --no-poweroff.
 
@@ -169,6 +170,23 @@ auto main(int argc, char** argv) -> int {
     const auto storage_vm_descriptor = has_storage_vm
                                            ? read_all(o.payload / helm::storage_vm_descriptor_file)
                                            : std::vector<std::byte>{};
+    // Each service VM image likewise (slot_services order).
+    std::array<std::vector<std::byte>, ak::proto::max_service_vms> service_vm{};
+    std::array<std::vector<std::byte>, ak::proto::max_service_vms> service_vm_descriptor{};
+    std::size_t service_vms = 0;
+    for (std::size_t i = 0; i < helm::slot_services.size(); ++i) {
+        const auto image = o.payload / helm::service_vm_file(helm::slot_services.at(i));
+        const auto image_descriptor =
+            o.payload / helm::service_vm_descriptor_file(helm::slot_services.at(i));
+        if (std::filesystem::exists(image) != std::filesystem::exists(image_descriptor)) {
+            die("payload: " + image.filename().string() + " and its descriptor go together");
+        }
+        if (std::filesystem::exists(image)) {
+            service_vm.at(i) = read_all(image);
+            service_vm_descriptor.at(i) = read_all(image_descriptor);
+            ++service_vms;
+        }
+    }
 
     // --- 4. the table --------------------------------------------------------
     const auto gpt = encode_gpt(*plan);
@@ -225,18 +243,23 @@ auto main(int argc, char** argv) -> int {
         die("cannot format ak-helm-state");
     }
     helm::EspHelmDiskStorage storage{layout->esp.device, "/run/ak-esp"};
+    helm::SlotPair pair{.uki = uki,
+                        .guest = guest,
+                        .guest_descriptor = descriptor,
+                        .storage_vm = storage_vm,
+                        .storage_vm_descriptor = storage_vm_descriptor};
+    for (std::size_t i = 0; i < service_vm.size(); ++i) {
+        pair.service_vm.at(i) = service_vm.at(i);
+        pair.service_vm_descriptor.at(i) = service_vm_descriptor.at(i);
+    }
     for (const auto slot : {helm::DiskSlot::a, helm::DiskSlot::b}) {
-        if (auto ok = storage.write_slot(slot, {.uki = uki,
-                                                .guest = guest,
-                                                .guest_descriptor = descriptor,
-                                                .storage_vm = storage_vm,
-                                                .storage_vm_descriptor = storage_vm_descriptor});
-            !ok) {
+        if (auto ok = storage.write_slot(slot, pair); !ok) {
             die(std::string{"slot: "} + helm::to_string(ok.error()));
         }
     }
-    log(has_storage_vm ? "slots A and B written, with the storage VM image"
-                       : "slots A and B written");
+    log(std::string{has_storage_vm ? "slots A and B written, with the storage VM image"
+                                   : "slots A and B written"} +
+        (service_vms > 0 ? " and " + std::to_string(service_vms) + " service VM image(s)" : ""));
 
     // --- 6. the boot entries -------------------------------------------------
     if (::access("/sys/firmware/efi/efivars", F_OK) == 0) {

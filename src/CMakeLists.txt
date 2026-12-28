@@ -234,6 +234,7 @@ add_library(ak_helm
   helm/vsock_link.cpp
   helm/vsock_binding.cpp
   helm/mctp.cpp
+  helm/model_profile.cpp
   helm/oar_link.cpp
   helm/oar_protocol.cpp
   helm/power_sequencer.cpp
@@ -330,6 +331,7 @@ add_library(ak_hull
   hull/mailbox_transport.cpp
   hull/ethernet_transport.cpp
   hull/measured_boot.cpp
+  hull/model_profile.cpp
   hull/resource_allocator.cpp
   hull/sequence_tracker.cpp
   hull/service_vm_config.cpp

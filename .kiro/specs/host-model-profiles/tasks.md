@@ -5,9 +5,15 @@ Build after antikythera #363 (it edits `hull/build-image.sh` and
 whose gates the kvm parts sit behind). kythira's counterparts are in
 kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
 
-- [ ] 1. `proto/model_profile.hpp`: the `AKMP` record codec (design
+- [x] 1. `proto/model_profile.hpp`: the `AKMP` record codec (design
   "The record"), signed bytes, section accessors; `model_profile_test`
   and `fuzz_model_profile`. _Requirements: 2.1, 2.2, 2.4_
+  - Done. The codec has no hashing (proto never has), so the section
+    digests are filled in and checked by `hull/model_profile.hpp`
+    (`build_model_profile`, `verify_model_profile`), which the test
+    covers with the RFC 8032 keys. New `DecodeError::bad_model_profile`.
+    Every section is at most 64 KiB (`max_model_section_size`, hull's
+    `max_config_bytes`), so a whole record is at most 0xE0 + 192 KiB.
 - [ ] 2. Provisioning frame v4 (`profile_sha256`) and the partition's
   frame-then-profile layout; hull-init reads both, measures the frame
   as today, checks digest and signature with the compiled image keys,

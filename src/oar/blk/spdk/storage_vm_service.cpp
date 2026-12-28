@@ -79,11 +79,26 @@ auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) ->
         stores.push_back(std::move(*r));
     }
     std::vector<std::string> unassigned;
+    std::vector<std::string> formatted;
     // Drives the storage VM found itself (ak-storage-vm --boot): a store is
-    // loaded, anything else is left alone for the controller to assign.
+    // loaded, anything else is left alone for the controller to assign,
+    // unless format_blank says a drive with no store gets one. Only
+    // -EILSEQ (no ak-volumes blobstore there) counts as none: a drive
+    // that failed to read is never formatted.
     for (const auto& drive : config.found_drives) {
         auto r = await<StoreResult>(
             run, [&drive](auto finish) { VolumeStore::load(drive, std::move(finish)); });
+        if (!r && config.format_blank && r.error() == -EILSEQ) {
+            r = await<StoreResult>(run, [&drive](auto finish) {
+                VolumeStore::init(drive, default_cluster_bytes, std::move(finish));
+            });
+            if (!r) {
+                unload_all();
+                return std::unexpected(
+                    std::format("drive {}: format failed ({})", drive, r.error()));
+            }
+            formatted.push_back(drive);
+        }
         if (!r) {
             unassigned.push_back(std::format("{} ({})", drive, r.error()));
             continue;
@@ -104,6 +119,8 @@ auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) ->
     std::unique_ptr<StorageVmService> s{new StorageVmService()};
     s->_config = std::move(config);
     s->_unassigned = std::move(unassigned);
+    s->_formatted = std::move(formatted);
+    s->_store_count = stores.size();
     s->_worker = BackendWorker::create();
     s->_endpoints = StorageVmEndpoints::create(s->_config.endpoints);
     if (!s->_worker || !s->_endpoints) {

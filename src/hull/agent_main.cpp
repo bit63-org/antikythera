@@ -76,6 +76,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -479,6 +480,7 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
     tenant_launch.run_dir = opt.run_dir;
     tenant_launch.cgroup_parent_fd = cgroup_parent;
     tenant_launch.stderr_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
+    tenant_launch.stdout_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
     if (service.split) {
         tenant_launch.mems = format_node_list(service.split->tenant_nodes);
     }
@@ -487,15 +489,21 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
     SysfsFunctionResetter resetter{opt.sysfs};
     VmSupervisor tenants{allocator, tenant_vmms, resetter, inventory, opt.payload};
     AgentHandler handler{tenants};
+    // --vmm-stderr (a debug image): tenants' serial consoles go to the VMM's
+    // stdout, the host's console, as the helm guests' and storage VMs' do,
+    // so harbor reads what its tenant program prints (the latency numbers).
+    if (opt.vmm_stderr) {
+        tenants.set_vm_extras({.serial_tty = true});
+    }
 
     // The helm group: the image as each guest's kernel.
     const BootPayload helm_payload{
         .firmware = {}, .kernel = kvm.helm.image, .cmdline = {}, .initramfs = {}};
     VmmLaunchConfig helm_launch = tenant_launch;
     helm_launch.payload = helm_payload;
-    // --vmm-stderr (a debug image): each helm guest's serial console too,
-    // so the host's console shows the guest boot and helm's own lines.
-    helm_launch.stdout_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
+    // --vmm-stderr (a debug image): each helm guest's serial console too
+    // (tenant_launch's stdout), so the host's console shows the guest
+    // boot and helm's own lines.
     JailedVmmLauncher helm_vmms{helm_launch, uids};
     JailedHelmGuestLauncher guests{helm_vmms, helm_payload, opt.run_dir, helm_tpm(kvm),
                                    opt.vmm_stderr};
@@ -547,13 +555,18 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
     JailedStorageVmLauncher storage_launcher{storage_vmms, std::move(storage_payloads), opt.run_dir,
                                              default_doorbell_dir, opt.vmm_stderr};
     std::vector<std::uint8_t> storage_numbers;
+    std::set<std::uint8_t> relay_interrupts;
     for (const auto& rule : kvm.storage_vms) {
         storage_numbers.push_back(rule.number);
+        if (!rule.direct_interrupts) {
+            relay_interrupts.insert(rule.number);
+        }
     }
     StorageVmSupervisor storage_vms{{.vms = std::move(*storage_plans)}, storage_launcher};
     JailedRelayLauncher relay_launcher{uids, opt.storage_relay,
                                        opt.vmm_stderr ? STDERR_FILENO : -1};
     StorageAttach storage_attach{{.run_dir = opt.run_dir / "storage",
+                                  .relay_interrupts = std::move(relay_interrupts),
                                   .log =
                                       [](const std::string& line) {
                                           std::fprintf(stderr, "hull-agent: %s\n", line.c_str());

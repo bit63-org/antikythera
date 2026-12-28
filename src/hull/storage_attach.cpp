@@ -157,6 +157,16 @@ auto StorageAttach::fail(Relay& r, const std::string& what, int err) -> void {
     r.last_failure = std::move(line);
 }
 
+auto StorageAttach::say(const std::string& line) const -> void {
+    if (_config.log) {
+        _config.log(line);
+    }
+}
+
+auto StorageAttach::direct(const Relay& r) const -> bool {
+    return _config.direct_interrupts && !_config.relay_interrupts.contains(r.number);
+}
+
 auto StorageAttach::start(Relay& r) -> bool {
     std::error_code ec;
     fs::create_directories(r.dir, ec);
@@ -271,7 +281,7 @@ auto StorageAttach::records(Relay& r) -> int {
 
 auto StorageAttach::add(Relay& r, std::uint16_t function, const Controller& c) -> bool {
     if (!r.host->add_controller(function, socket_path(r.number, function), c.doorbell.get(),
-                                storage_vm_doorbell_size, c.windows, _config.direct_interrupts)) {
+                                storage_vm_doorbell_size, c.windows, direct(r))) {
         ++_stats.relay_failures;
         return false;
     }
@@ -379,12 +389,16 @@ auto StorageAttach::open(const InventoryEntry& entry, VmId vm_id, std::span<cons
     if (!r->host) {
         return std::unexpected(mb::Status::internal_error);
     }
+    const auto what = "storage VM " + std::to_string(r->number) + " function " +
+                      std::to_string(function) + ", VM " + std::to_string(vm_id);
     const auto gid = _storage_vms->memory_gid(r->number);
     if (!gid || !share_tenant_memory(zones, *gid)) {
+        say(what + ": sharing the tenant's memory failed");
         return std::unexpected(mb::Status::internal_error);
     }
     auto ids = _storage_vms->open_window(r->number, vm_id, zones);
     if (!ids) {
+        say(what + ": its memory windows could not be opened");
         return std::unexpected(ids.error() == WindowError::full ? mb::Status::insufficient_resources
                                                                 : mb::Status::internal_error);
     }
@@ -395,16 +409,19 @@ auto StorageAttach::open(const InventoryEntry& entry, VmId vm_id, std::span<cons
     const int rec = records(*r);
     if (!table || doorbell.get() < 0 || rec < 0 || !write_window_held(rec, function) ||
         !write_window_record(rec, function, *ids)) {
+        say(what + ": its window table, doorbell or window record failed");
         undo();
         return std::unexpected(mb::Status::internal_error);
     }
     Controller c{.tenant = vm_id, .windows = std::move(*table), .doorbell = std::move(doorbell)};
     if (!add(*r, function, c)) {
+        say(what + ": the relay refused the controller");
         undo();
         return std::unexpected(mb::Status::internal_error);
     }
     r->controllers.emplace(function, std::move(c));
     _tenant_vm[vm_id] = r->number;
+    say(what + ": attached, interrupts " + (direct(*r) ? "direct" : "relay"));
     connect(*r, function);
     return {};
 }
@@ -448,8 +465,15 @@ auto StorageAttach::wire(Relay& r, const RelayReport& report) -> void {
             ++_stats.vectors_wired;
         }
     }
+    const auto what =
+        "storage VM " + std::to_string(r.number) + " function " + std::to_string(report.controller);
     if (!ok) {
         ++_stats.wire_failures;  // those vectors stay on notify frames
+        say(what + ": wiring vectors " + std::to_string(report.start) + "+" +
+            std::to_string(report.fds.size()) + " failed, they stay on the relay");
+    } else {
+        say(what + ": vectors " + std::to_string(report.start) + "+" +
+            std::to_string(report.fds.size()) + " wired to the notify device");
     }
     if (r.host) {
         static_cast<void>(r.host->irqs_wired(report.controller, report.generation, ok));

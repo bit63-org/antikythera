@@ -974,12 +974,16 @@ profile kvm
 helm-guest cpus 1 memory 1024
 helm-control-port pci 0000:00:03.0
 helm-disk pci 0000:00:04.0
-storage-vm 1 cpus 2,3,4 memory 2048 slot 4 functions 2
+storage-vm 1 cpus 2,3,4 memory 2048 slot 4 functions 2 blank-drives format
 storage-vm-drive 1 pci 0000:00:05.0
 storage-vm-net 1 pci 0000:00:06.0 address 10.0.3.15/24 gateway 10.0.3.2
 )");
     BOOST_TEST_REQUIRE(k.storage_vms.size() == 1U);
     const auto& v = k.storage_vms[0];
+    // The latency comparison's blank drive gets a store; the default
+    // (direct) interrupts are phase 2's.
+    BOOST_TEST(v.format_blank_drives);
+    BOOST_TEST(v.direct_interrupts);
     BOOST_TEST(v.cpus == (std::vector<CpuId>{2, 3, 4}), boost::test_tools::per_element());
     BOOST_TEST(v.memory_mib == 2048U);
     BOOST_TEST(v.drives == (std::vector<std::string>{"0000:00:05.0"}),
@@ -1042,6 +1046,14 @@ BOOST_AUTO_TEST_CASE(storage_vm_lines_are_strict,
     BOOST_TEST(vm("storage-vm 1 cpus 6-8 cpus 6-8 slot 9 functions 2") ==
                "unknown or repeated storage-vm key");
     BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9") == "storage-vm needs cpus, slot and functions");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 2 interrupts relay").empty());
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 2 interrupts polled") ==
+               "storage-vm interrupts is relay or direct");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 2 interrupts relay interrupts direct") ==
+               "unknown or repeated storage-vm key");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 2 blank-drives erase") ==
+               "storage-vm blank-drives is leave or format");
+    BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 2 blank-drives leave").empty());
     BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions").starts_with("storage-vm <n> cpus"));
     BOOST_TEST(vm("storage-vm 1 cpus 6-8 slot 9 functions 2\nstorage-vm 1 cpus 9-11 slot 10 "
                   "functions 2") == "storage-vm listed twice");

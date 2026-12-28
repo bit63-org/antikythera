@@ -132,3 +132,28 @@ BOOST_AUTO_TEST_CASE(refuses_bad_network_settings,
     BOOST_TEST(error_of(ok + "ak.ip=10.0.0.1/24 ak.gw=10.0.0.9 ak.gw=10.0.0.8") ==
                "ak.gw=10.0.0.8: bad or repeated");
 }
+
+// harbor's and the bench's blank drives (hull.conf `blank-drives format`).
+BOOST_AUTO_TEST_CASE(format_blank_round_trips, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const proto::StorageVmBoot boot{.number = 1,
+                                    .slot = 4,
+                                    .functions = 2,
+                                    .queues = std::nullopt,
+                                    .server_id = std::nullopt,
+                                    .ips = {},
+                                    .format_blank = true};
+    const auto line = proto::format_storage_vm_cmdline(boot, 2048);
+    BOOST_TEST(line == "ak.storage_vm=1 ak.slot=4 ak.functions=2 ak.format_blank=1 hugepages=512");
+    const auto r = proto::parse_storage_vm_cmdline(line);
+    BOOST_REQUIRE(r.has_value());
+    BOOST_TEST((*r == boot));
+    const std::string ok = "ak.storage_vm=1 ak.slot=4 ak.functions=2 ";
+    BOOST_TEST(error_of(ok + "ak.format_blank=0") == "ak.format_blank is 1");
+    BOOST_TEST(error_of(ok + "ak.format_blank=yes") == "ak.format_blank is 1");
+    BOOST_TEST(error_of(ok + "ak.format_blank=1 ak.format_blank=1") ==
+               "ak.format_blank: unknown or repeated");
+    // Without it, a blank drive stays unassigned.
+    const auto plain = proto::parse_storage_vm_cmdline(ok);
+    BOOST_REQUIRE(plain.has_value());
+    BOOST_TEST(!plain->format_blank);
+}

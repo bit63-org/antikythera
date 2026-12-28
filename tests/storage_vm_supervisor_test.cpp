@@ -137,6 +137,14 @@ BOOST_AUTO_TEST_CASE(the_image_boots_with_its_command_line,
     BOOST_REQUIRE(back.has_value());
     BOOST_TEST(back->server_id.value_or(0) == 77U);
     BOOST_TEST((back->ips == rule.net.ips));
+
+    // hull.conf's `blank-drives format` (harbor and the bench).
+    rule.net.ips.clear();
+    rule.format_blank_drives = true;
+    const auto blank = ak::hull::storage_vm_payload(rule);
+    BOOST_TEST(blank.cmdline ==
+               "ak.storage_vm=2 ak.slot=9 ak.functions=16 ak.format_blank=1 hugepages=1024");
+    BOOST_TEST(proto::parse_storage_vm_cmdline(blank.cmdline).value().format_blank);
 }
 
 BOOST_AUTO_TEST_CASE(numbers, *boost::unit_test::timeout(unit_timeout_seconds)) {

@@ -152,6 +152,9 @@ struct StorageAttachConfig {
     std::chrono::milliseconds connect_retry_max{std::chrono::seconds{2}};
     // Offer the relay direct interrupts (the storage VM has a notify device).
     bool direct_interrupts{true};
+    // Storage VMs whose controllers keep their interrupts on the relay
+    // (hull.conf `interrupts relay`: phase 1, for harbor's comparison).
+    std::set<std::uint8_t> relay_interrupts{};
     // The agent's log: a relay that will not start or a notify listener
     // that fails, each said once until it changes (default: silent).
     std::function<void(const std::string&)> log{};
@@ -238,6 +241,8 @@ private:
     // Counts a relay failure and logs `what` (with errno `err`'s text when
     // non-zero) unless it is the one this relay logged last.
     auto fail(Relay& r, const std::string& what, int err) -> void;
+    auto say(const std::string& line) const -> void;
+    [[nodiscard]] auto direct(const Relay& r) const -> bool;
     auto stop(Relay& r) -> void;
     [[nodiscard]] auto records(Relay& r) -> int;
     auto add(Relay& r, std::uint16_t function, const Controller& c) -> bool;

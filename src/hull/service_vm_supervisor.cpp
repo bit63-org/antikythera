@@ -296,7 +296,13 @@ auto JailedServiceVmLauncher::launch(const ServiceVmPlan& plan)
             return exited("add " + f.device_id);
         }
     }
-    if (!api.boot()) {
+    // The VMM builds the TPM device inside vm.boot and waits on the proxy
+    // for it (TpmProxyServer).
+    const bool booted = [&] {
+        const TpmProxyServer serving{tpm.get()};
+        return api.boot().has_value();
+    }();
+    if (!booted) {
         (*vmm)->kill();
         (void)(*vmm)->wait();
         give_back();

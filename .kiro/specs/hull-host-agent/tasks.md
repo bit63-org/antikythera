@@ -170,9 +170,16 @@
     controller); mailbox `SERVICE_VM` 0x0062 (status/stop/start/sanitize,
     `ServiceVmState` answer) and event `DRIVE_SANITIZED` 0x0205. See
     design "Decisions made building task 12".
-  - [ ] 12b. The supervisor: plans from layout + allow-list + serials,
-    launch before the mailbox, restart with backoff, held devices refused
-    and subtracted, dedicated by default.
+  - [x] 12b-1. The supervisor (`hull/service_vm_supervisor.hpp`): plans
+    from layout + allow-list + serials, the jailed launch (VFIO drives and
+    function, vsock, an S3 vTPM on the TPM proxy, the frame as initrd),
+    restart with backoff, heartbeat fence, stop and start; one image per
+    service (`service-vm-image <service> <path>`).
+  - [ ] 12b-2. Wiring: hull-init binds the allow-listed functions and the
+    layout's VFs and hands the agent the frame; the agent reads the
+    drives' serials, starts the VMs before the mailbox, relays khold's
+    sideband and both heartbeats, reports losses as host faults, refuses
+    held devices, and is dedicated by default.
   - [ ] 12c. The `SERVICE_VM` handler: stop, start, sanitize.
   - [ ] 12d. `service-vm-mixed` socket split checks in hull-init.
   - [ ] 12e. helm: image delivery in the helm disk slot, service VMs in

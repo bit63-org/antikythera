@@ -319,5 +319,28 @@ provisioning frame version 3.
   measured image to keep in step. Results go to the controller as one
   `DRIVE_SANITIZED` event per drive (service, result, last action, the
   20-byte serial); `SERVICE_VM` itself answers at once with the VM's state.
+- **One image per service** (task 12b). kythira's S3 service VM image
+  names its service in a marker built into its root, and the khold one is
+  antikythera's own `ak-khold` image (khold task 32), so the allow-list's
+  image line is `service-vm-image <service> <path>`, default
+  `/.extra/sysext/service-vm-<service>.raw`.
+- **The frame is the VM's initrd** (task 12b). kythira's service VM init
+  reads the host's provisioning file from `/kythira/host-provisioning`,
+  unpacked from its initrd. hull writes a one-file newc archive
+  (`hull/initrd_cpio.hpp`) holding the `AKPV` frame exactly as PCR 15
+  measured it. The VM's TPM is the host's own TPM through hull's
+  filtering proxy (no swtpm): it sees the host's EK and quotes the host's
+  PCRs, and PCR 15 there is SHA-256(zeros || SHA-256(frame)), the value
+  metal already pins, so the quote covers the bytes the VM read. kythira's
+  init therefore reads the binary frame, version 3 with its layout, not
+  metal's text file: that is a kythira change.
+- **Numbers** (task 12b, `proto/service_vm.hpp`): VMM IDs
+  `helm base | 0x30 + service`; vsock CID 3, khold's sideband on port 2050
+  reached from the active helm guest's port 1056 + service, and a
+  heartbeat connection to port 2051 (one byte per 5 s, three missed after
+  60 s of grace fence the VM), the storage VM's own numbers so one
+  guest-side helper serves both. A `net vf <pf>/<n>` names the kernel's
+  `virtfn<n>`, counted from 0. Restarts back off from 1 s, doubling to a
+  minute, and start over once a VM has stayed up five minutes.
 
 

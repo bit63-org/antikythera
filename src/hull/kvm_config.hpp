@@ -73,7 +73,7 @@
 //   service-vm-drive pci <bdf>
 //   service-vm-net port <bdf> | service-vm-net vf <physical function bdf>
 //   service-vm-tpm nv-range 0x<first>-0x<last>
-//   service-vm-image <absolute path>
+//   service-vm-image <khold|s3_storage> <absolute path>
 //       the allow-list for a storage host's service VMs
 //       (.kiro/specs/hull-host-agent/ Requirement 11, task 12). Which
 //       service VMs run, on which CPUs, memory, drives and function, is
@@ -85,7 +85,9 @@
 //       or any VF of a physical function hull splits with an `sriov`
 //       line), the NV indices an S3 service VM's virtual TPM may use (it
 //       needs tpm-proxy, and the range must not overlap helm's), and the
-//       service VM image (default /.extra/sysext/service-vm.raw, its
+//       service VM image of each service (one image per service, since
+//       each image runs one: kythira's S3 image carries its service in a
+//       marker file; default /.extra/sysext/service-vm-<service>.raw, its
 //       descriptor beside it with ".akhi.raw" appended). None of these
 //       functions may be anything else's.
 //
@@ -99,6 +101,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -111,6 +114,7 @@
 #include "hull/device_inventory.hpp"
 #include "hull/resource_allocator.hpp"
 #include "proto/report.hpp"
+#include "proto/service_vm.hpp"
 
 namespace ak::hull {
 
@@ -223,7 +227,9 @@ struct TpmProxyRule {
     friend auto operator==(const TpmProxyRule&, const TpmProxyRule&) -> bool = default;
 };
 
-inline constexpr std::string_view default_service_vm_image = "/.extra/sysext/service-vm.raw";
+// Service `s`'s image when hull.conf names none:
+// /.extra/sysext/service-vm-<service>.raw.
+[[nodiscard]] auto default_service_vm_image(proto::ServiceKind s) -> std::filesystem::path;
 
 // What a storage host's service VMs may be given (the service-vm-* lines).
 struct ServiceVmAllowList {
@@ -231,7 +237,9 @@ struct ServiceVmAllowList {
     std::vector<std::string> ports;       // whole NIC ports
     std::vector<std::string> vf_parents;  // physical functions whose VFs may be used
     std::optional<std::pair<std::uint32_t, std::uint32_t>> tpm_nv{};  // first, last
-    std::filesystem::path image{default_service_vm_image};
+    std::map<proto::ServiceKind, std::filesystem::path> images{};     // service-vm-image lines
+    // Service `s`'s image: its service-vm-image line's, else the default.
+    [[nodiscard]] auto image(proto::ServiceKind s) const -> std::filesystem::path;
     [[nodiscard]] auto empty() const noexcept -> bool {
         return drives.empty() && ports.empty() && vf_parents.empty();
     }
@@ -292,7 +300,6 @@ private:
     std::vector<std::pair<std::uint8_t, std::string>> _drives;
     std::vector<std::pair<std::uint8_t, StorageNetRule>> _nets;
     ServiceVmAllowList _service_vms;
-    bool _service_vm_image{false};
 };
 
 // Every host CPU the profile holds back from tenants: every seat's, every

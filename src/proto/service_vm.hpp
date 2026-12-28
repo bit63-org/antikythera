@@ -46,4 +46,24 @@ enum class ServiceKind : std::uint8_t {
 // A host runs at most one service VM per service.
 inline constexpr std::size_t max_service_vms = 2;
 
+// A service VM's vsock (hull/service_vm_supervisor.hpp), the storage VM's
+// numbers so one guest-side helper serves both: the VM is CID 3 and the
+// host CID 2; khold listens for helm's sideband on port 2050; either VM
+// connects out to port 2051 and writes one byte per heartbeat interval
+// while its node is healthy (Requirement 11.5).
+inline constexpr std::uint32_t service_vm_cid = 3;
+inline constexpr std::uint32_t service_vm_host_cid = 2;
+inline constexpr std::uint32_t service_vm_sideband_port = 2050;
+inline constexpr std::uint32_t service_vm_heartbeat_port = 2051;
+inline constexpr std::uint32_t service_vm_heartbeat_interval_ms = 5000;
+
+// The active helm guest's vsock port for service `s`'s sideband (helm's
+// `slot`-like `service-vm <service> vsock:<port>`): past the boards' from
+// 1025 and the storage VMs' 1041-1048.
+inline constexpr std::uint32_t service_vm_sideband_vsock_base = 1056;
+[[nodiscard]] constexpr auto service_vm_sideband_vsock_port(ServiceKind s) noexcept
+    -> std::uint32_t {
+    return service_vm_sideband_vsock_base + static_cast<std::uint8_t>(s);
+}
+
 }  // namespace ak::proto

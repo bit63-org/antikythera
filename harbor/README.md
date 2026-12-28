@@ -297,6 +297,30 @@ namespaces their capabilities by default, so there run as root, or set
 `check-host.sh` say which applies. Addresses are added with `nodad`, so a
 VTEP can bind the moment `up` returns.
 
+## Fault injection: boards that die, cables that come out, resets that hang
+
+`placement.sh --faults harbor/topologies/split.topo` runs the placement
+checks and then breaks one slot at a time (task 10). With `--faults` the
+render starts every board under `board.py`, a slot wrapper that gives a
+bare process what a real slot has: helm's sideband goes through it, so it
+can be pulled (SIGUSR1); its next reset can be held (`BOARD.stall`); and
+after helm power-cycles the slot it hot-plugs the board's functions back
+into L1 over QEMU's QMP socket, as a real host sees a slot power cycle
+(QEMU cannot reconnect a vfio-user device to a restarted server).
+
+| Case | Fault | What must happen |
+|---|---|---|
+| kill | SIGKILL a network role | helm power-cycles the slot, the new board's functions come back in L1, the L0 and L1 checks pass again, no other board restarts |
+| drop | its sideband pulled for 20 s | helm logs `sideband dropped, dialling it again` and redials until the board answers; the slot is never power-cycled and the board keeps its PID |
+| stall | a kill whose next reset hangs 45 s | helm's first power cycle times out (30 s link timeout), the second brings it back |
+| stuck | a kill whose reset never ends | after three power cycles helm faults that slot alone; helm, L1 and every other board carry on |
+
+```bash
+harbor/placement.sh --faults harbor/topologies/split.topo
+echo 20 >harbor/.run/placement-split-srv1/blk0.drop     # by hand: pull blk0's cable for 20 s
+pkill -USR1 -f 'board.py --name blk0 '
+```
+
 ## Phases 3 to 5: helm, hull and the test controller
 
 `phase3.sh`, `phase4.sh` and `phase5.sh` drive the real control plane on
@@ -528,6 +552,7 @@ to dial the mailbox before it is fenced, so `smoke` refuses to run.
 | `phase2.sh` | phase 2 end to end |
 | `topology.py`, `topologies/` | topology files: parse, check placement rules, render a server's helm.conf, QEMU devices and hull.conf |
 | `placement.sh`, `l1/topology-check.sh` | the placement run: ak-helm on a render, then the L0 checks and the in-L1 PCIe and hull-init checks |
+| `faults.sh`, `board.py` | fault injection (`placement.sh --faults`): the cases, and the slot wrapper every board then runs under |
 | `helm.conf.example` | sample `ak-helm` configuration (ctest parses it) |
 | `oar_net_smoke.py` | drives a running `ak-oar-net` over vfio-user without QEMU (see below) |
 | `mailbox_smoke.py` | drives helm's mailbox function (`tests/mailbox_vfu_probe`) over vfio-user; runs in ctest when libvfio-user is built |

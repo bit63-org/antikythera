@@ -1,0 +1,30 @@
+vfio-user-pci: do not remove the MSI-X PBA region twice on hot-unplug
+
+On device_del, the BAR's memory region is finalized (and every subregion
+removed from it) before vfio_user_pci_finalize runs, so
+vfio_user_msix_teardown's memory_region_del_subregion trips
+"subregion->container == mr" and aborts QEMU. Any hot-unplug of a
+vfio-user-pci device with MSI-X kills the VM, with the server alive or
+not. Seen in QEMU 10.2.4 and still on master (2026-12-29). harbor's
+fault injection (harbor-virt-on-virt task 10) hot-unplugs a slot's
+functions after helm power-cycles it.
+
+diff --git a/hw/vfio-user/pci.c b/hw/vfio-user/pci.c
+--- a/hw/vfio-user/pci.c
++++ b/hw/vfio-user/pci.c
+@@ -78,7 +78,14 @@ static void vfio_user_msix_teardown(VFIOPCIDevice *vdev)
+ 
+     mr = vdev->bars[vdev->msix->pba_bar].mr;
+     sub = vdev->msix->pba_region;
+-    memory_region_del_subregion(mr, sub);
++    /*
++     * On hot-unplug the BAR's region has already been finalized, and
++     * every subregion removed from it, by the time the device is: removing
++     * the PBA again trips memory_region_del_subregion's assertion.
++     */
++    if (sub->container == mr) {
++        memory_region_del_subregion(mr, sub);
++    }
+ 
+     g_free(vdev->msix->pba_region);
+     vdev->msix->pba_region = NULL;

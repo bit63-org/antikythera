@@ -12,9 +12,10 @@
 #   system  apt packages for building QEMU and running harbor (Debian 13
 #           or Ubuntu 24.04; uses sudo, installs only what is missing)
 #   qemu    QEMU 10.2.4 (x86_64-softmmu with the vfio-user client), built
-#           from the upstream tarball after checking its pinned SHA-256.
-#           Skipped when the prefix, or the system, already has 10.2.4
-#           with vfio-user-pci.
+#           from the upstream tarball after checking its pinned SHA-256,
+#           with harbor/qemu-patches/*.patch applied. Skipped when the
+#           prefix already has 10.2.4 with vfio-user-pci and those patches
+#           (or the system has it and there are no patches).
 #   image   the Ubuntu 24.04 cloud image, verified against SHA256SUMS
 #   ch      Cloud Hypervisor v54.0 static binaries, pinned SHA-256
 #           (phase 2 on)
@@ -36,7 +37,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 SYSTEM_PACKAGES=(
     build-essential ninja-build pkg-config python3 python3-venv flex bison
     libglib2.0-dev libpixman-1-dev libslirp-dev zlib1g-dev
-    curl ca-certificates xz-utils
+    curl ca-certificates xz-utils patch
     cloud-image-utils openssh-client
 )
 
@@ -67,14 +68,27 @@ install_system() {
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
 }
 
-# Prints the version of a qemu-system-x86_64 if it is the pinned one and
-# has the vfio-user client, nothing otherwise.
+# harbor's fixes to the pinned QEMU, applied in name order after the
+# tarball is verified. The installed QEMU records their digest, so a new
+# or changed patch rebuilds it.
+QEMU_PATCH_DIR="${HARBOR_DIR}/qemu-patches"
+QEMU_PATCH_STAMP="${PREFIX}/share/harbor-qemu-patches"
+qemu_patch_digest() { cat "${QEMU_PATCH_DIR}"/*.patch 2>/dev/null | sha256sum | cut -c1-16; }
+
+# True if a qemu-system-x86_64 is the pinned version, has the vfio-user
+# client and carries harbor's patches. A QEMU outside PREFIX (the
+# system's) only qualifies while there are no patches.
 pinned_qemu_ok() {
     local bin="$1" version
     [[ -x "${bin}" ]] || return 1
     version="$("${bin}" --version | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
     [[ "${version}" == "${QEMU_PIN_VERSION}" ]] || return 1
-    "${bin}" -device help 2>/dev/null | grep -q '"vfio-user-pci"'
+    "${bin}" -device help 2>/dev/null | grep -q '"vfio-user-pci"' || return 1
+    if [[ "${bin}" == "${PREFIX}/"* ]]; then
+        [[ "$(cat "${QEMU_PATCH_STAMP}" 2>/dev/null)" == "$(qemu_patch_digest)" ]]
+    elif compgen -G "${QEMU_PATCH_DIR}/*.patch" >/dev/null; then
+        return 1
+    fi
 }
 
 fetch_qemu() {
@@ -103,6 +117,13 @@ fetch_qemu() {
 
     rm -rf "${src}/qemu-${QEMU_PIN_VERSION}"
     tar -xJf "${src}/${tarball}" -C "${src}"
+    local p
+    for p in "${QEMU_PATCH_DIR}"/*.patch; do
+        [[ -e "${p}" ]] || continue
+        log "applying $(basename "${p}")"
+        patch -d "${src}/qemu-${QEMU_PIN_VERSION}" -p1 --forward --quiet <"${p}" ||
+            die "$(basename "${p}") does not apply to QEMU ${QEMU_PIN_VERSION}"
+    done
     local build="${src}/qemu-${QEMU_PIN_VERSION}/build"
     local jobs="${HARBOR_JOBS:-$(nproc)}"
     mkdir -p "${build}"
@@ -118,6 +139,7 @@ fetch_qemu() {
         nice -n 19 make -j"${jobs}"
         make install
     )
+    qemu_patch_digest >"${QEMU_PATCH_STAMP}"
     pinned_qemu_ok "${PREFIX}/bin/qemu-system-x86_64" ||
         die "the built QEMU is not ${QEMU_PIN_VERSION} with vfio-user-pci"
     log "installed $("${PREFIX}/bin/qemu-system-x86_64" --version | head -1) into ${PREFIX}"

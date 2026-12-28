@@ -226,6 +226,45 @@ the checks are the controller's `expect` lines plus what L0 can see
 - **Controller on L0's loopback.** helm runs on L0, so the controller link
   never crosses `br-dc`; only board processes (the data plane) do.
 
+## Fault injection (task 10)
+
+A board in harbor is a process, so the faults a real slot suffers need a
+stand-in: `harbor/board.py` wraps every board when the render is made
+with `--faults`.
+
+- **The wrapper is the slot.** helm holds the wrapper's PID; the board is
+  its child (PR_SET_PDEATHSIG), and the wrapper exits with it. helm's
+  sideband path is the wrapper's socket, which only listens once the
+  board's own does, so link-ready still means the board is up.
+- **Pulling the cable.** SIGUSR1 closes the relayed connection at both
+  ends and refuses new ones for the seconds in `BOARD.drop`. This found a
+  helm bug: a sideband that closed under a live board stayed attached and
+  failed every request until the board died, because only the sequencer
+  (process alive and ready file present) decided a board was lost. helm
+  now checks each binding between requests (`Binding::gone`, POLLHUP on a
+  socket) and dials it again on every check until it answers. No power
+  cycle, no replay (the role kept its state) and no device_lost to hull
+  (the functions still carry traffic).
+- **Hot-plug after a power cycle.** QEMU's vfio-user-pci goes into an
+  error state when its server closes and cannot reconnect, so a restarted
+  board would leave dead functions in L1. The wrapper, started while L1's
+  QMP socket answers, removes the slot (device_del of function 0 takes
+  every function) and adds the functions back, function 0 last, once the
+  new board listens on each socket (read from /proc/net/unix: a probe
+  connection would be the vfio-user server's one client). The cases run
+  without hull in L1; with hull holding a function open, L1 would wait
+  for it to let go before the slot is removed (not yet exercised).
+- **Held resets.** `BOARD.stall` (`once SECONDS` or `always`) delays the
+  board's start inside the wrapper. helm's sequencer blocks its loop for
+  the whole link timeout of each attempt (30 s, three attempts): the
+  stuck case takes about 95 s during which helm serves nothing else.
+  Recorded here, not changed.
+
+Measured locally (2026-12-28, Ubuntu 24.04 VM under TCG, real ak-helm,
+ak-oar-net and ak-oar-blk in the server namespace, L1 replaced by a stub
+QMP server): all four cases pass on split.topo and nothing is left
+running afterwards.
+
 ## Scripts
 
 | Script | Purpose |
@@ -240,6 +279,7 @@ the checks are the controller's `expect` lines plus what L0 can see
 | `harbor/topology.py`, `harbor/topologies/` | topology files: parse, placement rules, render a server's helm.conf, QEMU devices, hull.conf and expected tree |
 | `harbor/placement.sh` | the placement run: the datacenter network, one `ak-helm` per server's render, the L0 and datacenter checks, then `l1/topology-check.sh` inside each L1 |
 | `harbor/dcnet.sh` | the datacenter network: `br-dc` and one namespace per server (`up`, `exec`, `check`, `status`, `down`, `probe`) |
+| `harbor/faults.sh`, `harbor/board.py` | fault injection after the placement checks (`placement.sh --faults`): kill, drop, stall, stuck; the slot wrapper with the sideband relay, held resets and QMP hot-plug (task 10) |
 | `harbor/servers.sh` | library for phases 3 to 5: PKI, one test controller and one `ak-helm` per server, L1, hull in L1 |
 | `harbor/l1/hull-setup.sh`, `l1/tenant-init.sh` | run inside L1: 1 GiB page, hull mounts and cgroup, tenant image, `hull-init` |
 | `.github/workflows/harbor.yml` | phases 1 to 5 and the placement run on a self-hosted `harbor` runner (task 9) |

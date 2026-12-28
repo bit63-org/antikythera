@@ -311,7 +311,8 @@ def dc_plan(topo: Topology) -> list[str]:
 
 def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: pathlib.Path,
            controller_key: str, run_sh: pathlib.Path, dcnet: pathlib.Path,
-           dc_dir: pathlib.Path | None = None, controller: str | None = None) -> dict[str, str]:
+           dc_dir: pathlib.Path | None = None, controller: str | None = None,
+           faults: bool = False) -> dict[str, str]:
     """Returns {file name: contents} for one server; write_render() saves them.
 
     qemu.args  NUL-separated QEMU arguments: a root port per board at
@@ -329,6 +330,12 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
                kind, board; what the in-L1 check looks for
     server-id  the server ID, for hull.conf's `server-id file`
     placement  the placement and the server's resources, as KEY=VALUE
+
+    With `faults` (harbor-virt-on-virt task 10) every board runs under
+    harbor/board.py, the slot wrapper: the board's own sideband moves to
+    BOARD-board.sock, the wrapper relays helm's BOARD-sideband.sock to it,
+    and BOARD.devices lists the board's QEMU devices (function 0 last) for
+    the wrapper to hot-plug again after helm power-cycles the slot.
     """
     s = topo.server(server_name)
     if controller is not None and not re.match(r"^[0-9.]+:[0-9]{1,5}$", controller):
@@ -343,9 +350,11 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
     if dc_dir is not None:
         ns_exec += ["--dir", _check_word(str(dc_dir.resolve()))]
     ns_exec += [s.name, "--"]
+    board_py = _check_word(str((pathlib.Path(__file__).resolve().parent / "board.py")))
 
     qemu: list[str] = []
     expect: list[str] = []
+    devices: dict[str, list[str]] = {}
     for b in sorted(s.boards, key=lambda b: b.slot):
         port = f"slot{b.slot}"
         qemu += ["-device", f"pcie-root-port,id={port},chassis={b.slot + 2},slot=0,"
@@ -366,6 +375,8 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
             if multi and fn == 0:
                 dev["multifunction"] = True
             qemu += ["-device", _json(dev)]
+            # Function 0 last: QEMU presents a multifunction slot when it is added.
+            devices.setdefault(b.name, []).insert(0, _json(dev))
             expect.append(f"{b.port_bdf()} {fn} {IDS[f.kind]} {f.kind} {b.name}")
 
     helm = [
@@ -392,7 +403,11 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
             continue
         addr, eid = BOARD_ADDR_BASE + b.slot, BOARD_EID_BASE + b.slot
         sideband = d / f"{b.name}-sideband.sock"
-        argv = ns_exec + [str(bin_dir / ROLE_BINARY[role])]
+        board_sideband = d / f"{b.name}-board.sock" if faults else sideband
+        argv = list(ns_exec)
+        if faults:
+            argv += [board_py, "--name", b.name, "--dir", str(d), "--"]
+        argv += [str(bin_dir / ROLE_BINARY[role])]
         if role == "nic":
             # Each network role is its own VTEP (oar-net Requirement 7.2),
             # at an address of its own on the server's datacenter link.
@@ -405,7 +420,7 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
                      "--tunnel-overhead", "0", "--controller-key", controller_key]
         else:
             argv += ["--volumes", str(d / f"{b.name}-volumes")]
-        argv += ["--sideband", str(sideband), "--addr", f"0x{addr:02x}", "--helm-addr", f"0x{HELM_ADDR:02x}",
+        argv += ["--sideband", str(board_sideband), "--addr", f"0x{addr:02x}", "--helm-addr", f"0x{HELM_ADDR:02x}",
                  "--eid", str(eid), "--helm-eid", str(HELM_EID)]
         for i in range(sum(f.kind == role for f in b.functions)):
             argv += ["--function", str(function_socket(d, b, i))]
@@ -435,7 +450,9 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
         f"address={s.address()}",
         f"vteps={','.join(s.dc_addresses()[1:])}",
     ]
-    return {
+    files = {f"{name}.devices": "\n".join(lines) + "\n"
+             for name, lines in devices.items()} if faults else {}
+    return files | {
         "qemu.args": "\0".join(qemu) + "\0",
         "helm.conf": "\n".join(helm) + "\n",
         "hull.conf": "\n".join(hull) + "\n",
@@ -501,6 +518,8 @@ def main(argv: list[str]) -> int:
                    default=pathlib.Path(__file__).resolve().parent / "dcnet.sh")
     r.add_argument("--dc-dir", type=pathlib.Path)
     r.add_argument("--controller")
+    r.add_argument("--faults", action="store_true",
+                   help="run every board under harbor/board.py, for harbor/faults.sh")
     p = sub.add_parser("dc-plan", help="print harbor/dcnet.sh up's words for the file's servers")
     p.add_argument("file", type=pathlib.Path)
     args = ap.parse_args(argv)
@@ -512,7 +531,7 @@ def main(argv: list[str]) -> int:
             print("\n".join(dc_plan(topo)))
         else:
             files = render(topo, args.server, args.dir, args.bin_dir.resolve(), args.controller_key, args.run_sh,
-                           args.dcnet, args.dc_dir, args.controller)
+                           args.dcnet, args.dc_dir, args.controller, args.faults)
             write_render(files, args.dir, args.file, volume_dirs(topo, args.server, args.dir))
     except (TopologyError, OSError) as e:
         print(f"topology: {args.file}: {e}", file=sys.stderr)

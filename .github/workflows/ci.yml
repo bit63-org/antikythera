@@ -538,6 +538,8 @@ jobs:
       - name: topology files
         run: |
           python3 -I tests/topology_test.py -v
+          # Task 10: the slot wrapper fault injection runs boards under.
+          python3 -I tests/harbor_board_test.py -v
           for t in harbor/topologies/*.topo; do python3 -I harbor/topology.py check "$t"; done
 
       # Task 7: the datacenter network for every shipped topology: br-dc

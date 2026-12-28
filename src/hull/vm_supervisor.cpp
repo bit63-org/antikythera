@@ -74,7 +74,9 @@ auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
                                .devices = {},
                                .pending = {},
                                .replugs = {},
-                               .zones = std::move(zones)});
+                               .zones = std::move(zones),
+                               .awaiting = {},
+                               .boot_waiting = false});
     ++_stats.created;
     return mb::Status::ok;
 }
@@ -147,6 +149,7 @@ auto VmSupervisor::release_function(std::uint64_t vm_id, Vm& vm, const mb::Devic
                                    .reset = ok ? mb::ResetResult::ok : mb::ResetResult::failed});
     std::erase(vm.devices, ref);
     std::erase(vm.replugs, ref);
+    std::erase(vm.awaiting, ref);
     std::erase_if(vm.pending, [&](const PendingDetach& p) { return p.ref == ref; });
 }
 
@@ -160,6 +163,14 @@ auto VmSupervisor::kill_vm(std::map<std::uint64_t, Vm>::iterator it) -> void {
     queue_event(mb::VmExited{.vm_id = it->first, .exit_status = code, .reason = reason});
     release_vm(it->first, vm);
     _vms.erase(it);
+}
+
+auto VmSupervisor::storage_serving(const Vm& vm) const -> bool {
+    return std::ranges::all_of(vm.devices, [&](const mb::DeviceRef& ref) {
+        const auto* entry = _inventory->find(ref);
+        return entry == nullptr || entry->kind != FunctionKind::storage_vm ||
+               (_storage != nullptr && _storage->serving(*entry));
+    });
 }
 
 auto VmSupervisor::holder_of(const mb::DeviceRef& ref) const -> const Vm* {
@@ -228,6 +239,16 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
         _failure = "attach " + id + ": granting it to the VM's UID failed";
         return mb::Status::internal_error;
     }
+    // A storage function whose controller is not serving yet: a running
+    // VM's VMM would wait on the relay for it, so it is hot-added later
+    // (poll_storage).
+    const bool unserved = storage && !_storage->serving(*entry);
+    if (unserved && vm.state != mb::VmRunState::created) {
+        vm.devices.push_back(ref);
+        vm.awaiting.push_back(ref);
+        ++_stats.attached;
+        return mb::Status::ok;
+    }
     auto added = pci ? api.add_device(id, pci_device_path("/sys", entry->bdf))
                      : api.add_user_device(id, socket_of(*entry));
     if (!added) {
@@ -246,6 +267,13 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
     // boots it.
     if (vm.state == mb::VmRunState::created &&
         (ref.type == mb::DeviceType::blk_fn || !_payload.kernel.empty())) {
+        // A created VM's VMM only records the function, but its boot
+        // opens every one: that waits for their controllers.
+        if (!storage_serving(vm)) {
+            vm.boot_waiting = true;
+            ++_stats.attached;
+            return mb::Status::ok;
+        }
         if (auto booted = api.boot(); !booted) {
             ++_stats.api_failures;
             // Not booted, so the VMM only drops it from the configuration.
@@ -274,6 +302,12 @@ auto VmSupervisor::detach(std::uint64_t vm_id, const mb::DeviceRef& ref, std::ui
     }
     if (std::ranges::any_of(vm.pending, [&](const PendingDetach& p) { return p.ref == ref; })) {
         return mb::Status::conflict;  // already being detached
+    }
+    if (std::ranges::find(vm.awaiting, ref) != vm.awaiting.end()) {
+        // Never hot-added: the VMM does not have it.
+        release_function(vm_id, vm, ref);
+        ++_stats.detached;
+        return mb::Status::ok;
     }
     auto& api = vm.vmm->api();
     const auto id = device_id(ref);
@@ -502,6 +536,56 @@ auto VmSupervisor::poll_replugs() -> std::size_t {
         }
     }
     return added;
+}
+
+auto VmSupervisor::has_pending_storage() const noexcept -> bool {
+    return std::ranges::any_of(
+        _vms, [](const auto& kv) { return kv.second.boot_waiting || !kv.second.awaiting.empty(); });
+}
+
+auto VmSupervisor::poll_storage() -> std::size_t {
+    if (_storage == nullptr) {
+        return 0;
+    }
+    std::size_t finished = 0;
+    for (auto it = _vms.begin(); it != _vms.end();) {
+        auto& [vm_id, vm] = *it;
+        auto& api = vm.vmm->api();
+        const auto waiting = vm.awaiting;
+        for (const auto& ref : waiting) {
+            const auto* entry = _inventory->find(ref);
+            if (entry != nullptr && !_storage->serving(*entry)) {
+                continue;
+            }
+            std::erase(vm.awaiting, ref);
+            const auto id = device_id(ref);
+            if (entry != nullptr) {
+                auto added = api.add_user_device(id, socket_of(*entry));
+                if (added) {
+                    ++finished;
+                    continue;
+                }
+                _failure = "attach " + id + ": add-device " + describe(added.error());
+            }
+            ++_stats.api_failures;
+            release_function(vm_id, vm, ref);
+        }
+        if (vm.boot_waiting && storage_serving(vm)) {
+            vm.boot_waiting = false;
+            if (auto booted = api.boot(); !booted) {
+                ++_stats.api_failures;
+                _failure = "boot of VM " + std::to_string(vm_id) + ": " + describe(booted.error());
+                const auto next = std::next(it);
+                kill_vm(it);
+                it = next;
+                continue;
+            }
+            vm.state = mb::VmRunState::running;
+            ++finished;
+        }
+        ++it;
+    }
+    return finished;
 }
 
 }  // namespace ak::hull

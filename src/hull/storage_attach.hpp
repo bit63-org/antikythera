@@ -187,6 +187,7 @@ public:
         -> std::expected<void, helm::mailbox::Status> override;
     auto close(const InventoryEntry& entry, VmId vm_id) -> void override;
     [[nodiscard]] auto socket(const InventoryEntry& entry) const -> std::filesystem::path override;
+    [[nodiscard]] auto serving(const InventoryEntry& entry) const -> bool override;
 
     // Storage VM events, from StorageVmSupervisor::take_events().
     auto on_event(const StorageVmEvent& event) -> void;

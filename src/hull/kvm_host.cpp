@@ -317,6 +317,13 @@ auto KvmHost::step() -> void {
     _tenants->poll_exits();
     _tenants->poll_detaches();
     _tenants->poll_replugs();
+    // Storage functions whose controllers came up since their attach.
+    if (const auto n = _tenants->poll_storage(); n > 0) {
+        note(std::to_string(n) + " storage function attach(es) or boot(s) finished");
+    }
+    if (const auto why = _tenants->take_failure(); !why.empty()) {
+        note(why);
+    }
     send_events();
     if (_power != nullptr) {
         (void)_power->poll();

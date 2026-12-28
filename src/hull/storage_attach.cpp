@@ -140,6 +140,15 @@ auto StorageAttach::socket(const InventoryEntry& entry) const -> fs::path {
     return socket_path(entry.storage_vm, entry.ref.function);
 }
 
+auto StorageAttach::serving(const InventoryEntry& entry) const -> bool {
+    const Relay* r = find(entry.storage_vm);
+    if (r == nullptr) {
+        return false;
+    }
+    const auto c = r->controllers.find(entry.ref.function);
+    return c != r->controllers.end() && c->second.connected;
+}
+
 auto StorageAttach::controllers(std::uint8_t number) const -> std::size_t {
     const Relay* r = find(number);
     return r == nullptr ? 0 : r->controllers.size();
@@ -319,6 +328,8 @@ auto StorageAttach::connect(Relay& r, std::uint16_t function) -> void {
     c.connected = true;
     c.backoff = std::chrono::milliseconds{0};
     ++_stats.connects;
+    say("storage VM " + std::to_string(r.number) + " function " + std::to_string(function) +
+        ": controller serving");
 }
 
 auto StorageAttach::disconnected(std::uint8_t number) const -> std::size_t {

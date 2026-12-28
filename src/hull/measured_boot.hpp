@@ -78,11 +78,17 @@ using Sha256Digest = std::array<std::byte, 32>;
 // proto::provisioning_size bytes from <dev>/<DEVNAME>, extends
 // provisioning_pcr with their digest through `tpm`, then decodes them.
 // With `frame_out`, the measured bytes are left there too (a service VM's
-// initrd carries them, hull-host-agent task 12b).
+// initrd carries them, hull-host-agent task 12b). A version 4 frame is
+// followed in the partition by the model profile it names
+// (.kiro/specs/host-model-profiles/ design "Partition layout"); with
+// `profile_out` its bytes are read into it, by the length its header
+// gives, and left unchecked (hull/model_profile.hpp checks them). The
+// profile is not measured: the frame's digest of it is.
 [[nodiscard]] auto read_measured_provisioning(const std::filesystem::path& sysfs,
                                               const std::filesystem::path& dev,
                                               const std::filesystem::path& tpm,
-                                              std::vector<std::byte>* frame_out = nullptr)
+                                              std::vector<std::byte>* frame_out = nullptr,
+                                              std::vector<std::byte>* profile_out = nullptr)
     -> std::expected<proto::Provisioning, SetupFailure>;
 
 // Releasing the boot function (server-provisioning Requirement 4.2, design

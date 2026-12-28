@@ -15,6 +15,9 @@
 
 #include <openssl/evp.h>
 
+#include "common/wire.hpp"
+#include "proto/model_profile.hpp"
+
 namespace ak::hull {
 
 namespace fs = std::filesystem;
@@ -211,7 +214,8 @@ auto extend_pcr(const fs::path& device, std::uint32_t pcr, const Sha256Digest& d
 }
 
 auto read_measured_provisioning(const fs::path& sysfs, const fs::path& dev, const fs::path& tpm,
-                                std::vector<std::byte>* frame_out)
+                                std::vector<std::byte>* frame_out,
+                                std::vector<std::byte>* profile_out)
     -> std::expected<proto::Provisioning, SetupFailure> {
     const auto name = find_partition(sysfs, provisioning_partition);
     if (!name) {
@@ -223,6 +227,7 @@ auto read_measured_provisioning(const fs::path& sysfs, const fs::path& dev, cons
     // version-2 head); the partition is larger than any, so exactly that
     // many bytes are read and measured. The size grows at most twice.
     std::vector<std::byte> frame(proto::provisioning_size);
+    std::vector<std::byte> profile;
     {
         std::ifstream in{path, std::ios::binary};
         in.read(reinterpret_cast<char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
@@ -240,10 +245,33 @@ auto read_measured_provisioning(const fs::path& sysfs, const fs::path& dev, cons
         if (!in) {
             return std::unexpected(failure("provisioning", "cannot read " + path.string()));
         }
+        // A version 4 frame: its profile follows it, sized by its header.
+        wire::Reader v{std::span{frame}.subspan(proto::provisioning_version_offset)};
+        if (profile_out != nullptr && v.le16().value_or(0) == proto::provisioning_profile_version) {
+            profile.resize(proto::model_profile_header_size);
+            in.read(reinterpret_cast<char*>(profile.data()),
+                    static_cast<std::streamsize>(profile.size()));
+            const auto size = proto::model_profile_size(profile);
+            if (in && size > profile.size()) {
+                const auto have = profile.size();
+                profile.resize(size);
+                const auto rest = std::span{profile}.subspan(have);
+                in.read(reinterpret_cast<char*>(rest.data()),
+                        static_cast<std::streamsize>(rest.size()));
+            }
+            if (!in) {
+                return std::unexpected(
+                    failure("provisioning", "cannot read the model profile in " + path.string()));
+            }
+            // A bad header (size 0) is left for the profile's check to name.
+        }
     }
     auto p = measure_provisioning(frame, tpm);
     if (p && frame_out != nullptr) {
         *frame_out = std::move(frame);
+    }
+    if (p && profile_out != nullptr) {
+        *profile_out = std::move(profile);
     }
     return p;
 }

@@ -25,6 +25,7 @@
 
 #include "ed25519_test_support.hpp"
 #include "hull/measured_boot.hpp"
+#include "hull/model_profile.hpp"
 #include "proto/provisioning.hpp"
 #include "test_support.hpp"
 
@@ -226,6 +227,52 @@ BOOST_AUTO_TEST_CASE(measures_the_frame_before_using_it) {
     const auto digest = hull::sha256(f);
     BOOST_REQUIRE(digest.has_value());
     BOOST_TEST((tpm.command() == hull::pcr_extend_command(hull::provisioning_pcr, *digest)));
+}
+
+// host-model-profiles task 2: a version 4 frame is followed by the model
+// profile it names. Only the frame is measured; the profile is read by
+// its own header's length, and nothing past it.
+BOOST_AUTO_TEST_CASE(reads_the_profile_after_a_version_4_frame) {
+    TempDir dir;
+    const auto sys = dir.path() / "sys";
+    add_block(sys, "vda2", "ak-provisioning");
+    const auto profile = hull::build_model_profile({.model = "harbor",
+                                                    .release = 1,
+                                                    .key_id = 1,
+                                                    .hull = "server-id partition\n",
+                                                    .helm = "",
+                                                    .card = ""});
+    BOOST_REQUIRE(profile.has_value());
+    const auto digest = hull::model_profile_digest(*profile);
+    BOOST_REQUIRE(digest.has_value());
+    const auto f = proto::encode_provisioning(
+        {.server_id = 77, .boot_epoch = 5, .sequence_floor = 9, .profile_sha256 = digest});
+    BOOST_REQUIRE(f.has_value());
+    auto part = *f;
+    part.insert(part.end(), profile->begin(), profile->end());
+    part.resize(8192, std::byte{0xEE});
+    write_file(dir.path() / "dev/vda2", part);
+    FakeTpm tpm{0};
+    std::vector<std::byte> frame_out;
+    std::vector<std::byte> profile_out;
+    auto p = hull::read_measured_provisioning(sys, dir.path() / "dev", tpm.path(), &frame_out,
+                                              &profile_out);
+    BOOST_REQUIRE_MESSAGE(p.has_value(), (p ? "" : p.error().step + ": " + p.error().detail));
+    BOOST_TEST((p->profile_sha256 == *digest));
+    BOOST_TEST((frame_out == *f));
+    BOOST_TEST((profile_out == *profile));
+    const auto measured = hull::sha256(*f);
+    BOOST_REQUIRE(measured.has_value());
+    BOOST_TEST((tpm.command() == hull::pcr_extend_command(hull::provisioning_pcr, *measured)));
+
+    // A partition that ends inside the profile fails before measuring.
+    part.resize(f->size() + profile->size() - 1);
+    write_file(dir.path() / "dev/vda2", part);
+    FakeTpm tpm2{0};
+    auto cut = hull::read_measured_provisioning(sys, dir.path() / "dev", tpm2.path(), &frame_out,
+                                                &profile_out);
+    BOOST_REQUIRE(!cut.has_value());
+    BOOST_TEST(cut.error().step == "provisioning");
 }
 
 // kythira fleet-cells task 3c: a version 2 frame (with the cell) is read

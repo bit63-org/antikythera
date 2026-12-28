@@ -364,6 +364,14 @@ target_link_libraries(ak_hull
   PUBLIC ak::common ak::helm ak::host_pci OpenSSL::Crypto
   PRIVATE ak::warnings ak::hardening)
 
+# Whether hull-init may read a hull.conf baked into the image
+# (.kiro/specs/host-model-profiles/ Requirement 1.3). Without it hull-init
+# takes its allow-list only from the signed model profile the measured
+# provisioning frame names. ON until harbor's cases boot with profiles
+# (task 10); release builds turn it off (task 9).
+option(AK_BAKED_HOST_CONFIG "hull-init may read a hull.conf baked into the image" ON)
+target_compile_definitions(ak_hull PUBLIC AK_BAKED_HOST_CONFIG=$<BOOL:${AK_BAKED_HOST_CONFIG}>)
+
 # The controller public keys compiled into hull-agent (Requirement 4.1):
 # "<id>:<64 hex digits>" entries separated by ';'. Empty by default, in
 # which case hull-agent refuses to start; a production build sets it.

@@ -43,7 +43,9 @@
 #   --guest-kernel     instead, a kernel tenants boot directly (harbor: a
 #                      PVH vmlinux, with its command line built in), with
 #                      --guest-initramfs as its initramfs
-#   --cloud-hypervisor default harbor/.prefix's (harbor/deps.sh ch)
+#   --cloud-hypervisor default harbor/.prefix's (harbor/deps.sh ch); a
+#                      hull.conf with storage VMs needs the patched build
+#                      (hull/cloud-hypervisor/build.sh, CH_AK_DIR)
 #   --unsigned         for tests only: Secure Boot refuses the image
 #   --vmm-stderr       the VMMs' errors, and each helm guest's serial, on
 #                      the console (harbor's kvm mode)
@@ -172,9 +174,17 @@ if grep -Eq '^[[:space:]]*storage-vm[[:space:]]' "${hull_conf}"; then
     install_bin "${bin_dir}/ak-storage-relay" /usr/sbin/ak-storage-relay
 fi
 
+# The pinned upstream release, or the pinned build with the storage VM's
+# patches (hull/cloud-hypervisor/build.sh), which a hull.conf with storage
+# VMs needs: their memory windows and notify device are the patches'.
 ch_sum="$(sha256sum "${cloud_hypervisor}" | cut -d' ' -f1)"
-[[ "${ch_sum}" == "${CH_BIN_SHA256}" ]] ||
-    die "${cloud_hypervisor}: SHA-256 ${ch_sum}, not Cloud Hypervisor ${CH_PIN_VERSION}'s ${CH_BIN_SHA256}"
+if grep -Eq '^[[:space:]]*storage-vm[[:space:]]' "${hull_conf}"; then
+    [[ "${ch_sum}" == "${CH_AK_BIN_SHA256}" ]] ||
+        die "${hull_conf} has storage VMs: ${cloud_hypervisor} (SHA-256 ${ch_sum}) is not the patched Cloud Hypervisor ${CH_PIN_VERSION} (${CH_AK_BIN_SHA256}; hull/cloud-hypervisor/build.sh)"
+else
+    [[ "${ch_sum}" == "${CH_BIN_SHA256}" || "${ch_sum}" == "${CH_AK_BIN_SHA256}" ]] ||
+        die "${cloud_hypervisor}: SHA-256 ${ch_sum}, not Cloud Hypervisor ${CH_PIN_VERSION}'s ${CH_BIN_SHA256} or its patched build's ${CH_AK_BIN_SHA256}"
+fi
 install -m 0755 "${cloud_hypervisor}" "${root}/usr/bin/cloud-hypervisor"
 readelf -l "${root}/usr/bin/cloud-hypervisor" | grep -q "program interpreter" &&
     die "${cloud_hypervisor} is not the static build"

@@ -469,6 +469,15 @@ CONF
             --out "${run}/tenant.cpio" --node dev/console:0600:c:5:1
         guest_payload=(--guest-kernel "${run}/kernel-tenant/vmlinux"
             --guest-initramfs "${run}/tenant.cpio")
+        # Cloud Hypervisor with the storage VM's patches (hull/cloud-
+        # hypervisor/): the upstream release has no vm.add-ivshmem, so a
+        # tenant's memory windows cannot be opened, nor the notify device.
+        local ch_ak="${CH_AK_DIR}/cloud-hypervisor"
+        [[ -x "${ch_ak}" ]] ||
+            die "${ch_ak} not found: build it with hull/cloud-hypervisor/build.sh"
+        echo "${CH_AK_BIN_SHA256}  ${ch_ak}" | sha256sum -c --quiet - ||
+            die "${ch_ak} is not the pinned patched build (harbor/lib.sh CH_AK_BIN_SHA256)"
+        guest_payload+=(--cloud-hypervisor "${ch_ak}")
     else
         cmdline_extra="hugepages=${pages} hull.server_id=7"
         head -c 4096 /dev/zero >"${run}/guest-firmware"

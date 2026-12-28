@@ -8,9 +8,12 @@
 //   1. mount /proc, /sys, /dev, /run, /dev/hugepages and /run/hull/mem (1 GiB
 //      pages) and the cgroup v2 hierarchy, and enable the controllers the
 //      per-VM cgroups use at its root; print PCR 11, the UKI's measurement (task 10);
-//   2. read the allow-list (/etc/hull/hull.conf, host_setup.hpp), and for
-//      each SR-IOV board bind its PF to vfio-pci and set its VF count
-//      (Requirement 5.3), so the VFs exist before step 3 looks for them;
+//   2. read the allow-list (host_setup.hpp): from the signed model profile
+//      the measured provisioning frame names (.kiro/specs/host-model-
+//      profiles/), or in a build with AK_BAKED_HOST_CONFIG from the
+//      image's /etc/hull/hull.conf when it has one; then for each SR-IOV
+//      board bind its PF to vfio-pci and set its VF count (Requirement
+//      5.3), so the VFs exist before step 3 looks for them;
 //   3. find the mailbox and every slot's functions, bind each to vfio-pci
 //      and check the binding took; a `packet` mailbox goes to its own
 //      kernel driver instead, its interface up with no address;
@@ -58,6 +61,7 @@
 #include "hull/host_setup.hpp"
 #include "hull/kvm_config.hpp"
 #include "hull/measured_boot.hpp"
+#include "hull/model_profile.hpp"
 #include "hull/packet_port.hpp"
 #include "hull/provision_fetch.hpp"
 #include "hull/service_vm_config.hpp"
@@ -90,6 +94,11 @@ struct Options {
     std::fprintf(stderr, "hull-init: %s\n", what.c_str());
     std::fflush(stderr);
     std::_Exit(1);
+}
+
+[[noreturn]] auto die(const SetupFailure& f) -> void {
+    die(f.step + ": " + f.detail +
+        (f.sys_errno != 0 ? std::string{": "} + std::strerror(f.sys_errno) : std::string{}));
 }
 
 auto slurp(const fs::path& p) -> std::string {
@@ -257,6 +266,93 @@ auto ask_helm_for_provisioning(const std::string& bdf, const std::string& interf
     return std::move(*frame);
 }
 
+// The allow-list and, when it came with one, the measured frame
+// (.kiro/specs/host-model-profiles/ task 2).
+struct AllowList {
+    HostConfig config;
+    fs::path file;  // the hull.conf the agent reads on kvm
+    std::optional<ak::proto::Provisioning> provisioning;
+    std::vector<std::byte> frame;
+};
+
+// From the image's own hull.conf, when this build allows one and the
+// image has it (harbor, development: AK_BAKED_HOST_CONFIG); otherwise from
+// the model profile the measured frame in the ak-provisioning partition
+// names, checked before a line of it is parsed (hull/model_profile.hpp),
+// and written to <run-dir>/hull.conf for the agent.
+auto load_allow_list(const Options& opt) -> AllowList {
+    std::error_code ec;
+    if (baked_host_config_allowed() && fs::exists(opt.config, ec)) {
+        auto config = parse_host_config(slurp(opt.config));
+        if (!config) {
+            die(opt.config.string() + ":" + std::to_string(config.error().line) + ": " +
+                config.error().reason);
+        }
+        return {.config = std::move(*config), .file = opt.config, .provisioning = {}, .frame = {}};
+    }
+    // The frame first: it is measured before anything reads it, and it
+    // names the profile. An HTTP-booted host has no partition; its frame
+    // and profile come over the mailbox (task 7), not built yet.
+    if (const auto part = find_partition(opt.sysfs, provisioning_partition); !part) {
+        die(part.error().step + ": " + part.error().detail +
+            ": no hull.conf in this image, and no ak-provisioning partition to read a model "
+            "profile from");
+    }
+    std::vector<std::byte> frame;
+    std::vector<std::byte> record;
+    auto p = read_measured_provisioning(opt.sysfs, opt.dev, opt.tpm, &frame, &record);
+    if (!p) {
+        die(p.error());
+    }
+    if (!p->profile_sha256) {
+        die("the provisioning frame names no model profile, and this image has no hull.conf");
+    }
+    const auto keys = parse_controller_keys(ak::helm::compiled_image_keys());
+    if (!keys || keys->empty()) {
+        die("no image keys compiled in (AK_HELM_IMAGE_KEYS) to check the model profile with");
+    }
+    const auto verifier = SignatureVerifier::create(*keys);
+    if (!verifier) {
+        die(std::string{"image keys: "} + to_string(verifier.error()));
+    }
+    const auto checked = verify_model_profile(record, *verifier, p->profile_sha256);
+    if (!checked) {
+        die(to_string(checked.error()));
+    }
+    const auto& profile = checked->profile;
+    std::printf("hull-init: model %s, release %llu, profile sha256 %s\n", profile.model.c_str(),
+                static_cast<unsigned long long>(profile.release),
+                ak::proto::digest_hex(checked->digest).c_str());
+    std::fflush(stdout);
+    auto config = parse_host_config(profile.hull);
+    if (!config) {
+        die("model profile " + profile.model +
+            ": hull section:" + std::to_string(config.error().line) + ": " + config.error().reason);
+    }
+    // The frame came from the partition, so the profile must say so: a
+    // profile naming another source would have the agent run on a server
+    // ID hull did not read.
+    if (config->server_id_source != ServerIdSource::partition) {
+        die("model profile " + profile.model +
+            ": its hull section must say `server-id partition` (the frame came from the "
+            "ak-provisioning partition)");
+    }
+    fs::create_directories(opt.run_dir, ec);
+    const auto file = opt.run_dir / "hull.conf";
+    {
+        std::ofstream out{file, std::ios::trunc};
+        out << profile.hull;
+        out.flush();
+        if (!out) {
+            die("cannot write " + file.string());
+        }
+    }
+    return {.config = std::move(*config),
+            .file = file,
+            .provisioning = std::move(*p),
+            .frame = std::move(frame)};
+}
+
 auto main(int argc, char** argv) -> int {
     const auto opt = parse_args(argc, argv);
     if (opt.mount) {
@@ -271,11 +367,8 @@ auto main(int argc, char** argv) -> int {
     }
     std::fflush(stdout);
 
-    const auto config = parse_host_config(slurp(opt.config));
-    if (!config) {
-        die(opt.config.string() + ":" + std::to_string(config.error().line) + ": " +
-            config.error().reason);
-    }
+    const auto allow_list = load_allow_list(opt);
+    const auto* const config = &allow_list.config;
     if (config->kvm) {
         // The slot's helm guest image (helm-kvm-guests task 10c): the boot
         // loader's extra file, measured into PCR 13 by systemd-stub. Its
@@ -442,13 +535,17 @@ auto main(int argc, char** argv) -> int {
     } else if (config->server_id_source == ServerIdSource::partition) {
         // Measured into the TPM before it is read (server-provisioning
         // Requirement 4); a frame that cannot be measured stops the boot.
-        auto p = read_measured_provisioning(opt.sysfs, opt.dev, opt.tpm, &frame_bytes);
-        if (!p) {
-            die(p.error().step + ": " + p.error().detail +
-                (p.error().sys_errno != 0 ? std::string{": "} + std::strerror(p.error().sys_errno)
-                                          : std::string{}));
+        // With a model profile it was read (and measured) first, with it.
+        if (allow_list.provisioning) {
+            provisioning = allow_list.provisioning;
+            frame_bytes = allow_list.frame;
+        } else {
+            auto p = read_measured_provisioning(opt.sysfs, opt.dev, opt.tpm, &frame_bytes);
+            if (!p) {
+                die(p.error());
+            }
+            provisioning = *p;
         }
-        provisioning = *p;
         // Done with the boot function: unbind it so nothing on the host
         // holds it, and tell the agent, which tells helm (Requirement 4.2).
         const auto part = find_partition(opt.sysfs, provisioning_partition);
@@ -498,6 +595,12 @@ auto main(int argc, char** argv) -> int {
     }
     if (!provisioning) {
         die("no valid server ID");
+    }
+    // A baked hull.conf and a profile would be two allow-lists: a build
+    // that reads its own file refuses a frame naming a profile.
+    if (provisioning->profile_sha256 && !allow_list.provisioning) {
+        die("the provisioning frame names a model profile, but this image has its own hull.conf "
+            "(AK_BAKED_HOST_CONFIG)");
     }
     // The transport helm uses for the mailbox (dpu-profiles task 1). The
     // host configuration's mailbox ID names the function either way: the
@@ -578,7 +681,7 @@ auto main(int argc, char** argv) -> int {
     std::vector<std::string> args{opt.agent.string()};
     if (config->kvm) {
         // The agent reads the kvm lines itself, from the same file.
-        args.insert(args.end(), {"--hull-conf", opt.config.string()});
+        args.insert(args.end(), {"--hull-conf", allow_list.file.string()});
     } else {
         args.insert(args.end(),
                     {"--mailbox", found->mailbox_bdf, "--mailbox-transport", transport});

@@ -803,6 +803,29 @@ BOOST_AUTO_TEST_CASE(passes_the_boot_epoch_and_sequence_floor_to_the_agent) {
     BOOST_TEST(!fs::exists(dir / "args"));
 }
 
+// host-model-profiles task 2: an image with its own hull.conf refuses a
+// frame that names a model profile, so a host never has two allow-lists.
+BOOST_AUTO_TEST_CASE(a_baked_allow_list_refuses_a_frame_naming_a_profile) {
+    FakeSysfs sys;
+    sys.standard_host();
+    const auto file = sys.root() / "provisioning";
+    ak::proto::ImageDigest digest{};
+    digest.fill(std::byte{0x42});
+    const auto frame = ak::proto::encode_provisioning(
+        {.server_id = 77, .boot_epoch = 5, .sequence_floor = 1, .profile_sha256 = digest});
+    BOOST_TEST_REQUIRE(frame.has_value());
+    {
+        std::ofstream out{file, std::ios::binary};
+        out.write(reinterpret_cast<const char*>(frame->data()),
+                  static_cast<std::streamsize>(frame->size()));
+    }
+    std::string config{good_config};
+    config.replace(config.find("server-id cmdline"), 17, "server-id file " + file.string());
+    const auto dir = sys.root() / "init";
+    BOOST_TEST(run_init(sys, config, "ro\n") == 1);
+    BOOST_TEST(!fs::exists(dir / "args"));
+}
+
 BOOST_AUTO_TEST_CASE(creates_vfs_before_looking_for_them) {
     FakeSysfs sys;
     sys.standard_host();

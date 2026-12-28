@@ -14,11 +14,28 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
     covers with the RFC 8032 keys. New `DecodeError::bad_model_profile`.
     Every section is at most 64 KiB (`max_model_section_size`, hull's
     `max_config_bytes`), so a whole record is at most 0xE0 + 192 KiB.
-- [ ] 2. Provisioning frame v4 (`profile_sha256`) and the partition's
+- [x] 2. Provisioning frame v4 (`profile_sha256`) and the partition's
   frame-then-profile layout; hull-init reads both, measures the frame
   as today, checks digest and signature with the compiled image keys,
   parses `hull.conf` from the profile; `AK_BAKED_HOST_CONFIG` fallback.
   _Requirements: 1.3, 2.3, 3, 4.1_
+  - Done for the partition path (boot function, helm-written boot
+    disk). A v4 frame's layout length may be 0. hull-init uses the
+    image's `/etc/hull/hull.conf` only when the build has
+    `AK_BAKED_HOST_CONFIG` and the file exists, and then refuses a
+    frame that names a profile (two allow-lists); otherwise it reads
+    the partition first, checks the profile (frame digest, record,
+    signature, section digests), parses its hull section, requires it
+    to say `server-id partition`, and writes it to
+    `<run-dir>/hull.conf` for the agent (kvm reads it there).
+  - `AK_BAKED_HOST_CONFIG` is ON by default until harbor boots with
+    profiles (task 10), since every current harbor case and image bakes
+    `hull.conf`; task 9 turns it off for release builds.
+  - Without a partition and without a baked `hull.conf`, hull-init
+    stops: the HTTP Boot path is task 7.
+  - Not here: kythira's service VM init parses the frame hull hands it
+    (AKPV v3 today) and must accept v4 before a storage host boots
+    with a profile (kythira image-release-pipeline / metal).
 - [ ] 3. The mailbox table: hull-init finds the mailbox from the
   frame's transport without a `mailbox` line; the line leaves
   `hull.conf` (kept as a refusal with a message for old files).

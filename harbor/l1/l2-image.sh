@@ -2,23 +2,29 @@
 # Copyright (c) 2026 Clark Rawlins
 # SPDX-License-Identifier: Apache-2.0
 #
-# Runs as root inside L1. Builds the harbor phase 2 L2 guest from what L1
-# already has, so nothing more is downloaded:
+# Runs as root inside L1. Builds an L2 guest from what L1 already has, so
+# nothing more is downloaded (phase 2's test guest, and phases 3-5's
+# tenant):
 #
 #   vmlinux          L1's own kernel, decompressed from /boot/vmlinuz:
 #                    Cloud Hypervisor boots an uncompressed ELF through its
 #                    PVH entry point, not a bzImage
-#   initramfs.cpio.gz  static busybox, ak-guest-testdev, the vfio modules
-#                    (decompressed, with their load order) and l2-init.sh
-#                    as /init
+#   initramfs.cpio.gz  static busybox, PROGRAM in /bin under its own name,
+#                    the MODULEs and what they depend on (decompressed,
+#                    with their load order in /modules.order) and INIT as
+#                    /init
 #
-# Usage: l2-image.sh OUTDIR GUEST_TESTDEV INIT
+# Usage: l2-image.sh OUTDIR PROGRAM INIT [MODULE...]
+#   MODULE defaults to vfio-pci (phase 2: ak-guest-testdev and l2-init.sh).
 
 set -euo pipefail
 
-out="${1:?usage: l2-image.sh OUTDIR GUEST_TESTDEV INIT}"
-guest_testdev="${2:?usage: l2-image.sh OUTDIR GUEST_TESTDEV INIT}"
-init="${3:?usage: l2-image.sh OUTDIR GUEST_TESTDEV INIT}"
+out="${1:?usage: l2-image.sh OUTDIR PROGRAM INIT [MODULE...]}"
+program="${2:?usage: l2-image.sh OUTDIR PROGRAM INIT [MODULE...]}"
+init="${3:?usage: l2-image.sh OUTDIR PROGRAM INIT [MODULE...]}"
+shift 3
+modules=("$@")
+[[ "${#modules[@]}" -gt 0 ]] || modules=(vfio-pci)
 kver="$(uname -r)"
 busybox="/bin/busybox"
 
@@ -75,7 +81,7 @@ root="$(mktemp -d)"
 trap 'rm -rf "${root}"' EXIT
 mkdir -p "${root}"/{bin,dev,proc,sys,lib/modules}
 cp "${busybox}" "${root}/bin/busybox"
-install -m 0755 "${guest_testdev}" "${root}/bin/ak-guest-testdev"
+install -m 0755 "${program}" "${root}/bin/$(basename "${program}")"
 install -m 0755 "${init}" "${root}/init"
 
 # modprobe prints the insmod lines in dependency order; modules built into
@@ -95,7 +101,7 @@ while read -r verb path params; do
     # vfio itself takes the no-IOMMU switch at load time.
     [[ "${name}" == "vfio.ko" ]] && params="${params} enable_unsafe_noiommu_mode=1"
     echo "${name} ${params}" >>"${root}/modules.order"
-done < <(modprobe --show-depends vfio-pci)
+done < <(for m in "${modules[@]}"; do modprobe --show-depends "${m}"; done)
 
 (cd "${root}" && find . -print0 | cpio --null -o -H newc --quiet) | gzip -1 >"${out}/initramfs.cpio.gz"
 echo "l2-image: ${out}/vmlinux and ${out}/initramfs.cpio.gz (kernel ${kver}, modules: $(cut -d' ' -f1 "${root}/modules.order" | tr '\n' ' '))"

@@ -213,3 +213,29 @@
     init, ak-khold, `khold_node`) and its S3 service VM image, both
     packed with `ak-image-pack --kind service-vm --service ...`. A case
     on stand-in images would only retest the unit tests.
+- [ ] 13. Provisioning a `kvm` host from helm (design "Where a cardless
+  host's frame comes from"). Re-check link type 36 and event 0x0207
+  against `main` first. _Requirements: 11.1, 12_
+  - [ ] 13a. Codec: `provision` chunks (`chunk`/`chunks` in the
+    mailbox frame header, 64-byte bodies) and the body's status word (not
+    yet, chunk, unprovisioned); the `PROVISIONED` event 0x0207; the
+    `service_vm_layout` link record 36 with its signature and generation
+    rules. Unit tests, signing vectors for the record, fuzz targets.
+  - [ ] 13b. helm: keep the newest verified `service_vm_layout` in the
+    sealed store; on `kvm`, answer a frameless `provision_request` with
+    `begin_host_boot()` and a v3 frame, chunked; spend no epoch for a
+    hull whose hello carries one; on `provisioned`, check the digest and
+    renew the attestation. The card's frame writer takes the layout from
+    the same record.
+  - [ ] 13c. hull: allow `server-id mailbox` on `kvm` (hull-init passes
+    `--provision-from-helm`); the agent asks the active guest, reassembles,
+    extends PCR 15, decodes, sends `PROVISIONED`, then starts service VMs
+    and opens the command path; the unprovisioned state (server ID 0,
+    asking every 5 s) and a late frame.
+  - [ ] 13d. hull-init on an HTTP-booted BlueField-2: ask for chunks, so
+    such a host can carry a layout (lifts the 64-byte limit of task 12a).
+  - [ ] 13e. harbor case (Requirement 12.6) replacing case 12f's baked
+    frame; runs need Clark's go. kythira's side is metal task 16c, which
+    must send `service_vm_layout`; metal already takes PCR 15 from the
+    host's latest quote, which helm's renewal keeps current.
+

@@ -170,7 +170,9 @@ that one antikythera host can serve customer VMs, EBS blocks and S3 blobs
 1. hull SHALL start the service VMs that the host's provisioning file
    lists (`service-vm` lines rendered by kythira's metal registry,
    measured into PCR 15 before use), after the helm group and boards and
-   before it opens the mailbox, with no controller command. Each line
+   before it accepts any mailbox command, with no controller command (on
+   a `kvm` host the file itself comes over the mailbox first:
+   Requirement 12). Each line
    SHALL name the service (`khold` or `s3_storage`), pinned cores, memory,
    whole drives and one storage network function, and every device it
    names SHALL also be in `hull.conf`'s allow-list.
@@ -223,3 +225,37 @@ that one antikythera host can serve customer VMs, EBS blocks and S3 blobs
     only from the other node. A host that fails any check SHALL boot
     dedicated and report which check failed in `hardware_identity`.
 
+### Requirement 12: Provisioning a cardless host
+
+**User Story:** As the operator of a `kvm` host, I want hull to get its
+measured provisioning frame from helm, so that the host has a server ID,
+a fresh boot epoch, a sequence floor, its cell and its service VM layout
+even though helm boots after hull.
+
+#### Acceptance Criteria
+
+1. WHERE the profile is `kvm` and `hull.conf` says `server-id mailbox`,
+   hull-agent SHALL ask the active helm guest for this boot's
+   provisioning frame over the mailbox link before it starts any service
+   VM, tenant or storage VM and before it accepts any command, and SHALL
+   extend PCR 15 with the frame's SHA-256 before it decodes the frame.
+2. The frame SHALL cross the link in numbered 64-byte `provision`
+   chunks, so that a version 3 frame with a full layout fits. The same
+   chunking SHALL serve an HTTP-booted BlueField-2 host.
+3. hull SHALL take exactly one frame per boot and SHALL tell helm which
+   one it measured (`provisioned` event: epoch, SHA-256). helm SHALL
+   advance the boot epoch only for a hull that has no frame yet, and
+   SHALL renew its attestation after `provisioned`, so that the quote
+   kythira metal records holds this boot's PCR 15.
+4. WHERE helm has no frame (a host not yet enrolled), hull SHALL run with
+   server ID 0, so that it refuses every command and starts no service
+   VM or tenant, and SHALL keep asking. It SHALL take the frame once
+   helm has one, with no reboot.
+5. helm SHALL take the host's service VM layout from a controller-signed
+   `service_vm_layout` link record (server ID, generation, the
+   `service-vm` lines), keep the newest in its sealed store, and write it
+   into the frame of the next host boot.
+6. harbor SHALL boot a `kvm` host with `server-id mailbox` and service
+   VMs, and check that PCR 15, the epoch and the layout come from helm,
+   that a helm restart within the boot spends no epoch, and that an
+   unprovisioned host provisions without a reboot.

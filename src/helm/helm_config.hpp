@@ -155,6 +155,21 @@
 //                               EMMC_DIR (/sys/block/mmcblk0/device)
 //                               The four card- directives above need
 //                               card-device or card-facts
+//   split-sideband IFACE        the card port the split placement's direct
+//                               cable joins (Requirement 7.4, task 12): when
+//                               this card runs as the control card
+//                               (AkPlacement control, read from
+//                               card-efivars at start), every slot whose
+//                               board init runs (no ARGV) opens its
+//                               sideband there, to the data card's role,
+//                               instead of at SOCKET. Profile bluefield2;
+//                               needs card-efivars and sideband-key
+//   sideband-key PATH           this card's static X25519 sideband key, 32
+//                               bytes, made (0600) when missing. The data
+//                               role's key is pinned in the sealed store
+//                               as helm.sideband-pin.N when its first
+//                               session opens and is forgotten when a new
+//                               card_placement is kept
 //   bmc-redfish HOST:PORT       the host's BMC, over Redfish (HTTPS), or
 //   bmc-ipmi HOST:PORT          over IPMI with ipmitool: helm drives the
 //                               host's power through it (dpu-profiles
@@ -301,6 +316,8 @@ struct HelmConfig {
     std::optional<std::filesystem::path> card_slots;  // the ESP's mount point
     std::optional<std::filesystem::path> card_watchdog;
     std::optional<std::filesystem::path> card_status;  // the eMMC's sysfs device
+    std::optional<std::string> split_sideband;         // nullopt: no split placement
+    std::optional<std::filesystem::path> sideband_key;
     // The host's BMC (bluefield2). nullopt: no BMC.
     enum class BmcProtocol : std::uint8_t {
         redfish,

@@ -282,7 +282,13 @@ auto JailedHelmGuestLauncher::launch(std::uint8_t guest, const HelmSeat& seat)
         return std::unexpected(
             LaunchFailure{.error = LaunchError::exited, .detail = "vm.create", .sys_errno = 0});
     }
-    if (auto r = api.boot(); !r) {
+    // The VMM builds the TPM device inside vm.boot and waits on the proxy
+    // for it (TpmProxyServer).
+    const bool booted = [&] {
+        const TpmProxyServer serving{tpm.get()};
+        return api.boot().has_value();
+    }();
+    if (!booted) {
         return std::unexpected(
             LaunchFailure{.error = LaunchError::exited, .detail = "vm.boot", .sys_errno = 0});
     }

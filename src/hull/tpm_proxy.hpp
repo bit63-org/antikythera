@@ -44,6 +44,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <thread>
 #include <span>
 #include <vector>
 
@@ -180,6 +181,25 @@ private:
     BackendOpener _open;
     TpmProxyStats _stats;
     std::unique_ptr<TpmProxySession> _session;
+};
+
+// Serves a proxy on a helper thread for as long as it lives. Hull calls
+// the VMM's vm.boot synchronously, and the VMM builds its TPM device inside
+// that call: it connects to the proxy and waits for the answers to its
+// control commands before it answers vm.boot. With only the agent's own
+// loop to pump the proxy the two wait on each other until the API call
+// times out. The caller must not touch the proxy while this lives.
+class TpmProxyServer {
+public:
+    explicit TpmProxyServer(TpmProxy* proxy);  // null serves nothing
+    TpmProxyServer(const TpmProxyServer&) = delete;
+    auto operator=(const TpmProxyServer&) -> TpmProxyServer& = delete;
+    TpmProxyServer(TpmProxyServer&&) = delete;
+    auto operator=(TpmProxyServer&&) -> TpmProxyServer& = delete;
+    ~TpmProxyServer();  // stops and joins the thread
+
+private:
+    std::jthread _thread;
 };
 
 }  // namespace ak::hull

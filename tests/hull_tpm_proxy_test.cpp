@@ -567,6 +567,41 @@ BOOST_AUTO_TEST_CASE(the_socket_takes_one_vmm_at_a_time,
     BOOST_TEST(!fs::exists(path));
 }
 
+// vm.boot is a blocking call, and the VMM builds its TPM device inside it:
+// the server answers the VMM's control requests while the caller waits.
+BOOST_AUTO_TEST_CASE(a_vmm_is_answered_while_the_caller_blocks,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    TempDir dir;
+    const auto path = dir.path() / "tpm";
+    auto proxy = ak::hull::TpmProxy::listen(path, helm_range, []() -> std::expected<int, int> {
+        return ::open("/dev/null", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    });
+    BOOST_TEST_REQUIRE(proxy.has_value());
+    std::optional<Bytes> caps;
+    {
+        const ak::hull::TpmProxyServer serving{proxy->get()};
+        // What the caller would block in: a VMM that connects, asks for the
+        // capabilities and waits for them.
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        BOOST_TEST_REQUIRE(fd >= 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+        BOOST_TEST_REQUIRE(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) ==
+                           0);
+        const auto req = ctrl_request(TpmCtrl::get_capability);
+        BOOST_TEST_REQUIRE(::write(fd, req.data(), req.size()) == static_cast<ssize_t>(req.size()));
+        caps = read_exactly(fd, 8);
+        ::close(fd);
+    }
+    BOOST_TEST_REQUIRE(caps.has_value());
+    Bytes want;
+    ak::wire::Writer{want}.be64(ak::hull::tpm_proxy_capabilities);
+    BOOST_TEST((*caps == want));
+    // A server for no proxy does nothing.
+    const ak::hull::TpmProxyServer none{nullptr};
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // --- Against swtpm ------------------------------------------------------------------

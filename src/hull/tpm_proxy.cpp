@@ -12,9 +12,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cerrno>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 #include "common/wire.hpp"
 
@@ -431,6 +433,30 @@ auto TpmProxy::fds() const -> std::vector<int> {
         }
     }
     return out;
+}
+
+TpmProxyServer::TpmProxyServer(TpmProxy* proxy) {
+    if (proxy == nullptr) {
+        return;
+    }
+    _thread = std::jthread{[proxy](const std::stop_token& stop) {
+        constexpr int poll_ms = 20;  // also how soon a stop is seen
+        while (!stop.stop_requested()) {
+            std::vector<pollfd> fds;
+            for (const int fd : proxy->fds()) {
+                fds.push_back({.fd = fd, .events = POLLIN, .revents = 0});
+            }
+            (void)::poll(fds.data(), fds.size(), poll_ms);
+            proxy->pump();
+        }
+    }};
+}
+
+TpmProxyServer::~TpmProxyServer() {
+    if (_thread.joinable()) {
+        _thread.request_stop();
+        _thread.join();
+    }
 }
 
 }  // namespace ak::hull

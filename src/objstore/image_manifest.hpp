@@ -25,7 +25,8 @@
 //   16  1   chunk shift: 16..22 (64 KiB to 4 MiB)
 //   17  7   zero
 //   24  8   image bytes: non-zero, whole logical blocks
-//   32  4   chunk count: ceil(image bytes / chunk size), 1..2^20
+//   32  4   chunk count: ceil(image bytes / chunk size), 1..2^20 in
+//           version 1, 1..2^24 in version 2
 //   36  4   zero
 //   40  16  image key ID: non-zero exactly when encrypted
 //   version 1:
@@ -75,7 +76,14 @@ inline constexpr std::size_t manifest_header_size_chunked = 96;  // version 2
 inline constexpr std::uint8_t min_chunk_shift = 16;              // 64 KiB
 inline constexpr std::uint8_t max_chunk_shift = 22;              // 4 MiB
 inline constexpr std::uint8_t default_chunk_shift = 20;          // 1 MiB
+// The most chunks a manifest may hold: 2^20 for version 1 (an image, up
+// to 4 TiB at 4 MiB chunks), 2^24 for version 2 (a snapshot, up to 16 TiB
+// at khold's 1 MiB chunks, a 512 MiB manifest). A reader that holds a whole
+// manifest in memory bounds what it fetches itself (ObjectStore::get's
+// max_bytes); one that must take any snapshot streams it instead
+// (ManifestStream, manifest_stream.hpp), which keeps no table in memory.
 inline constexpr std::uint32_t max_image_chunks = 1U << 20U;
+inline constexpr std::uint32_t max_snapshot_chunks = 1U << 24U;
 inline constexpr std::uint16_t manifest_flag_encrypted = 1U << 0U;
 inline constexpr std::uint16_t manifest_flag_chunked = 1U << 1U;
 
@@ -117,6 +125,43 @@ struct ImageManifest {
     friend auto operator==(const ImageManifest&, const ImageManifest&) -> bool = default;
 };
 
+// Everything in a manifest but its chunk table: what its header says,
+// checked by the same rules as a whole manifest.
+struct ManifestHeader {
+    bool encrypted{false};
+    std::uint32_t logical_block_size{512};
+    std::uint8_t chunk_shift{default_chunk_shift};
+    std::uint64_t image_bytes{0};
+    ImageKeyId key_id{};
+    std::uint32_t chunk_count{0};
+    bool chunked{false};
+    std::uint64_t lineage_id{0};
+    ImageDigest parent{};
+
+    [[nodiscard]] auto header_size() const noexcept -> std::size_t {
+        return chunked ? manifest_header_size_chunked : manifest_header_size;
+    }
+    // The manifest's exact length: header and table.
+    [[nodiscard]] auto manifest_size() const noexcept -> std::uint64_t {
+        return header_size() + (std::uint64_t{chunk_count} * image_digest_size);
+    }
+    [[nodiscard]] auto chunk_size() const noexcept -> std::uint64_t {
+        return std::uint64_t{1} << chunk_shift;
+    }
+
+    friend auto operator==(const ManifestHeader&, const ManifestHeader&) -> bool = default;
+};
+
+// The chunk limit for a version 1 (`chunked` false) or 2 manifest, and the
+// largest such manifest in bytes.
+[[nodiscard]] constexpr auto max_manifest_chunks(bool chunked) noexcept -> std::uint32_t {
+    return chunked ? max_snapshot_chunks : max_image_chunks;
+}
+[[nodiscard]] constexpr auto max_manifest_size(bool chunked) noexcept -> std::uint64_t {
+    return (chunked ? manifest_header_size_chunked : manifest_header_size) +
+           (std::uint64_t{max_manifest_chunks(chunked)} * image_digest_size);
+}
+
 enum class ManifestError : std::uint8_t {
     truncated,   // shorter than its header or its chunk table
     wrong_size,  // longer than 56 + 32 × chunk count
@@ -126,7 +171,8 @@ enum class ManifestError : std::uint8_t {
     bad_block_size,    // not 512 or 4096
     bad_chunk_shift,   // outside 16..22
     bad_image_size,    // zero, or not whole logical blocks
-    bad_chunk_count,   // zero, above 2^20, or not ceil(image bytes / chunk size)
+    bad_chunk_count,   // zero, above the version's limit, or not
+                       // ceil(image bytes / chunk size)
     nonzero_reserved,  // a reserved byte is set
     bad_key_id,        // zero on an encrypted image, or set on a plain one
     bad_lineage,       // chunked without a lineage ID or encryption, or the flag
@@ -141,6 +187,11 @@ enum class ManifestError : std::uint8_t {
     -> std::expected<std::vector<std::byte>, ManifestError>;
 [[nodiscard]] auto decode_manifest(std::span<const std::byte> bytes)
     -> std::expected<ImageManifest, ManifestError>;
+// The header at the start of `bytes` (which may hold more, or the header
+// alone), every field checked; the table is not read.
+[[nodiscard]] auto decode_manifest_header(std::span<const std::byte> bytes)
+    -> std::expected<ManifestHeader, ManifestError>;
+[[nodiscard]] auto header_of(const ImageManifest& m) noexcept -> ManifestHeader;
 
 // SHA-256 of anything: a manifest (its image name) or a chunk.
 [[nodiscard]] auto sha256_digest(std::span<const std::byte> bytes)

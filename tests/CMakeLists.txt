@@ -85,6 +85,7 @@ ak_add_test(net_role_test            SOURCES net_role_test.cpp            LIBS a
 ak_add_test(guest_port_test          SOURCES guest_port_test.cpp          LIBS ak::oar_net_role ak::hull OpenSSL::Crypto)
 ak_add_test(blk_role_test            SOURCES blk_role_test.cpp            LIBS ak::oar_blk_role ak::hold_server)
 ak_add_test(image_manifest_test      SOURCES image_manifest_test.cpp      LIBS ak::objstore)
+ak_add_test(manifest_stream_test     SOURCES manifest_stream_test.cpp     LIBS ak::objstore)
 ak_add_test(host_image_pack_test     SOURCES host_image_pack_test.cpp     LIBS ak::objstore)
 ak_add_test(image_volume_test        SOURCES image_volume_test.cpp        LIBS ak::oar_blk_image)
 ak_add_test(image_pack_test          SOURCES image_pack_test.cpp          LIBS ak::oar_blk_image)

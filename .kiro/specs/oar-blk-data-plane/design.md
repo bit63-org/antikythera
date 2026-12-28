@@ -147,7 +147,7 @@ The manifest is little-endian, decoded with `ak::wire` as untrusted input
 | 16 | 1 | chunk shift: 16..22 (64 KiB to 4 MiB; 20 = 1 MiB by default) |
 | 17 | 7 | zero |
 | 24 | 8 | image bytes: non-zero, whole logical blocks |
-| 32 | 4 | chunk count: ceil(image bytes / chunk size), at most 2^20 |
+| 32 | 4 | chunk count: ceil(image bytes / chunk size), at most 2^20 (version 1) or 2^24 (version 2, snapshots) |
 | 36 | 4 | zero |
 | 40 | 16 | image key ID (zero unless encrypted) |
 | 56 | 32 × count | SHA-256 of each chunk as stored; all zero bytes = a hole |

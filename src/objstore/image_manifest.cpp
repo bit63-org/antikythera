@@ -33,28 +33,35 @@ auto expected_chunks(std::uint64_t image_bytes, std::uint8_t shift) -> std::uint
     return (image_bytes / size) + (image_bytes % size != 0 ? 1 : 0);
 }
 
-auto check_fields(const ImageManifest& m) -> std::expected<void, ManifestError> {
-    if (m.logical_block_size != block_512 && m.logical_block_size != block_4k) {
+auto check_header(const ManifestHeader& h) -> std::expected<void, ManifestError> {
+    if (h.logical_block_size != block_512 && h.logical_block_size != block_4k) {
         return std::unexpected(ManifestError::bad_block_size);
     }
-    if (m.chunk_shift < min_chunk_shift || m.chunk_shift > max_chunk_shift) {
+    if (h.chunk_shift < min_chunk_shift || h.chunk_shift > max_chunk_shift) {
         return std::unexpected(ManifestError::bad_chunk_shift);
     }
-    if (m.image_bytes == 0 || m.image_bytes % m.logical_block_size != 0) {
+    if (h.image_bytes == 0 || h.image_bytes % h.logical_block_size != 0) {
         return std::unexpected(ManifestError::bad_image_size);
     }
-    if (m.chunks.empty() || m.chunks.size() > max_image_chunks ||
-        m.chunks.size() != expected_chunks(m.image_bytes, m.chunk_shift)) {
+    if (h.chunk_count == 0 || h.chunk_count > max_manifest_chunks(h.chunked) ||
+        h.chunk_count != expected_chunks(h.image_bytes, h.chunk_shift)) {
         return std::unexpected(ManifestError::bad_chunk_count);
     }
-    if (m.encrypted == all_zero(m.key_id)) {
+    if (h.encrypted == all_zero(h.key_id)) {
         return std::unexpected(ManifestError::bad_key_id);
     }
-    if (m.chunked ? (m.lineage_id == 0 || !m.encrypted)
-                  : (m.lineage_id != 0 || !all_zero(m.parent))) {
+    if (h.chunked ? (h.lineage_id == 0 || !h.encrypted)
+                  : (h.lineage_id != 0 || !all_zero(h.parent))) {
         return std::unexpected(ManifestError::bad_lineage);
     }
     return {};
+}
+
+auto check_fields(const ImageManifest& m) -> std::expected<void, ManifestError> {
+    if (m.chunks.size() > max_snapshot_chunks) {
+        return std::unexpected(ManifestError::bad_chunk_count);
+    }
+    return check_header(header_of(m));
 }
 
 }  // namespace
@@ -138,8 +145,20 @@ auto encode_manifest(const ImageManifest& m)
     return out;
 }
 
-auto decode_manifest(std::span<const std::byte> bytes)
-    -> std::expected<ImageManifest, ManifestError> {
+auto header_of(const ImageManifest& m) noexcept -> ManifestHeader {
+    return {.encrypted = m.encrypted,
+            .logical_block_size = m.logical_block_size,
+            .chunk_shift = m.chunk_shift,
+            .image_bytes = m.image_bytes,
+            .key_id = m.key_id,
+            .chunk_count = static_cast<std::uint32_t>(m.chunks.size()),
+            .chunked = m.chunked,
+            .lineage_id = m.lineage_id,
+            .parent = m.parent};
+}
+
+auto decode_manifest_header(std::span<const std::byte> bytes)
+    -> std::expected<ManifestHeader, ManifestError> {
     wire::Reader r{bytes};
     const auto mg = r.bytes(magic.size());
     if (!mg) {
@@ -174,47 +193,59 @@ auto decode_manifest(std::span<const std::byte> bytes)
     if (chunked != ((*flags & manifest_flag_chunked) != 0)) {
         return std::unexpected(ManifestError::bad_lineage);
     }
-    std::uint64_t lineage = 0;
-    ImageDigest parent{};
+    ManifestHeader h;
+    h.encrypted = (*flags & manifest_flag_encrypted) != 0;
+    h.logical_block_size = *lbs;
+    h.chunk_shift = *shift;
+    h.image_bytes = *image_bytes;
+    std::ranges::copy(*key_id, h.key_id.begin());
+    h.chunk_count = *count;
+    h.chunked = chunked;
     if (chunked) {
         const auto l = r.le64();
-        const auto p = r.bytes(parent.size());
+        const auto p = r.bytes(h.parent.size());
         if (!l || !p) {
             return std::unexpected(ManifestError::truncated);
         }
-        lineage = *l;
-        std::ranges::copy(*p, parent.begin());
+        h.lineage_id = *l;
+        std::ranges::copy(*p, h.parent.begin());
     }
-    // Check the count before trusting it with an allocation.
-    if (*count == 0 || *count > max_image_chunks) {
-        return std::unexpected(ManifestError::bad_chunk_count);
+    if (auto ok = check_header(h); !ok) {
+        return std::unexpected(ok.error());
     }
-    const std::size_t table = std::size_t{*count} * image_digest_size;
-    if (r.remaining() < table) {
+    return h;
+}
+
+auto decode_manifest(std::span<const std::byte> bytes)
+    -> std::expected<ImageManifest, ManifestError> {
+    // The header first, so the count is checked before it sizes anything.
+    const auto h = decode_manifest_header(bytes);
+    if (!h) {
+        return std::unexpected(h.error());
+    }
+    if (bytes.size() < h->manifest_size()) {
         return std::unexpected(ManifestError::truncated);
     }
-    if (r.remaining() > table) {
+    if (bytes.size() > h->manifest_size()) {
         return std::unexpected(ManifestError::wrong_size);
     }
     ImageManifest m;
-    m.encrypted = (*flags & manifest_flag_encrypted) != 0;
-    m.logical_block_size = *lbs;
-    m.chunk_shift = *shift;
-    m.image_bytes = *image_bytes;
-    std::ranges::copy(*key_id, m.key_id.begin());
-    m.chunked = chunked;
-    m.lineage_id = lineage;
-    m.parent = parent;
-    m.chunks.resize(*count);
+    m.encrypted = h->encrypted;
+    m.logical_block_size = h->logical_block_size;
+    m.chunk_shift = h->chunk_shift;
+    m.image_bytes = h->image_bytes;
+    m.key_id = h->key_id;
+    m.chunked = h->chunked;
+    m.lineage_id = h->lineage_id;
+    m.parent = h->parent;
+    m.chunks.resize(h->chunk_count);
+    wire::Reader r{bytes.subspan(h->header_size())};
     for (auto& d : m.chunks) {
         const auto raw = r.bytes(image_digest_size);
         if (!raw) {
             return std::unexpected(ManifestError::truncated);
         }
         std::ranges::copy(*raw, d.begin());
-    }
-    if (auto ok = check_fields(m); !ok) {
-        return std::unexpected(ok.error());
     }
     return m;
 }

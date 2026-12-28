@@ -22,7 +22,11 @@ namespace ak::oar::blk {
 
 namespace {
 
-// Largest manifest: the header and 2^20 chunk digests (32 MiB).
+// Largest manifest read here: the header and 2^20 chunk digests (32 MiB),
+// version 1's limit. oar-blk holds the whole manifest, so a version 2
+// snapshot above 2^20 chunks (max_snapshot_chunks allows 2^24, for khold's
+// volumes above 1 TiB) is refused as too_large rather than held; a reader
+// that must take one streams it (objstore/manifest_stream.hpp).
 constexpr std::size_t max_manifest_bytes =
     objstore::manifest_header_size_chunked +
     (std::size_t{objstore::max_image_chunks} * objstore::image_digest_size);

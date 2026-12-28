@@ -24,7 +24,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     if ((m->logical_block_size != 512 && m->logical_block_size != 4096) ||
         m->chunk_shift < objstore::min_chunk_shift || m->chunk_shift > objstore::max_chunk_shift ||
         m->image_bytes == 0 || m->image_bytes % m->logical_block_size != 0 || m->chunks.empty() ||
-        m->chunks.size() > objstore::max_image_chunks ||
+        m->chunks.size() > objstore::max_manifest_chunks(m->chunked) ||
         m->chunk_offset(m->chunk_count() - 1) >= m->image_bytes ||
         m->chunk_offset(m->chunk_count() - 1) + m->chunk_size() < m->image_bytes) {
         std::abort();
@@ -36,6 +36,11 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         std::abort();
     }
     if (raw.size() != m->header_size() + (m->chunks.size() * objstore::image_digest_size)) {
+        std::abort();
+    }
+    // The header alone decodes to the same fields.
+    const auto h = objstore::decode_manifest_header(raw);
+    if (!h || *h != objstore::header_of(*m) || h->manifest_size() != raw.size()) {
         std::abort();
     }
     const auto again = objstore::encode_manifest(*m);

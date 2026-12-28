@@ -45,7 +45,9 @@ constexpr const char* config = R"({
       {"method": "bdev_malloc_create",
        "params": {"name": "DriveA", "num_blocks": 16384, "block_size": 4096}},
       {"method": "bdev_malloc_create",
-       "params": {"name": "Blank", "num_blocks": 8192, "block_size": 4096}}
+       "params": {"name": "Blank", "num_blocks": 8192, "block_size": 4096}},
+      {"method": "bdev_malloc_create",
+       "params": {"name": "Fresh", "num_blocks": 8192, "block_size": 4096}}
     ]}
   ]
 })";
@@ -225,4 +227,35 @@ BOOST_AUTO_TEST_CASE(helm_drives_the_role_over_the_sideband) {
     BOOST_TEST(((*s)->role().volumes() == std::vector<std::uint64_t>{volume}));
     BOOST_TEST_REQUIRE((*s)->unassigned_drives().size() == 1U);
     BOOST_TEST((*s)->unassigned_drives().front().starts_with("Blank ("));
+}
+
+// ak.format_blank (harbor's latency comparison): a found drive with no
+// store gets one, a drive with one is loaded as it was, and a restart
+// keeps what the first start made.
+BOOST_AUTO_TEST_CASE(format_blank_gives_a_blank_drive_a_store) {
+    BOOST_TEST_REQUIRE(app().ok());
+    const Dirs d;
+    std::vector<std::byte> wrapped(95, std::byte{0x5A});
+    {
+        auto c = d.service_config({}, {});
+        c.found_drives = {"Fresh"};
+        c.format_blank = true;
+        auto s = sb::StorageVmService::start(std::move(c), app_thread());
+        BOOST_TEST_REQUIRE(s.has_value(), (s ? "" : s.error()));
+        BOOST_TEST((*s)->unassigned_drives().empty());
+        BOOST_TEST(((*s)->formatted_drives() == std::vector<std::string>{"Fresh"}));
+        BOOST_TEST((*s)->store_count() == 1U);
+        BOOST_TEST(((*s)->role().create_volume({.volume_id = volume + 1,
+                                                .owner_vm = owner,
+                                                .capacity_sectors = 1024U * 2U,
+                                                .block_size = 4096,
+                                                .wrapped_key = wrapped}) == oar::Status::ok));
+    }
+    auto c = d.service_config({}, {});
+    c.found_drives = {"Fresh"};
+    c.format_blank = true;
+    auto s = sb::StorageVmService::start(std::move(c), app_thread());
+    BOOST_TEST_REQUIRE(s.has_value(), (s ? "" : s.error()));
+    BOOST_TEST((*s)->formatted_drives().empty());
+    BOOST_TEST(((*s)->role().volumes() == std::vector<std::uint64_t>{volume + 1}));
 }

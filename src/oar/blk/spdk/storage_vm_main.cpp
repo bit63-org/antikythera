@@ -68,7 +68,8 @@
 // configuration attaching them to /run/ak-storage-vm/spdk.json, and
 // points OpenSSL at the image's configuration. A drive
 // with a volume store is loaded; one without is left unassigned, never
-// formatted. The storage network function (the VM's one Ethernet
+// formatted, unless the line has ak.format_blank (harbor and the bench),
+// which gives such a drive a new store. The storage network function (the VM's one Ethernet
 // interface) comes up with ak.ip's addresses and ak.gw's routes; with
 // ak.server_id, and controller keys and a storage CA compiled into the
 // image (storage_vm_trust.hpp), the role takes network volumes, its
@@ -156,6 +157,7 @@ struct Options {
     std::vector<std::string> drives;
     std::vector<std::string> format_drives;
     std::vector<std::string> found_drives;
+    bool format_blank{false};  // --boot's ak.format_blank
     std::optional<std::uint64_t> addr, helm_addr, eid, helm_eid;
     // Network volumes.
     std::optional<std::uint64_t> server_id;
@@ -354,6 +356,7 @@ auto boot(Options& o) -> std::expected<void, std::string> {
     }
     o.functions = b->functions;
     o.queues = b->queues.value_or(sb::default_queue_cap);
+    o.format_blank = b->format_blank;
     const auto a = proto::storage_vm_sideband_address(b->slot);
     o.addr = a.addr;
     o.helm_addr = a.helm_addr;
@@ -684,6 +687,7 @@ auto control(Context& ctx, spdk_thread* app) -> void {
              .drives = o.drives,
              .format_drives = o.format_drives,
              .found_drives = o.found_drives,
+             .format_blank = o.format_blank,
              .endpoints =
                  {.pci_root = o.pci_root, .notify_fd = notify, .vsock = true, .socket_dir = {}},
              .link = {.address = {.local_addr = static_cast<std::uint8_t>(*o.addr),
@@ -704,6 +708,10 @@ auto control(Context& ctx, spdk_thread* app) -> void {
             for (const auto& d : (*service)->unassigned_drives()) {
                 std::println(stderr, "{}: drive {}: no volume store, unassigned", log_name, d);
             }
+            for (const auto& d : (*service)->formatted_drives()) {
+                std::println(stderr, "{}: drive {}: no volume store, formatted (ak.format_blank)",
+                             log_name, d);
+            }
         }
         if (!service) {
             std::println(stderr, "{}: {}", log_name, service.error());
@@ -713,8 +721,7 @@ auto control(Context& ctx, spdk_thread* app) -> void {
             ctx.exit_code = EXIT_FAILURE;
         } else {
             std::println(stderr, "{}: {} function(s), {} drive(s), {} image store(s), serving",
-                         log_name, o.functions, o.drives.size() + o.format_drives.size(),
-                         o.image_stores.size());
+                         log_name, o.functions, (*service)->store_count(), o.image_stores.size());
             (*service)->serve(listener, ctx.stop, [&notify] {
                 if (notify < 0 || !hung_up(notify)) {
                     return;

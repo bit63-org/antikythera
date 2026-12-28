@@ -40,7 +40,8 @@
 //       oar-blk), and any arguments of the role's own that hull passes
 //       after the sideband and function sockets;
 //   storage-vm <n> cpus <list> [memory <MiB>] slot <n> functions <n>
-//              [image <absolute path>]
+//              [image <absolute path>] [interrupts relay|direct]
+//              [blank-drives leave|format]
 //       storage VM n (1 to 8; .kiro/specs/storage-vm-nvme/ task 5,
 //       Requirements 1.1, 1.4, 8.1, 8.2, 9.3): oar-blk in a VM of its own
 //       in place of the oar-blk board, which a host then may not have.
@@ -53,7 +54,11 @@
 //       serve at once (1 to 64); `image` is the storage VM image the boot
 //       loader delivered (default /.extra/sysext/storage-vm.raw, where
 //       systemd-stub puts the slot's extra file, its descriptor beside it
-//       with ".akhi.raw" appended);
+//       with ".akhi.raw" appended); `interrupts relay` keeps tenants'
+//       completion interrupts on the relay (phase 1; default direct, the
+//       notify device); `blank-drives format` has the storage VM make a
+//       volume store on a drive it finds without one (harbor and the
+//       bench; by default only the controller assigns drives);
 //   storage-vm-drive <n> pci <bdf>
 //       a whole NVMe drive passed through to storage VM n (one line per
 //       drive; each alone in its IOMMU group, checked at boot);
@@ -217,6 +222,14 @@ struct StorageVmRule {
     std::filesystem::path image{default_storage_vm_image};
     std::vector<std::string> drives{};  // PCI addresses, in hull.conf order
     StorageNetRule net{};
+    // `interrupts relay`: tenants' completions stay on the relay's notify
+    // frames (phase 1) instead of the notify device (phase 2, the
+    // default); harbor's latency comparison runs both.
+    bool direct_interrupts{true};
+    // `blank-drives format` (harbor and the bench): the storage VM makes a
+    // volume store on a drive it finds without one (ak.format_blank)
+    // instead of leaving it for the controller to assign.
+    bool format_blank_drives{false};
     friend auto operator==(const StorageVmRule&, const StorageVmRule&) -> bool = default;
 };
 

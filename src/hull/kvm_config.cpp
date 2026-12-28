@@ -436,7 +436,8 @@ auto storage_vm_number(std::string_view s) -> std::optional<std::uint8_t> {
 auto KvmConfigParser::storage_vm(std::span<const std::string_view> w) -> Result {
     if (w.size() < 2 || w.size() % 2 != 0) {
         return bad(
-            "storage-vm <n> cpus <list> [memory <MiB>] slot <n> functions <n> [image <path>]");
+            "storage-vm <n> cpus <list> [memory <MiB>] slot <n> functions <n> [image <path>] "
+            "[interrupts relay|direct] [blank-drives leave|format]");
     }
     StorageVmRule rule;
     const auto number = storage_vm_number(w[1]);
@@ -449,6 +450,8 @@ auto KvmConfigParser::storage_vm(std::span<const std::string_view> w) -> Result 
     bool have_slot = false;
     bool have_functions = false;
     bool have_image = false;
+    bool have_interrupts = false;
+    bool have_blank = false;
     for (std::size_t i = 2; i + 1 < w.size(); i += 2) {
         const auto key = w[i];
         const auto value = w[i + 1];
@@ -487,6 +490,18 @@ auto KvmConfigParser::storage_vm(std::span<const std::string_view> w) -> Result 
             }
             rule.image = std::filesystem::path{value};
             have_image = true;
+        } else if (key == "interrupts" && !have_interrupts) {
+            if (value != "relay" && value != "direct") {
+                return bad("storage-vm interrupts is relay or direct");
+            }
+            rule.direct_interrupts = value == "direct";
+            have_interrupts = true;
+        } else if (key == "blank-drives" && !have_blank) {
+            if (value != "leave" && value != "format") {
+                return bad("storage-vm blank-drives is leave or format");
+            }
+            rule.format_blank_drives = value == "format";
+            have_blank = true;
         } else {
             return bad("unknown or repeated storage-vm key");
         }

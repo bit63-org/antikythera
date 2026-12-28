@@ -114,16 +114,18 @@ auto to_string(StorageVmLostReason r) noexcept -> const char* {
 
 auto storage_vm_payload(const StorageVmRule& rule, std::optional<std::uint64_t> server_id)
     -> BootPayload {
-    return BootPayload{.firmware = {},
-                       .kernel = rule.image,
-                       .cmdline = proto::format_storage_vm_cmdline({.number = rule.number,
-                                                                    .slot = rule.slot,
-                                                                    .functions = rule.functions,
-                                                                    .queues = std::nullopt,
-                                                                    .server_id = server_id,
-                                                                    .ips = rule.net.ips},
-                                                                   rule.memory_mib),
-                       .initramfs = {}};
+    return BootPayload{
+        .firmware = {},
+        .kernel = rule.image,
+        .cmdline = proto::format_storage_vm_cmdline({.number = rule.number,
+                                                     .slot = rule.slot,
+                                                     .functions = rule.functions,
+                                                     .queues = std::nullopt,
+                                                     .server_id = server_id,
+                                                     .ips = rule.net.ips,
+                                                     .format_blank = rule.format_blank_drives},
+                                                    rule.memory_mib),
+        .initramfs = {}};
 }
 
 auto window_device_id(std::uint32_t window) -> std::string {

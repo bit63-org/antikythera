@@ -24,6 +24,12 @@
 //                      from router advertisements without one
 //   ak.gw=ADDR         optional, at most one per family, each with an
 //                      ak.ip of its family: the default route
+//   ak.format_blank=1  optional (harbor and the bench): a drive found with
+//                      no ak-volumes store (SPDK's -EILSEQ at load) gets a
+//                      new one, as if the controller had assigned it; a
+//                      drive with a store is loaded as without it, so a
+//                      restart keeps its volumes. hull.conf's storage-vm
+//                      `blank-drives format`
 //   hugepages=P        the kernel's own: 2 MiB pages for SPDK, half of
 //                      the storage VM's memory
 //
@@ -100,6 +106,7 @@ struct StorageVmBoot {
     std::optional<std::uint16_t> queues{};
     std::optional<std::uint64_t> server_id{};
     std::vector<StorageVmIp> ips{};  // at most one per family
+    bool format_blank{false};
     friend auto operator==(const StorageVmBoot&, const StorageVmBoot&) -> bool = default;
 };
 
@@ -207,6 +214,9 @@ struct SidebandAddress {
             line += " ak.gw=" + detail::boot_address_text(ip.family, *ip.gateway);
         }
     }
+    if (boot.format_blank) {
+        line += " ak.format_blank=1";
+    }
     line += std::format(" hugepages={}", storage_vm_hugepages(memory_mib));
     return line;
 }
@@ -305,6 +315,11 @@ namespace detail {
                 return std::unexpected(std::string{"ak.ip: one per family"});
             }
             boot.ips.push_back(*ip);
+        } else if (key == "ak.format_blank" && !boot.format_blank) {
+            if (value != "1") {
+                return std::unexpected(std::string{"ak.format_blank is 1"});
+            }
+            boot.format_blank = true;
         } else if (key == "ak.gw") {
             std::array<std::uint8_t, 16> gw{};
             const auto family = detail::boot_address(value, gw);

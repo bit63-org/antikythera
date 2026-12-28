@@ -76,6 +76,10 @@ enum class HostImageKind : std::uint8_t {
     // the helm guest image, in the helm disk's boot slot, and verified by
     // hull before the storage VM starts.
     storage_vm = 7,
+    // The service VM image a storage host's hull starts its khold and S3
+    // service VMs from (.kiro/specs/hull-host-agent/ Requirement 11.2):
+    // delivered and verified like the storage VM image.
+    service_vm = 8,
 };
 
 struct HostImage {
@@ -126,7 +130,7 @@ inline auto set_host_image_signature(
 namespace detail {
 
 [[nodiscard]] constexpr auto known(HostImageKind k) noexcept -> bool {
-    return k >= HostImageKind::hull && k <= HostImageKind::storage_vm;
+    return k >= HostImageKind::hull && k <= HostImageKind::service_vm;
 }
 
 [[nodiscard]] inline auto check_host_image(const HostImage& h) noexcept

@@ -157,6 +157,8 @@ ak_add_test(vm_supervisor_test SOURCES vm_supervisor_test.cpp LIBS ak::hull)
 ak_add_test(host_setup_test   SOURCES host_setup_test.cpp   LIBS ak::hull)
 # helm-kvm-guests task 3: hull.conf's kvm lines, the helm supervisor.
 ak_add_test(hull_kvm_test SOURCES hull_kvm_test.cpp LIBS ak::hull)
+ak_add_test(service_vm_config_test SOURCES service_vm_config_test.cpp LIBS ak::hull)
+ak_add_test(nvme_admin_test SOURCES nvme_admin_test.cpp LIBS ak::host_pci)
 # storage-vm-nvme task 5: the storage VM supervisor.
 ak_add_test(storage_vm_supervisor_test SOURCES storage_vm_supervisor_test.cpp LIBS ak::hull)
 ak_add_test(tenant_memory_test SOURCES tenant_memory_test.cpp LIBS ak::hull)

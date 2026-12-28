@@ -218,15 +218,21 @@ auto read_measured_provisioning(const fs::path& sysfs, const fs::path& dev, cons
     }
     const auto path = dev / *name;
     // The version-1 head says how long the frame is (version 2 carries
-    // the cell); the partition is larger than either, so exactly that
-    // many bytes are read and measured.
+    // the cell, version 3 the length of its service VM layout in the
+    // version-2 head); the partition is larger than any, so exactly that
+    // many bytes are read and measured. The size grows at most twice.
     std::vector<std::byte> frame(proto::provisioning_size);
     {
         std::ifstream in{path, std::ios::binary};
         in.read(reinterpret_cast<char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
-        if (in) {
-            frame.resize(proto::provisioning_frame_size(frame));
-            const auto rest = std::span{frame}.subspan(proto::provisioning_size);
+        for (int i = 0; in && i < 2; ++i) {
+            const auto have = frame.size();
+            const auto want = proto::provisioning_frame_size(frame);
+            if (want <= have) {
+                break;
+            }
+            frame.resize(want);
+            const auto rest = std::span{frame}.subspan(have);
             in.read(reinterpret_cast<char*>(rest.data()),
                     static_cast<std::streamsize>(rest.size()));
         }

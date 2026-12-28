@@ -283,3 +283,41 @@ Checked against `main` and open PRs on 2026-12-08:
 
 The first task re-checks them against `main`.
 
+Re-checked 2026-12-28 (task 12a): all three free; also taken are event
+0x0205 `drive_sanitized` and `DecodeError::bad_service_vm`, and
+provisioning frame version 3.
+
+### Decisions made building task 12
+
+- **Where the layout travels.** hull's provisioning file is the binary
+  `AKPV` frame, not kythira's text file, so the `service-vm` lines ride
+  in it: frame version 3 is version 2's head (the cell word, with a flag
+  saying whether a cell is set) plus the layout's bytes, at most 2 KiB,
+  printable ASCII lines exactly as kythira's `render_service_vm_lines`
+  writes them. The whole frame is what PCR 15 measures, so the layout a
+  host quotes is the one it runs. Whoever writes the frame (helm, from
+  what kythira metal's helm driver sends it: metal task 16) copies the
+  lines through unchanged. The mailbox carrier for HTTP-booted hosts
+  holds 64 bytes, so a host that boots that way cannot have service VMs
+  until that answer is chunked.
+- **The allow-list** is four `hull.conf` lines (`hull/kvm_config.hpp`):
+  `service-vm-drive pci`, `service-vm-net port|vf`, `service-vm-tpm
+  nv-range` (the S3 VM's NV indices, apart from helm's) and
+  `service-vm-image`. Service VMs need `profile kvm` for now: the TPM
+  proxy and the vsock sidebands they use are the kvm host's. A
+  BlueField-2 storage host is a follow-up.
+- **Drive serials.** The strict kernel has no block layer, so hull reads
+  each allow-listed drive's serial itself over VFIO (`hull/nvme_admin.hpp`:
+  a one-page admin queue, Identify Controller, then the controller is
+  disabled again), and matches the frame's serials against them.
+- **Sanitize is hull's, not the image's.** The same admin queue runs NVMe
+  Sanitize, with the service VM stopped and its drives back with root, and
+  reads the Sanitize Status page until each drive finishes. A service VM
+  is untrusted (Requirement 11.7), so a per-drive result it reported would
+  be only as good as the VM; hull's comes from the drive. That replaces
+  the image's "sanitize mode" in 11.6: no second boot path, nothing in the
+  measured image to keep in step. Results go to the controller as one
+  `DRIVE_SANITIZED` event per drive (service, result, last action, the
+  20-byte serial); `SERVICE_VM` itself answers at once with the VM's state.
+
+

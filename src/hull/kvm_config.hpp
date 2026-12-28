@@ -70,6 +70,24 @@
 //       the host TPM helm keeps its keys in through hull's filtering proxy
 //       (task 6), and the NV indices helm may use. Without it helm's keys
 //       are software-held (KeyCustody::software).
+//   service-vm-drive pci <bdf>
+//   service-vm-net port <bdf> | service-vm-net vf <physical function bdf>
+//   service-vm-tpm nv-range 0x<first>-0x<last>
+//   service-vm-image <absolute path>
+//       the allow-list for a storage host's service VMs
+//       (.kiro/specs/hull-host-agent/ Requirement 11, task 12). Which
+//       service VMs run, on which CPUs, memory, drives and function, is
+//       per host and comes from the measured provisioning frame
+//       (hull/service_vm_config.hpp); hull.conf, signed into the UKI,
+//       bounds what those lines may name: the NVMe drives a service VM may
+//       own (one line each; drives are matched to the frame's serials at
+//       boot), the NIC functions its storage network may be (a whole port,
+//       or any VF of a physical function hull splits with an `sriov`
+//       line), the NV indices an S3 service VM's virtual TPM may use (it
+//       needs tpm-proxy, and the range must not overlap helm's), and the
+//       service VM image (default /.extra/sysext/service-vm.raw, its
+//       descriptor beside it with ".akhi.raw" appended). None of these
+//       functions may be anything else's.
 //
 // Every CPU list is in the kernel's cpulist form ("0,48", "2-5") and
 // strictly ascending. No CPU may be in two seats, boards or storage VMs,
@@ -205,6 +223,21 @@ struct TpmProxyRule {
     friend auto operator==(const TpmProxyRule&, const TpmProxyRule&) -> bool = default;
 };
 
+inline constexpr std::string_view default_service_vm_image = "/.extra/sysext/service-vm.raw";
+
+// What a storage host's service VMs may be given (the service-vm-* lines).
+struct ServiceVmAllowList {
+    std::vector<std::string> drives;      // NVMe drives' PCI addresses
+    std::vector<std::string> ports;       // whole NIC ports
+    std::vector<std::string> vf_parents;  // physical functions whose VFs may be used
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> tpm_nv{};  // first, last
+    std::filesystem::path image{default_service_vm_image};
+    [[nodiscard]] auto empty() const noexcept -> bool {
+        return drives.empty() && ports.empty() && vf_parents.empty();
+    }
+    friend auto operator==(const ServiceVmAllowList&, const ServiceVmAllowList&) -> bool = default;
+};
+
 struct KvmConfig {
     HelmGuestRule helm;
     ControlPortRule control_port;
@@ -212,6 +245,7 @@ struct KvmConfig {
     std::vector<BoardRule> boards;  // at most one per board, in board order
     std::optional<TpmProxyRule> tpm;
     std::vector<StorageVmRule> storage_vms;  // by number
+    ServiceVmAllowList service_vms{};
     friend auto operator==(const KvmConfig&, const KvmConfig&) -> bool = default;
 };
 
@@ -241,6 +275,7 @@ private:
     auto storage_vm(std::span<const std::string_view> w) -> std::expected<void, std::string>;
     auto storage_vm_drive(std::span<const std::string_view> w) -> std::expected<void, std::string>;
     auto storage_vm_net(std::span<const std::string_view> w) -> std::expected<void, std::string>;
+    auto service_vm_line(std::span<const std::string_view> w) -> std::expected<void, std::string>;
     [[nodiscard]] auto attach_storage_lines(KvmConfig& cfg) const
         -> std::expected<void, std::string>;
 
@@ -256,6 +291,8 @@ private:
     // finish() so the lines may come in any order.
     std::vector<std::pair<std::uint8_t, std::string>> _drives;
     std::vector<std::pair<std::uint8_t, StorageNetRule>> _nets;
+    ServiceVmAllowList _service_vms;
+    bool _service_vm_image{false};
 };
 
 // Every host CPU the profile holds back from tenants: every seat's, every

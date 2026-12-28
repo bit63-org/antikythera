@@ -172,7 +172,9 @@ BOOST_AUTO_TEST_CASE(are_pinned) {
     BOOST_TEST(static_cast<int>(proto::StorageVmState::running) == 1);
     BOOST_TEST(static_cast<int>(proto::StorageVmState::draining) == 3);
     BOOST_TEST(proto::detail::known(proto::HostImageKind::storage_vm));
-    BOOST_TEST(!proto::detail::known(static_cast<proto::HostImageKind>(8)));
+    BOOST_TEST(proto::detail::known(proto::HostImageKind::service_vm));  // hull-host-agent 12
+    BOOST_TEST(static_cast<int>(proto::HostImageKind::service_vm) == 8);
+    BOOST_TEST(!proto::detail::known(static_cast<proto::HostImageKind>(9)));
     BOOST_TEST(!proto::detail::known(static_cast<GuestBlockInterface>(5)));
     BOOST_TEST(proto::storage_vm_capacity_size == 20U);
     BOOST_TEST(proto::max_storage_vms == 8);

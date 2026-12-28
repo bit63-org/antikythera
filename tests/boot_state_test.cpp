@@ -16,6 +16,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "helm/boot_state.hpp"
@@ -155,6 +158,82 @@ BOOST_AUTO_TEST_CASE(a_cell_makes_version_2) {
     BOOST_TEST((error(b) == DecodeError::trailing_bytes));
 }
 
+// hull-host-agent task 12: version 3 carries a storage host's service VM
+// lines after the version 2 head, with or without a cell.
+BOOST_AUTO_TEST_CASE(a_service_layout_makes_version_3) {
+    const std::string layout =
+        "service-vm khold cpus 8-10 mem 8192M drives S1,S2 net vf 0000:41:00.0/3\n"
+        "service-vm-mixed\n";
+    const proto::Provisioning p{
+        .server_id = 7, .boot_epoch = 3, .sequence_floor = 9, .layout = layout};
+    const auto bytes = proto::encode_provisioning(p);
+    BOOST_TEST_REQUIRE(bytes.has_value());
+    BOOST_TEST(bytes->size() == proto::provisioning_cell_size + layout.size());
+    BOOST_TEST((bytes->at(4) == std::byte{3}));
+    BOOST_TEST(proto::provisioning_frame_size(*bytes) == bytes->size());
+    // Only the head is needed to size it; with less than the version 2
+    // head the length is unknown, and the size is that head's.
+    BOOST_TEST(proto::provisioning_frame_size(std::span{*bytes}.first(0x28)) == bytes->size());
+    BOOST_TEST(proto::provisioning_frame_size(std::span{*bytes}.first(0x20)) ==
+               proto::provisioning_cell_size);
+    const auto mid = std::span{*bytes}.subspan(0x20, 8);
+    BOOST_TEST((std::vector<std::byte>(mid.begin(), mid.end()) ==
+                frame_bytes({0, 0, 0, 0, static_cast<int>(layout.size()), 0, 0, 0})));
+    BOOST_TEST((*proto::decode_provisioning(*bytes) == p));
+
+    proto::Provisioning cell = p;
+    cell.cell_id = 0;  // cell 0 is still a cell: the flag says so
+    const auto with_cell = proto::encode_provisioning(cell);
+    BOOST_TEST_REQUIRE(with_cell.has_value());
+    BOOST_TEST((with_cell->at(0x26) == std::byte{1}));
+    BOOST_TEST((*proto::decode_provisioning(*with_cell) == cell));
+    cell.cell_id = 0x0A0B0C0D;
+    BOOST_TEST((*proto::decode_provisioning(*proto::encode_provisioning(cell)) == cell));
+
+    // A cell word without the flag, an unknown flag, the reserved byte.
+    for (const auto& [at, v] : {std::pair{0x20, 1}, {0x26, 2}, {0x27, 1}}) {
+        auto bad = *bytes;
+        bad.at(static_cast<std::size_t>(at)) = static_cast<std::byte>(v);
+        BOOST_TEST((proto::decode_provisioning(bad).error() == DecodeError::reserved_not_zero));
+    }
+    // A length of 0 or past the limit leaves just the head.
+    for (const std::size_t len : {std::size_t{0}, proto::max_layout_size + 1}) {
+        auto bad = *bytes;
+        bad.resize(proto::provisioning_cell_size);
+        bad.at(0x24) = static_cast<std::byte>(len & 0xFFU);
+        bad.at(0x25) = static_cast<std::byte>(len >> 8U);
+        BOOST_TEST(proto::provisioning_frame_size(bad) == proto::provisioning_cell_size);
+        BOOST_TEST((proto::decode_provisioning(bad).error() == DecodeError::bad_service_vm));
+    }
+    // Cut short, or with a byte too many.
+    auto shorter = *bytes;
+    shorter.pop_back();
+    BOOST_TEST((proto::decode_provisioning(shorter).error() == DecodeError::truncated));
+    auto longer = *bytes;
+    longer.push_back(std::byte{'\n'});
+    BOOST_TEST((proto::decode_provisioning(longer).error() == DecodeError::trailing_bytes));
+    // Text only, and the last line ends.
+    for (const std::string& text : {std::string{"service-vm\tkhold\n"}, std::string{"a\0b\n", 4},
+                                    std::string{"no newline"}, std::string{"\x7f\n"}}) {
+        proto::Provisioning q = p;
+        q.layout = text;
+        BOOST_TEST((proto::encode_provisioning(q).error() == DecodeError::bad_text));
+        auto raw = *bytes;
+        raw.resize(proto::provisioning_cell_size);
+        raw.at(0x24) = static_cast<std::byte>(text.size());
+        for (const char c : text) {
+            raw.push_back(static_cast<std::byte>(c));
+        }
+        BOOST_TEST((proto::decode_provisioning(raw).error() == DecodeError::bad_text));
+    }
+    proto::Provisioning big = p;
+    big.layout = std::string(proto::max_layout_size, 'x');
+    big.layout.back() = '\n';
+    BOOST_TEST(proto::encode_provisioning(big).has_value());
+    big.layout.insert(0, "x");
+    BOOST_TEST((proto::encode_provisioning(big).error() == DecodeError::bad_service_vm));
+}
+
 BOOST_AUTO_TEST_CASE(a_zero_floor_is_valid) {
     const auto bytes = proto::encode_provisioning({.server_id = 1, .boot_epoch = 1});
     BOOST_TEST_REQUIRE(bytes.has_value());
@@ -178,8 +257,11 @@ BOOST_AUTO_TEST_CASE(refuses_bad_frames) {
     BOOST_TEST((error(b) == DecodeError::bad_magic));
     BOOST_TEST(!proto::is_provisioning_frame(b));
     b = good;
-    b.at(4) = std::byte{3};
+    b.at(4) = std::byte{4};
     BOOST_TEST((error(b) == DecodeError::bad_version));
+    b = good;
+    b.at(4) = std::byte{3};  // version 3 is longer too
+    BOOST_TEST((error(b) == DecodeError::truncated));
     b = good;
     b.at(4) = std::byte{2};  // version 2 is longer
     BOOST_TEST((error(b) == DecodeError::truncated));

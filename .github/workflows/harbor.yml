@@ -3,9 +3,10 @@
 #
 # harbor's nested phases on a harbor host (.kiro/specs/harbor-virt-on-virt/
 # Requirement 6.2, task 9): phase 1 (the emulated backplane), phase 2
-# (passthrough to an L2 guest, hot-plug and unplug) and the placement run
+# (passthrough to an L2 guest, hot-plug and unplug), the placement run
 # (combined and split on one server, then two servers on the datacenter
-# bridge, task 7). Each is its own single command that sets up, checks and
+# bridge, task 7), and phases 3-5 (task 8: the lifecycle through helm and
+# hull, a volume, and two servers' tenants talking over br-dc). Each is its own single command that sets up, checks and
 # tears down (Requirement 6.1).
 #
 # Needs nested KVM, so a harbor host as a self-hosted runner labelled
@@ -28,6 +29,11 @@ on:
       - "harbor/phase1.sh"
       - "harbor/phase2.sh"
       - "harbor/placement.sh"
+      - "harbor/phase3.sh"
+      - "harbor/phase4.sh"
+      - "harbor/phase5.sh"
+      - "harbor/servers.sh"
+      - "src/harbor/tenant_main.cpp"
       - "harbor/topology.py"
       - "harbor/topologies/**"
       - "src/oar/testdev/**"
@@ -65,8 +71,8 @@ jobs:
         run: |
           harbor/deps.sh system
           sudo apt-get install -y -qq --no-install-recommends \
-            g++-14 cmake meson libjson-c-dev libcmocka-dev libboost-test-dev \
-            iproute2 iputils-ping openssl pciutils
+            g++-14 cmake ninja-build pkg-config libssl-dev meson libjson-c-dev libcmocka-dev libboost-test-dev \
+            iproute2 iputils-ping openssl pciutils tcpdump
 
       # The pinned QEMU takes the longest to build: kept between runs by its
       # version and SHA-256, the L1 image by its name (deps.sh checks both
@@ -91,13 +97,17 @@ jobs:
       - name: libvfio-user
         run: .github/scripts/build-libvfio-user.sh "$RUNNER_TEMP/libvfio-user"
 
-      - name: Build
+      # hull-agent takes commands only under a controller key compiled
+      # in: this run's throwaway one, which ak-test-controller signs with.
+      - name: Keys and build
         run: |
+          read -ra keys < <(harbor/phase5.sh keys "$RUNNER_TEMP/harbor-keys")
           cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=Release \
             -DAK_COMPILER_LAUNCHER=none -DAK_VFIO_USER=ON -DAK_TESTS=OFF \
-            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user"
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user" "${keys[@]}"
           cmake --build build --parallel "$AK_JOBS" --target \
-            ak-testdev ak-guest-testdev ak-helm ak-oar-net ak-oar-blk hull-init
+            ak-testdev ak-guest-testdev ak-helm ak-oar-net ak-oar-blk hull-init \
+            hull-agent ak-test-controller ak-harbor-tenant
 
       # Printed for the record: each phase runs the check again and stops
       # on a FAIL.
@@ -119,10 +129,24 @@ jobs:
         run: harbor/phase1.sh
 
       - name: Phase 2
+        if: success() || failure()
         run: harbor/phase2.sh
 
       - name: Placement (combined, split, two servers)
+        if: success() || failure()
         run: ${HARBOR_AS} harbor/placement.sh
+
+      - name: Phase 3 (lifecycle through helm and hull)
+        if: success() || failure()
+        run: ${HARBOR_AS} harbor/phase3.sh --keys "$RUNNER_TEMP/harbor-keys"
+
+      - name: Phase 4 (a volume)
+        if: success() || failure()
+        run: ${HARBOR_AS} harbor/phase4.sh --keys "$RUNNER_TEMP/harbor-keys"
+
+      - name: Phase 5 (two servers' tenants over br-dc)
+        if: success() || failure()
+        run: ${HARBOR_AS} harbor/phase5.sh --keys "$RUNNER_TEMP/harbor-keys"
 
       - name: Stop
         if: always()
@@ -140,3 +164,6 @@ jobs:
             harbor/.run/**/qemu.cmdline
             harbor/.run/placement-*/helm.conf
             harbor/.run/placement-*/placement
+            harbor/.run/*/controller.script
+            harbor/.run/*/hull.conf
+            harbor/.run/phase5-br-dc.txt

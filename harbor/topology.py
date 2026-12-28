@@ -42,7 +42,7 @@ Commands:
     topology.py dc-plan FILE
     topology.py render FILE --server NAME --dir DIR --bin-dir DIR
                        --controller-key ID:HEX [--run-sh PATH]
-                       [--dcnet PATH] [--dc-dir DIR]
+                       [--dcnet PATH] [--dc-dir DIR] [--controller HOST:PORT]
 
 `dc-plan` prints the `harbor/dcnet.sh up` words for the file's servers.
 `render` writes, into DIR, the files a run needs (see render()).
@@ -311,13 +311,15 @@ def dc_plan(topo: Topology) -> list[str]:
 
 def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: pathlib.Path,
            controller_key: str, run_sh: pathlib.Path, dcnet: pathlib.Path,
-           dc_dir: pathlib.Path | None = None) -> dict[str, str]:
+           dc_dir: pathlib.Path | None = None, controller: str | None = None) -> dict[str, str]:
     """Returns {file name: contents} for one server; write_render() saves them.
 
     qemu.args  NUL-separated QEMU arguments: a root port per board at
                00:(0x10 + slot).0 and a vfio-user-pci device per function,
                function i of the board at device 0 function i
-    helm.conf  ak-helm's configuration: one `slot` per data-plane board
+    helm.conf  ak-helm's configuration (its controller `controller`, an
+               ak-test-controller whose certificate names `controller`, or
+               a port nothing listens on): one `slot` per data-plane board
                (its role's process, started in the server's namespace by
                `dcnet exec` and driven over helm's sideband), the
                mailbox socket, and run.sh as the host. The TLS files it
@@ -329,6 +331,8 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
     placement  the placement and the server's resources, as KEY=VALUE
     """
     s = topo.server(server_name)
+    if controller is not None and not re.match(r"^[0-9.]+:[0-9]{1,5}$", controller):
+        raise TopologyError("controller must be IPV4:PORT")
     if not re.match(r"^[0-9]+:[0-9a-fA-F]{64}$", controller_key):
         raise TopologyError("controller key must be ID:<64 hex digits>")
     d = pathlib.Path(_check_word(str(directory.resolve())))
@@ -368,10 +372,11 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
         f"# ak-helm configuration rendered from a harbor topology ({topo.placement} placement,",
         f"# server {s.name}) by harbor/topology.py. Throwaway: regenerated every run.",
         f"server-id {s.server_id}",
-        # Nothing listens here: the controller link only retries, which
-        # leaves slot power, sideband attach and the mailbox to test.
-        "controller 127.0.0.1:9",
-        "controller-name localhost",
+        # Without a controller nothing listens here: the link only
+        # retries, which leaves slot power, sideband attach and the
+        # mailbox to test.
+        f"controller {controller or '127.0.0.1:9'}",
+        f"controller-name {'controller' if controller else 'localhost'}",
         f"ca {d}/ca.pem",
         f"cert {d}/cert.pem",
         f"key {d}/key.pem",
@@ -391,9 +396,13 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
         if role == "nic":
             # Each network role is its own VTEP (oar-net Requirement 7.2),
             # at an address of its own on the server's datacenter link.
+            # Geneve in the clear (--tunnel-overhead 0): with WireGuard
+            # nothing crosses the underlay until each controller has
+            # certified its VTEP's key and sent the other server's, and
+            # phase 5 reads the tenants' pings inside the Geneve frames.
             argv += ["--vtep", s.vtep(b), "--port", str(GENEVE_PORT),
                      "--server-id", str(s.server_id), "--underlay-mtu", "1500",
-                     "--controller-key", controller_key]
+                     "--tunnel-overhead", "0", "--controller-key", controller_key]
         else:
             argv += ["--volumes", str(d / f"{b.name}-volumes")]
         argv += ["--sideband", str(sideband), "--addr", f"0x{addr:02x}", "--helm-addr", f"0x{HELM_ADDR:02x}",
@@ -442,8 +451,20 @@ def _json(value: object) -> str:
     return json.dumps(value, separators=(",", ":"))
 
 
-def write_render(files: dict[str, str], directory: pathlib.Path, source: pathlib.Path) -> None:
+def volume_dirs(topo: Topology, server: str, directory: pathlib.Path) -> list[pathlib.Path]:
+    """The directory each storage board of `server` keeps its volume files in.
+
+    oar-blk makes none itself: without one every create-volume failed.
+    """
+    s = next(s for s in topo.servers if s.name == server)
+    return [directory / f"{b.name}-volumes" for b in s.boards if b.role() == "blk"]
+
+
+def write_render(files: dict[str, str], directory: pathlib.Path, source: pathlib.Path,
+                 dirs: list[pathlib.Path] | None = None) -> None:
     directory.mkdir(parents=True, exist_ok=True)
+    for d in dirs or []:
+        d.mkdir(exist_ok=True)
     for name, text in files.items():
         (directory / name).write_text(text, encoding="utf-8")
     # The source, kept beside what was rendered from it for the record.
@@ -479,6 +500,7 @@ def main(argv: list[str]) -> int:
     r.add_argument("--dcnet", type=pathlib.Path,
                    default=pathlib.Path(__file__).resolve().parent / "dcnet.sh")
     r.add_argument("--dc-dir", type=pathlib.Path)
+    r.add_argument("--controller")
     p = sub.add_parser("dc-plan", help="print harbor/dcnet.sh up's words for the file's servers")
     p.add_argument("file", type=pathlib.Path)
     args = ap.parse_args(argv)
@@ -490,8 +512,8 @@ def main(argv: list[str]) -> int:
             print("\n".join(dc_plan(topo)))
         else:
             files = render(topo, args.server, args.dir, args.bin_dir.resolve(), args.controller_key, args.run_sh,
-                           args.dcnet, args.dc_dir)
-            write_render(files, args.dir, args.file)
+                           args.dcnet, args.dc_dir, args.controller)
+            write_render(files, args.dir, args.file, volume_dirs(topo, args.server, args.dir))
     except (TopologyError, OSError) as e:
         print(f"topology: {args.file}: {e}", file=sys.stderr)
         return 1

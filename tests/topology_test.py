@@ -237,6 +237,18 @@ class RenderTest(unittest.TestCase):
         for required in ("server-id 1", "master-key ephemeral", "power-on-policy skip"):
             self.assertIn(required, helm)
 
+    def test_controller(self):
+        helm = self.render(COMBINED)["helm.conf"].splitlines()
+        self.assertIn("controller 127.0.0.1:9", helm)
+        files = topology.render(parse(COMBINED), "srv1", pathlib.Path("/tmp/r"), pathlib.Path("/b"), KEY,
+                                pathlib.Path("/r"), pathlib.Path("/d"), controller="127.0.0.1:7441")
+        helm = files["helm.conf"].splitlines()
+        self.assertIn("controller 127.0.0.1:7441", helm)
+        self.assertIn("controller-name controller", helm)
+        with self.assertRaises(topology.TopologyError):
+            topology.render(parse(COMBINED), "srv1", pathlib.Path("/tmp/r"), pathlib.Path("/b"), KEY,
+                            pathlib.Path("/r"), pathlib.Path("/d"), controller="somewhere")
+
     def test_split_roles_get_their_own_vteps(self):
         helm = self.render(SPLIT)["helm.conf"].splitlines()
         nets = [line for line in helm if "/ak-oar-net " in line]

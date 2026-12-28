@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdint>
@@ -108,6 +109,11 @@ auto find_by_mac(const fs::path& sysfs, const std::string& mac) -> std::optional
 }
 
 }  // namespace
+
+auto missing_links(const InitConfig& config, const fs::path& sysfs) -> std::size_t {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        config.links, [&](const NetLink& l) { return !find_by_mac(sysfs, mac_text(l.mac)); }));
+}
 
 auto configure_network(const InitConfig& config, const fs::path& sysfs,
                        std::chrono::milliseconds wait) -> std::vector<std::string> {

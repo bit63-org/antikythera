@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "card/init_config.hpp"
+#include "card/net_setup.hpp"
 #include "card/partitions.hpp"
 #include "card/supervisor.hpp"
 #include "proto/card_image.hpp"
@@ -269,6 +270,35 @@ BOOST_AUTO_TEST_CASE(links_and_addresses_parse) {
     }
     BOOST_TEST((error_of("link 52:54:bf:00:00:01\n").error == InitConfigError::missing_field));
     BOOST_TEST((error_of("address a 10.0.2.1/24 via\n").error == InitConfigError::missing_field));
+}
+
+// A kvm helm guest's disk and control port are hot-plugged at promotion.
+BOOST_AUTO_TEST_CASE(hotplug_wait_names_the_partition_it_waits_for) {
+    BOOST_TEST(!card::parse_init_config("cgroup a\n")->hotplug_partition.has_value());
+    const auto c = card::parse_init_config("hotplug-wait ak-helm-state\n");
+    BOOST_REQUIRE(c.has_value());
+    BOOST_TEST(c->hotplug_partition.value() == "ak-helm-state");
+    BOOST_TEST((error_of("hotplug-wait\n").error == InitConfigError::missing_field));
+    BOOST_TEST((error_of("hotplug-wait a b\n").error == InitConfigError::missing_field));
+    BOOST_TEST((error_of("hotplug-wait Ak-State\n").error == InitConfigError::bad_name));
+    BOOST_TEST(
+        (error_of("hotplug-wait a\nhotplug-wait b\n").error == InitConfigError::duplicate_name));
+}
+
+BOOST_AUTO_TEST_CASE(missing_links_counts_the_macs_not_yet_there) {
+    const auto sysfs = fs::temp_directory_path() / ("ak-card-net-" + std::to_string(::getpid()));
+    fs::remove_all(sysfs);
+    const auto c =
+        card::parse_init_config("link 52:54:00:4b:00:03 ctl0\nlink 52:54:00:4b:00:04 ctl1\n")
+            .value();
+    BOOST_TEST(card::missing_links(c, sysfs) == 2U);  // no class/net at all
+    fs::create_directories(sysfs / "class/net/eth0");
+    std::ofstream{sysfs / "class/net/eth0/address"} << "52:54:00:4b:00:03\n";
+    BOOST_TEST(card::missing_links(c, sysfs) == 1U);
+    fs::create_directories(sysfs / "class/net/eth1");
+    std::ofstream{sysfs / "class/net/eth1/address"} << "52:54:00:4b:00:04\n";
+    BOOST_TEST(card::missing_links(c, sysfs) == 0U);
+    fs::remove_all(sysfs);
 }
 
 BOOST_AUTO_TEST_CASE(comments_blank_lines_and_crlf) {

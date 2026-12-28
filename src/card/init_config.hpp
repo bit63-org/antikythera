@@ -51,6 +51,15 @@
 //       GW: the out-of-band port's address for the controller link and
 //       the BMC. At most one per interface and one `via` in all.
 //
+//   hotplug-wait PARTNAME
+//       a kvm host's helm guest (.kiro/specs/helm-kvm-guests/ design
+//       "Active, standby and fencing"): hull hot-plugs the helm disk and
+//       the control port only when it promotes the guest, and a standby
+//       gets neither. So before the partitions are linked, ak-state is
+//       mounted and the links are made, init waits, with no limit, until
+//       a partition named PARTNAME and every `link` MAC are present. A
+//       standby waits there until it is promoted. At most one.
+//
 // PATH is absolute. Names are 1-32 of [a-z0-9_-] and unique among
 // cgroups and among programs.
 
@@ -128,6 +137,7 @@ struct InitConfig {
     std::vector<RoleSet> roles;     // at most one per part
     std::vector<NetLink> links;
     std::vector<NetAddress> addresses;
+    std::optional<std::string> hotplug_partition;  // hotplug-wait
 };
 
 // Whether init starts `p` when the card runs as `part`.

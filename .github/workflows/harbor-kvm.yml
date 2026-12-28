@@ -135,11 +135,26 @@ jobs:
             qemu-system-x86 swtpm swtpm-tools \
             meson libjson-c-dev libcmocka-dev python3 libbpf-dev \
             libaio-dev uuid-dev libnuma-dev nasm python3-pyelftools python3-tabulate python3-yaml python3-jinja2 \
-            autoconf automake libtool
+            autoconf automake libtool musl-tools rustup curl xz-utils patch
           mkdir -p "$RUNNER_TEMP/linux"
           tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
             -C "$RUNNER_TEMP/linux" --strip-components=1
           harbor/deps.sh ch
+
+      # The storage VM's windows and notify device need Cloud Hypervisor
+      # with hull/cloud-hypervisor/patches (the release has neither). The
+      # build is reproducible and pinned; kvm.sh checks the pin again, so
+      # a cached copy is held to the same bytes.
+      - name: Cloud Hypervisor cache
+        uses: actions/cache@v4
+        with:
+          path: harbor/.prefix/cloud-hypervisor-v54.0-ak
+          key: ch-ak-${{ hashFiles('hull/cloud-hypervisor/build.sh', 'hull/cloud-hypervisor/patches/**', 'harbor/lib.sh') }}
+
+      - name: Cloud Hypervisor with the storage VM's patches
+        run: |
+          [ -x harbor/.prefix/cloud-hypervisor-v54.0-ak/cloud-hypervisor ] ||
+            hull/cloud-hypervisor/build.sh
 
       - name: libvfio-user and SPDK (overlay ports' commits and patches)
         run: |

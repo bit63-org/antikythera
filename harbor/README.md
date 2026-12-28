@@ -297,6 +297,16 @@ namespaces their capabilities by default, so there run as root, or set
 `check-host.sh` say which applies. Addresses are added with `nodad`, so a
 VTEP can bind the moment `up` returns.
 
+## The harbor runner job
+
+`.github/workflows/harbor.yml` runs phase 1, phase 2 and the placement run
+(combined, split, two servers) on a self-hosted runner labelled `harbor`,
+once the repository variable `AK_HARBOR_RUNNER` is `true` (task 9). It
+caches the pinned QEMU and the L1 image between runs and keeps the run
+directory's logs as an artifact on failure. The parts that need no KVM
+(shellcheck, the topology tests, the datacenter network for every shipped
+topology) run on a hosted runner in `ci.yml`'s `harbor-host` job.
+
 ## bluefield2 mode: the card as a VM
 
 For the BlueField-2 control card

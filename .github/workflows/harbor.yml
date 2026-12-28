@@ -1,0 +1,142 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# harbor's nested phases on a harbor host (.kiro/specs/harbor-virt-on-virt/
+# Requirement 6.2, task 9): phase 1 (the emulated backplane), phase 2
+# (passthrough to an L2 guest, hot-plug and unplug) and the placement run
+# (combined and split on one server, then two servers on the datacenter
+# bridge, task 7). Each is its own single command that sets up, checks and
+# tears down (Requirement 6.1).
+#
+# Needs nested KVM, so a harbor host as a self-hosted runner labelled
+# `harbor`; skipped until the repository variable AK_HARBOR_RUNNER is
+# `true`, like harbor-kvm.yml and harbor-bluefield2.yml. The parts that
+# need no KVM (shellcheck, the topology tests, the datacenter network's
+# namespaces and bridge) run on a hosted runner in ci.yml's harbor-host
+# job. Not a required check.
+
+name: harbor
+
+on:
+  pull_request:
+    paths:
+      - "harbor/check-host.sh"
+      - "harbor/dcnet.sh"
+      - "harbor/deps.sh"
+      - "harbor/lib.sh"
+      - "harbor/l1/**"
+      - "harbor/phase1.sh"
+      - "harbor/phase2.sh"
+      - "harbor/placement.sh"
+      - "harbor/topology.py"
+      - "harbor/topologies/**"
+      - "src/oar/testdev/**"
+      - "src/harbor/guest_testdev*"
+      - "vcpkg-overlays/libvfio-user/**"
+      - ".github/scripts/build-libvfio-user.sh"
+      - ".github/workflows/harbor.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harbor-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  phases:
+    name: harbor phases
+    if: vars.AK_HARBOR_RUNNER == 'true'
+    runs-on: [self-hosted, harbor]
+    timeout-minutes: 150
+    env:
+      HARBOR_PREFIX: ${{ github.workspace }}/harbor/.prefix
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CPU budget
+        run: |
+          jobs="$(.github/scripts/cpu-jobs.sh)"
+          echo "AK_JOBS=${jobs}" >> "$GITHUB_ENV"
+          echo "HARBOR_JOBS=${jobs}" >> "$GITHUB_ENV"
+
+      - name: Tools
+        run: |
+          harbor/deps.sh system
+          sudo apt-get install -y -qq --no-install-recommends \
+            g++-14 cmake meson libjson-c-dev libcmocka-dev libboost-test-dev \
+            iproute2 iputils-ping openssl pciutils
+
+      # The pinned QEMU takes the longest to build: kept between runs by its
+      # version and SHA-256, the L1 image by its name (deps.sh checks both
+      # against their pins again).
+      - name: Pins
+        id: pins
+        run: echo "key=$(grep -E '^(QEMU_PIN_|L1_IMAGE_NAME)' harbor/lib.sh | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache QEMU and the L1 image
+        uses: actions/cache@v4
+        with:
+          path: |
+            harbor/.prefix/bin
+            harbor/.prefix/share
+            harbor/.prefix/libexec
+            harbor/.prefix/images
+          key: harbor-prefix-${{ steps.pins.outputs.key }}-${{ runner.os }}
+
+      - name: QEMU, L1 image, Cloud Hypervisor
+        run: harbor/deps.sh qemu image ch
+
+      - name: libvfio-user
+        run: .github/scripts/build-libvfio-user.sh "$RUNNER_TEMP/libvfio-user"
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=Release \
+            -DAK_COMPILER_LAUNCHER=none -DAK_VFIO_USER=ON -DAK_TESTS=OFF \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user"
+          cmake --build build --parallel "$AK_JOBS" --target \
+            ak-testdev ak-guest-testdev ak-helm ak-oar-net ak-oar-blk hull-init
+
+      # Printed for the record: each phase runs the check again and stops
+      # on a FAIL.
+      - name: Host check
+        run: harbor/check-host.sh --servers 2 --report-only
+
+      # The datacenter network wants unprivileged user namespaces; where
+      # the host refuses them, the placement run goes as root instead.
+      - name: Datacenter network
+        run: |
+          if harbor/dcnet.sh probe; then
+            echo "HARBOR_AS=" >> "$GITHUB_ENV"
+          else
+            echo "HARBOR_AS=sudo -E env PATH=$PATH" >> "$GITHUB_ENV"
+            sudo harbor/dcnet.sh probe
+          fi
+
+      - name: Phase 1
+        run: harbor/phase1.sh
+
+      - name: Phase 2
+        run: harbor/phase2.sh
+
+      - name: Placement (combined, split, two servers)
+        run: ${HARBOR_AS} harbor/placement.sh
+
+      - name: Stop
+        if: always()
+        run: |
+          harbor/l1/stop.sh --name srv1 || true
+          ${HARBOR_AS} harbor/dcnet.sh down || true
+
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harbor-phases-logs
+          path: |
+            harbor/.run/**/*.log
+            harbor/.run/**/qemu.cmdline
+            harbor/.run/placement-*/helm.conf
+            harbor/.run/placement-*/placement

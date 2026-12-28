@@ -47,7 +47,17 @@ KvmHost::KvmHost(KvmHostConfig config, HelmSupervisor& helm, VmSupervisor& tenan
       _boards{boards},
       _power{power},
       _cell_keys{cell_keys} {
-    _tenants->set_start_gate([this] { return _helm->tenants_allowed(); });
+    // The gate is asked while the client dispatches a command, so the
+    // signed command being handled, the controller's first create-vm
+    // included, opens it itself: noting it only after service() returned
+    // refused that first create-vm with conflict (the harbor kvm latency
+    // run's create-vm 1 did exactly that).
+    _tenants->set_start_gate([this] {
+        if (_client && _client->stats().signed_accepted > 0) {
+            _helm->note_controller_signed();
+        }
+        return _helm->tenants_allowed();
+    });
 }
 
 KvmHost::~KvmHost() {

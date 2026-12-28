@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -28,6 +29,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ed25519_test_support.hpp"
@@ -284,6 +286,55 @@ BOOST_AUTO_TEST_CASE(the_active_guest_gets_the_mailbox_and_hello,
     // No tenant before a signed command.
     BOOST_TEST(
         (h.tenants.create({.vm_id = 1, .vcpus = 1, .memory_mib = 1024}) == mb::Status::conflict));
+}
+
+// The controller's first signed command is a create-vm: it opens the
+// tenant gate itself rather than being refused by it.
+BOOST_AUTO_TEST_CASE(the_first_signed_create_vm_passes_the_gate,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    h.promote_first();
+    auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(guest.has_value());
+    h.host.step();
+    (void)Harness::frames(**guest);
+    Harness::send(**guest, {.kind = frame::FrameKind::ack,
+                            .epoch = 1,
+                            .doorbell = 0,
+                            .acked = frame::FrameKind::hello});
+
+    const ak::test::TestSigner signer{ak::test::rfc_test1_secret};
+    const auto body = mb::encode_body(mb::CreateVm{.vm_id = 1, .vcpus = 1, .memory_mib = 1024});
+    const auto slot = signer.signed_slot({.type = mb::Type::create_vm,
+                                          .seq = 1,
+                                          .body_len = static_cast<std::uint16_t>(body.size()),
+                                          .key_id = 1,
+                                          .server_id = this_server},
+                                         body);
+    Harness::send(**guest,
+                  {.kind = frame::FrameKind::command, .epoch = 1, .doorbell = 1, .slot = slot});
+    std::optional<mb::Response> answer;
+    for (int i = 0; i < 50 && !answer; ++i) {
+        h.host.step();
+        for (const auto& f : Harness::frames(**guest)) {
+            if (f.kind != frame::FrameKind::response) {
+                continue;
+            }
+            const auto msg = mb::decode(f.slot);
+            BOOST_REQUIRE(msg.has_value());
+            const auto r = mb::decode_body(*msg);
+            BOOST_REQUIRE(r.has_value());
+            answer = std::get<mb::Response>(*r);
+        }
+        if (!answer) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+    }
+    BOOST_REQUIRE(answer.has_value());
+    BOOST_TEST(answer->in_reply_to == 1U);
+    // Past the gate: the (failing) launch answers, not the gate.
+    BOOST_TEST((answer->status != mb::Status::conflict));
+    BOOST_TEST(h.helm.tenants_allowed());
 }
 
 BOOST_AUTO_TEST_CASE(sidebands_join_the_board, *boost::unit_test::timeout(unit_timeout_seconds)) {

@@ -540,7 +540,8 @@ target_link_libraries(ak_oar_net_bulk
 # Images and snapshots in object storage, shared by oar-blk image volumes
 # and hold's snapshots and hydration (.kiro/specs/block-volume-service/
 # task 20): the image manifest (versions 1 and 2), the ObjectStore seam
-# (with listings, kythira khold task 27a),
+# (with listings, kythira khold task 27a), streamed manifest reads for
+# snapshots too large to hold (khold tasks 27-28),
 # the chunk Fetcher and the local ChunkCache. Nothing here depends on the
 # virtio data path.
 add_library(ak_objstore
@@ -549,6 +550,7 @@ add_library(ak_objstore
   objstore/host_image_pack.cpp
   objstore/image_manifest.cpp
   objstore/list_objects.cpp
+  objstore/manifest_stream.cpp
   objstore/object_store.cpp)
 add_library(ak::objstore ALIAS ak_objstore)
 find_package(Threads REQUIRED)

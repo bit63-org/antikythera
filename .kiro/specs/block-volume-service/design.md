@@ -887,6 +887,15 @@ tweak, so a chunk is valid in place in any volume of the lineage.
 Deduplication happens only within a lineage (the same key and offset give
 the same ciphertext), which leaks nothing across tenants.
 
+A version-2 manifest may list up to 2^24 chunks (version 1: 2^20), so a
+16 TiB volume keeps 1 MiB chunks; its manifest is then 512 MiB. Readers
+that hold a manifest whole keep bounding what they fetch (oar-blk image
+volumes take version 1's 32 MiB at most); a reader that must take any
+snapshot (kythira khold's restore) streams it with
+`objstore/manifest_stream.hpp`, which checks the header first, hashes
+each piece and trusts the digests it handed out only once the whole
+manifest matches its name.
+
 ### Taking a snapshot
 
 - **Cut.** A single-volume cut needs no pause: the primary picks the

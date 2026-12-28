@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <expected>
 #include <span>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -115,9 +116,12 @@ enum class Type : std::uint16_t {
     cell_key_chunk = 0x0052,  // part of a cell key certificate or revocation list
     // helm's relays on `kvm` (.kiro/specs/helm-kvm-guests/): unsigned slots
     // whose body is a controller-signed link record, see is_helm_command.
-    host_power = 0x0060,      // a proto::HostPower record: power the host off or cycle it
-    helm_group = 0x0061,      // a proto::HelmGroup record: grow, shrink or hand over the group
-    helm_disk_boot = 0x0063,  // read or set the host's helm disk boot entries (0x0062: service_vm)
+    host_power = 0x0060,  // a proto::HostPower record: power the host off or cycle it
+    helm_group = 0x0061,  // a proto::HelmGroup record: grow, shrink or hand over the group
+    // A storage host's service VMs (.kiro/specs/hull-host-agent/
+    // Requirement 11.6): a controller-signed command, relayed by helm.
+    service_vm = 0x0062,      // read, stop, start or sanitize one service VM
+    helm_disk_boot = 0x0063,  // read or set the host's helm disk boot entries
     // bluefield2-control-card task 12: the VMs hull runs, for a helm that
     // restarted in place (unsigned: it changes nothing).
     vm_census = 0x0064,
@@ -129,8 +133,9 @@ enum class Type : std::uint16_t {
     vm_exited = 0x0200,
     device_released = 0x0201,  // slot/function reset done; control plane wipes or scrubs next
     host_fault = 0x0202,
-    scrub_done = 0x0203,     // reserved for GPU scrub
-    boot_released = 0x0204,  // hull is done with the boot function
+    scrub_done = 0x0203,       // reserved for GPU scrub
+    boot_released = 0x0204,    // hull is done with the boot function
+    drive_sanitized = 0x0205,  // one service VM drive's sanitize finished
 };
 
 [[nodiscard]] auto is_command(Type t) noexcept -> bool;
@@ -791,14 +796,108 @@ struct VmCensusPage {
 [[nodiscard]] auto decode_vm_census_page(std::span<const std::byte> payload, std::uint64_t from_vm)
     -> std::expected<VmCensusPage, BodyError>;
 
+// ---- SERVICE_VM ------------------------------------------------------------
+//
+// A storage host's khold or S3 service VM (.kiro/specs/hull-host-agent/
+// Requirement 11.4-11.6, task 12). A signed command like any other: the
+// controller decides when a service VM stops, starts or is sanitized
+// (kythira metal's drive_sanitizer, a layout change, decommission), helm
+// only relays it.
+//
+// SERVICE_VM: op u8 | service u8 (proto::ServiceKind) | rsvd [6] (zero)
+//
+//   status    the service VM's state, nothing changes
+//   stop      kill it and keep it down (no restart) until start; its
+//             devices stay held
+//   start     start a stopped one (or one waiting out its restart
+//             backoff) now, with its restart count kept
+//   sanitize  stop it, then run NVMe Sanitize on each of its drives (crypto
+//             erase, else block erase, overwrite only when neither is
+//             supported); one DRIVE_SANITIZED event per drive as each
+//             finishes. The VM stays stopped afterwards: what follows a
+//             sanitize is a layout change or decommission, which reboots
+//             the host.
+//
+// hull answers `ok` with a ServiceVmState payload (the state after the
+// command took effect, so `sanitizing` for a sanitize), `not_found` for a
+// service with no service VM on this host, `conflict` for start or
+// sanitize while a sanitize runs, and `unsupported` off a storage host.
+inline constexpr std::size_t service_vm_body_len = 8;
+
+enum class ServiceVmOp : std::uint8_t {
+    status = 0,
+    stop = 1,
+    start = 2,
+    sanitize = 3,
+};
+
+struct ServiceVmCommand {
+    ServiceVmOp op{ServiceVmOp::status};
+    std::uint8_t service{1};  // proto::ServiceKind
+    friend auto operator==(const ServiceVmCommand&, const ServiceVmCommand&) -> bool = default;
+};
+
+// Values are part of the wire protocol: never renumber.
+enum class ServiceVmRunState : std::uint8_t {
+    running = 1,     // its VMM is up
+    restarting = 2,  // it exited or was fenced; hull starts it after a backoff
+    stopped = 3,     // a stop (or a finished sanitize) keeps it down
+    sanitizing = 4,  // its drives are being sanitized
+};
+
+// service u8 | state u8 | restarts u16 (since boot, saturating) |
+// drives u8 | rsvd [3] (zero)
+inline constexpr std::size_t service_vm_state_len = 8;
+
+struct ServiceVmState {
+    std::uint8_t service{1};  // proto::ServiceKind
+    ServiceVmRunState state{ServiceVmRunState::running};
+    std::uint16_t restarts{0};
+    std::uint8_t drives{0};
+    friend auto operator==(const ServiceVmState&, const ServiceVmState&) -> bool = default;
+};
+
+[[nodiscard]] auto encode_service_vm_state(const ServiceVmState& s)
+    -> std::array<std::byte, service_vm_state_len>;
+[[nodiscard]] auto decode_service_vm_state(std::span<const std::byte> payload) noexcept
+    -> std::expected<ServiceVmState, BodyError>;
+
+// DRIVE_SANITIZED: service u8 | result u8 | action u8 | rsvd u8 |
+// serial [20] (the drive's Identify SN, ASCII, padded with spaces)
+// (24 bytes). `action` is the last Sanitize action run
+// (oar::blk::SanitizeAction: 2 block erase, 3 overwrite, 4 crypto erase),
+// or 0 when none could be.
+inline constexpr std::size_t drive_serial_size = 20;
+inline constexpr std::size_t drive_sanitized_body_len = 4 + drive_serial_size;
+
+// Values are part of the wire protocol: never renumber.
+enum class SanitizeResult : std::uint8_t {
+    ok = 0,
+    failed = 1,       // the drive reported the sanitize failed, or did not finish
+    unsupported = 2,  // the drive supports no sanitize action
+    unreachable = 3,  // the drive's admin queue could not be used
+};
+
+struct DriveSanitized {
+    std::uint8_t service{1};  // proto::ServiceKind
+    SanitizeResult result{SanitizeResult::ok};
+    std::uint8_t action{0};
+    std::array<std::byte, drive_serial_size> serial{};
+    friend auto operator==(const DriveSanitized&, const DriveSanitized&) -> bool = default;
+};
+
+// The serial field for `serial`: its first 20 bytes, padded with spaces.
+[[nodiscard]] auto drive_serial_field(std::string_view serial)
+    -> std::array<std::byte, drive_serial_size>;
+
 // ---- Any body -------------------------------------------------------------
 
-using Body =
-    std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice, CreateVolume,
-                 DeleteVolume, AttachVolume, DetachVolume, RewrapVolume, WithdrawDetach,
-                 CreateNetwork, DeleteNetwork, Response, VmExited, DeviceReleased, HostFault,
-                 ScrubDone, BootReleased, ConvertVolume, StandingChunk, StandingStart, CellKeyChunk,
-                 HostPowerRelay, HelmGroupRelay, HelmDiskBoot, VmCensus>;
+using Body = std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice,
+                          CreateVolume, DeleteVolume, AttachVolume, DetachVolume, RewrapVolume,
+                          WithdrawDetach, CreateNetwork, DeleteNetwork, Response, VmExited,
+                          DeviceReleased, HostFault, ScrubDone, BootReleased, ConvertVolume,
+                          StandingChunk, StandingStart, CellKeyChunk, HostPowerRelay,
+                          HelmGroupRelay, HelmDiskBoot, VmCensus, ServiceVmCommand, DriveSanitized>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

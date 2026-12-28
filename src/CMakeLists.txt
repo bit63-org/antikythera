@@ -16,11 +16,15 @@ target_link_libraries(ak_proto INTERFACE ak::common)
 # Userspace PCI drivers shared by hull and oar-net (helm-kvm-guests task
 # 8b): VFIO device access and the minimal virtio-net driver, which carries
 # hull's Ethernet mailbox on a BlueField-2 and oar-net's VfioVirtioUplink
-# on a kvm host. The sources stay under hull/, where they started.
+# on a kvm host. The sources stay under hull/, where they started. Also
+# hull's NVMe admin queue for service VM drives (hull-host-agent task 12)
+# with the NVMe data decoders it shares with oar-blk's storage VM.
 add_library(ak_host_pci
+  hull/nvme_admin.cpp
   hull/vfio_device.cpp
   hull/vfio_pci_function.cpp
-  hull/virtio_net_driver.cpp)
+  hull/virtio_net_driver.cpp
+  oar/blk/drive_health.cpp)
 add_library(ak::host_pci ALIAS ak_host_pci)
 target_link_libraries(ak_host_pci
   PUBLIC ak::common
@@ -328,6 +332,7 @@ add_library(ak_hull
   hull/measured_boot.cpp
   hull/resource_allocator.cpp
   hull/sequence_tracker.cpp
+  hull/service_vm_config.cpp
   hull/cell_keys.cpp
   hull/sideband_relay.cpp
   hull/tpm_filter.cpp
@@ -491,7 +496,6 @@ endif()
 # virtio-blk request parser and the virtio-blk function on the shared
 # virtio core (storage data plane).
 add_library(ak_oar_blk
-  oar/blk/drive_health.cpp
   oar/blk/file_backend.cpp
   oar/blk/key_slot.cpp
   oar/blk/request_parser.cpp
@@ -503,7 +507,7 @@ add_library(ak_oar_blk
   oar/blk/xts_cipher.cpp)
 add_library(ak::oar_blk ALIAS ak_oar_blk)
 target_link_libraries(ak_oar_blk
-  PUBLIC ak::common ak::oar_virtio OpenSSL::Crypto Threads::Threads
+  PUBLIC ak::common ak::oar_virtio ak::host_pci OpenSSL::Crypto Threads::Threads
   PRIVATE ak::warnings ak::hardening)
 
 # The network role as helm drives it over the sideband: the VTEP's

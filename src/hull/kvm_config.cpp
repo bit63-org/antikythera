@@ -71,6 +71,21 @@ auto absolute_normal(std::string_view s) -> bool {
     return s.starts_with('/') && p.lexically_normal() == p && p.has_filename();
 }
 
+// "0x<first>-0x<last>": NV index handles, first <= last.
+auto nv_range(std::string_view s) -> std::optional<std::pair<std::uint32_t, std::uint32_t>> {
+    const auto dash = s.find('-');
+    if (dash == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto first = hex32(s.substr(0, dash));
+    const auto last = hex32(s.substr(dash + 1));
+    if (!first || !last || *first > *last || *first < tpm_nv_index_first ||
+        *last > tpm_nv_index_last) {
+        return std::nullopt;
+    }
+    return std::pair{*first, *last};
+}
+
 auto pages_for(std::uint32_t mib) -> std::uint32_t {
     return (mib + mib_per_hugepage - 1) / mib_per_hugepage;
 }
@@ -112,6 +127,9 @@ auto KvmConfigParser::line(std::span<const std::string_view> w)
         r = storage_vm_drive(w);
     } else if (keyword == "storage-vm-net") {
         r = storage_vm_net(w);
+    } else if (keyword == "service-vm-drive" || keyword == "service-vm-net" ||
+               keyword == "service-vm-tpm" || keyword == "service-vm-image") {
+        r = service_vm_line(w);
     } else {
         return std::nullopt;
     }
@@ -248,6 +266,47 @@ auto KvmConfigParser::helm_disk(std::span<const std::string_view> w) -> Result {
         return bad("bad helm-disk address");
     }
     _helm_disk = std::string{w[2]};
+    return {};
+}
+
+auto KvmConfigParser::service_vm_line(std::span<const std::string_view> w) -> Result {
+    auto& a = _service_vms;
+    if (w[0] == "service-vm-drive") {
+        if (w.size() != 3 || w[1] != "pci" || !valid_bdf(w[2])) {
+            return bad("service-vm-drive pci <bdf>");
+        }
+        a.drives.emplace_back(w[2]);
+        return {};
+    }
+    if (w[0] == "service-vm-net") {
+        if (w.size() != 3 || (w[1] != "port" && w[1] != "vf") || !valid_bdf(w[2])) {
+            return bad("service-vm-net port <bdf> | service-vm-net vf <physical function bdf>");
+        }
+        (w[1] == "port" ? a.ports : a.vf_parents).emplace_back(w[2]);
+        return {};
+    }
+    if (w[0] == "service-vm-tpm") {
+        if (a.tpm_nv) {
+            return bad("second service-vm-tpm line");
+        }
+        const auto range = w.size() == 3 && w[1] == "nv-range" ? nv_range(w[2]) : std::nullopt;
+        if (!range) {
+            return bad(
+                "service-vm-tpm nv-range 0x<first>-0x<last>, NV indices 0x01000000 to "
+                "0x01ffffff");
+        }
+        a.tpm_nv = *range;
+        return {};
+    }
+    // service-vm-image
+    if (_service_vm_image) {
+        return bad("second service-vm-image line");
+    }
+    if (w.size() != 2 || !absolute_normal(w[1])) {
+        return bad("service-vm-image <absolute path>");
+    }
+    a.image = std::string{w[1]};
+    _service_vm_image = true;
     return {};
 }
 
@@ -519,8 +578,8 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
     if (!_profile) {
         if (_any) {
             return std::unexpected(
-                "helm-guest, helm-control-port, helm-disk, board, tpm-proxy and "
-                "storage-vm lines need profile kvm");
+                "helm-guest, helm-control-port, helm-disk, board, tpm-proxy, "
+                "storage-vm and service-vm lines need profile kvm");
         }
         return std::optional<KvmConfig>{};
     }
@@ -532,7 +591,8 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
                   .helm_disk = *_helm_disk,
                   .boards = _boards,
                   .tpm = _tpm,
-                  .storage_vms = _storage_vms};
+                  .storage_vms = _storage_vms,
+                  .service_vms = _service_vms};
     std::ranges::sort(cfg.boards, {}, &BoardRule::board);
     std::ranges::sort(cfg.storage_vms, {}, &StorageVmRule::number);
     if (auto r = attach_storage_lines(cfg); !r) {
@@ -603,6 +663,31 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
             }
             net->storage_vlans.push_back({.number = v.number, .vlan = v.net.vlan});
         }
+    }
+    // The service VM allow-list (Requirement 11.1, 11.3): functions of
+    // their own, and a TPM range beside helm's.
+    const auto& sv = cfg.service_vms;
+    for (const auto* list : {&sv.drives, &sv.ports, &sv.vf_parents}) {
+        for (const auto& bdf : *list) {
+            if (!functions.insert(bdf).second) {
+                return std::unexpected("service-vm function " + bdf +
+                                       " is listed twice or is already in use");
+            }
+        }
+    }
+    if (sv.tpm_nv) {
+        if (!cfg.tpm) {
+            return std::unexpected("service-vm-tpm needs tpm-proxy");
+        }
+        if (sv.tpm_nv->first <= cfg.tpm->nv_last && cfg.tpm->nv_first <= sv.tpm_nv->second) {
+            return std::unexpected("service-vm-tpm's nv-range overlaps helm's tpm-proxy range");
+        }
+    }
+    if (_service_vm_image && sv.empty()) {
+        return std::unexpected("service-vm-image needs service-vm-drive lines");
+    }
+    if (!sv.empty() && sv.drives.empty()) {
+        return std::unexpected("service-vm-net needs service-vm-drive lines");
     }
     return std::optional<KvmConfig>{std::move(cfg)};
 }

@@ -29,7 +29,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         if (!again || !std::ranges::equal(*again, bytes)) {
             std::abort();
         }
-    } else if (p->boot_epoch != 0 || p->sequence_floor != 0 || p->cell_id) {
+    } else if (p->boot_epoch != 0 || p->sequence_floor != 0 || p->cell_id || !p->layout.empty()) {
         std::abort();
     }
     return 0;

@@ -13,6 +13,7 @@
 #include "helm/device_pool.hpp"
 #include "proto/helm_group.hpp"
 #include "proto/host_lifecycle.hpp"
+#include "proto/service_vm.hpp"
 
 namespace ak::helm::mailbox {
 
@@ -77,6 +78,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::cell_key_chunk:
         case Type::host_power:
         case Type::helm_group:
+        case Type::service_vm:
         case Type::helm_disk_boot:
         case Type::vm_census:
         case Type::response:
@@ -85,6 +87,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::host_fault:
         case Type::scrub_done:
         case Type::boot_released:
+        case Type::drive_sanitized:
             return true;
     }
     return false;
@@ -170,7 +173,8 @@ constexpr auto valid_status(std::uint16_t raw) noexcept -> bool {
 
 constexpr auto takes_payload(Type command) noexcept -> bool {
     return command == Type::list_vms || command == Type::vm_status ||
-           command == Type::helm_disk_boot || command == Type::vm_census;
+           command == Type::helm_disk_boot || command == Type::vm_census ||
+           command == Type::service_vm;
 }
 
 auto invalid() noexcept -> std::unexpected<BodyError> {
@@ -629,6 +633,52 @@ auto decode_vm_census(const Message& msg) noexcept -> std::expected<VmCensus, Bo
     return VmCensus{.from_vm = *r->le64()};
 }
 
+auto decode_service_vm(const Message& msg) noexcept -> std::expected<ServiceVmCommand, BodyError> {
+    auto r = check_shape(msg, Type::service_vm, service_vm_body_len);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    const std::uint8_t op = *r->u8();
+    const std::uint8_t service = *r->u8();
+    for (int i = 0; i < 6; ++i) {
+        if (*r->u8() != 0) {
+            return invalid();
+        }
+    }
+    if (op > std::to_underlying(ServiceVmOp::sanitize) ||
+        !proto::known(static_cast<proto::ServiceKind>(service))) {
+        return invalid();
+    }
+    return ServiceVmCommand{.op = static_cast<ServiceVmOp>(op), .service = service};
+}
+
+auto decode_drive_sanitized(const Message& msg) noexcept
+    -> std::expected<DriveSanitized, BodyError> {
+    auto r = check_shape(msg, Type::drive_sanitized, drive_sanitized_body_len);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    DriveSanitized out;
+    out.service = *r->u8();
+    const std::uint8_t result = *r->u8();
+    out.action = *r->u8();
+    if (*r->u8() != 0) {
+        return invalid();
+    }
+    const auto serial = *r->bytes(drive_serial_size);
+    std::ranges::copy(serial, out.serial.begin());
+    const bool printable = std::ranges::all_of(
+        serial, [](std::byte b) { return b >= std::byte{0x20} && b <= std::byte{0x7E}; });
+    const bool action = out.action == 0 || (out.action >= 2 && out.action <= 4);
+    if (!proto::known(static_cast<proto::ServiceKind>(out.service)) ||
+        result > std::to_underlying(SanitizeResult::unreachable) || !action || !printable ||
+        (result == std::to_underlying(SanitizeResult::ok) && out.action == 0)) {
+        return invalid();
+    }
+    out.result = static_cast<SanitizeResult>(result);
+    return out;
+}
+
 // Widens expected<T> to expected<Body>.
 template<typename T>
 auto to_body(std::expected<T, BodyError> r) noexcept -> std::expected<Body, BodyError> {
@@ -869,6 +919,10 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
             return to_body(decode_helm_disk_boot(msg));
         case Type::vm_census:
             return to_body(decode_vm_census(msg));
+        case Type::service_vm:
+            return to_body(decode_service_vm(msg));
+        case Type::drive_sanitized:
+            return to_body(decode_drive_sanitized(msg));
         case Type::response:
             return to_body(decode_response(msg));
         case Type::vm_exited:
@@ -916,6 +970,8 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const HelmGroupRelay&) { return Type::helm_group; },
                           [](const HelmDiskBoot&) { return Type::helm_disk_boot; },
                           [](const VmCensus&) { return Type::vm_census; },
+                          [](const ServiceVmCommand&) { return Type::service_vm; },
+                          [](const DriveSanitized&) { return Type::drive_sanitized; },
                       },
                       body);
 }
@@ -1062,6 +1118,20 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                        }
                    },
                    [&](const VmCensus& b) { w.le64(b.from_vm); },
+                   [&](const ServiceVmCommand& b) {
+                       w.u8(std::to_underlying(b.op));
+                       w.u8(b.service);
+                       for (int i = 0; i < 6; ++i) {
+                           w.u8(0);
+                       }
+                   },
+                   [&](const DriveSanitized& b) {
+                       w.u8(b.service);
+                       w.u8(std::to_underlying(b.result));
+                       w.u8(b.action);
+                       w.u8(0);
+                       w.bytes(b.serial);
+                   },
                },
                body);
     return out;
@@ -1230,6 +1300,48 @@ auto decode_helm_disk_boot_state(std::span<const std::byte> payload) noexcept
     if (*r.u8() != 0 || !slot(out.running) || !slot(out.primary) ||
         (out.next != helm_disk_no_next && !slot(out.next))) {
         return std::unexpected(BodyError::invalid_field);
+    }
+    return out;
+}
+
+auto encode_service_vm_state(const ServiceVmState& s)
+    -> std::array<std::byte, service_vm_state_len> {
+    std::array<std::byte, service_vm_state_len> out{};
+    out[0] = std::byte{s.service};
+    out[1] = std::byte{std::to_underlying(s.state)};
+    out[2] = std::byte{static_cast<std::uint8_t>(s.restarts & 0xFFU)};
+    out[3] = std::byte{static_cast<std::uint8_t>(s.restarts >> 8U)};
+    out[4] = std::byte{s.drives};
+    return out;
+}
+
+auto decode_service_vm_state(std::span<const std::byte> payload) noexcept
+    -> std::expected<ServiceVmState, BodyError> {
+    if (payload.size() != service_vm_state_len) {
+        return std::unexpected(BodyError::wrong_length);
+    }
+    wire::Reader r{payload};
+    ServiceVmState out;
+    out.service = *r.u8();
+    const std::uint8_t state = *r.u8();
+    out.restarts = *r.le16();
+    out.drives = *r.u8();
+    const bool zero = *r.u8() == 0 && *r.u8() == 0 && *r.u8() == 0;
+    if (!zero || !proto::known(static_cast<proto::ServiceKind>(out.service)) ||
+        state < std::to_underlying(ServiceVmRunState::running) ||
+        state > std::to_underlying(ServiceVmRunState::sanitizing)) {
+        return std::unexpected(BodyError::invalid_field);
+    }
+    out.state = static_cast<ServiceVmRunState>(state);
+    return out;
+}
+
+auto drive_serial_field(std::string_view serial) -> std::array<std::byte, drive_serial_size> {
+    std::array<std::byte, drive_serial_size> out{};
+    out.fill(std::byte{' '});
+    for (std::size_t i = 0; i < std::min(serial.size(), drive_serial_size); ++i) {
+        const auto c = static_cast<unsigned char>(serial[i]);
+        out.at(i) = std::byte{c >= 0x20 && c <= 0x7E ? c : static_cast<unsigned char>('?')};
     }
     return out;
 }

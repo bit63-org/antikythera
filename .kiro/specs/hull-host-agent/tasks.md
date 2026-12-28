@@ -161,3 +161,20 @@
   case with a khold and an S3 service VM. Needs kythira
   metal-host-lifecycle task 18 for the provisioning lines and khold
   task 32. _Requirements: 11_
+  - [x] 12a. Numbers and parsers: `HostImageKind::service_vm = 8`;
+    provisioning frame version 3 carrying the layout
+    (`proto/provisioning.hpp`); the `service-vm` / `service-vm-mixed`
+    line parser (`hull/service_vm_config.hpp`, fuzzed) and the hull.conf
+    allow-list lines; `hull/nvme_admin.hpp`, hull's own NVMe admin queue
+    over VFIO for drive serials and sanitize (fuzzed against a hostile
+    controller); mailbox `SERVICE_VM` 0x0062 (status/stop/start/sanitize,
+    `ServiceVmState` answer) and event `DRIVE_SANITIZED` 0x0205. See
+    design "Decisions made building task 12".
+  - [ ] 12b. The supervisor: plans from layout + allow-list + serials,
+    launch before the mailbox, restart with backoff, held devices refused
+    and subtracted, dedicated by default.
+  - [ ] 12c. The `SERVICE_VM` handler: stop, start, sanitize.
+  - [ ] 12d. `service-vm-mixed` socket split checks in hull-init.
+  - [ ] 12e. helm: image delivery in the helm disk slot, service VMs in
+    `hardware_identity` and capacity, relaying `SERVICE_VM`.
+  - [ ] 12f. harbor case (runs need Clark's go).

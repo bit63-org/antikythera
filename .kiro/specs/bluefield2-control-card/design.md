@@ -519,6 +519,15 @@ Task 9 built this in `helm/sideband_frame`, `helm/sideband_ethernet`,
   VMs are confirmed with their size; others are forgotten as on a host
   reset. A census that fails keeps the adopted VMs and is asked again
   when hull's agent restarts, so a slow hull never cleans a live guest.
+  The host's boot is kept too: helm writes the boot it prepared to
+  `/run/ak-helm/host-boot`, beside its power marker, and a helm that
+  finds the marker takes that boot back (HostBooter::resume) while its
+  epoch is still the anchor's, instead of spending a new epoch that the
+  running hull's frames would not carry. It then picks up hull's mailbox
+  numbering (EthernetMailbox::resume_epoch; the first response and event
+  set the counts, and the command doorbell continues from a random value
+  so hull never takes the first new command for a resend) and does not
+  watch for a host start, since hull's agent is up already.
 - Not built: the data card has no helm, so its host restriction must run
   without one (a oneshot from helm's card checks) before the data roles
   serve the host; that is a follow-up for the data roles' card modes.

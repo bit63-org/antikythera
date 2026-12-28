@@ -978,6 +978,9 @@ guests_test() {
     agent kill helm segv
     wait_console card "ak-card-init: restarting helm in" 120
     wait_console card "ak-helm: slot 1: 2 function\(s\) still serve guests: kept, not cleaned" 600
+    # The host's boot too: a new epoch would leave hull's frames, which
+    # carry the old one, unheard, and every later command unanswered.
+    wait_console card "boot epoch [0-9]+, resumed: helm restarted under it" 60
     wait_trips $((base + 7)) 600 "the power-off was not refused after helm restarted (did hull's census confirm the VMs?)"
     card_not_reset "after helm crashed under running guests"
     log "guests: helm restarted in place, kept both guests' functions, and refuses the power-off again"

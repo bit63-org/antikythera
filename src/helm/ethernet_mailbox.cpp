@@ -40,6 +40,8 @@ auto EthernetMailbox::restart_locked() -> void {
     _pending.reset();
     _responses_seen = 0;
     _events_seen = 0;
+    _responses_unknown = false;
+    _events_unknown = false;
 }
 
 auto EthernetMailbox::post_command(const mailbox::Slot& slot, std::uint32_t doorbell) -> bool {
@@ -63,6 +65,14 @@ auto EthernetMailbox::set_epoch(std::uint32_t epoch) -> void {
     const std::scoped_lock lock{_mutex};
     _epoch = epoch;
     restart_locked();
+}
+
+auto EthernetMailbox::resume_epoch(std::uint32_t epoch) -> void {
+    const std::scoped_lock lock{_mutex};
+    _epoch = epoch;
+    restart_locked();
+    _responses_unknown = true;
+    _events_unknown = true;
 }
 
 auto EthernetMailbox::set_provisioning(std::vector<std::byte> frame) -> void {
@@ -104,6 +114,13 @@ auto EthernetMailbox::handle_locked(const mf::Frame& f) -> std::optional<Deliver
         case mf::FrameKind::event: {
             const bool response = f.kind == mf::FrameKind::response;
             std::uint32_t& seen = response ? _responses_seen : _events_seen;
+            bool& unknown = response ? _responses_unknown : _events_unknown;
+            if (unknown) {
+                // Resumed: hull resends from the oldest it has not had
+                // acknowledged, so this is where helm picks up.
+                unknown = false;
+                seen = f.doorbell - 1;
+            }
             if (f.doorbell == seen + 1) {
                 seen = f.doorbell;
                 ack_locked(f.kind, f.doorbell);

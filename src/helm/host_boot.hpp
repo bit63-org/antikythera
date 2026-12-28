@@ -51,6 +51,7 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <span>
@@ -195,6 +196,8 @@ struct HostBoot {
     bool assigned_unavailable{false};
     std::optional<objstore::FetchError> fetch_error;
     std::optional<ImageError> image_error;  // the last check or store failure seen
+    // Taken by resume(): the boot an earlier helm made, not a new one.
+    bool resumed{false};
 };
 
 struct HostBootConfig {
@@ -206,7 +209,33 @@ struct HostBootConfig {
     // The cell written into the provisioning frame (version 2), so hull
     // trusts that cell's certified keys (kythira fleet-cells Requirement 5).
     std::optional<std::uint32_t> cell_id{};
+    // Where prepare() keeps the boot it wrote, for a helm that restarts
+    // in place (resume()). On a tmpfs (/run), so a card boot forgets it.
+    // Empty: not kept, and resume() finds nothing.
+    std::filesystem::path record{};
 };
+
+// The record prepare() keeps (HostBootConfig::record): u8 version 1, u8
+// image slot, u8 boot source, u8 reserved 0, the image digest, le64 image
+// version, then the provisioning frame (proto/provisioning.hpp) to the end.
+// Only the fields a resumed boot needs; the fetch and check notes are not
+// kept.
+inline constexpr std::uint8_t host_boot_record_version = 1;
+
+enum class HostBootRecordError : std::uint8_t {
+    truncated,
+    bad_version,
+    bad_slot,
+    bad_source,
+    reserved_not_zero,
+    bad_provisioning,
+};
+
+[[nodiscard]] auto to_string(HostBootRecordError e) noexcept -> const char*;
+[[nodiscard]] auto encode_host_boot_record(const HostBoot& boot)
+    -> std::expected<std::vector<std::byte>, HostBootRecordError>;
+[[nodiscard]] auto decode_host_boot_record(std::span<const std::byte> bytes)
+    -> std::expected<HostBoot, HostBootRecordError>;
 
 class HostBooter {
 public:
@@ -223,6 +252,14 @@ public:
     // wherever it appears.
     auto prepare(const std::optional<proto::ImageDigest>& failed = std::nullopt)
         -> std::expected<HostBoot, HostBootFailure>;
+    // The boot an earlier helm of this card boot prepared, if the host may
+    // still be running it: helm restarted in place and the host was not
+    // power cycled (bluefield2-control-card task 12, Requirement 8.4).
+    // Taken only while it is the last boot helm made: its server, its
+    // epoch the anchor's current one (no boot since), and its image still
+    // in its slot. Nothing is written and no epoch is spent, so hull's
+    // frames, which carry that epoch, are still this boot's.
+    [[nodiscard]] auto resume() -> std::optional<HostBoot>;
 
 private:
     struct Choice {

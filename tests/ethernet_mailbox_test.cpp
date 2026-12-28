@@ -370,6 +370,69 @@ BOOST_AUTO_TEST_CASE(no_command_is_taken_before_hello_is_acknowledged) {
     BOOST_TEST(handler.seen.empty());
 }
 
+// bluefield2-control-card task 12: helm restarts in place under a running
+// hull, which sends no new hello and goes on numbering from where it was.
+// The new helm rings a doorbell hull has not just seen, and takes hull's
+// next response whatever its number.
+BOOST_AUTO_TEST_CASE(a_helm_restarted_in_place_reaches_the_same_agent) {
+    BOOST_TEST(mailbox.post_command(destroy(1)));
+    settle();
+    BOOST_REQUIRE(responses_to() == std::vector<std::uint64_t>{1});
+
+    std::vector<std::pair<HostSlotKind, mb::Slot>> to_new;
+    Mailbox mailbox2{
+        [&to_new](HostSlotKind kind, const mb::Slot& slot) { to_new.emplace_back(kind, slot); }};
+    EthernetMailbox helm2{
+        helm_wire, 0,
+        [&mailbox2](HostSlotKind kind, const mb::Slot& slot) { mailbox2.host_slot(kind, slot); },
+        EthernetMailbox::default_resend, [this] { return now; }};
+    mailbox2.set_transport(helm2);
+    const auto settle2 = [&] {
+        for (int round = 0; round < 50; ++round) {
+            helm2.pump();
+            helm2.tick();
+            (void)client.service();
+        }
+    };
+    helm2.resume_epoch(static_cast<std::uint32_t>(epoch));
+    // From zero the new helm would ring 1 again, the doorbell hull last
+    // saw, and hull would take it for a resend.
+    mailbox2.continue_doorbell(0x5EED);
+    BOOST_TEST(mailbox2.post_command(destroy(2)));
+    settle2();
+    BOOST_TEST(handler.seen == (std::vector<std::uint64_t>{1, 2}));
+    BOOST_REQUIRE(to_new.size() == 1U);
+    BOOST_TEST(
+        std::get<mb::Response>(*mb::decode_body(*mb::decode(to_new[0].second))).in_reply_to == 2U);
+    // And on from there, events too.
+    BOOST_TEST(client.send_event(mb::VmExited{.vm_id = 4}));
+    BOOST_TEST(mailbox2.post_command(destroy(3)));
+    settle2();
+    BOOST_TEST(handler.seen == (std::vector<std::uint64_t>{1, 2, 3}));
+    BOOST_TEST(to_new.size() == 3U);
+    BOOST_TEST(helm2.stats().out_of_order == 0U);
+}
+
+BOOST_AUTO_TEST_CASE(a_helm_restarted_as_for_a_new_boot_does_not) {
+    BOOST_TEST(mailbox.post_command(destroy(1)));
+    settle();
+    std::size_t delivered = 0;
+    EthernetMailbox helm2{
+        helm_wire, 0,
+        [&delivered](HostSlotKind /*kind*/, const mb::Slot& /*slot*/) { ++delivered; },
+        EthernetMailbox::default_resend, [this] { return now; }};
+    Mailbox mailbox2{{}};
+    mailbox2.set_transport(helm2);
+    helm2.set_epoch(static_cast<std::uint32_t>(epoch));
+    BOOST_TEST(mailbox2.post_command(destroy(2)));  // doorbell 1 again
+    for (int round = 0; round < 50; ++round) {
+        helm2.pump();
+        (void)client.service();
+    }
+    BOOST_TEST(handler.seen == std::vector<std::uint64_t>{1});  // taken for a resend
+    BOOST_TEST(delivered == 0U);
+}
+
 BOOST_AUTO_TEST_CASE(frames_of_another_boot_are_dropped) {
     helm.set_epoch(6);
     BOOST_TEST(mailbox.post_command(destroy(1)));

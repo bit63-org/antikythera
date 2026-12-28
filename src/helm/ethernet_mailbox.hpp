@@ -87,6 +87,12 @@ public:
     // A new host boot: frames are numbered with its epoch from now on, and
     // nothing of the previous boot is pending.
     auto set_epoch(std::uint32_t epoch) -> void;
+    // helm restarted in place under a running hull (bluefield2-control-
+    // card task 12): the epoch of the boot it resumed, whose hull goes on
+    // numbering its responses and events from where it was and sends no
+    // new hello. The first response and the first event are taken
+    // whatever their number, and counted from there.
+    auto resume_epoch(std::uint32_t epoch) -> void;
     // The provisioning frame this boot's hull-init asks for before it
     // knows the epoch (provision_request; mailbox_frame.hpp). Empty: none
     // yet, and a request is answered with length 0.
@@ -138,6 +144,9 @@ private:
     std::vector<std::byte> _provisioning;
     std::uint32_t _responses_seen{0};  // the last response number handed on
     std::uint32_t _events_seen{0};
+    // resume_epoch(): the next response or event sets its count.
+    bool _responses_unknown{false};
+    bool _events_unknown{false};
     std::optional<std::chrono::milliseconds> _heartbeat;
     std::optional<Clock::time_point> _last_heartbeat;
     std::uint32_t _heartbeat_count{0};

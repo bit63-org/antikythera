@@ -3877,7 +3877,7 @@ struct BootRig {
         }
     };
 
-    BootRig() {
+    explicit BootRig(std::filesystem::path record = {}) {
         auto a = helm::SoftwareStoreAnchor::ephemeral();
         BOOST_REQUIRE(a.has_value());
         anchor = std::move(*a);
@@ -3887,8 +3887,8 @@ struct BootRig {
         images = std::make_unique<helm::ImageCache>(*store, &verifier);
         keeper = std::make_unique<helm::BootImageKeeper>(server, store.get(), &verifier, &verifier);
         booter = std::make_unique<helm::HostBooter>(
-            helm::HostBootConfig{.server_id = server}, *images, *keeper, *store, *anchor,
-            helm::ImageFetch{},
+            helm::HostBootConfig{.server_id = server, .record = std::move(record)}, *images,
+            *keeper, *store, *anchor, helm::ImageFetch{},
             [this](std::span<const std::byte> uki,
                    const proto::Provisioning& /*p*/) -> std::expected<void, helm::BootDiskError> {
                 written.assign(uki.begin(), uki.end());
@@ -3976,6 +3976,55 @@ BOOST_AUTO_TEST_CASE(the_boot_function_is_filled_before_release_and_falls_back_o
     r.daemon.run_once(0ms);
     BOOST_TEST(b.writes == 2);
     BOOST_TEST(r.daemon.stats().host_start_timeouts == 1U);
+}
+
+// bluefield2-control-card task 12: a helm restarted in place takes the
+// boot the host runs. No epoch is spent, so hull's frames are still this
+// boot's; nothing is written; and no start is watched, since hull's agent
+// is up already and will not announce itself again.
+BOOST_AUTO_TEST_CASE(a_helm_restarted_in_place_resumes_the_hosts_boot) {
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("daemon-resume-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    BootRig b{dir / "host-boot"};
+    b.make_lkg(BootRig::uki(0xA1));
+    {
+        Rig r{link_timeout, nullptr, false,   false,          nullptr,   nullptr,
+              {},           nullptr, nullptr, b.images.get(), b.adjust()};
+        BOOST_REQUIRE(r.daemon.boot().host_released);
+        BOOST_TEST(r.daemon.host_boot()->provisioning.boot_epoch == 1U);
+    }
+    const auto resume = [&b](helm::DaemonConfig& c) {
+        b.adjust()(c);
+        c.resume_host_boot = true;
+    };
+    {
+        Rig r{link_timeout, nullptr, false,   false,          nullptr, nullptr,
+              {},           nullptr, nullptr, b.images.get(), resume};
+        BOOST_REQUIRE(r.daemon.boot().host_released);
+        BOOST_TEST(b.writes == 1);
+        BOOST_REQUIRE(r.daemon.host_boot().has_value());
+        BOOST_TEST(r.daemon.host_boot()->resumed);
+        BOOST_TEST(r.daemon.host_boot()->provisioning.boot_epoch == 1U);
+        BOOST_TEST(r.daemon.stats().host_boots_resumed == 1U);
+        BOOST_TEST(r.daemon.stats().host_boots == 0U);
+        b.now += 1h;
+        r.daemon.run_once(0ms);
+        BOOST_TEST(b.writes == 1);
+        BOOST_TEST(r.daemon.stats().host_fallbacks == 0U);
+        BOOST_TEST(r.daemon.stats().host_start_timeouts == 0U);
+    }
+    // Without the record (a card boot cleared /run) it boots again.
+    std::filesystem::remove_all(dir);
+    {
+        Rig r{link_timeout, nullptr, false,   false,          nullptr, nullptr,
+              {},           nullptr, nullptr, b.images.get(), resume};
+        BOOST_REQUIRE(r.daemon.boot().host_released);
+        BOOST_TEST(b.writes == 2);
+        BOOST_TEST(!r.daemon.host_boot()->resumed);
+        BOOST_TEST(r.daemon.host_boot()->provisioning.boot_epoch == 2U);
+    }
+    std::filesystem::remove_all(dir);
 }
 
 BOOST_AUTO_TEST_CASE(an_agent_that_comes_up_ends_the_watch) {

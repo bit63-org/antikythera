@@ -160,6 +160,56 @@ Two defects surfaced on the first runs, both fixed:
   Byte 3 of a placeholder MAC is now the board's sideband EID, which is
   unique on a server (`NetRoleConfig::placeholder_board`).
 
+## The datacenter network (task 7)
+
+```
+L0
+├── netns dc ── br-dc  fd61:6b68:6172::ff:1
+│                 ├── veth dc-srv1 ── netns srv1: dc0 ::1:1, VTEPs ::1:(10+slot)
+│                 ├── veth dc-srv2 ── netns srv2: dc0 ::2:1, VTEPs ::2:(10+slot)
+│                 └── veth dc-srv3 ── netns srv3: dc0 ::3:1, VTEPs ::3:(10+slot)
+└── (L0's own network: helm, L1 QEMU, the controller link, L1's SSH)
+```
+
+`harbor/dcnet.sh` builds this from `topology.py dc-plan`'s words. What
+lives where, and why:
+
+- **Board processes in the server's namespace.** The data plane is what
+  crosses the datacenter: each network role is a VTEP with an address of
+  its own on its server's `dc0`, on the Geneve port 6081, so traffic
+  between servers goes over `br-dc` and nothing else (oar-net Requirement
+  7.2). Storage roles sit there too, for the cross-server block cases. The
+  rendered `helm.conf` prefixes each slot's command with `dcnet.sh exec
+  SERVER --`, which execs the role in the namespace, so helm signals and
+  reaps the role itself, as on hardware.
+- **helm and L1 on L0's network.** L1 reaches the internet for its
+  packages and L0 reaches L1's SSH through QEMU's user network, and the
+  controller link is scaffolding until a test controller serves several
+  servers (task 8). Moving helm into the namespace needs an outbound path
+  for L1 (slirp4netns or passt) and is not needed for any phase yet.
+- **The bridge in a namespace of its own.** `br-dc` and its address
+  (`::ff:1`, where a datacenter-side service such as the controller can
+  listen) live in the `dc` namespace, so a run never touches the host's
+  network and leaves nothing behind when its holder processes exit.
+- **No root needed.** As an ordinary user, `dc` is made with a new user
+  namespace and the servers' namespaces inside it; the caller is root in
+  it, and only there. util-linux's `nsenter` before 2.40 calls
+  `setgroups()` when it joins a user namespace, which an unprivileged one
+  refuses, so `dcnet.sh` joins with Python's `os.setns` instead. As root
+  it makes plain network namespaces. Ubuntu 24.04's AppArmor policy takes
+  the capabilities away from unprivileged user namespaces; there harbor
+  runs as root.
+- **Addresses with `nodad`.** Duplicate address detection would keep a
+  new address tentative for a second, and a role binding its VTEP in that
+  second gets `EADDRNOTAVAIL`. The plan never repeats an address.
+- **No multicast snooping on `br-dc`.** Nothing on it sends MLD queries,
+  and neighbour discovery must flood.
+
+Measured on an Ubuntu 24.04 VM (2026-12-28): three servers with two VTEPs
+each, every address answering from every other server, in both modes;
+`down` leaves no namespace or link behind. Hosted CI runs the same for
+every shipped topology (`ci.yml` harbor-host).
+
 ## Scripts
 
 | Script | Purpose |
@@ -172,7 +222,9 @@ Two defects surfaced on the first runs, both fixed:
 | `harbor/l1/l2-image.sh` | runs inside L1: builds the L2 kernel and initramfs from L1's own |
 | `harbor/phaseN.sh` | set up, check, tear down for phase N |
 | `harbor/topology.py`, `harbor/topologies/` | topology files: parse, placement rules, render a server's helm.conf, QEMU devices, hull.conf and expected tree |
-| `harbor/placement.sh` | the placement run: `ak-helm` on each render, the L0 checks, then `l1/topology-check.sh` inside L1 |
+| `harbor/placement.sh` | the placement run: the datacenter network, one `ak-helm` per server's render, the L0 and datacenter checks, then `l1/topology-check.sh` inside each L1 |
+| `harbor/dcnet.sh` | the datacenter network: `br-dc` and one namespace per server (`up`, `exec`, `check`, `status`, `down`, `probe`) |
+| `.github/workflows/harbor.yml` | phases 1 and 2 and the placement run on a self-hosted `harbor` runner (task 9) |
 
 ## Risks to retire early
 

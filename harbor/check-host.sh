@@ -119,6 +119,9 @@ module_state() {
     local name="$1" pat
     if [[ -d "/sys/module/${name}" ]]; then echo loaded; return; fi
     pat="/${name//_/[-_]}\\.ko"
+    # A container (a CI runner pod) sees the host's /sys/module but not
+    # its /lib/modules: a module that is not loaded cannot be judged there.
+    if [[ ! -r "/lib/modules/${kver}/modules.dep" ]]; then echo unknown; return; fi
     if grep -qE "${pat}\$" "/lib/modules/${kver}/modules.builtin" 2>/dev/null; then
         echo builtin
     elif grep -qE "${pat}(\\.[a-z]+)?:" "/lib/modules/${kver}/modules.dep" 2>/dev/null; then
@@ -127,15 +130,31 @@ module_state() {
         echo missing
     fi
 }
-for mod in vhost vhost_net vfio vfio_iommu_type1 tun bridge; do
+for mod in vhost vhost_net vfio vfio_iommu_type1 tun bridge veth; do
     state="$(module_state "${mod}")"
     case "${state}" in
         loaded | builtin) pass "module ${mod}" "${state}" ;;
         loadable) pass "module ${mod}" "loadable (loads on first use)" ;;
+        unknown) warn "module ${mod}" "not loaded, and /lib/modules/${kver} is not here to say if it can be" \
+                     "in a container: load it on the host (sudo modprobe ${mod})" ;;
         *) fail "module ${mod}" "not in this kernel (${kver})" \
-               "install a kernel with ${mod} (CONFIG options for vhost, vfio, tun and bridge)" ;;
+               "install a kernel with ${mod} (CONFIG options for vhost, vfio, tun, bridge and veth)" ;;
     esac
 done
+
+# The datacenter network (task 7): harbor/dcnet.sh makes the namespaces in
+# a throwaway namespace of its own, so this changes nothing on the host.
+# The placement run needs it; phases 1 and 2 do not.
+if dc="$("${HARBOR_DIR}/dcnet.sh" probe 2>&1)"; then
+    pass "datacenter network" "${dc}"
+else
+    dc_hint="run as root, or let this user make user namespaces (Ubuntu 24.04: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0)"
+    if [[ "${servers}" -gt 1 ]]; then
+        fail "datacenter network" "${dc%%$'\n'*}" "${dc_hint}"
+    else
+        warn "datacenter network" "${dc%%$'\n'*}" "${dc_hint}; needed by placement.sh"
+    fi
+fi
 
 # --- Capacity: free RAM, disk, cores left by k3s ---------------------------
 

@@ -29,11 +29,22 @@ Placement rules, per server:
   * slots 0-7, at most 8 functions per board (functions 0-7 of the device
     behind the slot's root port), 1-3 servers.
 
+Datacenter addresses (Requirement 4.2, task 7): every server is a network
+namespace on harbor's datacenter bridge (harbor/dcnet.sh), with ULA
+addresses on DC_PREFIX/64. Server number n (its position in the file, from
+1) has DC_PREFIX::n:1, and the network role on slot N of that server is
+its own VTEP at DC_PREFIX::n:(0x10 + N), on the Geneve port. Every board
+process of a server runs in its namespace; helm and the L1 QEMU stay on
+L0's own network (the controller link and L1's SSH are scaffolding).
+
 Commands:
     topology.py check FILE
+    topology.py dc-plan FILE
     topology.py render FILE --server NAME --dir DIR --bin-dir DIR
                        --controller-key ID:HEX [--run-sh PATH]
+                       [--dcnet PATH] [--dc-dir DIR]
 
+`dc-plan` prints the `harbor/dcnet.sh up` words for the file's servers.
 `render` writes, into DIR, the files a run needs (see render()).
 """
 
@@ -41,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import ipaddress
 import pathlib
 import re
 import sys
@@ -66,7 +78,9 @@ ROOT_PORT_BASE = 0x10
 # MCTP addressing on helm's sideband: helm, then one address per slot.
 HELM_ADDR, HELM_EID = 0x08, 8
 BOARD_ADDR_BASE, BOARD_EID_BASE = 0x10, 16
-VTEP_PORT_BASE = 6081
+GENEVE_PORT = 6081
+# harbor's datacenter /64 (a ULA prefix; "akhar" in ASCII after fd).
+DC_PREFIX = ipaddress.IPv6Address("fd61:6b68:6172::")
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,15}$")
 MEM_RE = re.compile(r"^[1-9][0-9]*[MG]$")
@@ -117,6 +131,19 @@ class Server:
 
     def board(self, name: str) -> Board | None:
         return next((b for b in self.boards if b.name == name), None)
+
+    def address(self) -> str:
+        """The server's own datacenter address."""
+        return str(DC_PREFIX + (((self.index + 1) << 16) | 1))
+
+    def vtep(self, board: Board) -> str:
+        """The datacenter address of the network role on `board`."""
+        return str(DC_PREFIX + (((self.index + 1) << 16) | (BOARD_ADDR_BASE + board.slot)))
+
+    def dc_addresses(self) -> list[str]:
+        """The server's address, then each network role's VTEP by slot."""
+        return [self.address()] + [self.vtep(b) for b in sorted(self.boards, key=lambda b: b.slot)
+                                   if b.role() == "nic"]
 
     def control_board(self) -> Board:
         return next(b for b in self.boards if "mailbox" in b.kinds())
@@ -277,15 +304,22 @@ def function_socket(directory: pathlib.Path, board: Board, index: int) -> pathli
     return directory / f"{board.name}-f{index}.sock"
 
 
+def dc_plan(topo: Topology) -> list[str]:
+    """`harbor/dcnet.sh up` words: SERVER=ADDR,VTEP... per server."""
+    return [f"{s.name}={','.join(s.dc_addresses())}" for s in topo.servers]
+
+
 def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: pathlib.Path,
-           controller_key: str, run_sh: pathlib.Path) -> dict[str, str]:
+           controller_key: str, run_sh: pathlib.Path, dcnet: pathlib.Path,
+           dc_dir: pathlib.Path | None = None) -> dict[str, str]:
     """Returns {file name: contents} for one server; write_render() saves them.
 
     qemu.args  NUL-separated QEMU arguments: a root port per board at
                00:(0x10 + slot).0 and a vfio-user-pci device per function,
                function i of the board at device 0 function i
     helm.conf  ak-helm's configuration: one `slot` per data-plane board
-               (its role's process, driven over helm's sideband), the
+               (its role's process, started in the server's namespace by
+               `dcnet exec` and driven over helm's sideband), the
                mailbox socket, and run.sh as the host. The TLS files it
                names (ca.pem, cert.pem, key.pem) are the caller's to create
     hull.conf  hull's allow-list for this layout (server ID from a file)
@@ -299,6 +333,12 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
         raise TopologyError("controller key must be ID:<64 hex digits>")
     d = pathlib.Path(_check_word(str(directory.resolve())))
     run_sh = pathlib.Path(_check_word(str(run_sh.resolve())))
+    # Board processes start in the server's namespace: dcnet.sh execs them
+    # there, so the PID helm holds is the board's own.
+    ns_exec = [_check_word(str(dcnet.resolve())), "exec"]
+    if dc_dir is not None:
+        ns_exec += ["--dir", _check_word(str(dc_dir.resolve()))]
+    ns_exec += [s.name, "--"]
 
     qemu: list[str] = []
     expect: list[str] = []
@@ -347,12 +387,11 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
             continue
         addr, eid = BOARD_ADDR_BASE + b.slot, BOARD_EID_BASE + b.slot
         sideband = d / f"{b.name}-sideband.sock"
-        argv = [str(bin_dir / ROLE_BINARY[role])]
+        argv = ns_exec + [str(bin_dir / ROLE_BINARY[role])]
         if role == "nic":
-            # Each network role is its own VTEP (oar-net Requirement 7.2).
-            # Until task 7 gives each server a namespace and a ULA address,
-            # every VTEP is ::1 on a port of its own.
-            argv += ["--vtep", "::1", "--port", str(VTEP_PORT_BASE + s.index * 8 + b.slot),
+            # Each network role is its own VTEP (oar-net Requirement 7.2),
+            # at an address of its own on the server's datacenter link.
+            argv += ["--vtep", s.vtep(b), "--port", str(GENEVE_PORT),
                      "--server-id", str(s.server_id), "--underlay-mtu", "1500",
                      "--controller-key", controller_key]
         else:
@@ -384,6 +423,8 @@ def render(topo: Topology, server_name: str, directory: pathlib.Path, bin_dir: p
         f"control_board={s.control_board().name}",
         f"nic_roles={sum(b.role() == 'nic' for b in s.boards)}",
         f"functions={len(expect)}",
+        f"address={s.address()}",
+        f"vteps={','.join(s.dc_addresses()[1:])}",
     ]
     return {
         "qemu.args": "\0".join(qemu) + "\0",
@@ -412,11 +453,13 @@ def write_render(files: dict[str, str], directory: pathlib.Path, source: pathlib
 def summary(topo: Topology) -> str:
     out = [f"placement {topo.placement}"]
     for s in topo.servers:
-        out.append(f"server {s.name}: id {s.server_id}, {s.cpus} cpus, {s.mem}, ssh {s.ssh_port}")
+        out.append(f"server {s.name}: id {s.server_id}, {s.cpus} cpus, {s.mem}, ssh {s.ssh_port}, "
+                   f"datacenter {s.address()}")
         for b in sorted(s.boards, key=lambda b: b.slot):
             fns = ", ".join(f.kind for f in sorted(b.functions, key=lambda f: f.kind != "mailbox"))
             tag = " (control)" if "mailbox" in b.kinds() else ""
-            out.append(f"  slot {b.slot} {b.port_bdf()}: board {b.name}{tag}: {fns}")
+            vtep = f", VTEP {s.vtep(b)}" if b.role() == "nic" else ""
+            out.append(f"  slot {b.slot} {b.port_bdf()}: board {b.name}{tag}: {fns}{vtep}")
     return "\n".join(out)
 
 
@@ -433,13 +476,21 @@ def main(argv: list[str]) -> int:
     r.add_argument("--controller-key", required=True)
     r.add_argument("--run-sh", type=pathlib.Path,
                    default=pathlib.Path(__file__).resolve().parent / "l1" / "run.sh")
+    r.add_argument("--dcnet", type=pathlib.Path,
+                   default=pathlib.Path(__file__).resolve().parent / "dcnet.sh")
+    r.add_argument("--dc-dir", type=pathlib.Path)
+    p = sub.add_parser("dc-plan", help="print harbor/dcnet.sh up's words for the file's servers")
+    p.add_argument("file", type=pathlib.Path)
     args = ap.parse_args(argv)
     try:
         topo = parse(args.file.read_text(encoding="utf-8"))
         if args.cmd == "check":
             print(summary(topo))
+        elif args.cmd == "dc-plan":
+            print("\n".join(dc_plan(topo)))
         else:
-            files = render(topo, args.server, args.dir, args.bin_dir.resolve(), args.controller_key, args.run_sh)
+            files = render(topo, args.server, args.dir, args.bin_dir.resolve(), args.controller_key, args.run_sh,
+                           args.dcnet, args.dc_dir)
             write_render(files, args.dir, args.file)
     except (TopologyError, OSError) as e:
         print(f"topology: {args.file}: {e}", file=sys.stderr)

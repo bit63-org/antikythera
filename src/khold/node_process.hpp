@@ -29,7 +29,8 @@
 //   certificate the node reads its TLS certificate and key from the files
 //               ak-khold's storage identity keeps (--cert, --key); after
 //               the role takes a new certificate, ak-khold sends the node
-//               SIGHUP to read them again.
+//               SIGHUP to read them again, or, if the node is not running
+//               (it exits while it has no certificate), starts it at once.
 //   stop        SIGTERM, then SIGKILL after stop_grace.
 //
 // Not thread-safe: the role's loop owns it.
@@ -83,7 +84,8 @@ public:
 
     // Reaps an exited node and starts it when it is due.
     auto poll(Clock::time_point now) -> void;
-    // Asks the node to read its certificate again.
+    // Asks the node to read its certificate again; a node not running
+    // starts at the next poll, its backoff reset.
     auto reload() -> void;
     // Stops the node and does not start it again.
     auto stop() -> void;

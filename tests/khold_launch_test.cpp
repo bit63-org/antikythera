@@ -130,6 +130,26 @@ BOOST_AUTO_TEST_CASE(an_exited_node_is_restarted_with_backoff) {
     node.stop();
 }
 
+BOOST_AUTO_TEST_CASE(a_reload_starts_a_node_waiting_out_its_backoff) {
+    // khold_node exits while it has no certificate; once the role installs
+    // one the node must run at once, not after its backoff, or hull fences
+    // the VM, which beats only while the node runs.
+    TempDir dir;
+    NodeProcess node{{.argv = {"sh", "-c", "exit 3"},
+                      .layout_dir = dir.path / "layouts",
+                      .report_dir = dir.path / "reports",
+                      .restart_min = 1h,
+                      .restart_max = 1h}};
+    node.poll(Clock::now());
+    BOOST_REQUIRE(eventually(node, [&] { return node.stats().exits >= 1U; }));
+    node.poll(Clock::now());
+    BOOST_TEST(node.generation() == 1U);  // an hour to wait
+    node.reload();
+    node.poll(Clock::now());
+    BOOST_TEST(node.generation() == 2U);
+    node.stop();
+}
+
 BOOST_AUTO_TEST_CASE(a_node_that_cannot_be_run_is_not_running) {
     TempDir dir;
     NodeProcess node{{.argv = {(dir.path / "missing").string()},

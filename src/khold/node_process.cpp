@@ -138,7 +138,13 @@ auto NodeProcess::poll(Clock::time_point now) -> void {
 auto NodeProcess::reload() -> void {
     if (_pid > 0) {
         ::kill(_pid, SIGHUP);
+        return;
     }
+    // A node waiting out its backoff (one that exited without the
+    // certificate it now has) starts at the next poll, not up to
+    // restart_max later.
+    _backoff = _config.restart_min;
+    _next_start = Clock::time_point{};
 }
 
 auto NodeProcess::stop() -> void {

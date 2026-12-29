@@ -283,6 +283,26 @@ bdev per volume; the controller picks one per attachment:
   metadata, or the firmware's iSCSI configuration for boot), and drops it
   at detach. A guest that learns another attachment's address still has
   neither its NIC rule nor its secret.
+- **The guest's half and the kvm route (as built, task 17c).** helm sends
+  the logins to the net role of each of the VM's NICs (OarLink
+  `storage_login`, vendor type 0x2B: fn, volume ID, then a
+  `target_access` body, empty to remove; secret, wiped at both ends),
+  and the NIC's metadata service serves them, behind the token, at
+  `/<version>/storage-logins/<vol-id>` as key=value lines (volume,
+  interface, target NQN or IQN, address, address6, port, then host NQN
+  and DH-HMAC-CHAP secrets or initiator name and CHAP users and
+  secrets). That is the same on both host kinds, so hull carries no
+  secrets. On a kvm host one storage VM serves the target: hull marks
+  the first one on an oar-net VLAN with `ak.target=1` and passes oar-net
+  `--storage-target-port N`. oar-net's `StorageVmTarget` takes the
+  VSwitch's storage intercept, NATs it as the card's TUN does (guest
+  addresses become aliases in 100.64.0.0/10 and fd00:ec2:1::/96), sends
+  it to that VLAN port from a gateway MAC of its own, answers the
+  storage VM's ARP and neighbor solicitations for the aliases, and takes
+  its replies back through `inject_storage`. The storage VM holds
+  169.254.169.252/32 and fd00:ec2::252/128 and routes the alias
+  prefixes on-link; SPDK listens on both addresses (patch 0009 lets one
+  iSCSI portal group hold two).
 - **Target functions (as built, tasks 17a and 17b).** An NVMe/TCP or iSCSI
   attachment is a *target function* of the blk role, numbered with
   `target_function_bit` (0x8000) set and listed after the emulated

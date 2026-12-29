@@ -579,6 +579,25 @@ oar-blk's block layer.
     routing the target address to the storage VM's VLAN port, IPv6
     listeners, `IScsiDxe` boot, the harbor scenarios with a Linux
     initiator, and hostile-PDU fuzzing.
+  - 17c built: the turn-on flow. The guest's half goes through instance
+    metadata, not launch parameters: helm sends each NIC's net role the
+    VM's logins with the new OarLink request `storage_login` (0x2B,
+    secret, removals before puts), and the guest reads them, with a
+    token, at `/<version>/storage-logins/` and
+    `/<version>/storage-logins/<vol-id>` (key=value lines: target NQN or
+    IQN, both addresses, port, host NQN or initiator name, the secrets).
+    It works the same on both host kinds and needs no change to hull.
+    SPDK listens on IPv6 too (`--target-address6`; patch 0009 lets one
+    iSCSI portal group hold both addresses). On a kvm host the first
+    storage VM on an oar-net VLAN serves the target (`ak.target=1`; hull
+    passes oar-net `--storage-target-port N`); oar-net's
+    `StorageVmTarget` NATs guests' packets onto that VLAN port and back
+    and answers the storage VM's ARP and neighbor solicitations for the
+    alias prefixes, which the storage VM routes on-link. Other storage
+    VMs offer no target functions. Left: `IScsiDxe` boot, the harbor
+    scenarios with a Linux initiator (the first run will prove the kvm
+    path end to end), hostile-PDU fuzzing, and the kythira controller
+    sending ATTACH_VOLUME interface 3 or 4 at a target function.
 
 - [ ] 18. BlueField-2 NVMe front end (needs a BlueField-2 server)
   - storage VM on a `bluefield2` host with an NVMe/TCP initiator back end

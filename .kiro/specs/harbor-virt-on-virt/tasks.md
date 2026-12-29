@@ -66,10 +66,42 @@
   covers the parser and render. Requirement 4.1 was reworded to match
   helm-control-plane Requirement 7.2.
   _Requirements: 4.1_
-- [ ] 7. Multi-server network namespaces and the datacenter bridge.
+- [x] 7. Multi-server network namespaces and the datacenter bridge.
+  `harbor/dcnet.sh` makes a `dc` namespace holding `br-dc` and one
+  namespace per server with a veth onto it (user namespaces, or plain
+  network namespaces as root), on fd61:6b68:6172::/64: server N is
+  ::N:1, its VTEPs ::N:(10+slot). Only board processes run in a
+  server's namespace (`dcnet.sh exec`); helm, L1 and the controller
+  stay on L0's network. `topology.py dc-plan` and `render --dcnet`
+  wire it, `placement.sh` runs several servers, and
+  `topologies/two-server.topo` and `three-server.topo` pass on reliant,
+  each VTEP answering from every other server.
   _Requirements: 4.2_
-- [ ] 8. Phases 3–5 drivers (depend on helm, hull, oar tasks).
+- [x] 8. Phases 3–5 drivers (depend on helm, hull, oar tasks).
+  `harbor/servers.sh` starts one ak-test-controller and one ak-helm per
+  server, L1, and hull inside it (`l1/hull-setup.sh`); `phase3.sh`
+  (VM lifecycle, NIC hot-plug and detach), `phase4.sh` (a volume on
+  oar-blk boots a VM) and `phase5.sh` (two servers' tenants ping over
+  Geneve on `br-dc`) all passed on reliant (#369's harbor run 9,
+  2026-12-29). Network roles run Geneve in the clear
+  (`--tunnel-overhead 0`): WireGuard needs a controller that certifies
+  every server's VTEP key and hands out the peers', which one
+  controller per server cannot. Runs 5-8 found a mailbox command sent
+  before hull enabled MSI-X, no isolated CPUs in L1, hull-agent's jail
+  paths under a 0750 home, Ubuntu's 0660 `/dev/kvm`, and tcpdump in a
+  user namespace; all fixed in the harness.
   _Requirements: 5.3, 5.4_
-- [ ] 9. Self-hosted runner job for nested phases. _Requirements: 6.2_
-- [ ] 10. Fault injection: kill board processes, drop sideband, stall
-  resets. _Requirements: 5.4_
+- [x] 9. Self-hosted runner job for nested phases. `harbor.yml`'s
+  `phases` job runs on `[self-hosted, harbor]` when
+  `vars.AK_HARBOR_RUNNER` is set: phases 1 and 2, placement, faults and
+  phases 3 to 5, each reported even if an earlier one failed, with the
+  logs as an artifact. _Requirements: 6.2_
+- [x] 10. Fault injection: kill board processes, drop sideband, stall
+  resets. `harbor/board.py` wraps each slot's process (sideband relay
+  that SIGUSR1 drops, stalls before link-ready, and QMP re-plug after a
+  power cycle, since QEMU's vfio-user cannot reconnect) and
+  `harbor/faults.sh` (`placement.sh --faults`) runs kill, drop, stall
+  and stuck. It found a helm bug (a sideband closed under a live board
+  was never dialled again) and a QEMU 10.2.4 abort on vfio-user
+  hot-unplug, fixed by `harbor/qemu-patches/0001`. All four cases pass
+  on reliant. _Requirements: 5.4_

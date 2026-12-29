@@ -10,10 +10,16 @@ verifies, and prints the SHA-256 frame v4 names. A section its reader
 would refuse never builds; a wrong key or a tampered section leaves no
 signed profile behind.
 
+A tree model of a kvm host builds only in a build with
+CONFIG_AK_CARDLESS_HOSTS; without it the tool refuses it, naming the
+option (.kiro/specs/cardless-host-option/ Requirement 2.3). CTest says
+which build this is in AK_CARDLESS_HOSTS (0 or 1).
+
 Usage: model_profile_tool_test.py AK_MODEL_PROFILE AK_IMAGE_SIGN MODELS_DIR [unittest args]
 """
 
 import hashlib
+import os
 import pathlib
 import shutil
 import subprocess
@@ -22,6 +28,12 @@ import tempfile
 import unittest
 
 PROFILE = SIGN = MODELS = None
+CARDLESS = os.environ.get("AK_CARDLESS_HOSTS", "1") == "1"
+
+
+def is_kvm(model):
+    return any(l.split() == ["profile", "kvm"]
+               for l in (model / "hull.conf").read_text().splitlines())
 ED25519_SPKI_PREFIX_LEN = 12  # DER SubjectPublicKeyInfo header before the raw key
 HEADER = 0xE0
 SIGNED = 0xA0
@@ -81,6 +93,11 @@ class ModelProfileToolTest(unittest.TestCase):
         self.assertTrue(models)
         for model in models:
             with self.subTest(model=model.name):
+                if is_kvm(model) and not CARDLESS:
+                    _, p = self.build(model, ok=False)
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn(b"built without AK_CARDLESS_HOSTS", p.stderr)
+                    continue
                 out, _ = self.build(model)
                 sig = self.sign(out, self.key)
                 p = run(SIGN, "--image-keys", self.keys, "--sig-profile", sig, out)

@@ -140,6 +140,13 @@ unset(_ak_yn)
 add_library(ak_kconfig INTERFACE)
 add_library(ak::kconfig ALIAS ak_kconfig)
 target_include_directories(ak_kconfig INTERFACE "${CMAKE_BINARY_DIR}/generated")
+# Also as compile definitions, with the header's values, so that an #if
+# in a file that forgot to include ak/autoconf.hpp still sees the build's
+# setting instead of reading an undefined macro as 0.
+foreach(_ak_sym IN LISTS AK_KCONFIG_SYMBOLS)
+  target_compile_definitions(ak_kconfig INTERFACE ${_ak_sym}=$<BOOL:${${_ak_sym}}>)
+endforeach()
+unset(_ak_sym)
 
 # menuconfig, guiconfig, savedefconfig and kconfig-check, with kythira's
 # stub targets when kconfiglib is missing: `--target help` always lists

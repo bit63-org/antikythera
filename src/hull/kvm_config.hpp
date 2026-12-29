@@ -282,6 +282,24 @@ struct KvmConfig {
 inline constexpr std::uint32_t tpm_nv_index_first = 0x0100'0000;
 inline constexpr std::uint32_t tpm_nv_index_last = 0x01FF'FFFF;
 
+// Every hull.conf keyword KvmConfigParser reads. A build without
+// CONFIG_AK_CARDLESS_HOSTS has no parser and refuses these lines by name
+// (.kiro/specs/cardless-host-option/ Requirement 2.3), so this list is
+// kept in every build; kvm_config_test checks the parser takes each one.
+inline constexpr std::string_view kvm_keywords[] = {
+    "profile",        "helm-guest",     "helm-control-port", "helm-disk",      "board",
+    "tpm-proxy",      "storage-vm",     "storage-vm-drive",  "storage-vm-net", "service-vm-drive",
+    "service-vm-net", "service-vm-tpm", "service-vm-image",
+};
+[[nodiscard]] constexpr auto is_kvm_keyword(std::string_view w) -> bool {
+    for (const auto k : kvm_keywords) {
+        if (k == w) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Collects the kvm lines of one hull.conf, then checks them together.
 // parse_host_config() hands it every line whose keyword it does not know
 // itself.

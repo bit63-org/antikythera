@@ -377,6 +377,12 @@ auto HelmDaemon::on_disk_boot(mailbox::Status status,
     if (read) {
         _disk_read_pending = false;
     }
+#if !AK_CARDLESS_HOSTS
+    // No helm disk in this build: disk_boot stays null, so nothing posts
+    // or reads one (cardless-host-option Requirement 2.2).
+    (void)status;
+    (void)state;
+#else
     const bool was_known = _config.disk_boot->known();
     _config.disk_boot->answered(status, state);
     if (was_known || !_config.disk_boot->known() || _config.helm_disk == nullptr) {
@@ -388,11 +394,13 @@ auto HelmDaemon::on_disk_boot(mailbox::Status status,
         return;
     }
     apply_helm_disk();  // an assignment that arrived first
+#endif
 }
 
 // Both images of the pair are needed before anything is written: a slot
 // holds a hull UKI and the helm guest image it starts, never one alone.
 auto HelmDaemon::apply_helm_disk() -> void {
+#if AK_CARDLESS_HOSTS
     if (_config.helm_disk == nullptr || _config.helm_guest_images == nullptr ||
         _config.boot_images == nullptr || !_config.boot_images->current() ||
         !_config.helm_guest_images->current()) {
@@ -422,6 +430,7 @@ auto HelmDaemon::apply_helm_disk() -> void {
                     r == DiskUpdateResult::current;
     const std::scoped_lock lock{_inbox_mutex};
     ++(ok ? _stats.helm_disk_images : _stats.helm_disk_images_refused);
+#endif
 }
 
 auto HelmDaemon::now() const -> Clock::time_point {
@@ -1703,7 +1712,9 @@ auto HelmDaemon::handle(Item& item) -> void {
         std::optional<bool> disk_kept;
         if (kept && !card_kept && _config.helm_disk != nullptr &&
             !proto::detail::all_zero(power->policy.keep_image)) {
+#if AK_CARDLESS_HOSTS
             disk_kept = _config.helm_disk->keep(power->policy.keep_image, now());
+#endif
         }
         if (kept && !card_kept && !disk_kept && _config.images != nullptr &&
             !proto::detail::all_zero(power->policy.keep_image)) {

@@ -80,6 +80,7 @@
 #include "helm/oar_link.hpp"
 #include "helm/role_enrollment.hpp"
 #include "helm/sideband_binding.hpp"
+#include "common/build_options.hpp"
 #include "helm/vsock_binding.hpp"
 #include "helm/vsock_link.hpp"
 #include "hull/cell_keys.hpp"
@@ -230,6 +231,12 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             break;
         }
         if (flag == "--heartbeat") {
+#if !AK_CARDLESS_HOSTS
+            // Only a service VM beats hull's port (cardless-host-option
+            // Requirement 2.2).
+            std::println(stderr, "ak-khold: --heartbeat: {}", ak::cardless_hosts_off);
+            return std::nullopt;
+#endif
             o.heartbeat = true;
             continue;
         }
@@ -254,11 +261,24 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
         } else if (flag == "--key") {
             o.key = value;
         } else if (flag == "--sideband") {
+#if AK_CARDLESS_HOSTS
             auto spec = ak::khold::parse_sideband(value);
             if (!spec) {
                 return std::nullopt;
             }
             o.sideband = std::move(*spec);
+#else
+            // A vsock sideband is a service VM's (cardless-host-option
+            // Requirement 2.2): only a socket path here.
+            if (value.starts_with("vsock:")) {
+                std::println(stderr, "ak-khold: --sideband {}: {}", value, ak::cardless_hosts_off);
+                return std::nullopt;
+            }
+            if (!value.starts_with('/')) {
+                return std::nullopt;
+            }
+            o.sideband.path = std::string{value};
+#endif
         } else if (flag == "--addr") {
             o.addr = parse_bounded(value, max_bus_addr);
         } else if (flag == "--helm-addr") {
@@ -350,8 +370,10 @@ public:
     Sideband(std::unique_ptr<ak::helm::SocketListener> listener, ak::helm::LinkConfig link,
              ak::khold::KholdRole& role)
         : _listener{std::move(listener)}, _link{link}, _role{role} {}
+#if AK_CARDLESS_HOSTS
     Sideband(int vsock_listener, ak::helm::LinkConfig link, ak::khold::KholdRole& role)
         : _vsock_listener{vsock_listener}, _link{link}, _role{role} {}
+#endif
     Sideband(const Sideband&) = delete;
     auto operator=(const Sideband&) -> Sideband& = delete;
     Sideband(Sideband&&) = delete;
@@ -366,13 +388,21 @@ public:
         if (_socket) {
             return _socket->fd();
         }
+#if AK_CARDLESS_HOSTS
         if (_vsock) {
             return _vsock->link().fd();
         }
+#endif
         return _listener ? _listener->fd() : _vsock_listener;
     }
     // A vsock link holds what the peer has not taken yet.
-    [[nodiscard]] auto wants_write() const -> bool { return _vsock && _vsock->link().unsent() > 0; }
+    [[nodiscard]] auto wants_write() const -> bool {
+#if AK_CARDLESS_HOSTS
+        return _vsock && _vsock->link().unsent() > 0;
+#else
+        return false;
+#endif
+    }
 
     // fd() is readable or writable (or hung up).
     auto serve() -> void {
@@ -390,7 +420,9 @@ public:
                 std::println(stderr, "ak-khold: helm sideband: {}", ak::helm::to_string(r.error()));
                 _endpoint.reset();
                 _socket.reset();
+#if AK_CARDLESS_HOSTS
                 _vsock.reset();
+#endif
             }
             return;
         }
@@ -406,6 +438,7 @@ private:
             _socket = std::move(*accepted);
             _endpoint = std::make_unique<ak::helm::OarEndpoint>(*_socket, _link);
         } else {
+#if AK_CARDLESS_HOSTS
             const int fd = ::accept4(_vsock_listener, nullptr, nullptr, SOCK_CLOEXEC);
             if (fd < 0) {
                 return;
@@ -416,6 +449,9 @@ private:
             }
             _vsock = std::make_unique<ak::helm::VsockBinding>(std::move(*link));
             _endpoint = std::make_unique<ak::helm::OarEndpoint>(*_vsock, _link);
+#else
+            return;  // no vsock listener in this build
+#endif
         }
         std::println(stderr, "ak-khold: helm connected");
     }
@@ -425,7 +461,9 @@ private:
     ak::helm::LinkConfig _link;
     ak::khold::KholdRole& _role;
     std::unique_ptr<ak::helm::SocketBinding> _socket;
+#if AK_CARDLESS_HOSTS
     std::unique_ptr<ak::helm::VsockBinding> _vsock;
+#endif
     std::unique_ptr<ak::helm::OarEndpoint> _endpoint;
 };
 
@@ -510,6 +548,7 @@ auto main(int argc, char** argv) -> int {
         .timeout = {}};
     std::unique_ptr<Sideband> sideband;
     std::string where;
+#if AK_CARDLESS_HOSTS
     if (const auto port = opts->sideband.vsock_port) {
         const int fd = ak::khold::listen_vsock(*port);
         if (fd < 0) {
@@ -519,7 +558,9 @@ auto main(int argc, char** argv) -> int {
         }
         sideband = std::make_unique<Sideband>(fd, link, role);
         where = "vsock:" + std::to_string(*port);
-    } else {
+    } else
+#endif
+    {
         remove_stale_socket(opts->sideband.path);
         auto listener = ak::helm::SocketListener::bind(opts->sideband.path);
         if (!listener) {
@@ -530,17 +571,20 @@ auto main(int argc, char** argv) -> int {
         sideband = std::make_unique<Sideband>(std::move(*listener), link, role);
         where = opts->sideband.path;
     }
+#if AK_CARDLESS_HOSTS
     std::optional<ak::khold::Heartbeat> heartbeat;
     if (opts->heartbeat) {
         heartbeat.emplace(
             [] { return ak::khold::dial_host_vsock(ak::proto::service_vm_heartbeat_port); },
             std::chrono::milliseconds{ak::proto::service_vm_heartbeat_interval_ms});
     }
+#endif
     std::println("ak-khold: server {} sideband {}", opts->server_id, where);
     constexpr int poll_ms = 100;
     while (!g_stop.load()) {
         const auto now = ak::khold::Clock::now();
         node.poll(now);
+#if AK_CARDLESS_HOSTS
         if (heartbeat) {
             // A dead node gets the VM restarted, but only once the node
             // can run: a VM still waiting for its certificate is beating,
@@ -548,6 +592,7 @@ auto main(int argc, char** argv) -> int {
             // seconds while the node exits for want of that certificate.
             heartbeat->tick(std::chrono::steady_clock::now(), node.running() || !enrolled);
         }
+#endif
         pollfd pfd{.fd = sideband->fd(),
                    .events = static_cast<short>(POLLIN | (sideband->wants_write() ? POLLOUT : 0)),
                    .revents = 0};

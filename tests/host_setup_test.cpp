@@ -1019,6 +1019,7 @@ BOOST_AUTO_TEST_CASE(fails_closed) {
 
 BOOST_AUTO_TEST_SUITE_END()
 
+#if AK_CARDLESS_HOSTS  // kvm is cardless code (cardless_off_test covers the refusal)
 // helm-kvm-guests tasks 8-9: what oar-net's uplink and the active helm
 // guest are given, from sysfs.
 BOOST_AUTO_TEST_SUITE(kvm_functions)
@@ -1101,3 +1102,4 @@ BOOST_AUTO_TEST_CASE(gives_the_active_guest_its_disk_and_control_port,
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+#endif  // AK_CARDLESS_HOSTS

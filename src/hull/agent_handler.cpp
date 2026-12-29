@@ -8,6 +8,7 @@
 #include <variant>
 
 #include "helm/oar_protocol.hpp"
+#include "common/build_options.hpp"
 #include "hull/service_vm_commands.hpp"
 
 namespace ak::hull {
@@ -76,7 +77,14 @@ auto AgentHandler::dispatch(const mb::Body& body) -> CommandOutcome {
             [](const mb::CreateNetwork&) { return just(mb::Status::ok); },
             [](const mb::DeleteNetwork&) { return just(mb::Status::ok); },
             [&](const mb::ServiceVmCommand& c) {
+#if AK_CARDLESS_HOSTS
                 return _service != nullptr ? _service->command(c) : just(mb::Status::unsupported);
+#else
+                // No service VMs in this build (cardless-host-option
+                // Requirement 2.4).
+                (void)c;
+                return just(mb::Status::unsupported);
+#endif
             },
             // Responses and events never reach a handler (the client only
             // passes commands); answer defensively all the same.

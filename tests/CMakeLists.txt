@@ -374,6 +374,12 @@ if(Python3_Interpreter_FOUND)
                    $<TARGET_FILE:ak-model-profile> $<TARGET_FILE:ak-image-sign>
                    ${PROJECT_SOURCE_DIR}/models -v)
   set_tests_properties(model_profile_tool_test PROPERTIES TIMEOUT 60)
+  # hull/build-image.sh's release and baked-config rules (host-model-
+  # profiles task 9); only its argument checks, which need no tools.
+  add_test(NAME hull_build_image_test
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/hull_build_image_test.py
+                   ${PROJECT_SOURCE_DIR}/hull/build-image.sh -v)
+  set_tests_properties(hull_build_image_test PROPERTIES TIMEOUT 60)
 endif()
 
 # Kernel Geneve interop (oar-net task 4): the codec against the Linux geneve

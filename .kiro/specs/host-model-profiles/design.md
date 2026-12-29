@@ -260,6 +260,22 @@ whose ports are fixed needs none.
 - antikythera keeps the model directories (`models/`), reviewed like
   code; the fleet profile in kythira names which models a fleet has.
 
+### As built (task 9)
+
+- `AK_BAKED_HOST_CONFIG` stays ON by default (harbor, CI and
+  development all bake a `hull.conf` until task 10) rather than off as
+  planned; the release build is held to it instead. `hull/build-image.sh
+  --release`, which the release pipeline passes, refuses a tree whose
+  `CMakeCache.txt` does not show the option OFF (or has no cache), and
+  refuses `--hull-conf`, `--provisioning`, `--guest-kernel`,
+  `--unsigned`, `--vmm-stderr` and a `hull.server_id=` in
+  `--cmdline-extra`. A release hull-init therefore never reads a baked
+  file and stops without a profile.
+- Without `--hull-conf` the image has no `/etc/hull/hull.conf` and always
+  stages `ak-storage-relay`, since a profile may name storage VMs.
+- Outside `--release`, a `--hull-conf` for a tree built with the option
+  OFF is refused: that hull-init would ignore the file.
+
 ## What kythira needs (its own spec changes)
 
 - Release pipeline: one profile per listed model per release, signed in

@@ -106,10 +106,17 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
     `/run/ak-card/model-profile` in card_status for the controller to
     check (the card has no PCR to measure it into); harbor's card VM
     keeps `--init-extra` until task 10 moves harbor to profiles.
-- [ ] 9. Images without per-model files: `hull/build-image.sh`,
+- [x] 9. Images without per-model files: `hull/build-image.sh`,
   `build-installer.sh` and `build-helm-guest.sh` without `--hull-conf`
   / model `--etc` lines in release builds; release build refuses to
   start without a profile. _Requirements: 1.1, 1.2_
+  - See the design's "As built (task 9)". Left: the helm guest's
+    model-specific `helm.conf` lines need task 6 (the profile's helm
+    section passed to the guest) before `build-helm-guest.sh --etc`
+    can be generic; the kvm installer's `--disk` / `--check-device`
+    arguments are per model and go with task 6 (both kvm, behind
+    AK_CARDLESS_HOSTS); `--cmdline-extra` (isolated cores, hugepages)
+    is still per machine.
 - [ ] 10. harbor: cases boot with test-key profiles; one case boots two
   models from one hull image; the HTTP Boot case with a profile.
   _Requirements: 6.2_

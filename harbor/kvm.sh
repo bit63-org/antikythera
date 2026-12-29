@@ -554,7 +554,10 @@ cmd_cmdline() {
 wait_console() {
     local regex="$1" timeout="${2:-${boot_timeout_s}}" deadline
     deadline=$((SECONDS + timeout))
-    while ! tr -d '\r' <"${run}/console.log" 2>/dev/null | grep -aEq -- "${regex}"; do
+    # Not grep -q: it stops reading at the first match, tr dies of
+    # SIGPIPE on a console past the pipe's buffer, and pipefail turns the
+    # match into a miss.
+    while ! tr -d '\r' <"${run}/console.log" 2>/dev/null | grep -aE -- "${regex}" >/dev/null; do
         ((SECONDS < deadline)) || die "L1: no '${regex}' on the console after ${timeout} s"
         pid_running l1 || die "L1 exited before '${regex}' (see ${run}/console.log)"
         sleep 2

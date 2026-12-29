@@ -945,6 +945,50 @@ BOOST_AUTO_TEST_CASE(target_access_round_trip_and_rules) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(storage_login_round_trip_and_rules) {
+    using I = ak::proto::GuestBlockInterface;
+    const oar::TargetAccess iscsi{.fn = oar::target_function_bit | 2,
+                                  .interface = I::iscsi,
+                                  .name = "iqn.2026-12.org.bit63.kythira:vm-1",
+                                  .user = "iqn.2026-12.org.bit63.kythira:vm-1",
+                                  .secret = "0123456789abcdef",
+                                  .peer_user = "ak-storage-target",
+                                  .peer_secret = "fedcba9876543210"};
+    const oar::StorageLogin put{.fn = 3, .volume_id = 0x1122334455667788ULL, .access = iscsi};
+    auto b = oar::encode_storage_login(put);
+    BOOST_REQUIRE(b.has_value());
+    BOOST_TEST((std::vector<std::byte>(b->begin(), b->begin() + 16) ==
+                ak::test::bytes_of(3, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+                                   0x11)));
+    BOOST_TEST((oar::decode_storage_login(*b).value() == put));
+    BOOST_TEST((std::vector<std::byte>(b->begin() + 16, b->end()) ==
+                oar::encode_target_access(iscsi).value()));
+
+    // No access: a removal, the head alone.
+    const oar::StorageLogin gone{.fn = 3, .volume_id = 7};
+    const auto g = oar::encode_storage_login(gone).value();
+    BOOST_TEST(g.size() == oar::storage_login_head_size);
+    BOOST_TEST((oar::decode_storage_login(g).value() == gone));
+
+    BOOST_TEST(
+        (oar::encode_storage_login({.fn = 3, .volume_id = 0}).error() == oar::BodyError::zero_id));
+    BOOST_TEST(
+        (oar::decode_storage_login(std::span{g}.first(15)).error() == oar::BodyError::truncated));
+    for (const std::size_t at : {std::size_t{2}, std::size_t{4}, std::size_t{7}}) {
+        auto bad = g;
+        bad[at] = std::byte{1};
+        BOOST_TEST((oar::decode_storage_login(bad).error() == oar::BodyError::reserved_not_zero),
+                   "byte " << at);
+    }
+    // The access part follows target_access's rules.
+    auto bad = *b;
+    bad.push_back(std::byte{0});
+    BOOST_TEST((oar::decode_storage_login(bad).error() == oar::BodyError::trailing_bytes));
+    auto wrong = iscsi;
+    wrong.user = "";
+    BOOST_TEST(!oar::encode_storage_login({.fn = 3, .volume_id = 7, .access = wrong}));
+}
+
 BOOST_AUTO_TEST_CASE(storage_access_round_trip_and_rules) {
     auto b = oar::encode_storage_access({.fn = 0x0102, .ports = 0x03});
     BOOST_REQUIRE(b.has_value());

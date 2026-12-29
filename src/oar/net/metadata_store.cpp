@@ -83,12 +83,67 @@ auto wipe(std::vector<InstanceSecret>& secrets) noexcept -> void {
     secrets.clear();
 }
 
+auto wipe(std::string& text) noexcept -> void {
+    if (!text.empty()) {
+        OPENSSL_cleanse(text.data(), text.size());
+    }
+    text.clear();
+}
+
+auto wipe(StorageLogins& logins) noexcept -> void {
+    for (auto& [volume, text] : logins) {
+        wipe(text);
+    }
+    logins.clear();
+}
+
 }  // namespace
 
 MetadataStore::~MetadataStore() {
     for (auto& [nic, secrets] : _secrets) {
         wipe(secrets);
     }
+    for (auto& [nic, logins] : _logins) {
+        wipe(logins);
+    }
+}
+
+auto MetadataStore::put_login(std::uint64_t nic_id, std::uint64_t volume_id, std::string text)
+    -> bool {
+    auto it = _logins.find(nic_id);
+    const bool full = it == _logins.end() ? _logins.size() >= _capacity
+                                          : !it->second.contains(volume_id) &&
+                                                it->second.size() >= max_logins_per_nic;
+    if (full || text.empty()) {
+        wipe(text);
+        return false;
+    }
+    if (it == _logins.end()) {
+        it = _logins.emplace(nic_id, StorageLogins{}).first;
+    }
+    auto& slot = it->second[volume_id];
+    wipe(slot);
+    slot = std::move(text);
+    return true;
+}
+
+auto MetadataStore::remove_login(std::uint64_t nic_id, std::uint64_t volume_id) -> void {
+    const auto it = _logins.find(nic_id);
+    if (it == _logins.end()) {
+        return;
+    }
+    if (const auto v = it->second.find(volume_id); v != it->second.end()) {
+        wipe(v->second);
+        it->second.erase(v);
+    }
+    if (it->second.empty()) {
+        _logins.erase(it);
+    }
+}
+
+auto MetadataStore::logins(std::uint64_t nic_id) const -> const StorageLogins* {
+    const auto it = _logins.find(nic_id);
+    return it == _logins.end() ? nullptr : &it->second;
 }
 
 auto MetadataStore::put_secrets(std::uint64_t nic_id, std::vector<InstanceSecret> secrets) -> bool {
@@ -119,6 +174,10 @@ auto MetadataStore::drop(std::uint64_t nic_id) -> bool {
     if (const auto it = _secrets.find(nic_id); it != _secrets.end()) {
         wipe(it->second);
         _secrets.erase(it);
+    }
+    if (const auto it = _logins.find(nic_id); it != _logins.end()) {
+        wipe(it->second);
+        _logins.erase(it);
     }
     if (_records.erase(nic_id) == 0) {
         return false;

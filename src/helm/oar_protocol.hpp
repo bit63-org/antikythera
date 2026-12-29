@@ -86,6 +86,12 @@
 //                       16 name | user | secret | peer_user | peer_secret:
 //                          who may log in to a blk role's target function
 //                          (TargetAccess below; storage-vm-nvme task 17)
+//   storage_login       0  fn u16 | 2  reserved u16 | 4  reserved u32
+//                       8  volume_id u64
+//                       16 a target_access body, or nothing to remove the
+//                          login: one of a guest's attachment logins, for
+//                          its net role NIC function `fn` to serve through
+//                          instance metadata (StorageLogin below)
 //   instance_secrets    0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
 //                          InstanceSecrets frame (below), for the net role
 //   security_policy     0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
@@ -1622,6 +1628,30 @@ struct TargetAccess {
     -> std::expected<std::vector<std::byte>, BodyError>;
 [[nodiscard]] auto decode_target_access(std::span<const std::byte> body) noexcept
     -> std::expected<TargetAccess, BodyError>;
+
+// The guest's half of an NVMe/TCP or iSCSI attachment (storage-vm-nvme
+// task 17, Requirement 14.3): helm sends the logins it drew for the
+// attachment (the same TargetAccess the blk role got, its fn the target
+// function) to each NIC function of the VM on its net role, which serves
+// them to that NIC's guest through instance metadata (oar/net/
+// metadata_http.hpp, /<version>/storage-logins/) until helm removes them
+// (no access) or the role cleans the NIC. The body carries secrets, so
+// both ends wipe it.
+inline constexpr std::size_t storage_login_head_size = 16;
+inline constexpr std::size_t max_storage_logins_per_nic = 16;
+
+struct StorageLogin {
+    FunctionNumber fn{0};  // the NIC function
+    VolumeId volume_id{0};
+    std::optional<TargetAccess> access{};  // none: remove the volume's login
+
+    friend auto operator==(const StorageLogin&, const StorageLogin&) -> bool = default;
+};
+
+[[nodiscard]] auto encode_storage_login(const StorageLogin& l)
+    -> std::expected<std::vector<std::byte>, BodyError>;
+[[nodiscard]] auto decode_storage_login(std::span<const std::byte> body) noexcept
+    -> std::expected<StorageLogin, BodyError>;
 
 // Media sanitize (.kiro/specs/server-provisioning/ Requirement 5.3): helm
 // asks each storage role to sanitize every drive it serves (NVMe Sanitize

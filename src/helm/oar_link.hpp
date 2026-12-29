@@ -235,6 +235,10 @@ public:
     // Who may log in to a blk role's target function (storage-vm-nvme
     // task 17). The body carries secrets: it is wiped once sent.
     auto target_access(const oar::TargetAccess& access) -> std::expected<void, LinkError>;
+    // One of a guest's attachment logins, or its removal, for a net
+    // role's NIC function to serve through instance metadata
+    // (storage-vm-nvme task 17). Wiped once sent.
+    auto storage_login(const oar::StorageLogin& login) -> std::expected<void, LinkError>;
     // Every function the role still serves for a VM, all pages
     // (bluefield2-control-card task 12). unsupported from a role that
     // predates the request.
@@ -546,6 +550,12 @@ public:
     // the storage target serves. The views point into the request, which
     // is wiped after the call: copy what is kept.
     virtual auto target_access(const oar::TargetAccess& /*access*/) -> oar::Status {
+        return oar::Status::unsupported;
+    }
+    // A guest's login to one of its attachments, or its removal, which
+    // only a network role with instance metadata serves. The views point
+    // into the request, which is wiped after the call: copy what is kept.
+    virtual auto storage_login(const oar::StorageLogin& /*login*/) -> oar::Status {
         return oar::Status::unsupported;
     }
     // The functions prepared for a VM and not cleaned since, in fn order

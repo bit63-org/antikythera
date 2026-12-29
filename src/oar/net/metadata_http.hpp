@@ -45,11 +45,19 @@
 // /meta-data, so a tool that walks the metadata tree never logs one. A
 // value's response is marked secret, and the server wipes it once
 // written.
+//
+// A guest's logins to its NVMe/TCP and iSCSI attachments (storage-vm-nvme
+// task 17, Requirement 14.3) are served the same way, from what helm
+// drew for each attachment: /<version>/storage-logins/ lists the volume
+// IDs (vol-...) one per line, and /<version>/storage-logins/<volume ID>
+// answers format_storage_login's text. Both need a token; the record's
+// response is marked secret.
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -202,11 +210,37 @@ struct InstanceSecret {
     std::vector<std::byte> value;
 };
 
+// A NIC's guest logins to its NVMe/TCP and iSCSI attachments, by volume
+// ID: each the text format_storage_login made.
+using StorageLogins = std::map<std::uint64_t, std::string>;
+
 struct MetadataView {
     const proto::InstanceMetadata* record{nullptr};  // null: the NIC has none
     NicNetwork network;
     const std::vector<InstanceSecret>* secrets{nullptr};  // null: none for the NIC
+    const StorageLogins* logins{nullptr};                 // null: none for the NIC
 };
+
+// One attachment's login as /<version>/storage-logins/<volume> answers
+// it: `key=value` lines, in this order, a key left out when it has no
+// value. `interface` is nvme-tcp or iscsi; `target` the subsystem NQN or
+// target IQN (proto/storage_target.hpp); `address` and `address6` the
+// storage target's, and `port` its port for the interface. Then for
+// nvme-tcp `host-nqn`, `dhchap-secret` and `dhchap-ctrl-secret` (the
+// controller's, for bidirectional authentication); for iscsi
+// `initiator-name`, `chap-user`, `chap-secret`, `mutual-chap-user` and
+// `mutual-chap-secret`. The values are helm's, already checked to be
+// printable ASCII with no spaces. Empty if `interface` is neither.
+struct StorageLoginFields {
+    std::uint64_t volume_id{0};
+    std::string_view interface;  // "nvme-tcp" or "iscsi"
+    std::string_view name{};     // host NQN or initiator name
+    std::string_view user{};
+    std::string_view secret{};
+    std::string_view peer_user{};
+    std::string_view peer_secret{};
+};
+[[nodiscard]] auto format_storage_login(const StorageLoginFields& login) -> std::string;
 
 struct HttpResponse {
     unsigned status{200};

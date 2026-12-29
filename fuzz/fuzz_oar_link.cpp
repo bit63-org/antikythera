@@ -155,6 +155,9 @@ auto decoders(std::span<const std::byte> body) -> void {
     if (auto a = oar::decode_target_access(body)) {
         same(body, oar::encode_target_access(*a));
     }
+    if (auto l = oar::decode_storage_login(body)) {
+        same(body, oar::encode_storage_login(*l));
+    }
     if (auto e = oar::decode_eject_answer(body)) {
         same(body, oar::encode_eject_answer(*e));
     }

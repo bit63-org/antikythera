@@ -35,7 +35,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             request->path.empty() || request->path.front() != '/') {
             std::abort();
         }
-        const net::MetadataView view{.record = &record, .network = {}};
+        // A NIC with a storage login, so /latest/storage-logins/ answers.
+        static const net::StorageLogins logins{{0x10, "volume=vol-00000000000000010\n"}};
+        const net::MetadataView view{.record = &record, .network = {}, .logins = &logins};
         const auto response = net::answer(*request, view, key, 1000);
         if (response.reset || response.status < 200 || response.status > 599) {
             std::abort();

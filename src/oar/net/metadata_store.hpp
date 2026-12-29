@@ -38,6 +38,7 @@
 #include <functional>
 #include <map>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "oar/net/metadata_http.hpp"
@@ -98,6 +99,18 @@ public:
     // The NIC's secrets, if any; valid until the next put_secrets() or drop().
     [[nodiscard]] auto secrets(std::uint64_t nic_id) const -> const std::vector<InstanceSecret>*;
 
+    // The NIC's guest logins to its NVMe/TCP and iSCSI attachments
+    // (storage-vm-nvme task 17), each as the text the metadata service
+    // answers (format_storage_login): put_login() replaces the volume's,
+    // remove_login() drops it, drop() all of them, each wiped. At most
+    // max_logins_per_nic per NIC, and logins on at most `capacity` NICs;
+    // false, keeping nothing, past either.
+    static constexpr std::size_t max_logins_per_nic = 16;
+    auto put_login(std::uint64_t nic_id, std::uint64_t volume_id, std::string text) -> bool;
+    auto remove_login(std::uint64_t nic_id, std::uint64_t volume_id) -> void;
+    // The NIC's logins by volume ID, if any; valid until the next change.
+    [[nodiscard]] auto logins(std::uint64_t nic_id) const -> const StorageLogins*;
+
     // The NIC's record, if any; valid until the next put() or drop().
     [[nodiscard]] auto find(std::uint64_t nic_id) const -> const proto::InstanceMetadata*;
     [[nodiscard]] auto size() const noexcept -> std::size_t { return _records.size(); }
@@ -110,6 +123,7 @@ private:
     MetadataVerifier _verifier;
     std::map<std::uint64_t, proto::InstanceMetadata> _records;      // by NIC ID
     std::map<std::uint64_t, std::vector<InstanceSecret>> _secrets;  // by NIC ID
+    std::map<std::uint64_t, StorageLogins> _logins;                 // by NIC ID
     MetadataCounters _counters;
 };
 

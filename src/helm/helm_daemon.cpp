@@ -283,6 +283,9 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
                   router.on_storage_ports = [this](VmId vm, std::uint8_t ports) {
                       set_storage_ports(vm, ports);
                   };
+                  router.on_storage_logins = [this](VmId vm, std::vector<GuestLogin> logins) {
+                      set_storage_logins(vm, std::move(logins));
+                  };
                   router.on_service_vm = [this](const mailbox::ServiceVmStateEvent& e) {
                       if (_config.identity != nullptr) {
                           _config.identity->set_service_vm(e.service, e.split);
@@ -2132,23 +2135,75 @@ auto HelmDaemon::storage_nic_cleaned(SlotNumber slot, oar::FunctionNumber fn) ->
     _storage_nics.erase(std::pair{slot, fn});  // its access went with it
 }
 
+auto HelmDaemon::set_storage_logins(VmId vm, std::vector<GuestLogin> logins) -> void {
+    if (logins.empty()) {
+        _storage_logins.erase(vm);
+    } else {
+        _storage_logins.insert_or_assign(vm, std::move(logins));
+    }
+    update_storage_access(vm);
+}
+
 auto HelmDaemon::update_storage_access(VmId vm) -> void {
     const auto ports = storage_ports(vm);
     for (auto& [key, nic] : _storage_nics) {
-        if (nic.vm != vm || nic.sent == ports) {
+        if (nic.vm != vm) {
             continue;
         }
         const auto slot = _slots.find(key.first);
-        bool sent = false;
-        if (slot != _slots.end() && slot->second->link) {
-            sent =
+        const bool linked = slot != _slots.end() && slot->second->link;
+        if (nic.sent != ports) {
+            const bool sent =
+                linked &&
                 slot->second->link->storage_access({.fn = key.second, .ports = ports}).has_value();
+            if (sent) {
+                nic.sent = ports;
+            }
+            const std::scoped_lock lock{_inbox_mutex};
+            ++(sent ? _stats.storage_access : _stats.storage_access_refused);
         }
-        if (sent) {
-            nic.sent = ports;
+        if (linked) {
+            update_storage_logins(*slot->second, key.second, nic);
         }
+    }
+}
+
+auto HelmDaemon::update_storage_logins(SlotState& slot, oar::FunctionNumber fn, StorageNic& nic)
+    -> void {
+    static const std::vector<GuestLogin> none;
+    const auto found = _storage_logins.find(nic.vm);
+    const auto& want = found == _storage_logins.end() ? none : found->second;
+    const auto count = [this](bool sent) {
         const std::scoped_lock lock{_inbox_mutex};
-        ++(sent ? _stats.storage_access : _stats.storage_access_refused);
+        ++(sent ? _stats.storage_logins : _stats.storage_logins_refused);
+    };
+    // Gone first, so a NIC at its role's limit has room for the new ones.
+    for (auto it = nic.logins.begin(); it != nic.logins.end();) {
+        if (std::ranges::any_of(want, [&](const GuestLogin& l) { return l.volume == it->first; })) {
+            ++it;
+            continue;
+        }
+        const bool sent =
+            slot.link->storage_login({.fn = fn, .volume_id = it->first, .access = std::nullopt})
+                .has_value();
+        count(sent);
+        it = sent ? nic.logins.erase(it) : std::next(it);
+    }
+    for (const auto& l : want) {
+        const auto held = nic.logins.find(l.volume);
+        if (l.credentials == nullptr ||
+            (held != nic.logins.end() && held->second == l.credentials)) {
+            continue;
+        }
+        const bool sent =
+            slot.link
+                ->storage_login(
+                    {.fn = fn, .volume_id = l.volume, .access = l.credentials->access(l.target_fn)})
+                .has_value();
+        count(sent);
+        if (sent) {
+            nic.logins.insert_or_assign(l.volume, l.credentials);
+        }
     }
 }
 
@@ -2156,7 +2211,8 @@ auto HelmDaemon::replay_storage_access(SlotState& slot) -> void {
     std::set<VmId> vms;
     for (auto& [key, nic] : _storage_nics) {
         if (key.first == slot.number) {
-            nic.sent = 0;  // a restarted role starts with the target closed
+            nic.sent = 0;        // a restarted role starts with the target closed
+            nic.logins.clear();  // and with no logins
             vms.insert(nic.vm);
         }
     }

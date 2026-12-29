@@ -161,4 +161,32 @@ BOOST_AUTO_TEST_CASE(keeps_instance_secrets_per_nic) {
     BOOST_TEST(store.secrets(1) == nullptr);
 }
 
+// storage-vm-nvme task 17: a NIC's guest logins, by volume, bounded per
+// NIC and in NICs, and gone with the NIC.
+BOOST_AUTO_TEST_CASE(storage_logins_are_bounded_and_go_with_the_nic,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    net::MetadataStore store{server, 2, verifier()};
+    BOOST_TEST(store.put_login(1, 10, "a"));
+    BOOST_TEST(store.put_login(2, 20, "b"));
+    BOOST_TEST(!store.put_login(3, 30, "c"));  // a third NIC: full
+    BOOST_TEST(store.logins(3) == nullptr);
+    BOOST_TEST(!store.put_login(1, 11, ""));   // nothing to serve
+    BOOST_TEST(store.put_login(1, 10, "a2"));  // replaced
+    BOOST_REQUIRE(store.logins(1) != nullptr);
+    BOOST_TEST(store.logins(1)->at(10) == "a2");
+    for (std::uint64_t v = 11; v < 10 + net::MetadataStore::max_logins_per_nic; ++v) {
+        BOOST_TEST(store.put_login(1, v, "x"));
+    }
+    BOOST_TEST(!store.put_login(1, 99, "x"));  // the NIC's limit
+    BOOST_TEST(store.put_login(1, 10, "a3"));  // a kept volume still changes
+    store.remove_login(1, 11);
+    store.remove_login(1, 12345);  // none: nothing happens
+    BOOST_TEST(store.logins(1)->size() == net::MetadataStore::max_logins_per_nic - 1);
+    store.remove_login(2, 20);
+    BOOST_TEST(store.logins(2) == nullptr);   // its last
+    BOOST_TEST(store.put_login(3, 30, "c"));  // a place again
+    BOOST_TEST(!store.drop(3));               // no record, but the logins go
+    BOOST_TEST(store.logins(3) == nullptr);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -99,9 +99,13 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
     design's "As built (task 7)". Status 2 (unprovisioned) is decoded
     only: helm's use of it and the agent's late frame stay in task 13.
   - The harbor HTTP Boot case with a profile is task 10.
-- [ ] 8. Card: the card section in the card's `ak-provisioning`
+- [x] 8. Card: the card section in the card's `ak-provisioning`
   partition, read by `ak-card-init`; `--init-extra` only for harbor.
   _Requirements: 6.1_
+  - See the design's "As built (task 8)". Left open: helm reporting
+    `/run/ak-card/model-profile` in card_status for the controller to
+    check (the card has no PCR to measure it into); harbor's card VM
+    keeps `--init-extra` until task 10 moves harbor to profiles.
 - [ ] 9. Images without per-model files: `hull/build-image.sh`,
   `build-installer.sh` and `build-helm-guest.sh` without `--hull-conf`
   / model `--etc` lines in release builds; release build refuses to

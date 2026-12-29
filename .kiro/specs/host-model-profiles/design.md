@@ -212,6 +212,38 @@ the card's own `ak-provisioning` partition, and `ak-card-init` reads
 and checks like hull-init. The card section is optional: a card model
 whose ports are fixed needs none.
 
+### As built (task 8)
+
+- The card's eMMC gains a 1 MiB `ak-provisioning` partition after
+  `ak-state` (card/gpt.hpp), so a reinstall that keeps the sealed store
+  finds `ak-store` and `ak-state` where a card from before profiles had
+  them; the cache shrinks by 1 MiB. The installer clears it on every
+  install and, when its payload has `model-profile.raw`
+  (`card/build-installer.sh --profile`), writes that profile from byte
+  0 after checking it decodes and its card section is one init takes.
+- The card has no Provisioning frame (its helm renders frames), so the
+  partition holds the profile alone and nothing names which profile to
+  expect. ak-card-init checks it with the compiled image keys
+  (AK_HELM_IMAGE_KEYS), signature and section digests, before reading a
+  line; any failure, or a profile in an image with no keys, stops init
+  before anything starts. A partition of zeros, or none, is a card
+  without a profile and runs the image's init.conf as before.
+- A card section may hold only `link`, `address` and `roles` lines: what
+  differs between machines. Cgroups and programs stay in the image's
+  dm-verity root. A section's roles line for a part replaces the
+  image's, as `--init-extra` did; `ak-model-profile` checks the section
+  the same way (the roles names against the image only at boot).
+- "Measured the same way" cannot hold literally: the BlueField-2 has no
+  TPM, and its software secure element keeps no PCRs. init logs the
+  profile's model, release and SHA-256 and keeps them in
+  `/run/ak-card/model-profile`. helm reporting that digest in
+  card_status, so the controller can check the card runs its model's
+  profile, is left open: until then an attacker able to write the eMMC
+  could give a card another image-key-signed card section (interface
+  names, the out-of-band address, roles), but nothing else.
+- The installer is built per card model (it carries that model's
+  profile); the card image is one. `--init-extra` stays for harbor.
+
 ## Build and release
 
 - `hull/build-image.sh --hull-conf` becomes optional; without it the

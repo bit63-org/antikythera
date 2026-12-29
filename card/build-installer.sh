@@ -11,7 +11,10 @@
 #   /usr/sbin/mkfs.fat  to format the ESP (dosfstools)
 #   /usr/sbin/mke2fs    to format ak-state, helm's files (e2fsprogs)
 #   /payload/         the card image's parts from card/build-image.sh:
-#                     uki-a.efi, uki-b.efi and root.img
+#                     uki-a.efi, uki-b.efi and root.img, and with
+#                     --profile the card model's signed model profile
+#                     as model-profile.raw, which the installer writes to
+#                     ak-provisioning (host-model-profiles task 8)
 #
 # so the installer needs no network of its own. NVIDIA's mlxconfig and
 # mlxprivhost, which set DPU mode and the host restriction, join the
@@ -22,9 +25,12 @@
 # Usage: card/build-installer.sh --arch arm64|x86_64 --bin-dir DIR
 #            --image-dir DIR --kernel IMAGE --out DIR [--sysroot DIR]
 #            [--mkfs-fat PATH] [--mke2fs PATH] [--stub EFI_STUB] [--key KEY --cert CERT |
-#            --unsigned] [--initramfs-only] [-- INSTALLER_ARG...]
+#            --unsigned] [--profile FILE] [--initramfs-only] [-- INSTALLER_ARG...]
 #   --image-dir  card/build-image.sh's --out (a full image, not --root-only)
 #   --kernel     harbor/kernel/build.sh --variant card-installer --build
+#   --profile    a signed model profile whose card section names this card
+#              model's ports (ak-model-profile, then ak-image-sign); the
+#              card image stays one image, the installer is per model
 #   INSTALLER_ARG  go on the UKI's command line after "--", to
 #              ak-card-install (e.g. --mst-device /dev/mst/mt41686_pciconf0)
 
@@ -52,6 +58,7 @@ stub=""
 key=""
 cert=""
 unsigned=0
+profile=""
 initramfs_only=0
 installer_args=()
 while [[ $# -gt 0 ]]; do
@@ -68,6 +75,7 @@ while [[ $# -gt 0 ]]; do
         --key) key="$2"; shift 2 ;;
         --cert) cert="$2"; shift 2 ;;
         --unsigned) unsigned=1; shift ;;
+        --profile) profile="$2"; shift 2 ;;
         --initramfs-only) initramfs_only=1; shift ;;
         --) shift; installer_args=("$@"); break ;;
         *) die "unknown argument: $1" ;;
@@ -84,6 +92,7 @@ for part in uki-a.efi uki-b.efi root.img; do
     [[ -f "${image_dir}/${part}" ]] || die "--image-dir lacks ${part} (build-image.sh without --root-only)"
 done
 [[ -n "${out}" ]] || die "--out DIR is required"
+[[ -z "${profile}" || -f "${profile}" ]] || die "--profile ${profile}: no such file"
 mkfs_fat="${mkfs_fat:-${sysroot%/}/usr/sbin/mkfs.fat}"
 [[ -f "${mkfs_fat}" ]] || mkfs_fat="${sysroot%/}/sbin/mkfs.fat"
 [[ -f "${mkfs_fat}" ]] || die "mkfs.fat for ${arch} not found (dosfstools; --mkfs-fat)"
@@ -103,6 +112,9 @@ install_bin "${mke2fs}" /usr/sbin/mke2fs
 for part in uki-a.efi uki-b.efi root.img; do
     cp "${image_dir}/${part}" "${root}/payload/${part}"
 done
+if [[ -n "${profile}" ]]; then
+    cp "${profile}" "${root}/payload/model-profile.raw"
+fi
 initramfs="${out}/installer.cpio.gz"
 (cd "${root}" && find . -print0 | LC_ALL=C sort -z |
     cpio --null -o -H newc --quiet --reproducible) | gzip -n -6 >"${initramfs}"

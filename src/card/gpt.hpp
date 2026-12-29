@@ -80,13 +80,16 @@ enum class GptError : std::uint8_t {
 [[nodiscard]] auto to_string(GptError e) noexcept -> const char*;
 
 // The card layout (card_slots.hpp names): ESP, two roots, the sealed
-// store and the image cache taking the rest, which must be at least
+// store, helm's files, the model profile (ak-provisioning, after
+// ak-state so a reinstall that keeps the store finds both where they
+// were) and the image cache taking the rest, which must be at least
 // min_cache. `guids` gives a fresh GUID per call (the disk's first).
 struct CardLayoutSizes {
     std::uint64_t esp{std::uint64_t{512} << 20};
     std::uint64_t root{std::uint64_t{4} << 30};
     std::uint64_t store{std::uint64_t{4} << 30};
     std::uint64_t state{std::uint64_t{64} << 20};
+    std::uint64_t provisioning{std::uint64_t{1} << 20};
     std::uint64_t min_cache{std::uint64_t{1} << 30};
 };
 

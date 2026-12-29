@@ -15,6 +15,9 @@
 //      wipe both (the controller decommissioned the server first,
 //      Requirement 5.5);
 //   3. write the partition table and have the kernel read it;
+//      ak-provisioning is always cleared and, when the payload has
+//      model-profile.raw, given that model profile (host-model-profiles
+//      task 8, card/card_profile.hpp), checked before anything is written;
 //   4. format the ESP (mkfs.fat) and, unless kept, ak-state (mke2fs -t
 //      ext4: helm's master key, store anchor and audit log), and write
 //      both slots: the same root to
@@ -31,7 +34,8 @@
 //
 // Options (after "--" on the kernel command line): --disk DEV (default
 // /dev/mmcblk0), --payload DIR (default /payload: uki-a.efi, uki-b.efi,
-// root.img), --keep-store, --mst-device DEV, --no-mount, --no-poweroff.
+// root.img, and optionally model-profile.raw), --keep-store, --mst-device DEV, --no-mount,
+// --no-poweroff.
 
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -57,6 +61,7 @@
 #include <thread>
 #include <vector>
 
+#include "card/card_profile.hpp"
 #include "card/gpt.hpp"
 #include "card/install_support.hpp"
 #include "card/installer.hpp"
@@ -130,6 +135,17 @@ auto main(int argc, char** argv) -> int {
     if (!plan) {
         die(std::string{"layout: "} + to_string(plan.error()));
     }
+    // The card's model profile, if this installer carries one: checked
+    // now, so a bad one stops the install before the disk is touched.
+    std::vector<std::byte> profile;
+    if (const auto path = o.payload / "model-profile.raw"; fs::exists(path)) {
+        profile = read_all(path);
+        const auto* part = plan->find(helm::card_provisioning_label);
+        if (auto ok = check_profile_to_install(profile, part->sectors() * sector_size); !ok) {
+            die("model-profile.raw: " + ok.error());
+        }
+        log("model profile: " + std::to_string(profile.size()) + " bytes");
+    }
     if (o.keep_store) {
         std::vector<std::byte> old(gpt_primary_sectors * sector_size);
         if (::pread(disk, old.data(), old.size(), 0) != static_cast<ssize_t>(old.size())) {
@@ -158,9 +174,9 @@ auto main(int argc, char** argv) -> int {
     // Wipe what must not survive: the store and helm's files (unless
     // kept) and the cache.
     const std::vector<std::byte> zeros(std::size_t{16} << 20);
-    for (const auto label :
-         {helm::card_store_label, helm::card_state_label, helm::card_cache_label}) {
-        if (label != helm::card_cache_label && o.keep_store) {
+    for (const auto label : {helm::card_store_label, helm::card_state_label,
+                             helm::card_provisioning_label, helm::card_cache_label}) {
+        if ((label == helm::card_store_label || label == helm::card_state_label) && o.keep_store) {
             continue;
         }
         const auto* p = plan->find(label);
@@ -170,6 +186,11 @@ auto main(int argc, char** argv) -> int {
                         range[0])) {
             die("cannot wipe " + std::string{label});
         }
+    }
+    if (!profile.empty() &&
+        !pwrite_all(disk, profile,
+                    plan->find(helm::card_provisioning_label)->first_lba * sector_size)) {
+        die("cannot write the model profile");
     }
     if (::fsync(disk) != 0) {
         die("cannot sync " + o.disk.string());

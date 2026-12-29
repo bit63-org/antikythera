@@ -62,6 +62,9 @@ inline constexpr std::string_view card_cache_label = "ak-cache";
 // helm's files (master key, store anchor, audit log): ext4, mounted by
 // ak-card-init at /var/lib/ak and kept with the store on a reinstall.
 inline constexpr std::string_view card_state_label = "ak-state";
+// The card's model profile (host-model-profiles task 8,
+// card/card_profile.hpp): written by the installer, read by ak-card-init.
+inline constexpr std::string_view card_provisioning_label = "ak-provisioning";
 inline constexpr std::uint64_t min_card_store_size = std::uint64_t{2} << 30;
 inline constexpr std::string_view card_entry_a = "ak-card-a";
 inline constexpr std::string_view card_entry_b = "ak-card-b";

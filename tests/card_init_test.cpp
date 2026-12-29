@@ -405,6 +405,38 @@ BOOST_AUTO_TEST_CASE(init_runs_oneshots_then_services_in_their_cgroups) {
                     cg.string(), "--status", status.string()}) == 1);
 }
 
+// host-model-profiles task 8: an ak-provisioning partition of zeros is a
+// card without a profile, and init runs as before; a profile in a build
+// with no image keys compiled in (this test build) stops init before
+// anything starts.
+BOOST_AUTO_TEST_CASE(init_reads_the_cards_model_profile_partition) {
+    const auto init = arg("--init");
+    BOOST_TEST_REQUIRE(!init.empty());
+    Scratch s;
+    const auto out = s.dir / "ran";
+    const auto svc =
+        s.write("svc.sh", "#!/bin/sh\necho ran >>" + out.string() + "\n", fs::perms::owner_all);
+    const auto conf =
+        s.write("init.conf", "cgroup roles\nservice helm roles " + svc.string() + "\n");
+    const auto cg = s.dir / "cg";
+    fs::create_directory(cg);
+    const auto empty = s.write("empty.raw", std::string(4096, '\0'));
+    const auto status = s.dir / "run" / "model-profile";
+    BOOST_TEST(run({init, "--no-mount", "--once", "--config", conf.string(), "--cgroup-root",
+                    cg.string(), "--status", (s.dir / "roles").string(), "--provisioning",
+                    empty.string(), "--profile-status", status.string()}) == 0);
+    BOOST_TEST(slurp(out) == "ran\n");
+    BOOST_TEST(!fs::exists(status));
+
+    std::string junk(4096, '\0');
+    junk.replace(0, 4, "AKMP");
+    const auto profile = s.write("profile.raw", junk);
+    BOOST_TEST(run({init, "--no-mount", "--once", "--config", conf.string(), "--cgroup-root",
+                    cg.string(), "--status", (s.dir / "roles").string(), "--provisioning",
+                    profile.string(), "--profile-status", status.string()}) == 1);
+    BOOST_TEST(slurp(out) == "ran\n");  // nothing started the second time
+}
+
 // A data card's init starts only the data roles, and says so in the role
 // status helm's counterpart never reads (there is no helm on it).
 BOOST_AUTO_TEST_CASE(a_data_card_starts_only_its_roles) {

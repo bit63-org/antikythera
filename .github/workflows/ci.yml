@@ -86,7 +86,11 @@ jobs:
   build:
     name: build (${{ matrix.compiler }})
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AK_SELF_HOSTED_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    # A warm build is ~15 minutes; a PR that changes widely included
+    # headers misses the build cache (PRs only read it) and builds cold:
+    # ~17 minutes, tests 3, then every fuzz target for 20 s on 4 cores
+    # (~9). 45 leaves room for that cold case.
+    timeout-minutes: 45
     # The OCI cache's read-write key is a secret of the build-cache-write
     # environment, which only main may deploy to, so no pull request's
     # workflow can read it.

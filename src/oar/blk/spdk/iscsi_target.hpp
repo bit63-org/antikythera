@@ -32,11 +32,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
+
+#include "proto/storage_target.hpp"
 
 namespace ak::oar::blk::spdk {
 
-inline constexpr std::string_view volume_iqn_prefix = "iqn.2026-12.org.bit63.kythira:";
-inline constexpr std::uint16_t iscsi_port = 3260;
+inline constexpr std::string_view volume_iqn_prefix = proto::storage_volume_iqn_prefix;
+inline constexpr std::uint16_t iscsi_port = proto::storage_target_iscsi_port;
 
 // The volume's target name: volume_iqn_prefix and the volume ID.
 [[nodiscard]] auto volume_iqn(std::string_view volume_id) -> std::string;
@@ -67,6 +70,9 @@ struct IscsiPortalParams {
     int tag{0};  // > 0, unique among portals
     std::string host;
     std::uint16_t port{iscsi_port};
+    // More addresses on the same port (SPDK patch 0009): the storage
+    // target's IPv6 address in brackets beside its IPv4 one (task 17).
+    std::vector<std::string> more_hosts{};
 };
 
 class IscsiPortal {

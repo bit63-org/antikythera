@@ -43,6 +43,7 @@
 // on the address, port 4420, one host with its DH-HMAC-CHAP secret,
 // optionally bidirectional) or an iSCSI target (iscsi: LUN 0 behind the
 // role's one portal on the address, port 3260, one initiator with CHAP,
+// with `target_address6` both also on that IPv6 address,
 // optionally mutual), both over the volume's AK bdev, so the owner check,
 // the key and every back end are an emulated function's. They follow the
 // emulated functions in the inventory, so helm tracks them as it does any
@@ -155,6 +156,9 @@ struct StorageRoleConfig {
     // storage VM). None: nvme_tcp and iscsi are unsupported.
     std::uint16_t targets{0};
     std::string target_address{};
+    // The IPv6 address they also listen on (fd00:ec2::252 in the storage
+    // VM, where the kernel has IPv6), unbracketed, or empty for IPv4 only.
+    std::string target_address6{};
     std::uint16_t nvme_tcp_port{4420};
     std::uint16_t iscsi_port{3260};  // iscsi_target.hpp's iscsi_port
 };
@@ -217,6 +221,7 @@ private:
     struct Exposure {
         bool virtio{false};
         StorageVmEndpoints::Listen listen;
+        std::string also_listen{};  // a target's IPv6 listener (ControllerParams)
         VirtioParams virtio_params;
         // A target function's: nvme_tcp (listen is its TCP listener) or
         // iscsi, and who may log in once target_access said.

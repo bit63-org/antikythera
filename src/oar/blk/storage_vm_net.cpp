@@ -141,7 +141,8 @@ auto address_size(int family) -> std::size_t {
     return family == AF_INET ? 4 : 16;
 }
 
-auto add_address(Netlink& nl, unsigned index, const proto::StorageVmIp& ip) -> int {
+auto add_address(Netlink& nl, unsigned index, const proto::StorageVmIp& ip, bool nodad = false)
+    -> int {
     ifaddrmsg m{};
     m.ifa_family = static_cast<std::uint8_t>(ip.family);
     m.ifa_prefixlen = ip.prefix;
@@ -150,6 +151,30 @@ auto add_address(Netlink& nl, unsigned index, const proto::StorageVmIp& ip) -> i
     Request r{RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, &m, sizeof(m)};
     r.attr(IFA_LOCAL, ip.addr.data(), address_size(ip.family));
     r.attr(IFA_ADDRESS, ip.addr.data(), address_size(ip.family));
+    if (nodad) {
+        // Usable at once: a tentative address cannot be bound, and the
+        // target's listeners start as soon as the role does.
+        const std::uint32_t flags = IFA_F_NODAD;
+        r.attr(IFA_FLAGS, &flags, sizeof(flags));
+    }
+    return nl.call(r, true);
+}
+
+// `prefix`/`length` on-link through `index`: its neighbors are resolved
+// there (oar-net answers for the alias addresses on a storage VM's port).
+auto add_link_route(Netlink& nl, unsigned index, int family,
+                    const std::array<std::uint8_t, 16>& prefix, std::uint8_t length) -> int {
+    rtmsg m{};
+    m.rtm_family = static_cast<std::uint8_t>(family);
+    m.rtm_dst_len = length;
+    m.rtm_table = RT_TABLE_MAIN;
+    m.rtm_protocol = RTPROT_STATIC;
+    m.rtm_scope = RT_SCOPE_LINK;
+    m.rtm_type = RTN_UNICAST;
+    Request r{RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &m, sizeof(m)};
+    r.attr(RTA_DST, prefix.data(), address_size(family));
+    const std::uint32_t oif = index;
+    r.attr(RTA_OIF, &oif, sizeof(oif));
     return nl.call(r, true);
 }
 
@@ -222,6 +247,33 @@ auto configure_storage_network(const std::string& ifname, std::span<const proto:
         }
     }
     return {};
+}
+
+auto configure_storage_target(const std::string& ifname)
+    -> std::expected<StorageTargetAddresses, std::string> {
+    const unsigned index = ::if_nametoindex(ifname.c_str());
+    if (index == 0) {
+        return std::unexpected(std::format("{}: no such interface", ifname));
+    }
+    Netlink nl;
+    if (!nl.ok()) {
+        return std::unexpected(std::format("rtnetlink: {}", std::strerror(errno)));
+    }
+    if (const int e = add_address(nl, index, proto::storage_target_ip); e != 0) {
+        return std::unexpected(std::format("{} address {}: {}", ifname,
+                                           proto::storage_target_ip_text, std::strerror(e)));
+    }
+    if (const int e =
+            add_link_route(nl, index, AF_INET, storage_alias4_prefix, storage_alias4_length);
+        e != 0) {
+        return std::unexpected(std::format("{} alias route: {}", ifname, std::strerror(e)));
+    }
+    // IPv6 may be off in the kernel: the target is then IPv4 only.
+    StorageTargetAddresses out;
+    out.ipv6 =
+        add_address(nl, index, proto::storage_target_ip6, true) == 0 &&
+        add_link_route(nl, index, AF_INET6, storage_alias6_prefix, storage_alias6_length) == 0;
+    return out;
 }
 
 }  // namespace ak::oar::blk

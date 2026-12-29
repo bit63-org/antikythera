@@ -115,7 +115,7 @@ auto StorageRole::wipe_access(Exposure& where) noexcept -> void {
 }
 
 auto volume_id_text(std::uint64_t volume_id) -> std::string {
-    return std::format("vol-{:017x}", volume_id);
+    return proto::storage_volume_id_text(volume_id);
 }
 
 auto function_listener(const StorageRoleConfig& config, std::uint16_t fn) -> std::filesystem::path {
@@ -302,6 +302,7 @@ auto StorageRole::bring_up(std::uint16_t fn, std::move_only_function<void(Status
         {.volume_id = volume_id_text(f.volume),
          .bdev_name = f.bdev,
          .listen = f.where.listen.trid,
+         .also_listen = f.where.also_listen,
          .host = f.where.host,
          .listen_options = f.where.listen.options},
         [this, fn, finish = std::move(finish)](VolumeController::Created c) mutable {
@@ -320,8 +321,14 @@ auto StorageRole::bring_up_iscsi(std::uint16_t fn, Function& f) -> Status {
         return Status::failed;  // no target_access yet
     }
     if (!_portal) {
-        auto p = IscsiPortal::create(
-            {.tag = 1, .host = _config.target_address, .port = _config.iscsi_port});
+        std::vector<std::string> more;
+        if (!_config.target_address6.empty()) {
+            more.push_back(std::format("[{}]", _config.target_address6));
+        }
+        auto p = IscsiPortal::create({.tag = 1,
+                                      .host = _config.target_address,
+                                      .port = _config.iscsi_port,
+                                      .more_hosts = std::move(more)});
         if (!p) {
             return Status::failed;
         }
@@ -368,6 +375,10 @@ auto StorageRole::prepare_function(const oar::PrepareFunction& request) -> oar::
         if (interface == proto::GuestBlockInterface::nvme_tcp) {
             where.listen.trid = std::format("trtype:TCP adrfam:IPv4 traddr:{} trsvcid:{}",
                                             _config.target_address, _config.nvme_tcp_port);
+            if (!_config.target_address6.empty()) {
+                where.also_listen = std::format("trtype:TCP adrfam:IPv6 traddr:{} trsvcid:{}",
+                                                _config.target_address6, _config.nvme_tcp_port);
+            }
         }
     } else if (virtio) {
         where.virtio_params = _config.endpoints->virtio_listen(fn);

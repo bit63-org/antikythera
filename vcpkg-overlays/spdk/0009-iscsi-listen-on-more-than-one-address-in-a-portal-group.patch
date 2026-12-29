@@ -1,0 +1,117 @@
+Subject: [PATCH] iscsi: listen on more than one address in a portal group
+
+antikythera's storage target answers guests at one IPv4 address and one
+IPv6 address (169.254.169.252 and fd00:ec2::252, storage-vm-nvme task
+17). Every target node maps one portal group, and patch 0006's
+spdk_iscsi_target_add_portal_group makes a group with a single portal,
+so an IPv6 guest could not reach a target that an IPv4 guest can.
+
+spdk_iscsi_target_add_portal_group_hosts makes a group with one portal
+per address on one port. Every portal joins the group before the group
+opens, so one acceptor serves them all and a failure on any address
+releases the group whole, as the one-address call already did. That
+call is now the hosts call with one address. No other behaviour
+changes.
+
+diff --git a/include/spdk/iscsi_target.h b/include/spdk/iscsi_target.h
+index 6640b3b..89b2f65 100644
+--- a/include/spdk/iscsi_target.h
++++ b/include/spdk/iscsi_target.h
+@@ -32,6 +32,21 @@ extern "C" {
+  */
+ int spdk_iscsi_target_add_portal_group(int tag, const char *host, const char *port);
+ 
++/**
++ * Create a portal group with one portal per address, all on one port,
++ * and start listening on every one of them. Nothing is left behind if
++ * any address fails.
++ *
++ * \param tag Portal group tag, unique and greater than zero.
++ * \param hosts Addresses to listen on; an IPv6 address in brackets.
++ * \param count Number of addresses, at least one.
++ * \param port Port to listen on.
++ *
++ * \return 0 on success, or a negated errno value.
++ */
++int spdk_iscsi_target_add_portal_group_hosts(int tag, const char *const *hosts, size_t count,
++		const char *port);
++
+ /**
+  * Stop listening and destroy a portal group. Target nodes that map it
+  * lose the mapping.
+diff --git a/lib/iscsi/embed.c b/lib/iscsi/embed.c
+index 0897aa2..d152fb8 100644
+--- a/lib/iscsi/embed.c
++++ b/lib/iscsi/embed.c
+@@ -15,15 +15,22 @@
+ #include "iscsi/tgt_node.h"
+ 
+ int
+-spdk_iscsi_target_add_portal_group(int tag, const char *host, const char *port)
++spdk_iscsi_target_add_portal_group_hosts(int tag, const char *const *hosts, size_t count,
++		const char *port)
+ {
+ 	struct spdk_iscsi_portal_grp *pg;
+ 	struct spdk_iscsi_portal *portal;
++	size_t i;
+ 	int rc;
+ 
+-	if (tag <= 0 || host == NULL || port == NULL) {
++	if (tag <= 0 || hosts == NULL || count == 0 || port == NULL) {
+ 		return -EINVAL;
+ 	}
++	for (i = 0; i < count; i++) {
++		if (hosts[i] == NULL) {
++			return -EINVAL;
++		}
++	}
+ 	if (iscsi_portal_grp_find_by_tag(tag) != NULL) {
+ 		return -EEXIST;
+ 	}
+@@ -31,12 +38,16 @@ spdk_iscsi_target_add_portal_group(int tag, const char *host, const char *port)
+ 	if (pg == NULL) {
+ 		return -ENOMEM;
+ 	}
+-	portal = iscsi_portal_create(host, port);
+-	if (portal == NULL) {
+-		iscsi_portal_grp_release(pg);
+-		return -EADDRINUSE;
++	/* Every portal joins the group before it opens, so the group's one
++	 * acceptor serves them all and a failure releases them together. */
++	for (i = 0; i < count; i++) {
++		portal = iscsi_portal_create(hosts[i], port);
++		if (portal == NULL) {
++			iscsi_portal_grp_release(pg);
++			return -EADDRINUSE;
++		}
++		iscsi_portal_grp_add_portal(pg, portal);
+ 	}
+-	iscsi_portal_grp_add_portal(pg, portal);
+ 	rc = iscsi_portal_grp_open(pg, false);
+ 	if (rc != 0) {
+ 		iscsi_portal_grp_release(pg);
+@@ -50,6 +61,12 @@ spdk_iscsi_target_add_portal_group(int tag, const char *host, const char *port)
+ 	return 0;
+ }
+ 
++int
++spdk_iscsi_target_add_portal_group(int tag, const char *host, const char *port)
++{
++	return spdk_iscsi_target_add_portal_group_hosts(tag, &host, 1, port);
++}
++
+ int
+ spdk_iscsi_target_remove_portal_group(int tag)
+ {
+diff --git a/lib/iscsi/spdk_iscsi.map b/lib/iscsi/spdk_iscsi.map
+index 0395952..0a3c8e8 100644
+--- a/lib/iscsi/spdk_iscsi.map
++++ b/lib/iscsi/spdk_iscsi.map
+@@ -8,6 +8,7 @@
+ 
+ 	# Embedding the target (spdk/iscsi_target.h)
+ 	spdk_iscsi_target_add_portal_group;
++	spdk_iscsi_target_add_portal_group_hosts;
+ 	spdk_iscsi_target_remove_portal_group;
+ 	spdk_iscsi_target_add;
+ 	spdk_iscsi_target_remove;

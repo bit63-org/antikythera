@@ -16,6 +16,8 @@
 // rtnetlink only: the image has no ip(8). An address or route already
 // there (a restarted program in the same VM) counts as set.
 
+#include <array>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -36,5 +38,25 @@ namespace ak::oar::blk {
 [[nodiscard]] auto configure_storage_network(const std::string& ifname,
                                              std::span<const proto::StorageVmIp> ips)
     -> std::expected<void, std::string>;
+
+// The storage target (task 17, ak.target=1): 169.254.169.252/32 and,
+// where the kernel has IPv6, fd00:ec2::252/128 (no duplicate address
+// detection, so the listeners can bind at once) on `ifname`, with the
+// guest alias prefixes routed on-link there: oar-net translates each
+// guest connection to an alias address (oar/net/metadata_nat.hpp's
+// alias4_prefix and alias6_prefix, the same values) and answers for
+// those addresses on the storage VM's port, so replies go back to it.
+inline constexpr std::array<std::uint8_t, 16> storage_alias4_prefix{100, 64};
+inline constexpr std::uint8_t storage_alias4_length = 10;
+inline constexpr std::array<std::uint8_t, 16> storage_alias6_prefix{0xfd, 0x00, 0x0e,
+                                                                    0xc2, 0x00, 0x01};
+inline constexpr std::uint8_t storage_alias6_length = 96;
+
+struct StorageTargetAddresses {
+    bool ipv6{false};  // fd00:ec2::252 is up too
+};
+
+[[nodiscard]] auto configure_storage_target(const std::string& ifname)
+    -> std::expected<StorageTargetAddresses, std::string>;
 
 }  // namespace ak::oar::blk

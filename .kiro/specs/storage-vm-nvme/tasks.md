@@ -415,7 +415,7 @@ oar-blk's block layer.
     common-configuration writes. Requests the old storage VM had taken
     but not completed are run again from the table, in avail order.
 
-- [ ] 12. Phase 2 interrupts
+- [x] 12. Phase 2 interrupts
   - the notify BAR (task 2's patch) wired by hull to each tenant's
     `irqfd`; relay leaves the interrupt path; same guest-visible device;
     latency compared with phase 1 in harbor
@@ -436,6 +436,37 @@ oar-blk's block layer.
     fds could land on the message before it. Left: the harbor latency
     comparison with phase 1, which runs on reliant (Clark's); the
     window-check under KVM covers the device itself.
+  - Done (12c, 12-29): the harbor latency comparison (task 14b's
+    scenario) ran on reliant. Medians of three rounds per mode, queue
+    depth 1, 4 KiB, 0 errors, one interrupt per I/O in both modes:
+
+    | run | pattern | p50 relay | p50 direct | mean relay | mean direct |
+    |---|---|---:|---:|---:|---:|
+    | 1 | read | 4193 µs | 2907 µs | 4970 µs | 3777 µs |
+    | 1 | write | 4217 µs | 3035 µs | 5206 µs | 3945 µs |
+    | 1 | read-unwritten | 3005 µs | 2080 µs | 3761 µs | 3494 µs |
+    | 2 | read | 2973 µs | 2017 µs | 3617 µs | 3052 µs |
+    | 2 | write | 3087 µs | 2029 µs | 4085 µs | 3181 µs |
+    | 2 | read-unwritten | 2941 µs | 2013 µs | 3659 µs | 2974 µs |
+
+    Direct interrupts cut the median by 30-34% in both runs; the tails
+    (p99) moved 2-25% and are mostly noise. These are nested numbers:
+    tenant and storage VM run under Cloud Hypervisor inside harbor's
+    QEMU L1, so every I/O pays nested exits and L1 vCPU scheduling, and
+    reliant ran other harbor jobs during both runs. What the direct path
+    saves (a relay wake-up and an eventfd hop per completion) is a fixed
+    cost that is far smaller on hardware, so only the direction carries
+    over; task 15 measures it on bare metal. Also unmeasured: the storage
+    VM maps tenant windows through sysfs `resource2`, possibly uncached,
+    which slows both modes alike.
+  - Bugs the runs found, all fixed: PCI hot-plug missing from the helm
+    guest and storage VM kernels (and ak-card-init's one-shot device
+    setup); hull's tenant gate opening one command late; the harbor hull
+    image using upstream Cloud Hypervisor; tenant zone files faulted into
+    the storage VM's hugetlb cgroup (now fallocate'd); a tenant boot
+    waiting on a controller that comes up only with the key helm sends
+    after the attach (hull now boots once the controller serves); jailed
+    VMMs' and relays' RLIMIT_NOFILE (an fd per MSI-X vector).
 
 - [ ] 13. harbor `storage-vm` mode
   - topology flag; QEMU NVMe drives in L1 with their own IOMMU groups

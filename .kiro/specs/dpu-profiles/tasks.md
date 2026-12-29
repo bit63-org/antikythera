@@ -97,12 +97,15 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
     (`HelmDaemon::set_storage_ports`) go to each of its NICs on their
     net roles after every prepare and role reconnect. The
     storage-vm-nvme network target (its task 17) reuses all of it.
-  - Left: the attachment flow that calls `set_storage_ports` (and hands
-    the target its host NQN or initiator name and secret) from the
-    controller's NVMe/TCP and iSCSI attachments, which have no
-    function to prepare; guest firmware with `IScsiDxe` and the iSCSI
-    boot settings from launch parameters (hull/harbor side, not built
-    here); SPDK's port on arm64 for the card.
+  - Since built (storage-vm-nvme 17b, 17c): helm's attachment flow for
+    target functions calls `set_storage_ports`, hands the target its
+    logins (`target_access`) and the guest its half through instance
+    metadata (`storage_login`), for any blk role with target functions.
+    The card's target can be `ak-storage-vm --targets --target-address
+    --target-address6` run in oar-blk's namespace beside `akst0`.
+  - Left: packaging that on the card (it needs SPDK's port on arm64,
+    and the card's init.conf has no data-role services yet); guest
+    firmware with `IScsiDxe` and its iSCSI boot settings.
 
 - [ ] 9. BlueField-3 checks (paper, before any BlueField-3 is bought)
   - DevEmu for a BAR-only mailbox; fTPM on the chosen card; SNAP-4

@@ -19,6 +19,12 @@ build also works against system packages. See
 - **CMake 3.28+** and **Ninja**.
 - C++20 module scanning is turned off, so `clang-scan-deps` is not needed.
 
+### Python 3
+- **Status**: Required to configure. `cmake/Kconfig.cmake` runs
+  `scripts/kconfig/defaults.py` (standard library only) to read the
+  Kconfig defaults when kconfiglib is not installed.
+- **Installation**: `sudo apt-get install python3` (in every Ubuntu image).
+
 ### Boost.Test
 - **Status**: Required when `AK_TESTS=ON` (the default).
 - **Purpose**: unit test framework, matching kythira (one executable per
@@ -284,6 +290,18 @@ build also works against system packages. See
 - **Version**: 19. clang-tidy 18 cannot parse code that uses libstdc++'s
   `std::expected`, for the same reason Clang 18 cannot compile it.
   Kythira's `.clang-tidy` is used unchanged.
+
+### kconfiglib
+- **Status**: Optional. Needed to apply a `.config` or defconfig
+  (`-DAK_KCONFIG=`, `build/.config`) and for the `menuconfig`,
+  `guiconfig`, `savedefconfig` and `kconfig-check` targets. Without it a
+  configure uses the Kconfig defaults, and naming a config file is a
+  configure error rather than a silent fall-back.
+- **Version**: 14.1.0, pinned in `scripts/kconfig/requirements.txt` (the
+  version kythira pins).
+- **Installation**: `pip install -r scripts/kconfig/requirements.txt`
+  (CI installs it in a venv, since the runner's Python is externally
+  managed).
 
 ### libFuzzer
 - **Status**: Optional, `AK_FUZZ=ON`. Ships with Clang; requires a Clang

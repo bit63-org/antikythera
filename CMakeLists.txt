@@ -34,6 +34,11 @@ option(AK_SANITIZE "Build with AddressSanitizer + UBSan"       OFF)
 option(AK_FUZZ     "Build libFuzzer targets (requires Clang)"  OFF)
 option(AK_TESTS    "Build unit tests (requires Boost.Test)"    ON)
 
+# Build options chosen with Kconfig (menuconfig, configs/*_defconfig):
+# sets AK_CARDLESS_HOSTS and the ak::kconfig target that carries
+# ak/autoconf.hpp. See cmake/Kconfig.cmake.
+include(Kconfig)
+
 # Dependencies come from vcpkg manifest mode (vcpkg.json), consumed through
 # CMAKE_PREFIX_PATH exactly as kythira does -- see cmake/Vcpkg.cmake.
 include(Vcpkg)

@@ -38,6 +38,12 @@ if ! clang-format --version 2>/dev/null | grep -q "version ${want_cf}"; then
   python3 -m pip install -q --root-user-action=ignore "clang-format==${want_cf}"
 fi
 
+# kconfiglib applies configs/*_defconfig and runs menuconfig
+# (cardless-host-option task 1); a configure without it uses the defaults.
+if ! python3 -c "import kconfiglib" 2>/dev/null; then
+  python3 -m pip install -q --root-user-action=ignore -r "$(dirname "$0")/../../scripts/kconfig/requirements.txt"
+fi
+
 # CMake reads CC/CXX on first configure, so new build trees get GCC 14.
 if [ -n "${CLAUDE_ENV_FILE:-}" ]; then
   {

@@ -7,9 +7,11 @@
 # initramfs that is the host's whole read-only root, and the command line.
 #
 #   1. stage the root: hull-init as /init, hull-agent (and, when
-#      hull.conf has storage-vm lines, ak-storage-relay), Cloud Hypervisor
-#      (checked against the pinned v54.0 digest), the tenant guest
-#      firmware (or harbor's tenant kernel and initramfs), the allow-list as /etc/hull/hull.conf and the shared
+#      hull.conf has storage-vm lines or there is no hull.conf,
+#      ak-storage-relay), Cloud Hypervisor (checked against the pinned
+#      v54.0 digest), the tenant guest firmware (or harbor's tenant kernel
+#      and initramfs), with --hull-conf the allow-list as
+#      /etc/hull/hull.conf, and the shared
 #      libraries the binaries need. No shell, no sshd, no package
 #      manager (Requirement 1.4): the build fails if one is staged;
 #   2. a reproducible cpio of it (hull/mkcpio.py), zstd-compressed;
@@ -26,18 +28,31 @@
 # which passes `--firmware` on to the agent: that is how the agent learns
 # where the guest firmware is (or `--kernel` and `--initramfs`).
 #
-# Usage: hull/build-image.sh --bin-dir DIR --kernel BZIMAGE --hull-conf FILE
+# One image boots every server model (.kiro/specs/host-model-profiles/
+# Requirement 1, task 9): without --hull-conf the image carries no
+# allow-list and hull-init takes it from the model profile the measured
+# Provisioning frame names. --hull-conf bakes one in for harbor and
+# development, and only a tree configured with AK_BAKED_HOST_CONFIG=ON
+# (the default) has a hull-init that reads it; the build refuses a
+# --hull-conf its hull-init would ignore. --release is what the release
+# pipeline passes: it refuses everything per-model or test-only
+# (--hull-conf, --provisioning, --unsigned, --vmm-stderr, --guest-kernel)
+# and a tree whose hull-init would read a baked hull.conf, so a release
+# image starts only with a profile.
+#
+# Usage: hull/build-image.sh --bin-dir DIR --kernel BZIMAGE [--hull-conf FILE]
 #            (--guest-firmware FILE | --guest-kernel FILE [--guest-initramfs FILE])
 #            --out DIR
 #            (--key KEY --cert CERT | --unsigned)
 #            [--cloud-hypervisor FILE] [--cmdline-extra TEXT]
 #            [--console DEV] [--stub EFI_STUB] [--sysroot DIR] [--vmm-stderr]
-#            [--provisioning FILE]
+#            [--provisioning FILE] [--release]
 #   --bin-dir          the build tree's src/ (hull-init, hull-agent;
 #                      ak-storage-relay for a hull.conf with storage VMs)
 #   --kernel           harbor/kernel/build.sh --variant hull --build's
 #                      arch/x86/boot/bzImage (or hull-packet's)
-#   --hull-conf        the allow-list (src/hull/host_setup.hpp)
+#   --hull-conf        an allow-list (src/hull/host_setup.hpp) baked into
+#                      the image: harbor and development only
 #   --guest-firmware   the firmware Cloud Hypervisor boots tenants with,
 #                      passed to the agent as --firmware
 #   --guest-kernel     instead, a kernel tenants boot directly (harbor: a
@@ -53,6 +68,8 @@
 #                      case (hull-host-agent task 12f), whose layout no boot
 #                      function can carry on a kvm host. hull-init
 #                      measures it into PCR 15 before reading it
+#   --release          a release image: see above. Needs BIN_DIR/../
+#                      CMakeCache.txt to show AK_BAKED_HOST_CONFIG=OFF
 #
 # Output in --out: hull.efi (the image), initramfs.cpio.zst, cmdline,
 # pcr11 and SHA256SUMS. Same inputs and SOURCE_DATE_EPOCH give the same
@@ -88,6 +105,7 @@ cloud_hypervisor="${CH_DIR}/cloud-hypervisor"
 cmdline_extra=""
 vmm_stderr=0
 provisioning=""
+release=0
 console="ttyS0,115200"
 stub="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
 # Read by card/lib.sh's install_bin and copy_libs.
@@ -110,6 +128,7 @@ while [[ $# -gt 0 ]]; do
         --cmdline-extra) cmdline_extra="$2"; shift 2 ;;
         --vmm-stderr) vmm_stderr=1; shift ;;
         --provisioning) provisioning="$2"; shift 2 ;;
+        --release) release=1; shift ;;
         --console) console="$2"; shift 2 ;;
         --stub) stub="$2"; shift 2 ;;
         --sysroot) sysroot="$2"; shift 2 ;;
@@ -126,7 +145,33 @@ done
 
 [[ -n "${bin_dir}" && -d "${bin_dir}" ]] || die "--bin-dir DIR is required"
 [[ -f "${kernel}" ]] || die "--kernel BZIMAGE is required"
-[[ -f "${hull_conf}" ]] || die "--hull-conf FILE is required"
+[[ -z "${hull_conf}" || -f "${hull_conf}" ]] || die "--hull-conf ${hull_conf}: no such file"
+# Whether this tree's hull-init reads a baked hull.conf
+# (src/CMakeLists.txt AK_BAKED_HOST_CONFIG; ON when the cache predates it).
+baked="unknown"
+if [[ -f "${bin_dir}/../CMakeCache.txt" ]]; then
+    baked="$(sed -n 's/^AK_BAKED_HOST_CONFIG:BOOL=//p' "${bin_dir}/../CMakeCache.txt")"
+    case "${baked}" in
+        ON | on | TRUE | true | 1 | YES | yes) baked=ON ;;
+        "") baked=ON ;;
+        *) baked=OFF ;;
+    esac
+fi
+if [[ "${release}" -eq 1 ]]; then
+    for opt in "hull-conf:${hull_conf}" "provisioning:${provisioning}" \
+        "guest-kernel:${guest_kernel}"; do
+        [[ -z "${opt#*:}" ]] || die "--release: no --${opt%%:*} (a release image has nothing per model or per test)"
+    done
+    [[ "${unsigned}" -eq 0 ]] || die "--release: no --unsigned"
+    [[ "${vmm_stderr}" -eq 0 ]] || die "--release: no --vmm-stderr"
+    case " ${cmdline_extra} " in
+        *" hull.server_id="*) die "--release: no hull.server_id= (the server ID comes from the frame)" ;;
+    esac
+    [[ "${baked}" == OFF ]] ||
+        die "--release: ${bin_dir}/.. must be configured with -DAK_BAKED_HOST_CONFIG=OFF (is ${baked})"
+elif [[ -n "${hull_conf}" && "${baked}" == OFF ]]; then
+    die "--hull-conf: ${bin_dir}/.. has AK_BAKED_HOST_CONFIG=OFF, so its hull-init ignores a baked hull.conf"
+fi
 [[ -z "${provisioning}" || -f "${provisioning}" ]] ||
     die "--provisioning ${provisioning}: no such file"
 if [[ -n "${guest_kernel}" ]]; then
@@ -166,9 +211,11 @@ install_bin "${bin_dir}/hull-init" /init
 install_bin "${bin_dir}/hull-agent" /usr/bin/hull-agent
 # Storage VMs (storage-vm-nvme task 5): hull-agent starts one relay per
 # storage VM from its default --storage-relay path.
-if grep -Eq '^[[:space:]]*storage-vm[[:space:]]' "${hull_conf}"; then
+# Without a baked hull.conf, a model's profile may name storage VMs, so
+# the relay is always there.
+if [[ -z "${hull_conf}" ]] || grep -Eq '^[[:space:]]*storage-vm[[:space:]]' "${hull_conf}"; then
     [[ -f "${bin_dir}/ak-storage-relay" ]] ||
-        die "${hull_conf} has storage VMs: ${bin_dir}/ak-storage-relay not built"
+        die "${hull_conf:-a profile image} may have storage VMs: ${bin_dir}/ak-storage-relay not built"
     install_bin "${bin_dir}/ak-storage-relay" /usr/sbin/ak-storage-relay
 fi
 
@@ -189,7 +236,7 @@ else
     install -m 0644 "${guest_firmware}" "${root}/usr/lib/hull/guest-firmware"
     agent_payload=" --firmware /usr/lib/hull/guest-firmware"
 fi
-install -m 0644 "${hull_conf}" "${root}/etc/hull/hull.conf"
+[[ -n "${hull_conf}" ]] && install -m 0644 "${hull_conf}" "${root}/etc/hull/hull.conf"
 [[ -n "${provisioning}" ]] && install -m 0600 "${provisioning}" "${root}/etc/hull/provisioning"
 
 # Requirement 1.4, checked rather than trusted: nothing a shell, remote

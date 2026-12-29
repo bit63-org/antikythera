@@ -43,6 +43,7 @@ auto reason(std::string_view text) -> std::string {
     return l ? std::string{} : l.error().reason;
 }
 
+#if AK_CARDLESS_HOSTS
 constexpr std::string_view minimal = R"(server-id cmdline
 profile kvm
 helm-guest cpus 0,48 memory 2048
@@ -58,6 +59,8 @@ auto refusal(std::string_view text) -> std::string {
     const auto c = ak::hull::parse_host_config(text);
     return c ? std::string{} : c.error().reason;
 }
+
+#endif
 
 }  // namespace
 
@@ -170,6 +173,7 @@ BOOST_AUTO_TEST_CASE(refuses_malformed_lines) {
 
 BOOST_AUTO_TEST_SUITE_END()
 
+#if AK_CARDLESS_HOSTS  // the allow-list is part of profile kvm
 BOOST_AUTO_TEST_SUITE(service_vm_allow_list,
                       *boost::unit_test::timeout(ak::test::unit_timeout_seconds))
 
@@ -236,6 +240,7 @@ BOOST_AUTO_TEST_CASE(refuses_bad_allow_lists) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+#endif  // AK_CARDLESS_HOSTS
 
 // The mailbox command and event (Requirement 11.6).
 namespace {

@@ -32,7 +32,8 @@
 #   keys          throwaway keys in DIR/keys: the helm image signing key
 #                 and the controller command key. Prints the CMake
 #                 arguments the build tree needs: hull-agent and hull-init
-#                 only verify with keys compiled in
+#                 only verify with keys compiled in, and a kvm host needs
+#                 AK_CARDLESS_HOSTS
 #   build --bin-dir DIR --linux SRC [-j N] [--seat-cpus LIST]
 #                 [--seat-memory MIB] [--mem SIZE] [--cpus N]
 #                 [--storage-vm [--storage-vm-cpus LIST]
@@ -202,7 +203,9 @@ cmd_keys() {
             openssl genpkey -algorithm ed25519 -out "${keys}/${k}.pem" 2>/dev/null
         chmod 0600 "${keys}/${k}.pem"
     done
-    printf -- '-DAK_HELM_IMAGE_KEYS=1:%s -DAK_HULL_CONTROLLER_KEYS=1:%s\n' \
+    # A kvm host is cardless code (.kiro/specs/cardless-host-option/):
+    # -DAK_CARDLESS_HOSTS=ON needs no kconfiglib on the runner.
+    printf -- '-DAK_CARDLESS_HOSTS=ON -DAK_HELM_IMAGE_KEYS=1:%s -DAK_HULL_CONTROLLER_KEYS=1:%s\n' \
         "$(ed25519_hex "${keys}/image.pem")" "$(ed25519_hex "${keys}/controller.pem")"
 }
 
@@ -225,9 +228,13 @@ build_service_vms() {
     local kb="${run}/kythira-bin"
     mkdir -p "${kb}"
     # As kythira's Metal Module service-vm and khold-vm jobs build them:
-    # header-only kythira code against the system's Boost.JSON and OpenSSL.
+    # header-only kythira code against the system's Boost.JSON and OpenSSL,
+    # with kythira's cardless-host support, which a service VM needs
+    # (CONFIG_ANTIKYTHERA_CARDLESS_HOSTS; a kythira from before it ignores
+    # the definition).
     "${cxx}" -std=c++23 -O2 -I"${kythira}/include" -I"${kythira}/generated" \
         -I"${kythira}/services/metal/include" -DKYTHIRA_HAS_OPENSSL \
+        -DKYTHIRA_ANTIKYTHERA_CARDLESS_HOSTS=1 \
         "${kythira}/services/metal/cmd/metal_image/main.cpp" -o "${kb}/kythira-metal-image" \
         -lboost_json -lssl -lcrypto
     "${cxx}" -std=c++23 -O2 -fPIC -shared -fvisibility=hidden -I"${kythira}/include" \
@@ -320,6 +327,12 @@ cmd_build() {
         done
         bins+=(ak-khold ak-test-controller)
     fi
+    # The build tree must have the cardless code ('keys' prints the
+    # argument): without it hull-init refuses this case's hull.conf.
+    local autoconf="${bin_dir}/../generated/ak/autoconf.hpp"
+    grep -qx '#define AK_CARDLESS_HOSTS 1' "${autoconf}" 2>/dev/null ||
+        die "${bin_dir} was not built with AK_CARDLESS_HOSTS (see 'harbor/kvm.sh keys')"
+    echo "kvm: build tree ${bin_dir}/..: AK_CARDLESS_HOSTS=y"
     for b in "${bins[@]}"; do
         [[ -f "${bin_dir}/${b}" ]] || die "${bin_dir}/${b} not built"
     done

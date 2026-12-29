@@ -344,6 +344,7 @@ master-key ephemeral
 profile kvm
 )";
 
+#if AK_CARDLESS_HOSTS  // cardless_off_test checks the refusal
 BOOST_AUTO_TEST_CASE(kvm_profile_parses_vsock_mailbox_and_slots) {
     BOOST_TEST(static_cast<int>(proto::Profile::kvm) == 5);
     BOOST_TEST((helm::parse_profile("kvm") == proto::Profile::kvm));
@@ -402,6 +403,7 @@ BOOST_AUTO_TEST_CASE(kvm_profile_refuses_what_drives_a_host) {
     BOOST_TEST(contains(error_of(base + "slot 2 vsock:1025 0x08 0x11 8 10\n"),
                         "a vsock slot without profile kvm"));
 }
+#endif  // AK_CARDLESS_HOSTS
 
 // server-provisioning Requirement 2: helm enrolls itself.
 BOOST_AUTO_TEST_CASE(enrollment_directives_parse) {

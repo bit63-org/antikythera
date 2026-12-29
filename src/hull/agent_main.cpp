@@ -82,6 +82,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/build_options.hpp"
 #include "helm/efi_vars.hpp"
 #include "helm/mailbox_frame.hpp"
 #include "hull/agent_handler.hpp"
@@ -300,6 +301,7 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     return fd;
 }
 
+#if AK_CARDLESS_HOSTS
 auto say(const std::string& line) -> void {
     std::fprintf(stderr, "hull-agent: %s\n", line.c_str());
 }
@@ -712,6 +714,7 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
         }
     }
 }
+#endif  // AK_CARDLESS_HOSTS
 
 // Sends every queued event (after the responses they follow).
 auto flush(VmSupervisor& sup, MailboxClient& client) -> void {
@@ -735,7 +738,12 @@ auto main(int argc, char** argv) -> int {
     }
 
     if (!opt.hull_conf.empty()) {
+#if AK_CARDLESS_HOSTS
         run_kvm(opt, *verifier);
+#else
+        // A kvm host (.kiro/specs/cardless-host-option/ Requirement 2.3).
+        die("--hull-conf (profile kvm): " + std::string{ak::cardless_hosts_off});
+#endif
     }
 
     const auto inventory_entries = parse_inventory(slurp(opt.inventory));

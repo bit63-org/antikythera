@@ -33,7 +33,9 @@
 #include "ed25519_test_support.hpp"
 #include "helm/ethernet_mailbox.hpp"
 #include "helm/frame_link.hpp"
-#include "helm/vsock_link.hpp"
+#ifdef AK_TEST_OVER_VSOCK
+#include "helm/vsock_link.hpp"  // only built with AK_CARDLESS_HOSTS
+#endif
 #include "helm/mailbox.hpp"
 #include "helm/mailbox_frame.hpp"
 #include "helm/mailbox_transport.hpp"
@@ -66,12 +68,6 @@ constexpr mb::ServerId this_server = 7;
 constexpr std::uint64_t epoch = 0x1'0000'0005;  // only the low 32 bits travel
 constexpr std::uint64_t sample_vm = 42;
 
-#ifdef AK_TEST_OVER_VSOCK
-constexpr bool over_vsock = true;
-#else
-constexpr bool over_vsock = false;
-#endif
-
 // One end of a point-to-point link. `drop` decides, per frame sent, whether
 // it is lost on the way. Over vsock, a frame that is not lost is written to
 // this end's VsockLink and read off the peer's into its inbox.
@@ -85,14 +81,17 @@ public:
         if (drop && drop(payload)) {
             return true;  // gone on the wire
         }
+#ifdef AK_TEST_OVER_VSOCK
         if (stream) {
             return stream->send(payload);
         }
+#endif
         peer->inbox.emplace_back(payload.begin(), payload.end());
         return true;
     }
     // Moves every frame the stream has whole into the inbox.
     auto pull() -> void {
+#ifdef AK_TEST_OVER_VSOCK
         if (!stream) {
             return;
         }
@@ -100,6 +99,7 @@ public:
         while (const auto n = stream->receive(buf)) {
             inbox.emplace_back(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(*n));
         }
+#endif
     }
     [[nodiscard]] auto idle() -> bool {
         pull();
@@ -125,9 +125,12 @@ public:
     std::vector<std::vector<std::byte>> sent;
     std::function<bool(std::span<const std::byte>)> drop;
     bool refuse{false};
-    std::unique_ptr<ak::helm::VsockLink> stream;  // over vsock only
+#ifdef AK_TEST_OVER_VSOCK
+    std::unique_ptr<ak::helm::VsockLink> stream;
+#endif
 };
 
+#ifdef AK_TEST_OVER_VSOCK
 // Joins two wires by a socketpair, each end a VsockLink.
 auto join_by_vsock(Wire& a, Wire& b) -> void {
     std::array<int, 2> fds{};
@@ -139,6 +142,7 @@ auto join_by_vsock(Wire& a, Wire& b) -> void {
     a.stream = std::move(*left);
     b.stream = std::move(*right);
 }
+#endif
 
 auto kind_of(std::span<const std::byte> frame) -> mf::FrameKind {
     return static_cast<mf::FrameKind>(frame[5]);
@@ -200,9 +204,11 @@ struct Rig {
     // Joined before the transports below are built, so attach() reads the
     // stream from its start.
     bool joined = [this] {
-        if (over_vsock) {
-            join_by_vsock(helm_wire, hull_wire);
-        }
+#ifdef AK_TEST_OVER_VSOCK
+        join_by_vsock(helm_wire, hull_wire);
+#else
+        (void)this;
+#endif
         return true;
     }();
 

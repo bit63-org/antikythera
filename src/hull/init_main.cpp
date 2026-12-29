@@ -56,6 +56,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/build_options.hpp"
 #include "helm/frame_link.hpp"
 #include "helm/image_keys.hpp"
 #include "helm/mailbox_frame.hpp"
@@ -126,7 +127,7 @@ auto mount_or_die(const char* source, const char* target, const char* type, unsi
 // (helm-kvm-guests task 5b): hull-agent sets BootNext and BootOrder for
 // helm. Not fatal: a host booted without UEFI variables keeps running,
 // and helm's image updates are refused instead.
-auto mount_efivars(const std::filesystem::path& sysfs) -> void {
+[[maybe_unused]] auto mount_efivars(const std::filesystem::path& sysfs) -> void {
     const auto dir = sysfs / "firmware/efi/efivars";
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec)) {
@@ -501,6 +502,7 @@ auto main(int argc, char** argv) -> int {
 
     const auto allow_list = load_allow_list(opt);
     const auto* const config = &allow_list.config;
+#if AK_CARDLESS_HOSTS
     if (config->kvm) {
         // The slot's helm guest image (helm-kvm-guests task 10c): the boot
         // loader's extra file, measured into PCR 13 by systemd-stub. Its
@@ -546,6 +548,7 @@ auto main(int argc, char** argv) -> int {
             mount_efivars(opt.sysfs);
         }
     }
+#endif  // AK_CARDLESS_HOSTS: a build without it has no kvm lines to read
 
     for (const auto& rule : config->sriov) {
         const auto pf = find_sriov_pf(rule, opt.sysfs);
@@ -811,6 +814,14 @@ auto main(int argc, char** argv) -> int {
     // so it is handed over byte for byte. The VFs the layout names go to
     // vfio-pci now; whatever else does not fit, the agent refuses.
     fs::path frame_file;
+#if !AK_CARDLESS_HOSTS
+    // Service VMs run only on kvm hosts today (cardless-host-option
+    // Requirement 2.3).
+    if (!provisioning->layout.empty()) {
+        die("the provisioning frame has a service VM layout: " +
+            std::string{ak::cardless_hosts_off});
+    }
+#else
     if (!provisioning->layout.empty()) {
         if (!config->kvm || config->kvm->service_vms.empty()) {
             die("the provisioning frame has service-vm lines, but hull.conf has no service-vm "
@@ -845,6 +856,7 @@ auto main(int argc, char** argv) -> int {
                     layout->mixed ? ", mixed" : "");
         std::fflush(stdout);
     }
+#endif  // AK_CARDLESS_HOSTS
 
     std::vector<std::string> args{opt.agent.string()};
     if (config->kvm) {

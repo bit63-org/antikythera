@@ -980,6 +980,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
             daemon_config.card_updater = &*card_updater;
         }
     }
+#if AK_CARDLESS_HOSTS
     // A kvm host's helm disk (helm-kvm-guests tasks 10 and 5b): its
     // partitions are this guest's (the disk is passed through whole),
     // its boot entries the host's, set by hull. Without the disk, or a
@@ -1042,6 +1043,8 @@ auto run(const helm::HelmConfig& cfg) -> int {
             daemon_config.disk_boot = &disk_boot;
         }
     }
+#endif  // AK_CARDLESS_HOSTS: without it helm.conf cannot say profile kvm, and the
+        // daemon refuses helm guest, storage VM and service VM images (no keeper).
     std::optional<helm::CardWatchdog> card_watchdog;
     if (cfg.card_watchdog) {
         auto opened = helm::CardWatchdog::open(*cfg.card_watchdog);
@@ -1351,6 +1354,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // kvm (helm-kvm-guests task 5b): the same frames over a vsock stream
     // to hull, redialled whenever hull hangs up. hull's hello names the
     // epoch, and helm's loop sends the heartbeat hull fences on.
+#if AK_CARDLESS_HOSTS
     if (cfg.mailbox_vsock) {
         const auto port = *cfg.mailbox_vsock;
         auto redial = std::make_unique<helm::RedialLink>(
@@ -1375,6 +1379,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
         link_mailbox->set_transport(*ethernet_mailbox);
         host = link_mailbox.get();
     }
+#endif  // AK_CARDLESS_HOSTS (mailbox-vsock needs profile kvm)
     if (host == &detached) {
         std::println(stderr, "{}: no mailbox: commands are refused", log_name);
     }
@@ -1422,6 +1427,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
                              slot, *cfg.split_sideband);
                 return std::unique_ptr<helm::Binding>{std::move(*e)};
             }
+#if AK_CARDLESS_HOSTS
             if (entry.vsock_port) {
                 auto v = helm::VsockBinding::connect(*entry.vsock_port);
                 if (!v) {
@@ -1429,6 +1435,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
                 }
                 return std::unique_ptr<helm::Binding>{std::move(*v)};
             }
+#endif
             auto b = helm::SocketBinding::connect(entry.process.ready_path);
             if (!b) {
                 return std::unexpected(b.error());

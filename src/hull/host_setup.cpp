@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "hull/host_setup.hpp"
+#include "common/build_options.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -243,7 +244,9 @@ auto valid_bdf(std::string_view bdf) noexcept -> bool {
 
 auto parse_host_config(std::string_view text) -> std::expected<HostConfig, ParseFailure> {
     HostConfig cfg;
+#if AK_CARDLESS_HOSTS
     KvmConfigParser kvm;
+#endif
     bool have_mailbox = false;
     bool have_server_id = false;
     auto bad = [](std::size_t n, std::string why) {
@@ -354,22 +357,32 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
                 have_server_id = true;
                 return {};
             }
+#if AK_CARDLESS_HOSTS
             if (auto k = kvm.line(w)) {
                 if (!*k) {
                     return bad(n, std::move(k->error()));
                 }
                 return {};
             }
+#else
+            // profile kvm and its lines need the cardless host code
+            // (.kiro/specs/cardless-host-option/ Requirement 2.3).
+            if (is_kvm_keyword(w[0])) {
+                return bad(n, std::string{w[0]} + ": " + std::string{cardless_hosts_off});
+            }
+#endif
             return bad(n, "unknown keyword");
         });
     if (!r) {
         return std::unexpected(r.error());
     }
+#if AK_CARDLESS_HOSTS
     auto k = kvm.finish();
     if (!k) {
         return std::unexpected(ParseFailure{.line = 0, .reason = std::move(k.error())});
     }
     cfg.kvm = std::move(*k);
+#endif
     // On kvm helm is a guest of this host and the mailbox is its vsock
     // (helm-kvm-guests task 3), so there is no function to name.
     if (cfg.kvm && have_mailbox) {

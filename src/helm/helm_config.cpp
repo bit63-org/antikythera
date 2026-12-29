@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "helm/helm_config.hpp"
+#include "common/build_options.hpp"
 
 #include <algorithm>
 #include <array>
@@ -418,6 +419,10 @@ private:
         const bool kvm = _config.profile == proto::Profile::kvm;
         const bool vsock_slots = std::ranges::any_of(
             _config.slots, [](const auto& s) { return s.second.vsock_port.has_value(); });
+        if (kvm && !cardless_hosts_built) {
+            // .kiro/specs/cardless-host-option/ Requirement 2.3.
+            return std::unexpected("profile kvm: " + std::string{cardless_hosts_off});
+        }
         if (!kvm) {
             if (_config.mailbox_vsock) {
                 return std::unexpected("mailbox-vsock without profile kvm");

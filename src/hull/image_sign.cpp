@@ -18,7 +18,7 @@
 
 #include "card/init_config.hpp"
 #include "common/wire.hpp"
-#include "hull/helm_supervisor.hpp"
+#include "hull/host_image.hpp"
 #include "hull/host_setup.hpp"
 #include "hull/model_profile.hpp"
 #include "objstore/host_image_pack.hpp"

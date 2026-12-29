@@ -166,6 +166,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "common/build_options.hpp"
 #include "helm/oar_link.hpp"
 #include "helm/sideband_binding.hpp"
 #include "helm/sideband_port.hpp"
@@ -748,6 +749,12 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
             }
             o.storage_ports.emplace_back(static_cast<std::uint16_t>(*v), value.substr(colon + 1));
         } else if (arg == arg_storage_target_port) {
+            if (!ak::cardless_hosts_built) {
+                // The target is a kvm host's storage VM.
+                std::println(stderr, "{}: {}: {}", role_log, arg_storage_target_port,
+                             ak::cardless_hosts_off);
+                return std::nullopt;
+            }
             auto v = parse_bounded(value, max_storage_ports);
             if (!v || *v == 0) {
                 return std::nullopt;

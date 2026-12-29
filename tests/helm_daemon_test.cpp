@@ -3763,6 +3763,7 @@ BOOST_AUTO_TEST_CASE(card_images_go_to_the_inactive_slot_and_keep_image_promotes
     BOOST_TEST((kept == std::vector<bool>{true}));
 }
 
+#if AK_CARDLESS_HOSTS  // the helm disk is cardless code
 // helm-kvm-guests task 5b: on a kvm host helm asks hull for the helm
 // disk's boot entries once it boots, and only then can the updater run;
 // a hull image and a helm guest image together go to the inactive slot,
@@ -3939,6 +3940,7 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
     BOOST_TEST(storage.written.size() == 3U);
     BOOST_TEST(r.daemon.stats().helm_disk_images_refused == 1U);
 }
+#endif  // AK_CARDLESS_HOSTS
 
 // bluefield2-control-card task 8: on a card, every poll pets the
 // watchdog and card_status goes out from the files the card has, with

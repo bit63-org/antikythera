@@ -58,6 +58,17 @@ The same inputs give the same initramfs and the same unsigned UKI, so
 the same PCR 11; only the signature differs between two builds, because
 sbsign's PKCS#7 carries a signing time.
 
+## Releases
+
+A fleet's released hull images are not built by hand with this script.
+kythira's image release pipeline (`doc/releasing-images.md` and
+`.kiro/specs/image-release-pipeline/` there) builds them unsigned from
+the commit kythira's `releases/antikythera.ref` pins, twice on two
+machines, signs them through AWS KMS once Clark approves the run, packs
+them with `ak-image-pack` and signs their descriptors with
+`ak-image-sign`, and publishes them to the fleet's store. The keys this
+section describes are that pipeline's db key.
+
 ## Secure Boot keys
 
 The image is signed with a db key: `--key`/`--cert`, any RSA-2048

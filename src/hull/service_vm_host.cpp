@@ -199,7 +199,8 @@ auto ServiceVmHost::step() -> void {
         }
         const auto& lost = std::get<ServiceVmLost>(e);
         say(name(lost.service) + " service VM lost: " + to_string(lost.reason) + ", wait status " +
-            std::to_string(lost.wait_status));
+            std::to_string(lost.wait_status) +
+            (lost.tpm ? "; TPM proxy " + describe(*lost.tpm) : std::string{}));
         _up.erase(lost.service);
         _heartbeats.erase(lost.service);
         _faults.push_back(service_vm_fault(lost));

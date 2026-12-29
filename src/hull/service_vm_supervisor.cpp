@@ -349,6 +349,10 @@ auto ServiceVmSupervisor::reap(Vm& v, ServiceVmLostReason reason) -> void {
     }
     v.vm->kill();
     const auto waited = v.vm->wait();
+    std::optional<TpmProxyStats> tpm;
+    if (const auto* t = std::as_const(*v.vm).tpm(); t != nullptr) {
+        tpm = t->stats();
+    }
     // Only now, with the VMM gone, may the functions' groups go back.
     v.vm->revoke_all();
     v.vm.reset();
@@ -364,7 +368,8 @@ auto ServiceVmSupervisor::reap(Vm& v, ServiceVmLostReason reason) -> void {
     }
     _events.emplace_back(ServiceVmLost{.service = v.plan.service(),
                                        .reason = reason,
-                                       .wait_status = waited ? *waited : -waited.error()});
+                                       .wait_status = waited ? *waited : -waited.error(),
+                                       .tpm = tpm});
 }
 
 auto ServiceVmSupervisor::poll() -> bool {

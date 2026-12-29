@@ -44,6 +44,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
 #include <thread>
 #include <span>
 #include <vector>
@@ -103,7 +104,16 @@ struct TpmProxyStats {
     std::uint64_t forwarded{0};  // commands that went to the TPM
     std::uint64_t refused{0};    // commands answered with an error by hull
     std::uint64_t absorbed{0};   // Startup and Shutdown, answered by hull
+    // Why sessions ended (for the log when a VM goes): its control
+    // channel, the guest's data channel or the TPM; and the errno then.
+    std::uint64_t ended_control{0};
+    std::uint64_t ended_data{0};
+    std::uint64_t ended_backend{0};
+    int last_errno{0};
 };
+
+// One line for the log: "S session(s), F forwarded, R refused, ...".
+[[nodiscard]] auto describe(const TpmProxyStats& s) -> std::string;
 
 // One Cloud Hypervisor connection.
 class TpmProxySession {

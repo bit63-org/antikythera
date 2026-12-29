@@ -7,12 +7,12 @@ Build after antikythera #363 and #353 merge (design "Sequencing").
   `ak/autoconf.hpp`, menuconfig/guiconfig/savedefconfig/kconfig-check
   targets, `configs/ci_full_defconfig`, docs in README and
   DEPENDENCIES.md (kconfiglib, optional). _Requirements: 1_
-- [ ] 2. antikythera option `AK_CARDLESS_HOSTS` (default n): move the
+- [x] 2. antikythera option `AK_CARDLESS_HOSTS` (default n): move the
   gated sources into their area libraries and link them only when it
   is on; `#if` at the branch points; the refusals and `unsupported`
   answers; gate the tests, fuzz targets and image scripts.
   `cardless_off_test`. _Requirements: 2_
-- [ ] 3. antikythera CI: `ci_full_defconfig` on the existing legs,
+- [x] 3. antikythera CI: `ci_full_defconfig` on the existing legs,
   clang-tidy and fuzz; the `build (default config)` leg; harbor-kvm,
   storage-vm-cloud-hypervisor, vfio-user and hull-image on the
   defconfig; `harbor/kvm.sh` passes it. _Requirements: 4_

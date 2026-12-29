@@ -137,7 +137,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             g++-14 cmake ninja-build libboost-test-dev libssl-dev libbpf-dev pkg-config \
-            meson libjson-c-dev libcmocka-dev python3 \
+            meson libjson-c-dev libcmocka-dev python3 python3-venv \
             libaio-dev uuid-dev libnuma-dev nasm python3-pyelftools python3-tabulate \
             autoconf automake libtool \
             linux-source-6.8.0 flex bison bc libelf-dev bzip2 build-essential qemu-system-x86
@@ -162,7 +162,11 @@ jobs:
             -DCMAKE_CXX_COMPILER=g++-14 \
             -DAK_COMPILER_LAUNCHER=none \
             -DAK_VFIO_USER=ON \
-            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user"
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user" \
+            -DPython3_EXECUTABLE="$(.github/scripts/kconfig-python.sh)" \
+            -DAK_KCONFIG=configs/ci_full_defconfig
+          # The storage VM is cardless code (cardless-host-option task 3).
+          grep -x '#define AK_CARDLESS_HOSTS 1' build/generated/ak/autoconf.hpp
           grep -q '^AK_HAS_VFU_WINDOWS:INTERNAL=1' build/CMakeCache.txt
           grep -q '^AK_HAS_SPDK:INTERNAL=ON' build/CMakeCache.txt
           grep -q '^AK_HAS_VFU_NOTIFY:INTERNAL=1' build/CMakeCache.txt

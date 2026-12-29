@@ -26,7 +26,12 @@
 # Job names are the check names main's branch protection requires:
 #   build (gcc-14)     GCC 14 Debug build + ctest
 #   build (clang-19)   Clang 19 Debug + ASan/UBSan + libFuzzer build, ctest,
-#                      and a short smoke run of every fuzz target
+#                      and a short smoke run of every fuzz target; both
+#                      legs with configs/ci_full_defconfig (every Kconfig
+#                      option on)
+#   build (default config)
+#                      GCC 14 with the Kconfig defaults, as a release
+#                      builds: no cardless code (not yet required)
 #   lint               clang-format, kconfig-check, shellcheck, and the
 #                      result of the four clang-tidy (N) shards it waits for
 #   kernel-interop     in kernel-interop.yml: it needs a GitHub-hosted VM, and
@@ -103,6 +108,7 @@ jobs:
             cxx: g++-14
             packages: g++-14
             cmake_flags: ""
+            defconfig: configs/ci_full_defconfig
           - compiler: clang-19
             cxx: clang++-19
             # libstdc++-14-dev: clang uses the newest GCC's libstdc++ it
@@ -110,6 +116,15 @@ jobs:
             # libstdc++ has no <print>. Hosted images carry 14 already.
             packages: clang-19 libclang-rt-19-dev libstdc++-14-dev
             cmake_flags: -DAK_SANITIZE=ON -DAK_FUZZ=ON
+            defconfig: configs/ci_full_defconfig
+          # The Kconfig defaults (every option off), as a release builds:
+          # what is left builds and passes, and cardless_off_test checks
+          # each refusal (cardless-host-option Requirement 4.1, 4.2).
+          - compiler: default config
+            cxx: g++-14
+            packages: g++-14
+            cmake_flags: ""
+            defconfig: ""
     steps:
       - uses: actions/checkout@v4
 
@@ -126,7 +141,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            ${{ matrix.packages }} cmake ninja-build libboost-test-dev libssl-dev libbpf-dev libdpdk-dev libzstd-dev pkg-config swtpm
+            ${{ matrix.packages }} cmake ninja-build libboost-test-dev libssl-dev libbpf-dev libdpdk-dev libzstd-dev pkg-config swtpm \
+            python3-venv
 
       # sccache against kythira-cache, self-hosted runner only. Any missing
       # setting or a failed server start leaves the launcher at none.
@@ -180,14 +196,25 @@ jobs:
           namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
           region: ${{ vars.OCI_CI_REGION }}
 
+      # Every option on (configs/ci_full_defconfig) on the gcc-14 and
+      # clang-19 legs, so every test still runs on every PR; none on the
+      # default config leg, which does not install kconfiglib at all.
       - name: Configure
+        env:
+          DEFCONFIG: ${{ matrix.defconfig }}
         run: |
+          kconfig=()
+          if [ -n "$DEFCONFIG" ]; then
+            kconfig=(-DPython3_EXECUTABLE="$(.github/scripts/kconfig-python.sh)" -DAK_KCONFIG="$DEFCONFIG")
+          fi
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
             -DAK_COMPILER_LAUNCHER=${{ steps.oci.outputs.launcher || steps.sccache.outputs.launcher }} \
             -DAK_VFIO_USER=OFF \
+            "${kconfig[@]}" \
             ${{ matrix.cmake_flags }}
+          cat build/generated/ak/autoconf.hpp
 
       - name: Build
         run: cmake --build build --parallel "$AK_JOBS"
@@ -284,14 +311,18 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            clang-19 clang-tidy-19 libstdc++-14-dev cmake ninja-build libboost-test-dev libssl-dev libbpf-dev libzstd-dev pkg-config
+            clang-19 clang-tidy-19 libstdc++-14-dev cmake ninja-build libboost-test-dev libssl-dev libbpf-dev libzstd-dev pkg-config \
+            python3-venv
 
+      # ci_full_defconfig: the cardless code is checked too.
       - name: clang-tidy (shard ${{ matrix.shard }} of 4)
         run: |
           cmake -S . -B build-tidy \
             -DCMAKE_CXX_COMPILER=clang++-19 \
             -DAK_COMPILER_LAUNCHER=none \
-            -DAK_VFIO_USER=OFF
+            -DAK_VFIO_USER=OFF \
+            -DPython3_EXECUTABLE="$(.github/scripts/kconfig-python.sh)" \
+            -DAK_KCONFIG=configs/ci_full_defconfig
           # Only translation units in compile_commands.json: files behind a
           # disabled option (the vfio-user servers) have no compile command.
           mapfile -t units < <(.github/scripts/tidy-shard.py build-tidy . "${{ matrix.shard }}" 4)
@@ -436,7 +467,7 @@ jobs:
             g++-14 cmake ninja-build libboost-test-dev libbpf-dev pkg-config \
             systemd-ukify systemd-boot-efi sbsigntool zstd curl ca-certificates \
             qemu-system-x86 ovmf swtpm swtpm-tools python3-virt-firmware dosfstools mtools \
-            binutils openssl gdisk cpio e2fsprogs libssl-dev
+            binutils openssl gdisk cpio e2fsprogs libssl-dev python3-venv
           mkdir -p "$RUNNER_TEMP/linux"
           tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
             -C "$RUNNER_TEMP/linux" --strip-components=1
@@ -444,8 +475,13 @@ jobs:
       - name: Kernel, hull-init, hull-agent, Cloud Hypervisor
         run: |
           harbor/kernel/build.sh --src "$RUNNER_TEMP/linux" --variant hull --build -j "$AK_JOBS"
+          # ci_full_defconfig: the helm guest image and the host installer
+          # below are cardless code.
           cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=Release \
-            -DAK_COMPILER_LAUNCHER=none -DAK_VFIO_USER=OFF
+            -DAK_COMPILER_LAUNCHER=none -DAK_VFIO_USER=OFF \
+            -DPython3_EXECUTABLE="$(.github/scripts/kconfig-python.sh)" \
+            -DAK_KCONFIG=configs/ci_full_defconfig
+          grep -x '#define AK_CARDLESS_HOSTS 1' build/generated/ak/autoconf.hpp
           cmake --build build --target hull-init hull-agent
           harbor/deps.sh ch
 

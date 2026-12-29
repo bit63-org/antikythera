@@ -452,7 +452,10 @@ auto main(int argc, char** argv) -> int {
         return 1;
     }
     auto identity = std::move(*opened);
-    if (!identity.config(ak::tls::Role::server)) {
+    // Until the role installs a certificate the node cannot serve, and
+    // kythira's khold_node exits: see the heartbeat below.
+    bool enrolled = identity.config(ak::tls::Role::server).has_value();
+    if (!enrolled) {
         std::println(stderr, "ak-khold: no certificate yet: waiting for enrollment");
     }
     auto keys = ak::hull::make_controller_verifier(opts->keys, opts->cell);
@@ -489,7 +492,8 @@ auto main(int argc, char** argv) -> int {
         role.set_sanitizer(std::make_shared<ak::helm::MediaSanitizer>(std::move(targets)));
     }
     ak::helm::RoleEnrollment enrollment{identity, ak::helm::oar::Role::khold, ak::tls::Role::server,
-                                        [&node](const ak::tls::Config& /*cfg*/) {
+                                        [&node, &enrolled](const ak::tls::Config& /*cfg*/) {
+                                            enrolled = true;
                                             node.reload();  // the node reads the new files
                                             std::println(stderr,
                                                          "ak-khold: storage certificate installed");
@@ -538,7 +542,11 @@ auto main(int argc, char** argv) -> int {
         const auto now = ak::khold::Clock::now();
         node.poll(now);
         if (heartbeat) {
-            heartbeat->tick(std::chrono::steady_clock::now(), node.running());
+            // A dead node gets the VM restarted, but only once the node
+            // can run: a VM still waiting for its certificate is beating,
+            // or hull would restart it, enrollment and all, every few
+            // seconds while the node exits for want of that certificate.
+            heartbeat->tick(std::chrono::steady_clock::now(), node.running() || !enrolled);
         }
         pollfd pfd{.fd = sideband->fd(),
                    .events = static_cast<short>(POLLIN | (sideband->wants_write() ? POLLOUT : 0)),

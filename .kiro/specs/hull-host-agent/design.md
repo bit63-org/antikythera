@@ -565,6 +565,17 @@ provisioning frame version 3.
   on each other until the API call timed out. A `TpmProxyServer` pumps
   the proxy on a helper thread around `api.boot()` in the helm and
   service VM launchers.
+- **A TPM device busy with a command is not closed.** hull opens
+  `/dev/tpmrm0` non-blocking, and until a command finishes the kernel's
+  read returns 0, not `EAGAIN`; run 4's proxy took that for the TPM
+  closing and ended each VM's session after one command. A session on a
+  character device now waits for the answer instead.
+- **ak-khold beats until it is enrolled.** It beats only while its node
+  runs, but kythira's `khold_node` exits while it has no certificate, so
+  in run 5 hull fenced the khold VM every few seconds, losing the
+  enrollment in progress with it. ak-khold now also beats while it has no
+  certificate, and starts a node waiting out its backoff as soon as one
+  is installed.
 - **Service VM CPUs are isolated.** hull gives a service VM only
   isolated CPUs no seat holds, so the case's L1 boots hull with
   `isolcpus=2-3` (khold on CPU 2, S3 on CPU 3).

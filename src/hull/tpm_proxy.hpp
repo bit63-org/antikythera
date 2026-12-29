@@ -136,6 +136,7 @@ private:
     int _data{-1};
     int _received{-1};  // a descriptor the VMM sent, until CMD_SET_DATAFD
     int _backend;
+    bool _backend_device{false};  // a TPM character device, not a socket
     TpmPolicy _policy;
     TpmProxyStats* _stats;
     std::size_t _buffer_size{max_tpm_command};

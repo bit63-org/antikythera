@@ -94,9 +94,10 @@ BOOST_AUTO_TEST_CASE(crc32_and_guids) {
 
 BOOST_AUTO_TEST_CASE(the_layout_fits_the_card_and_aligns) {
     const auto l = plan();
-    BOOST_TEST_REQUIRE(l.partitions.size() == 6U);
-    const char* names[] = {"ak-esp", "ak-root-a", "ak-root-b", "ak-store", "ak-state", "ak-cache"};
-    for (std::size_t i = 0; i < 6; ++i) {
+    BOOST_TEST_REQUIRE(l.partitions.size() == 7U);
+    const char* names[] = {"ak-esp",   "ak-root-a",       "ak-root-b", "ak-store",
+                           "ak-state", "ak-provisioning", "ak-cache"};
+    for (std::size_t i = 0; i < 7; ++i) {
         BOOST_TEST(l.partitions[i].name == names[i]);
         BOOST_TEST(l.partitions[i].first_lba % card::gpt_alignment == 0U);
         BOOST_TEST((l.partitions[i].last_lba + 1) % card::gpt_alignment == 0U);
@@ -106,7 +107,8 @@ BOOST_AUTO_TEST_CASE(the_layout_fits_the_card_and_aligns) {
     BOOST_TEST(l.find("ak-store")->sectors() * card::sector_size >= helm::min_card_store_size);
     BOOST_TEST(l.find("ak-root-a")->sectors() * card::sector_size == 4 * gib);
     BOOST_TEST(l.find("ak-state")->sectors() * card::sector_size == 64 * (gib >> 10));
-    BOOST_TEST(l.partitions[5].last_lba < l.disk_sectors - card::gpt_primary_sectors);
+    BOOST_TEST(l.find("ak-provisioning")->sectors() * card::sector_size == gib >> 10);
+    BOOST_TEST(l.partitions[6].last_lba < l.disk_sectors - card::gpt_primary_sectors);
     BOOST_TEST((card::plan_card_layout(13 * gib, {}, counter_guids()).error() ==
                 GptError::disk_too_small));
 }
@@ -169,6 +171,14 @@ BOOST_AUTO_TEST_CASE(the_store_is_kept_only_where_it_was) {
     BOOST_TEST_REQUIRE(card::keep_store(again, old).has_value());
     BOOST_TEST((again.find("ak-store")->unique == old.find("ak-store")->unique));
     BOOST_TEST((again.find("ak-state")->unique == old.find("ak-state")->unique));
+    // A card installed before model profiles (no ak-provisioning, the
+    // cache right after ak-state) keeps its store too: the new partition
+    // goes after ak-state, where the old cache began.
+    auto before_profiles = old;
+    before_profiles.partitions.erase(before_profiles.partitions.begin() + 5);
+    before_profiles.partitions.back().first_lba = old.find("ak-provisioning")->first_lba;
+    auto fresh = plan();
+    BOOST_TEST(card::keep_store(fresh, before_profiles).has_value());
     auto bigger = plan(32 * gib);
     BOOST_TEST((card::keep_store(bigger, old).error() == card::KeepStoreError::moved));
     auto none = old;

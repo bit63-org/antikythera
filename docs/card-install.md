@@ -53,11 +53,19 @@ The eMMC layout it writes (GPT, 1 MiB aligned):
 | `ak-root-b` | 4 GiB             | slot B root                            |
 | `ak-store`  | 4 GiB             | helm's sealed store (wiped)            |
 | `ak-state`  | 64 MiB, ext4      | helm's master key, store anchor and audit log, at `/var/lib/ak` (wiped) |
+| `ak-provisioning` | 1 MiB       | the card model's signed model profile, from the installer's `--profile` (always rewritten) |
 | `ak-cache`  | the rest, ≥ 1 GiB | boot and image cache (wiped)           |
 
 A reinstall with `--keep-store` keeps both `ak-store` and `ak-state`:
 the store is sealed under the keys `ak-state` holds, so one is no use
 without the other.
+
+`ak-card-init` applies the profile's card section (the `link`,
+`address` and `roles` lines naming this model's ports) to the image's
+`init.conf` after checking it with the image keys, and refuses to start
+anything if it does not check (`.kiro/specs/host-model-profiles/`
+task 8). An installer built without `--profile` leaves the partition
+empty and the card runs the image's `init.conf` alone.
 
 DPU mode and the host restriction are set only when the installer UKI
 was built with the NVIDIA MFT tools (`mlxconfig`, `mlxprivhost`) and

@@ -8,6 +8,9 @@
 #include <charconv>
 #include <limits>
 #include <ranges>
+#include <span>
+#include <string>
+#include <vector>
 #include <system_error>
 
 #include "hull/cpu_topology.hpp"
@@ -406,6 +409,121 @@ auto parse_init_config(std::string_view text) -> std::expected<InitConfig, InitC
         config.programs.push_back(std::move(p));
     }
     return config;
+}
+
+namespace {
+
+// Each line of `text` with its comment and a trailing CR removed, split
+// into fields, with its 1-based number; f(number, fields) stops the walk
+// with a problem.
+template<typename F>
+auto each_line(std::string_view text, F&& f) -> std::expected<void, InitConfigProblem> {
+    std::size_t line_no = 0;
+    for (auto raw : std::views::split(text, '\n')) {
+        ++line_no;
+        std::string_view line{raw.begin(), raw.end()};
+        if (const auto hash = line.find('#'); hash != std::string_view::npos) {
+            line = line.substr(0, hash);
+        }
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        if (auto e = f(line_no, line, split_fields(line))) {
+            return std::unexpected(InitConfigProblem{.line = line_no, .error = *e});
+        }
+    }
+    return {};
+}
+
+auto card_parts_named(std::string_view section) -> std::vector<std::string> {
+    std::vector<std::string> parts;
+    (void)each_line(section,
+                    [&](std::size_t, std::string_view,
+                        const std::vector<std::string_view>& f) -> std::optional<InitConfigError> {
+                        if (f.size() >= 2 && f[0] == "roles") {
+                            parts.emplace_back(f[1]);
+                        }
+                        return std::nullopt;
+                    });
+    return parts;
+}
+
+}  // namespace
+
+auto check_card_section(std::string_view section) -> std::expected<void, InitConfigProblem> {
+    if (section.size() > max_init_config_size) {
+        return std::unexpected(InitConfigProblem{.line = 0, .error = InitConfigError::too_large});
+    }
+    // The link and address lines in full, by the real parser, with the
+    // roles lines blanked so the numbering stays the section's.
+    std::string net;
+    std::vector<std::string> parts;
+    auto walk =
+        each_line(section,
+                  [&](std::size_t, std::string_view line,
+                      const std::vector<std::string_view>& f) -> std::optional<InitConfigError> {
+                      if (f.empty()) {
+                          net += '\n';
+                          return std::nullopt;
+                      }
+                      if (f[0] == "link" || f[0] == "address") {
+                          net.append(line);
+                          net += '\n';
+                          return std::nullopt;
+                      }
+                      if (f[0] != "roles") {
+                          return InitConfigError::unknown_directive;
+                      }
+                      if (f.size() < 2) {
+                          return InitConfigError::missing_field;
+                      }
+                      if (std::ranges::find(card_parts, f[1]) == card_parts.end() ||
+                          std::ranges::find(parts, f[1]) != parts.end()) {
+                          return InitConfigError::unknown_part;
+                      }
+                      parts.emplace_back(f[1]);
+                      if (!std::ranges::all_of(std::span{f}.subspan(2), good_name)) {
+                          return InitConfigError::bad_name;
+                      }
+                      net += '\n';
+                      return std::nullopt;
+                  });
+    if (!walk) {
+        return std::unexpected(walk.error());
+    }
+    if (auto c = parse_init_config(net); !c) {
+        return std::unexpected(c.error());
+    }
+    return {};
+}
+
+auto with_card_section(std::string_view image_text, std::string_view section)
+    -> std::expected<std::string, InitConfigProblem> {
+    if (auto ok = check_card_section(section); !ok) {
+        return std::unexpected(ok.error());
+    }
+    const auto replaced = card_parts_named(section);
+    std::string out;
+    out.reserve(image_text.size() + section.size() + 1);
+    for (auto raw : std::views::split(image_text, '\n')) {
+        const std::string_view line{raw.begin(), raw.end()};
+        auto fields = split_fields(line.substr(0, line.find('#')));
+        const bool drop = fields.size() >= 2 && fields[0] == "roles" &&
+                          std::ranges::find(replaced, fields[1]) != replaced.end();
+        // Kept as an empty line, so the image's line numbers still hold.
+        if (!drop) {
+            out.append(line);
+        }
+        out += '\n';
+    }
+    if (!out.empty()) {
+        out.pop_back();  // split gave one line more than the newlines
+    }
+    if (!out.empty() && out.back() != '\n') {
+        out += '\n';
+    }
+    out.append(section);
+    return out;
 }
 
 auto starts_in(const InitConfig& config, std::string_view part, const Program& p) -> bool {

@@ -168,4 +168,23 @@ struct InitConfigProblem {
 [[nodiscard]] auto parse_init_config(std::string_view text)
     -> std::expected<InitConfig, InitConfigProblem>;
 
+// A model profile's card section (.kiro/specs/host-model-profiles/
+// Requirement 6.1, task 8): the lines that differ between the machines one
+// card image runs on, and nothing else. Only `link`, `address` and
+// `roles` lines are allowed (and comments); every cgroup and program stays
+// in the image's init.conf, covered by its dm-verity root.
+//
+// check_card_section checks the section alone: each directive, the link
+// and address lines in full, and each roles line's part and names (that
+// the names are services is only known against the image's text).
+[[nodiscard]] auto check_card_section(std::string_view section)
+    -> std::expected<void, InitConfigProblem>;
+
+// The image's init.conf with `section` applied: the image's roles line
+// for each part the section names is dropped (init takes one per part),
+// then the section is appended. A problem's line is the section's.
+// parse_init_config then checks the whole.
+[[nodiscard]] auto with_card_section(std::string_view image_text, std::string_view section)
+    -> std::expected<std::string, InitConfigProblem>;
+
 }  // namespace ak::card

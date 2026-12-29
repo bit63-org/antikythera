@@ -11,9 +11,13 @@
 //      up from the kernel command line), then link the partitions by
 //      name under /dev/disk/by-partlabel and mount ak-state at
 //      /var/lib/ak (card/partitions.hpp);
-//   2. read /etc/ak-card/init.conf (card/init_config.hpp) and create its
-//      cgroups with their limits, then its links and addresses
-//      (card/net_setup.hpp; skipped with --no-mount);
+//   2. read /etc/ak-card/init.conf (card/init_config.hpp) and, when the
+//      card's ak-provisioning partition holds a model profile, apply its
+//      card section (card/card_profile.hpp; host-model-profiles task 8):
+//      checked with the compiled image keys first, refused whole if it
+//      does not check, its digest kept in /run/ak-card/model-profile;
+//      then create the cgroups with their limits, then the links and
+//      addresses (card/net_setup.hpp; skipped with --no-mount);
 //   3. run each oneshot to completion, in order: the host restriction
 //      unit is one;
 //   4. start every service, and the console if the debug image has one,
@@ -37,7 +41,9 @@
 // fault to the controller, where a panic loop would report nothing.
 //
 // For harbor and tests, --no-mount skips step 1, --config and
-// --cgroup-root, --status and --efivars move the paths, --placement
+// --cgroup-root, --status and --efivars move the paths, --provisioning
+// reads the profile from a file (with --no-mount there is none unless
+// it is given) and --profile-status moves its digest, --placement
 // sets the card's part, and --once runs each service once and
 // exits when all have, with status 1 if any program failed.
 
@@ -66,13 +72,18 @@
 #include <string_view>
 #include <vector>
 
+#include "card/card_profile.hpp"
 #include "card/init_config.hpp"
 #include "card/net_setup.hpp"
 #include "card/partitions.hpp"
 #include "card/supervisor.hpp"
 #include "helm/card_placement.hpp"
+#include "helm/card_slots.hpp"
 #include "helm/card_status.hpp"
 #include "helm/efi_vars.hpp"
+#include "helm/image_keys.hpp"
+#include "hull/host_setup.hpp"
+#include "proto/host_image.hpp"
 
 namespace fs = std::filesystem;
 using namespace ak::card;
@@ -88,6 +99,8 @@ struct Options {
     fs::path status{"/run/ak-card/roles"};
     std::string placement;  // empty: from AkPlacement, else combined
     fs::path efivars{"/sys/firmware/efi/efivars"};
+    fs::path provisioning;  // empty: the ak-provisioning partition, if mounting
+    fs::path profile_status{"/run/ak-card/model-profile"};
 };
 
 auto log(const std::string& what) -> void {
@@ -103,7 +116,7 @@ auto log(const std::string& what) -> void {
 auto usage() -> void {
     std::fputs(
         "usage: ak-card-init [--no-mount] [--once] [--config FILE] [--cgroup-root DIR]\n"
-        "                    [--status FILE]\n",
+        "                    [--status FILE] [--provisioning FILE] [--profile-status FILE]\n",
         stderr);
 }
 
@@ -130,6 +143,10 @@ auto parse_args(int argc, char** argv) -> Options {
             o.status = value();
         } else if (a == "--efivars") {
             o.efivars = value();
+        } else if (a == "--provisioning") {
+            o.provisioning = value();
+        } else if (a == "--profile-status") {
+            o.profile_status = value();
         } else if (a == "--placement") {
             o.placement = value();
             if (!ak::helm::parse_run_as(o.placement)) {
@@ -169,6 +186,66 @@ auto mount_all() -> void {
     if (::access("/sys/firmware/efi", F_OK) == 0) {
         mount_or_die("efivarfs", "/sys/firmware/efi/efivars", "efivarfs", nodev, nullptr);
     }
+}
+
+// The first card_profile_read_size bytes of FILE (the partition), or
+// fewer when it is shorter.
+auto read_head(const fs::path& p) -> std::vector<std::byte> {
+    std::ifstream in{p, std::ios::binary};
+    if (!in) {
+        die("cannot read " + p.string());
+    }
+    std::vector<std::byte> out(card_profile_read_size);
+    in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    out.resize(static_cast<std::size_t>(in.gcount()));
+    return out;
+}
+
+// Step 2's profile: the image's init.conf text with the card section
+// applied, or the text as it is when the card has no profile.
+auto with_profile(const Options& options, std::string text) -> std::string {
+    const auto& path = options.provisioning;
+    if (path.empty()) {
+        return text;
+    }
+    const auto head = read_head(path);
+    std::optional<ak::hull::SignatureVerifier> verifier;
+    if (const auto keys = ak::hull::parse_controller_keys(ak::helm::compiled_image_keys());
+        keys && !keys->empty()) {
+        auto v = ak::hull::SignatureVerifier::create(*keys);
+        if (!v) {
+            die(std::string{"image keys: "} + ak::hull::to_string(v.error()));
+        }
+        verifier = std::move(*v);
+    }
+    const auto profile = read_card_profile(head, verifier ? &*verifier : nullptr);
+    if (!profile) {
+        die(path.string() + ": " + profile.error());
+    }
+    std::error_code ec;
+    fs::remove(options.profile_status, ec);
+    if (!*profile) {
+        log("no model profile in " + path.string() + "; init.conf as the image has it");
+        return text;
+    }
+    const auto& p = **profile;
+    const auto hex = ak::proto::digest_hex(p.digest);
+    log("model " + p.profile.model + ", release " + std::to_string(p.profile.release) +
+        ", profile sha256 " + hex + (p.profile.card.empty() ? " (no card section)" : ""));
+    fs::create_directories(options.profile_status.parent_path(), ec);
+    {
+        std::ofstream out{options.profile_status, std::ios::trunc};
+        out << hex << ' ' << p.profile.model << ' ' << p.profile.release << '\n';
+        out.flush();
+        if (!out) {
+            die("cannot write " + options.profile_status.string());
+        }
+    }
+    auto merged = apply_card_profile(text, p);
+    if (!merged) {
+        die(merged.error());
+    }
+    return std::move(*merged);
 }
 
 auto slurp(const fs::path& p) -> std::string {
@@ -467,11 +544,17 @@ auto main(int argc, char** argv) -> int {
             ::signal(s, SIG_IGN);
         }
     }
+    auto opts = options;
     if (options.mount) {
         mount_all();
         // The partitions by name, and helm's files. Logged, not fatal: a
         // helm without them says so and stops, and the console shows why.
         const auto parts = list_partitions();
+        if (opts.provisioning.empty()) {
+            if (const auto dev = find_partition(parts, ak::helm::card_provisioning_label)) {
+                opts.provisioning = *dev;
+            }
+        }
         for (const auto& problem : link_partitions(parts)) {
             log("partitions: " + problem);
         }
@@ -479,7 +562,7 @@ auto main(int argc, char** argv) -> int {
             log("ak-state: " + *problem);
         }
     }
-    const auto text = slurp(options.config);
+    const auto text = with_profile(opts, slurp(options.config));
     const auto config = parse_init_config(text);
     if (!config) {
         die(options.config.string() + ":" + std::to_string(config.error().line) + ": " +

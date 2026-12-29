@@ -439,8 +439,10 @@ auto check_profile_sections(const proto::ModelProfile& profile)
     if (h->mailbox) {
         return std::unexpected("hull section: a model profile has no mailbox line");
     }
+    // Only the per-machine lines (link, address, roles), as ak-card-init
+    // takes them (host-model-profiles task 8).
     if (!profile.card.empty()) {
-        if (auto c = card::parse_init_config(profile.card); !c) {
+        if (auto c = card::check_card_section(profile.card); !c) {
             return std::unexpected("card section line " + std::to_string(c.error().line) + ": " +
                                    std::string{card::to_string(c.error().error)});
         }

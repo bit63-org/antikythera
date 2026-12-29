@@ -37,7 +37,10 @@
 #   --pack     ak-card-pack to run (default BIN_DIR/ak-card-pack)
 #   --init-extra  lines appended to card/init.conf, such as the `link` and
 #              `address` lines naming a machine's ports (harbor's card VM); a
-#              `roles PART` line there replaces card/init.conf's for PART
+#              `roles PART` line there replaces card/init.conf's for PART.
+#              For harbor only: a release image takes those lines from the
+#              card model's profile (card/build-installer.sh --profile,
+#              host-model-profiles task 8), so one image fits every card
 #   --overlay  a directory copied over the root before it is sealed:
 #              harbor's card VM puts its throwaway certificates and card
 #              facts there; a production image has none

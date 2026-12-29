@@ -232,12 +232,13 @@ auto plan_layout(std::uint64_t disk_bytes,
 
 auto plan_card_layout(std::uint64_t disk_bytes, const CardLayoutSizes& sizes,
                       const std::function<Guid()>& guids) -> std::expected<GptLayout, GptError> {
-    const std::array<std::pair<std::string_view, std::uint64_t>, 5> fixed{{
+    const std::array<std::pair<std::string_view, std::uint64_t>, 6> fixed{{
         {helm::card_esp_label, sizes.esp},
         {helm::card_root_label_a, sizes.root},
         {helm::card_root_label_b, sizes.root},
         {helm::card_store_label, sizes.store},
         {helm::card_state_label, sizes.state},
+        {helm::card_provisioning_label, sizes.provisioning},
     }};
     return plan_layout(disk_bytes, fixed, helm::card_cache_label, sizes.min_cache, guids);
 }

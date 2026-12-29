@@ -267,7 +267,11 @@ public:
             return;  // no backend: counted by the function, dropped here
         }
         // A full TAP queue drops the frame, as a congested link would.
-        static_cast<void>(::write(_fd, f.frame.data(), f.frame.size()));
+        // (A cast to void does not quiet GCC's warn_unused_result under
+        // _FORTIFY_SOURCE, which optimized Ubuntu builds turn on.)
+        if (::write(_fd, f.frame.data(), f.frame.size()) < 0) {
+            return;
+        }
     }
 
 private:

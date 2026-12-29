@@ -2,7 +2,7 @@
 
 Build after antikythera #363 and #353 merge (design "Sequencing").
 
-- [ ] 1. antikythera Kconfig: root `Kconfig`, `cmake/Kconfig.cmake`,
+- [x] 1. antikythera Kconfig: root `Kconfig`, `cmake/Kconfig.cmake`,
   `scripts/kconfig/` (requirements, defaults reader), generated
   `ak/autoconf.hpp`, menuconfig/guiconfig/savedefconfig/kconfig-check
   targets, `configs/ci_full_defconfig`, docs in README and

@@ -33,6 +33,20 @@ ctest --test-dir build --output-on-failure
 ```
 
 Without vcpkg, the build falls back to system packages (Boost.Test, OpenSSL).
+
+Build options are chosen with Kconfig, as in kythira. A plain configure
+uses the defaults in [`Kconfig`](Kconfig) (every option off). To change
+them, install kconfiglib (`pip install -r scripts/kconfig/requirements.txt`)
+and either edit `build/.config` with `cmake --build build --target menuconfig`
+or name a defconfig: `-DAK_KCONFIG=configs/ci_full_defconfig` turns
+everything on, as CI does. One option can also be set with
+`-DAK_CARDLESS_HOSTS=ON`, which is an error if the config file in use sets
+it the other way. `savedefconfig` writes a minimal defconfig from
+`build/.config`, and `kconfig-check` checks every file in `configs/`.
+
+| Option | Default | What it builds |
+|---|---|---|
+| `AK_CARDLESS_HOSTS` | n | hosts with no helm card: helm in KVM guests (`.kiro/specs/cardless-host-option/`) |
 Sanitizers: `-DAK_SANITIZE=ON`. Fuzzers (Clang): `-DAK_FUZZ=ON -DAK_TESTS=OFF`.
 
 ## License

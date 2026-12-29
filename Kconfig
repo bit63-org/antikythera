@@ -1,0 +1,33 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# antikythera's build options (.kiro/specs/cardless-host-option/).
+# `cmake --build build --target menuconfig` edits build/.config; a
+# configure with no .config and no -DAK_KCONFIG= uses the defaults here,
+# with or without kconfiglib (scripts/kconfig/defaults.py reads them).
+# Keep this file to what scripts/kconfig/defaults.py understands:
+# mainmenu, menu/endmenu, config, bool, default y|n, depends on <one
+# symbol> and help.
+
+mainmenu "AntiKythera Build Configuration"
+
+menu "Host profiles"
+
+config AK_CARDLESS_HOSTS
+	bool "Cardless hosts (helm in KVM guests on the host)"
+	default n
+	help
+	  Build the code that lets a server with no helm card run hull and
+	  join the control plane: hull's kvm profile (helm guest
+	  supervisor, software boards, sideband relay, TPM proxy, helm disk
+	  boot, host power), the service VM host, helm's kvm profile,
+	  ak-khold's service VM link and ak-host-install.
+
+	  Off, none of that is compiled or linked. hull-init and ak-helm
+	  refuse `profile kvm` and the kvm-only allow-list lines, and a
+	  kvm-only command or record from the controller is answered as
+	  unsupported. The wire codecs stay in every build.
+
+	  Say n unless the fleet has servers without a helm card.
+
+endmenu # Host profiles

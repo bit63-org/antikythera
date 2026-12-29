@@ -1,0 +1,6 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Every option on: the CI jobs that build and test all of antikythera,
+# and harbor's kvm mode (.kiro/specs/cardless-host-option/ Requirement 4).
+CONFIG_AK_CARDLESS_HOSTS=y

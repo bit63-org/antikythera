@@ -27,8 +27,8 @@
 #   build (gcc-14)     GCC 14 Debug build + ctest
 #   build (clang-19)   Clang 19 Debug + ASan/UBSan + libFuzzer build, ctest,
 #                      and a short smoke run of every fuzz target
-#   lint               clang-format, shellcheck, and the result of the four
-#                      clang-tidy (N) shards it waits for
+#   lint               clang-format, kconfig-check, shellcheck, and the
+#                      result of the four clang-tidy (N) shards it waits for
 #   kernel-interop     in kernel-interop.yml: it needs a GitHub-hosted VM, and
 #                      a separate workflow keeps its queue wait out of this
 #                      workflow's concurrency group
@@ -328,7 +328,8 @@ jobs:
           # A venv, not pip --user: the ARC runner image's Python is
           # externally managed (PEP 668) and has no pip of its own.
           python3 -m venv "$RUNNER_TEMP/clang-format"
-          "$RUNNER_TEMP/clang-format/bin/pip" install -q "clang-format==${CLANG_FORMAT_VERSION}"
+          "$RUNNER_TEMP/clang-format/bin/pip" install -q "clang-format==${CLANG_FORMAT_VERSION}" \
+            -r scripts/kconfig/requirements.txt
           echo "$RUNNER_TEMP/clang-format/bin" >> "$GITHUB_PATH"
 
       - name: clang-format
@@ -336,6 +337,14 @@ jobs:
           clang-format --version
           git ls-files -z '*.cpp' '*.hpp' '*.h' '*.cc' \
             | xargs -0 clang-format --dry-run --Werror
+
+      # Every configs/*_defconfig still loads against Kconfig, and the
+      # kconfiglib-free defaults reader agrees with kconfiglib
+      # (cardless-host-option task 1). The venv's python has kconfiglib.
+      - name: kconfig-check
+        run: |
+          python3 scripts/kconfig/check_defconfigs.py Kconfig configs
+          python3 tests/kconfig_defaults_test.py -v
 
       - name: shellcheck
         # guest/ak-guest-eject is installed without an extension.

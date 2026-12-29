@@ -21,6 +21,7 @@
 
 #include "common/wire.hpp"
 #include "proto/ec2_id.hpp"
+#include "proto/storage_target.hpp"
 
 namespace ak::oar::net {
 
@@ -893,7 +894,78 @@ auto secret_answer(std::string_view rest, const MetadataView& view,
     return r;
 }
 
+// /storage-logins and below, as secret_answer.
+auto login_answer(std::string_view rest, const MetadataView& view,
+                  std::optional<std::uint32_t> remaining, bool close) -> HttpResponse {
+    if (!remaining) {
+        return status_only(401, close);
+    }
+    auto not_found = [&] {
+        auto r = status_only(404, close);
+        r.token_ttl = remaining;
+        return r;
+    };
+    if (view.logins == nullptr || view.logins->empty()) {
+        return not_found();
+    }
+    HttpResponse r;
+    r.token_ttl = remaining;
+    r.close = close;
+    if (rest == "/storage-logins" || rest == "/storage-logins/") {
+        for (const auto& [volume, text] : *view.logins) {
+            if (!r.body.empty()) {
+                r.body += '\n';
+            }
+            r.body += proto::storage_volume_id_text(volume);
+        }
+        return r;
+    }
+    const auto name = rest.substr(std::string_view{"/storage-logins/"}.size());
+    const auto it = std::ranges::find_if(*view.logins, [&](const auto& kv) {
+        return proto::storage_volume_id_text(kv.first) == name;
+    });
+    if (it == view.logins->end()) {
+        return not_found();
+    }
+    r.body = it->second;
+    r.secret = true;
+    return r;
+}
+
 }  // namespace
+
+auto format_storage_login(const StorageLoginFields& l) -> std::string {
+    const bool nvme = l.interface == "nvme-tcp";
+    if (!nvme && l.interface != "iscsi") {
+        return {};
+    }
+    std::string out;
+    const auto line = [&out](std::string_view key, std::string_view value) {
+        if (!value.empty()) {
+            out += std::format("{}={}\n", key, value);
+        }
+    };
+    line("volume", proto::storage_volume_id_text(l.volume_id));
+    line("interface", l.interface);
+    line("target",
+         nvme ? proto::storage_volume_nqn(l.volume_id) : proto::storage_volume_iqn(l.volume_id));
+    line("address", proto::storage_target_ipv4_text);
+    line("address6", proto::storage_target_ipv6_text);
+    line("port", std::to_string(nvme ? proto::storage_target_nvme_tcp_port
+                                     : proto::storage_target_iscsi_port));
+    if (nvme) {
+        line("host-nqn", l.name);
+        line("dhchap-secret", l.secret);
+        line("dhchap-ctrl-secret", l.peer_secret);
+    } else {
+        line("initiator-name", l.name);
+        line("chap-user", l.user);
+        line("chap-secret", l.secret);
+        line("mutual-chap-user", l.peer_user);
+        line("mutual-chap-secret", l.peer_secret);
+    }
+    return out;
+}
 
 auto answer(const HttpRequest& request, const MetadataView& view, const TokenKey& key,
             std::uint64_t now) -> HttpResponse {
@@ -952,6 +1024,9 @@ auto answer(const HttpRequest& request, const MetadataView& view, const TokenKey
 
     if (versioned && (rest == "/instance-secrets" || rest.starts_with("/instance-secrets/"))) {
         return secret_answer(rest, view, remaining, close);
+    }
+    if (versioned && (rest == "/storage-logins" || rest.starts_with("/storage-logins/"))) {
+        return login_answer(rest, view, remaining, close);
     }
 
     std::optional<std::pair<std::string, std::string_view>> found;

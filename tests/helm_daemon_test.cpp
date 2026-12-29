@@ -439,6 +439,26 @@ public:
         return storage_status.load();
     }
 
+    // A network role's guest logins (storage-vm-nvme task 17): fn, volume,
+    // and the secret ("" for a removal), copied as the endpoint wipes.
+    struct LoginSeen {
+        oar::FunctionNumber fn{0};
+        std::uint64_t volume{0};
+        std::string secret;
+    };
+    std::atomic<oar::Status> login_status{oar::Status::ok};
+    [[nodiscard]] auto logins() const -> std::vector<LoginSeen> {
+        const std::scoped_lock lock{_mutex};
+        return _logins;
+    }
+    auto storage_login(const oar::StorageLogin& l) -> oar::Status override {
+        const std::scoped_lock lock{_mutex};
+        _logins.push_back({.fn = l.fn,
+                           .volume = l.volume_id,
+                           .secret = l.access ? std::string{l.access->secret} : std::string{}});
+        return login_status.load();
+    }
+
     // A network role's group policy and meters.
     [[nodiscard]] auto policies() const -> std::vector<std::vector<std::byte>> {
         const std::scoped_lock lock{_mutex};
@@ -641,6 +661,7 @@ private:
     std::vector<Metadata> _metadata;
     std::vector<oar::InstanceSecrets> _secrets;
     std::vector<oar::StorageAccessRequest> _storage;
+    std::vector<LoginSeen> _logins;
 };
 
 // One slot's board: every connect() opens a fresh in-process sideband and
@@ -1909,6 +1930,81 @@ BOOST_AUTO_TEST_CASE(storage_ports_follow_the_vm_s_nics) {
     r.daemon.run_once(0ms);
     r.daemon.set_storage_ports(vm_one, both);
     BOOST_TEST(r.net.role.storage().size() == 7U);
+}
+
+// storage-vm-nvme task 17: the guest's logins go to every NIC of its VM,
+// each once, are removed when the attachment goes, and come again after a
+// role restart or for a NIC prepared later.
+BOOST_AUTO_TEST_CASE(storage_logins_follow_the_vm_s_nics) {
+    Rig r;
+    (void)r.daemon.boot();
+    auto draw = [](proto::GuestBlockInterface i) {
+        auto c = helm::TargetCredentials::draw(i, vm_one);
+        BOOST_REQUIRE(c.has_value());
+        return std::make_shared<const helm::TargetCredentials>(std::move(*c));
+    };
+    const auto a = draw(proto::GuestBlockInterface::iscsi);
+    const auto b = draw(proto::GuestBlockInterface::nvme_tcp);
+    const auto target = static_cast<oar::FunctionNumber>(oar::target_function_bit | 3);
+    // Logins before the NIC exists are kept for it.
+    r.daemon.set_storage_logins(vm_one, {{.volume = 7, .target_fn = target, .credentials = a}});
+    BOOST_TEST(r.net.role.logins().empty());
+
+    r.daemon.on_envelope(
+        envelope(1, mb::CreateVm{.vm_id = vm_one, .vcpus = vcpus, .memory_mib = memory_mib}));
+    r.daemon.run_once(0ms);
+    r.daemon.post_host_slot(response(1, mb::Type::create_vm));
+    const mb::DeviceRef device{.slot = net_slot, .type = mb::DeviceType::nic_vf, .function = 0};
+    mb::AttachDevice attach{
+        .vm_id = vm_one, .device = device, .vni = vni, .nic_id = nic_id, .mac = {}};
+    attach.mac[0] = std::byte{0x02};
+    r.daemon.on_envelope(envelope(2, attach));
+    r.daemon.run_once(0ms);
+    r.daemon.post_host_slot(response(2, mb::Type::attach_device));
+    r.daemon.run_once(0ms);
+    auto got = r.net.role.logins();
+    BOOST_REQUIRE(got.size() == 1U);  // right after its prepare
+    BOOST_TEST(got[0].fn == 0U);
+    BOOST_TEST(got[0].volume == 7U);
+    BOOST_TEST(got[0].secret == std::string{a->secret()});
+    BOOST_TEST(r.blk.role.logins().empty());
+
+    // A second attachment adds one; the same set again sends nothing.
+    const std::vector<helm::GuestLogin> two{
+        {.volume = 7, .target_fn = target, .credentials = a},
+        {.volume = 8, .target_fn = static_cast<oar::FunctionNumber>(target + 1), .credentials = b}};
+    r.daemon.set_storage_logins(vm_one, two);
+    r.daemon.set_storage_logins(vm_one, two);
+    got = r.net.role.logins();
+    BOOST_REQUIRE(got.size() == 2U);
+    BOOST_TEST(got[1].volume == 8U);
+
+    // A refusal is counted and retried on the next change.
+    const auto c = draw(proto::GuestBlockInterface::iscsi);  // volume 7 attached again
+    r.net.role.login_status = oar::Status::failed;
+    r.daemon.set_storage_logins(vm_one,
+                                {{.volume = 7, .target_fn = target, .credentials = c}, two[1]});
+    r.net.role.login_status = oar::Status::ok;
+    r.daemon.set_storage_logins(vm_one,
+                                {{.volume = 7, .target_fn = target, .credentials = c}, two[1]});
+    got = r.net.role.logins();
+    BOOST_REQUIRE(got.size() == 4U);
+    BOOST_TEST(got[3].secret == std::string{c->secret()});
+    BOOST_TEST(r.daemon.stats().storage_logins == 3U);
+    BOOST_TEST(r.daemon.stats().storage_logins_refused == 1U);
+
+    // A restarted role gets them all again.
+    r.backplane.dropped.insert(net_slot);
+    r.daemon.run_once(0ms);
+    BOOST_REQUIRE(r.net.connects.load() == 2);
+    BOOST_TEST(r.net.role.logins().size() == 6U);
+
+    // A detached attachment's login is removed.
+    r.daemon.set_storage_logins(vm_one, {two[1]});
+    got = r.net.role.logins();
+    BOOST_REQUIRE(got.size() == 7U);
+    BOOST_TEST(got[6].volume == 7U);
+    BOOST_TEST(got[6].secret.empty());
 }
 
 BOOST_AUTO_TEST_CASE(block_volume_frames_reach_hold_roles_only) {

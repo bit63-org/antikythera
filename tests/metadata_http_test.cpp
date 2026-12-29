@@ -124,10 +124,14 @@ struct Answers {
     net::TokenKey key = test_key();
     std::uint64_t now = 1000;
     const std::vector<net::InstanceSecret>* secrets{nullptr};
+    const net::StorageLogins* logins{nullptr};
 
     auto operator()(const net::HttpRequest& r) -> net::HttpResponse {
         return net::answer(
-            r, net::MetadataView{.record = &m, .network = network(), .secrets = secrets}, key, now);
+            r,
+            net::MetadataView{
+                .record = &m, .network = network(), .secrets = secrets, .logins = logins},
+            key, now);
     }
     auto body(std::string_view path) -> std::string {
         const auto r = (*this)(get(path));
@@ -537,6 +541,60 @@ BOOST_AUTO_TEST_CASE(instance_secrets_need_a_token) {
     // No secrets for the NIC.
     a.secrets = nullptr;
     BOOST_TEST(with("/latest/instance-secrets/").status == 404U);
+}
+
+// storage-vm-nvme task 17: a guest's logins to its NVMe/TCP and iSCSI
+// attachments, as instance secrets are served.
+BOOST_AUTO_TEST_CASE(storage_logins_need_a_token) {
+    const auto nvme = net::format_storage_login({.volume_id = 0x1234,
+                                                 .interface = "nvme-tcp",
+                                                 .name = "nqn.2026-12.org.bit63.kythira:host:vm-1",
+                                                 .secret = "DHHC-1:00:aaaa:",
+                                                 .peer_secret = "DHHC-1:00:bbbb:"});
+    BOOST_TEST(nvme ==
+               "volume=vol-00000000000001234\n"
+               "interface=nvme-tcp\n"
+               "target=nqn.2026-12.org.bit63.kythira:vol-00000000000001234\n"
+               "address=169.254.169.252\n"
+               "address6=fd00:ec2::252\n"
+               "port=4420\n"
+               "host-nqn=nqn.2026-12.org.bit63.kythira:host:vm-1\n"
+               "dhchap-secret=DHHC-1:00:aaaa:\n"
+               "dhchap-ctrl-secret=DHHC-1:00:bbbb:\n");
+    const auto iscsi = net::format_storage_login({.volume_id = 0x99,
+                                                  .interface = "iscsi",
+                                                  .name = "iqn.2026-12.org.bit63.kythira:vm-1",
+                                                  .user = "iqn.2026-12.org.bit63.kythira:vm-1",
+                                                  .secret = "0123456789abcdef"});
+    BOOST_TEST(iscsi.find("target=iqn.2026-12.org.bit63.kythira:vol-00000000000000099\n") !=
+               std::string::npos);
+    BOOST_TEST(iscsi.find("port=3260\n") != std::string::npos);
+    BOOST_TEST(iscsi.find("chap-secret=0123456789abcdef\n") != std::string::npos);
+    BOOST_TEST(iscsi.find("mutual") == std::string::npos);  // left out when empty
+    BOOST_TEST(net::format_storage_login({.volume_id = 1, .interface = "virtio"}).empty());
+
+    Answers a;
+    const net::StorageLogins logins{{0x99, iscsi}, {0x1234, nvme}};
+    a.logins = &logins;
+    const auto token = a(put_token("60")).body;
+    const auto with = [&](std::string_view path) {
+        return a(get(path, "X-aws-ec2-metadata-token: " + token + "\r\n"));
+    };
+    BOOST_TEST(a.status("/latest/storage-logins/") == 401U);
+    BOOST_TEST(a.status("/latest/storage-logins/vol-00000000000001234") == 401U);
+    const auto list = with("/latest/storage-logins/");
+    BOOST_TEST(list.status == 200U);
+    BOOST_TEST(list.body == "vol-00000000000000099\nvol-00000000000001234");
+    BOOST_TEST(!list.secret);
+    BOOST_TEST(with("/latest/storage-logins").body == list.body);
+    const auto one = with("/latest/storage-logins/vol-00000000000001234");
+    BOOST_TEST(one.status == 200U);
+    BOOST_TEST(one.body == nvme);
+    BOOST_TEST(one.secret);
+    BOOST_TEST(with("/latest/storage-logins/vol-1234").status == 404U);
+    BOOST_TEST(a.body("/latest/meta-data/").find("storage") == std::string::npos);
+    a.logins = nullptr;
+    BOOST_TEST(with("/latest/storage-logins/").status == 404U);
 }
 
 BOOST_AUTO_TEST_CASE(renders_responses) {

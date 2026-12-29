@@ -2053,16 +2053,22 @@ auto CommandRouter::target_released(FunctionId id) -> void {
 }
 
 auto CommandRouter::update_storage_ports(VmId vm) -> void {
-    if (!_config.on_storage_ports) {
-        return;
-    }
     std::uint8_t ports = 0;
+    std::vector<GuestLogin> logins;
     for (const auto& [volume, a] : _attached) {
         if (a.target && a.command.vm_id == vm) {
             ports |= oar::storage_port_of(a.target->interface());
+            logins.push_back({.volume = volume,
+                              .target_fn = a.command.device.function,
+                              .credentials = a.target});
         }
     }
-    _config.on_storage_ports(vm, ports);
+    if (_config.on_storage_ports) {
+        _config.on_storage_ports(vm, ports);
+    }
+    if (_config.on_storage_logins) {
+        _config.on_storage_logins(vm, std::move(logins));
+    }
 }
 
 auto CommandRouter::target_credentials(VolumeId volume) const -> const TargetCredentials* {

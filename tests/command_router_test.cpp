@@ -440,8 +440,9 @@ struct Helm {
     FakeOar gpu_role;
     Clock::time_point t{};
     std::uint64_t seq{0};
-    std::vector<std::uint8_t> roles_lost;                      // on_role_lost calls
-    std::vector<std::pair<VmId, std::uint8_t>> storage_ports;  // on_storage_ports calls
+    std::vector<std::uint8_t> roles_lost;                                // on_role_lost calls
+    std::vector<std::pair<VmId, std::uint8_t>> storage_ports;            // on_storage_ports calls
+    std::vector<std::pair<VmId, std::vector<helm::GuestLogin>>> logins;  // on_storage_logins
     helm::CommandRouter router;
 
     explicit Helm(std::size_t max_queued = helm::RouterConfig{}.max_queued, bool with_blk = true,
@@ -460,6 +461,10 @@ struct Helm {
                      .on_storage_ports =
                          [this](VmId vm, std::uint8_t ports) {
                              storage_ports.emplace_back(vm, ports);
+                         },
+                     .on_storage_logins =
+                         [this](VmId vm, std::vector<helm::GuestLogin> l) {
+                             logins.emplace_back(vm, std::move(l));
                          }},
                  pool,
                  keys,
@@ -988,6 +993,13 @@ BOOST_AUTO_TEST_CASE(network_interfaces_attach_at_target_functions,
     BOOST_TEST(b.peer_secret.size() == 16U);
     BOOST_TEST(b.secret != b.peer_secret);
     BOOST_TEST(h.storage_ports.back().second == 0x03U);
+    // The guest's half: both attachments' logins, the role's own.
+    BOOST_REQUIRE(h.logins.size() == h.storage_ports.size());
+    BOOST_TEST(h.logins.back().first == vm_one);
+    BOOST_REQUIRE(h.logins.back().second.size() == 2U);
+    BOOST_TEST(h.logins.back().second.at(0).volume == vol_one);
+    BOOST_TEST(h.logins.back().second.at(0).target_fn == t0);
+    BOOST_TEST(h.logins.back().second.at(1).credentials->secret() == b.secret);
 
     // A role restart: the guest logs in again with the logins it has.
     h.blk_role.accesses.clear();
@@ -1007,6 +1019,8 @@ BOOST_AUTO_TEST_CASE(network_interfaces_attach_at_target_functions,
                            .policy = mb::DetachPolicy::force});
     BOOST_TEST(h.router.target_credentials(vol_one) == nullptr);
     BOOST_TEST(h.storage_ports.back().second == std::to_underlying(oar::StoragePort::iscsi));
+    BOOST_REQUIRE(h.logins.back().second.size() == 1U);
+    BOOST_TEST(h.logins.back().second.at(0).volume == vol_two);
     BOOST_REQUIRE(h.blk_role.cleaned.size() == 1U);
     BOOST_TEST(h.blk_role.cleaned.at(0).fn == t0);
     BOOST_TEST((h.state(blk_slot, t0) == FunctionState::free));
@@ -1023,6 +1037,7 @@ BOOST_AUTO_TEST_CASE(network_interfaces_attach_at_target_functions,
     // target function.
     h.run(mb::DestroyVm{.vm_id = vm_one, .persist_volumes = true});
     BOOST_TEST((h.storage_ports.back() == std::pair<VmId, std::uint8_t>{vm_one, 0}));
+    BOOST_TEST(h.logins.back().second.empty());
     BOOST_TEST(h.router.target_credentials(vol_two) == nullptr);
     BOOST_TEST((h.state(blk_slot, t1) == FunctionState::free));
 }

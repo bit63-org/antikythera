@@ -2912,6 +2912,54 @@ auto decode_target_access(std::span<const std::byte> body) noexcept
     return a;
 }
 
+auto encode_storage_login(const StorageLogin& l)
+    -> std::expected<std::vector<std::byte>, BodyError> {
+    if (l.volume_id == 0) {
+        return std::unexpected(BodyError::zero_id);
+    }
+    std::vector<std::byte> out;
+    out.reserve(storage_login_head_size);
+    wire::Writer w{out};
+    w.le16(l.fn);
+    w.le16(zero16);
+    w.le32(zero32);
+    w.le64(l.volume_id);
+    if (l.access) {
+        auto body = encode_target_access(*l.access);
+        if (!body) {
+            return std::unexpected(body.error());
+        }
+        out.insert(out.end(), body->begin(), body->end());
+        std::ranges::fill(*body, std::byte{0});
+    }
+    return out;
+}
+
+auto decode_storage_login(std::span<const std::byte> body) noexcept
+    -> std::expected<StorageLogin, BodyError> {
+    if (body.size() < storage_login_head_size) {
+        return std::unexpected(BodyError::truncated);
+    }
+    wire::Reader r{body};
+    StorageLogin l;
+    l.fn = r.le16().value_or(0);
+    if (r.le16().value_or(1) != 0 || r.le32().value_or(1) != 0) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    l.volume_id = r.le64().value_or(0);
+    if (l.volume_id == 0) {
+        return std::unexpected(BodyError::zero_id);
+    }
+    if (body.size() > storage_login_head_size) {
+        auto access = decode_target_access(body.subspan(storage_login_head_size));
+        if (!access) {
+            return std::unexpected(access.error());
+        }
+        l.access = *access;
+    }
+    return l;
+}
+
 auto encode_sanitize_request(SanitizeOp op) -> std::vector<std::byte> {
     std::vector<std::byte> out(sanitize_request_size);
     out[0] = static_cast<std::byte>(op);

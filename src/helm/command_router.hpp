@@ -490,6 +490,15 @@ struct StandingAttempt {
 // round ended without trying them). In VM order.
 using StandingRoundDone = std::function<void(const std::vector<StandingAttempt>&)>;
 
+// One NVMe/TCP or iSCSI attachment's logins, as the router drew them,
+// for the guest's half (storage-vm-nvme task 17). The credentials are
+// shared with the attachment, which keeps them until it detaches.
+struct GuestLogin {
+    VolumeId volume{0};
+    oar::FunctionNumber target_fn{0};  // the target function serving it
+    std::shared_ptr<const TargetCredentials> credentials;
+};
+
 struct RouterConfig {
     using Clock = std::chrono::steady_clock;
 
@@ -539,6 +548,11 @@ struct RouterConfig {
     // sends them to the network roles (HelmDaemon::set_storage_ports).
     // Empty: no one is told.
     std::function<void(VmId vm, std::uint8_t ports)> on_storage_ports{};
+    // The same moments: the logins of every NVMe/TCP and iSCSI attachment
+    // the VM has now, which the daemon gives the guest through its NICs'
+    // instance metadata (HelmDaemon::set_storage_logins). Empty: no one is
+    // told.
+    std::function<void(VmId vm, std::vector<GuestLogin> logins)> on_storage_logins{};
     // hull's SERVICE_VM_STATE (hull-host-agent task 12e): each event is
     // reported (service_vm_state) and then given here, so the daemon can
     // put the service VMs and the socket split in hardware_identity.

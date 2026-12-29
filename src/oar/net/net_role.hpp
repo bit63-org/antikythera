@@ -59,6 +59,10 @@
 //                       for its NIC and serve them under
 //                       /latest/instance-secrets/ (cold-start Requirement
 //                       5.4); clean_function wipes them with the record
+//   storage_login       keep a guest's login to one of its NVMe/TCP or iSCSI
+//                       attachments, from helm, for its NIC and serve it
+//                       under /latest/storage-logins/ (storage-vm-nvme task
+//                       17); clean_function wipes them with the record
 //   vpc_stream          decode the controller's VpcStream frame (a snapshot
 //                       part or a delta), verify it like a map_update (it
 //                       names no server: one frame serves every server of
@@ -572,6 +576,10 @@ public:
         -> std::expected<helm::oar::StreamStatusPage, helm::oar::Status> override;
     auto instance_metadata(std::span<const std::byte> frame) -> helm::oar::Status override;
     auto instance_secrets(const helm::oar::InstanceSecrets& secrets) -> helm::oar::Status override;
+    // A guest's login to one of its attachments (storage-vm-nvme task
+    // 17), kept for its NIC and served through instance metadata; failed
+    // without the metadata service.
+    auto storage_login(const helm::oar::StorageLogin& login) -> helm::oar::Status override;
     // set_storage_access() from helm; unsupported without a storage target.
     auto storage_access(const helm::oar::StorageAccessRequest& request)
         -> helm::oar::Status override;

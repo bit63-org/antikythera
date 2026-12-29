@@ -106,6 +106,7 @@ constexpr auto known_vendor_type(std::uint8_t raw) noexcept -> bool {
         case VendorType::storage_access:
         case VendorType::target_access:
         case VendorType::held_functions:
+        case VendorType::storage_login:
         case VendorType::frame_notice:
         case VendorType::stream_status:
         case VendorType::edge_group:

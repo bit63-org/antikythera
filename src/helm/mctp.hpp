@@ -289,6 +289,9 @@ enum class VendorType : std::uint8_t {
     // bluefield2-control-card task 12: what a role still serves for a VM,
     // asked by a helm restarted in place.
     held_functions = 0x2A,
+    // storage-vm-nvme task 17: a guest's logins to its NVMe/TCP and iSCSI
+    // attachments, served to it through its NIC's instance metadata.
+    storage_login = 0x2B,
     vpc_stream = 0x30,
     vtep_credential = 0x31,
     credential_revocations = 0x32,

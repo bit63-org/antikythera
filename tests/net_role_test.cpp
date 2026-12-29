@@ -2962,6 +2962,32 @@ BOOST_AUTO_TEST_CASE(helm_sets_a_nics_storage_target_ports,
     BOOST_TEST(!b.role->vswitch().storage_access(nic).any());
 }
 
+// storage-vm-nvme task 17: helm's logins for a NIC's guest are kept for
+// the NIC's metadata, and go with the NIC.
+BOOST_AUTO_TEST_CASE(helm_gives_a_nics_guest_its_storage_logins,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    using I = ak::proto::GuestBlockInterface;
+    One b;
+    const oar::TargetAccess tcp{.fn = oar::target_function_bit | 1,
+                                .interface = I::nvme_tcp,
+                                .name = "nqn.2026-12.org.bit63.kythira:host:vm-1",
+                                .secret = "DHHC-1:00:c2VjcmV0:"};
+    const oar::StorageLogin login{.fn = 0, .volume_id = 5, .access = tcp};
+    BOOST_TEST((b.role->storage_login(login) == Status::unknown_function));  // not a NIC yet
+    BOOST_REQUIRE((b.prepare(0, nic_a) == Status::ok));
+    BOOST_TEST((b.role->storage_login(login) == Status::ok));
+    auto view = b.role->metadata_view(nic_a);
+    BOOST_REQUIRE(view.logins != nullptr);
+    BOOST_REQUIRE(view.logins->contains(5));
+    BOOST_TEST(view.logins->at(5).find("dhchap-secret=DHHC-1:00:c2VjcmV0:\n") != std::string::npos);
+    BOOST_TEST((b.role->storage_login({.fn = 0, .volume_id = 5}) == Status::ok));  // removed
+    BOOST_TEST(b.role->metadata_view(nic_a).logins == nullptr);
+    BOOST_TEST((b.role->storage_login(login) == Status::ok));
+    BOOST_REQUIRE((b.role->clean_function(
+                       {.fn = 0, .action = ak::helm::CleaningAction::reset_nic_vf}) == Status::ok));
+    BOOST_TEST(b.role->metadata_view(nic_a).logins == nullptr);
+}
+
 BOOST_AUTO_TEST_CASE(a_network_role_enrolls_for_its_bulk_channel,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     One b;

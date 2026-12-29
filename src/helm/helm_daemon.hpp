@@ -596,6 +596,8 @@ struct DaemonStats {
     // The storage target on a BlueField-2 card (dpu-profiles task 8).
     std::uint64_t storage_access{0};          // a NIC's ports set on its net role
     std::uint64_t storage_access_refused{0};  // the role refused or did not answer
+    std::uint64_t storage_logins{0};          // a guest login put on or removed from a NIC
+    std::uint64_t storage_logins_refused{0};  // the role refused or did not answer
     // Host images (cold-start Requirement 2, server-provisioning task 4).
     std::uint64_t boot_images{0};          // assignments verified, newer and kept
     std::uint64_t boot_images_refused{0};  // stale, unsigned, unstorable, or no keeper
@@ -753,6 +755,13 @@ public:
     // calls run_once.
     auto set_storage_ports(VmId vm, std::uint8_t ports) -> void;
     [[nodiscard]] auto storage_ports(VmId vm) const -> std::uint8_t;
+    // The guest's half of those attachments (storage-vm-nvme task 17,
+    // Requirement 14.3): the logins helm drew for each (RouterConfig::
+    // on_storage_logins), sent to each of the VM's NICs on its net role
+    // (OarLink storage_login), which serves them through the NIC's
+    // instance metadata; a login that went is removed there. Sent with
+    // the ports, so again when a NIC is prepared or its role reconnects.
+    auto set_storage_logins(VmId vm, std::vector<GuestLogin> logins) -> void;
     // Holds the host and powers every slot off.
     auto shutdown() -> void;
 
@@ -1306,8 +1315,15 @@ private:
     struct StorageNic {
         VmId vm{0};
         std::uint8_t sent{0};
+        // The logins the role holds for the NIC, by volume: the
+        // credentials kept, so a new attachment of the same volume is a
+        // different object and is sent again.
+        std::map<VolumeId, std::shared_ptr<const TargetCredentials>> logins{};
     };
     std::map<VmId, std::uint8_t> _storage_ports;
+    std::map<VmId, std::vector<GuestLogin>> _storage_logins;
+    // Brings the logins `nic` holds on its role in line with its VM's.
+    auto update_storage_logins(SlotState& slot, oar::FunctionNumber fn, StorageNic& nic) -> void;
     std::map<std::pair<SlotNumber, oar::FunctionNumber>, StorageNic> _storage_nics;
     GroupUsageReporter _groups;
     SecurityUsageReporter _security_usage;

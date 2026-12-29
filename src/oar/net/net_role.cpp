@@ -574,6 +574,7 @@ auto NetRole::metadata_view(std::uint64_t nic_id) const -> MetadataView {
     MetadataView view;
     view.record = _metadata->find(nic_id);
     view.secrets = _metadata->secrets(nic_id);
+    view.logins = _metadata->logins(nic_id);
     if (view.record == nullptr) {
         return view;
     }
@@ -1075,6 +1076,29 @@ auto NetRole::instance_secrets(const oar::InstanceSecrets& secrets) -> oar::Stat
     }
     return _metadata->put_secrets(secrets.nic_id, std::move(kept)) ? oar::Status::ok
                                                                    : oar::Status::failed;
+}
+
+auto NetRole::storage_login(const oar::StorageLogin& login) -> oar::Status {
+    if (login.fn >= _slots.size() || !_slots[login.fn].nic) {
+        return oar::Status::unknown_function;
+    }
+    const auto nic = _slots[login.fn].nic->value;
+    if (!login.access) {
+        _metadata->remove_login(nic, login.volume_id);
+        return oar::Status::ok;
+    }
+    const auto& a = *login.access;
+    const bool nvme = a.interface == proto::GuestBlockInterface::nvme_tcp;
+    // The request is wiped after this returns; the text is the copy kept.
+    auto text = format_storage_login({.volume_id = login.volume_id,
+                                      .interface = nvme ? "nvme-tcp" : "iscsi",
+                                      .name = a.name,
+                                      .user = a.user,
+                                      .secret = a.secret,
+                                      .peer_user = a.peer_user,
+                                      .peer_secret = a.peer_secret});
+    return _metadata->put_login(nic, login.volume_id, std::move(text)) ? oar::Status::ok
+                                                                       : oar::Status::failed;
 }
 
 auto NetRole::group_membership(const oar::MembershipRequest& request)

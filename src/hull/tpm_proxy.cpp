@@ -132,6 +132,8 @@ TpmProxySession::TpmProxySession(int ctrl_fd, int backend_fd, TpmPolicy policy,
     // pump() never blocks hull's loop, whatever the caller handed in.
     (void)set_nonblocking(_ctrl);
     (void)set_nonblocking(_backend);
+    struct stat st{};
+    _backend_device = ::fstat(_backend, &st) == 0 && S_ISCHR(st.st_mode);
 }
 
 TpmProxySession::~TpmProxySession() {
@@ -310,6 +312,13 @@ auto TpmProxySession::pump_backend() -> bool {
         const auto have = _response.size();
         _response.resize(max_tpm_command);
         const auto n = ::read(_backend, _response.data() + have, max_tpm_command - have);
+        if (n == 0 && _backend_device) {
+            // A TPM device opened O_NONBLOCK answers 0, not EAGAIN, while
+            // the command is still running (tpm_common_read): the answer
+            // comes with POLLIN. Only a socket's 0 is the TPM going away.
+            _response.resize(have);
+            return true;
+        }
         if (n <= 0) {
             _response.resize(have);
             return n < 0 && (errno == EAGAIN || errno == EINTR);

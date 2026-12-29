@@ -497,6 +497,31 @@ BOOST_AUTO_TEST_CASE(commands_go_through_the_filter,
     BOOST_TEST(!vmm.session->pump());
 }
 
+// /dev/tpmrm0 opened O_NONBLOCK reads 0, not EAGAIN, while a command is
+// still running (harbor run 4: every VM's TPM died after its first
+// command). /dev/null reads 0 the same way.
+BOOST_AUTO_TEST_CASE(a_tpm_device_still_working_keeps_the_session,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    auto ctrl = pair();
+    auto data = pair();
+    const int device = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+    BOOST_TEST_REQUIRE(device >= 0);
+    ak::hull::TpmProxyStats stats;
+    ak::hull::TpmProxySession session{ctrl[1], device, helm_range, stats};
+    BOOST_TEST_REQUIRE(send_with_fd(ctrl[0], ctrl_request(TpmCtrl::set_datafd), data[1]));
+    ::close(data[1]);
+    BOOST_TEST_REQUIRE(session.pump());
+    BOOST_TEST_REQUIRE((read_exactly(ctrl[0], 4) == std::optional{be32(0)}));
+    const auto random = command(cc::get_random, {}, be16(4));
+    BOOST_TEST_REQUIRE(::write(data[0], random.data(), random.size()) ==
+                       static_cast<ssize_t>(random.size()));
+    BOOST_TEST(session.pump());  // forwarded; the device has no answer yet
+    BOOST_TEST(session.pump());
+    BOOST_TEST(stats.forwarded == 1U);
+    ::close(ctrl[0]);
+    ::close(data[0]);
+}
+
 BOOST_AUTO_TEST_CASE(anything_else_ends_the_session,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     {

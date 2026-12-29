@@ -664,7 +664,7 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
         return std::unexpected("oar-net's uplink is also the control port or the helm disk");
     }
     std::set<std::uint16_t> storage_vlans;
-    for (const auto& v : cfg.storage_vms) {
+    for (auto& v : cfg.storage_vms) {
         for (const auto& d : v.drives) {
             if (!functions.insert(d).second) {
                 return std::unexpected("a storage-vm-drive names a function already in use");
@@ -685,6 +685,13 @@ auto KvmConfigParser::finish() const -> std::expected<std::optional<KvmConfig>, 
                 return std::unexpected("two storage VMs on one VLAN");
             }
             net->storage_vlans.push_back({.number = v.number, .vlan = v.net.vlan});
+            // The first such storage VM serves the host's storage target
+            // (storage-vm-nvme task 17): oar-net carries guests' NVMe/TCP
+            // and iSCSI to its port, and it listens on the target address.
+            if (!net->storage_target_port) {
+                net->storage_target_port = net->storage_vlans.size();
+                v.target = true;
+            }
         }
     }
     // The service VM allow-list (Requirement 11.1, 11.3): functions of

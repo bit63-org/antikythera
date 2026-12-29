@@ -59,6 +59,7 @@ add_library(ak_oar_net
   oar/net/edge/frame_port.cpp
   oar/net/uplink_endpoint.cpp
   oar/net/control_port.cpp
+  oar/net/storage_vm_target.cpp
   oar/net/vfio_virtio_uplink.cpp
   oar/net/xdp.cpp
   oar/net/xdp_endpoint.cpp

@@ -21,8 +21,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
+#include <utility>
 
 #include "oar/net/uplink_endpoint.hpp"
 #include "oar/net/virtio_net.hpp"
@@ -55,6 +57,7 @@ struct ControlPortCounters {
     std::uint64_t dropped_too_long{0};   // no room for the tag
     std::uint64_t dropped_uplink{0};     // the uplink refused it
     std::uint64_t dropped_not_ready{0};  // the guest could not take it
+    std::uint64_t intercepted{0};        // the intercept took it
 };
 
 class ControlPort final : public FrameSink {
@@ -72,6 +75,12 @@ public:
     // dropped.
     auto attach(RxPort& function) noexcept -> void { _function = &function; }
 
+    // Sees each frame the guest sends before the uplink does; a frame it
+    // returns true for goes no further. The storage VM serving a kvm
+    // host's storage target uses it (storage_vm_target.hpp).
+    using Intercept = std::function<bool(std::span<const std::byte>)>;
+    auto set_intercept(Intercept intercept) -> void { _intercept = std::move(intercept); }
+
     // FrameSink: the guest's frames, tagged onto the uplink.
     auto transmit(const TxFrame& frame) -> void override;
 
@@ -84,6 +93,7 @@ private:
     UplinkEndpoint* _uplink;
     std::uint16_t _vid;
     RxPort* _function{nullptr};
+    Intercept _intercept;
     std::array<std::byte, 9216 + vlan_tag_size> _out{};
     ControlPortCounters _counters;
 };

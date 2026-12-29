@@ -190,6 +190,24 @@ BOOST_AUTO_TEST_CASE(guest_cannot_choose_a_vlan) {
     BOOST_TEST(control->counters().dropped_tagged == 2U);
 }
 
+BOOST_AUTO_TEST_CASE(an_intercept_sees_frames_first) {
+    // The storage VM serving the target (storage_vm_target.hpp): what the
+    // intercept takes never reaches the uplink; the rest still does.
+    std::size_t seen = 0;
+    control->set_intercept([&seen](std::span<const std::byte> f) {
+        ++seen;
+        return f[13] == std::byte{0x06};  // ARP
+    });
+    const Bytes arp = frame(0x0806);
+    const Bytes ip = frame(0x0800);
+    control->transmit({.source = {}, .frame = arp});
+    control->transmit({.source = {}, .frame = ip});
+    BOOST_TEST(seen == 2U);
+    BOOST_TEST(port->sent.size() == 1U);
+    BOOST_TEST(control->counters().intercepted == 1U);
+    BOOST_TEST(control->counters().to_wire == 1U);
+}
+
 BOOST_AUTO_TEST_CASE(uplink_refusal_is_counted) {
     port->refuse = true;
     const Bytes f = frame(0x0800);

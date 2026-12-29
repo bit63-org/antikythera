@@ -228,6 +228,7 @@
 #include "oar/net/credentials.hpp"
 #include "oar/net/lookup_cache.hpp"
 #include "oar/net/lookup_client.hpp"
+#include "oar/net/storage_vm_target.hpp"
 #include "oar/net/stream_applier.hpp"
 #include "oar/net/tunnel_peers.hpp"
 #include "oar/net/udp_endpoint.hpp"
@@ -312,6 +313,16 @@ struct NetRoleConfig {
     // (intercepted storage packets are then dropped and counted). Which
     // NIC reaches which port is set_storage_access()'s.
     int storage_tun_fd{-1};
+    // Or, on a kvm host, the storage VM that serves the target
+    // (storage-vm-nvme task 17, storage_vm_target.hpp): the gateway MAC
+    // it sees guests behind and its function's own MAC. The caller
+    // attaches that function and routes its frames through
+    // storage_vm_target()->from_storage_vm(). Not with storage_tun_fd.
+    struct StorageVm {
+        MacAddress gateway{};
+        MacAddress function{};
+    };
+    std::optional<StorageVm> storage_vm{};
     // The security groups' flow table: the role's flow budget and the
     // flow limit of NICs whose tracking entry names none
     // (vpc-security-groups Requirement 4.1; task 10 sizes the budget per
@@ -619,6 +630,8 @@ public:
     [[nodiscard]] auto metadata_aliases() noexcept -> AliasTable* { return _aliases.get(); }
     // The storage target's TUN endpoint; null without storage_tun_fd.
     [[nodiscard]] auto storage_tap() noexcept -> MetadataTap* { return _st_tap.get(); }
+    // The storage VM endpoint; null without NetRoleConfig::storage_vm.
+    [[nodiscard]] auto storage_vm_target() noexcept -> StorageVmTarget* { return _st_vm.get(); }
     // Lets function `fn`'s NIC reach the storage target on its
     // attachments' ports (none closes it). False if `fn` has no NIC; a
     // clean or a new prepare of `fn` closes it.
@@ -645,6 +658,7 @@ private:
     auto release(helm::oar::FunctionNumber fn, Slot& s) -> bool;
     auto start_metadata() -> std::expected<void, std::string>;
     auto start_storage() -> void;
+    auto start_storage_vm() -> void;
     // Whether a pending vpc_stream notice's VNI has reached its sequence.
     [[nodiscard]] auto notice_superseded(const proto::FrameNotice& n) const -> bool;
     // The lookup worker, on the bulk channel's stores, once that started.
@@ -733,6 +747,7 @@ private:
     std::unique_ptr<MetadataTap> _md_tap;
     std::unique_ptr<AliasTable> _st_aliases;
     std::unique_ptr<MetadataTap> _st_tap;
+    std::unique_ptr<StorageVmTarget> _st_vm;
     StreamApplier _streams;
     LookupCache _lookups;  // after _config, which sizes it
     RoleCounters _counters;

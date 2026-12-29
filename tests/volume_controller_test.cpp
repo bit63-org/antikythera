@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -28,6 +29,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <netinet/in.h>
@@ -751,6 +753,13 @@ BOOST_AUTO_TEST_CASE(storage_vm_controllers_map_only_their_windows) {
         auto client = vfu::Client::unix((root / "sock" / "fn-1" / "cntrl").native());
         client->send_version();
         BOOST_TEST_REQUIRE(!client->recv().is_error);
+        // SPDK calls the attach hook just after it answers the version, on
+        // its own thread, so the windows can land a moment after the reply.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while ((e->windows_of(1).empty() || e->stats().windows_mapped < 2U) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
         BOOST_TEST((e->windows_of(1) == std::vector<std::uint32_t>{1, 3}));
         BOOST_TEST(e->stats().windows_mapped == 2U);
         // Window 3, its first 2 MiB: in the record, so it maps.

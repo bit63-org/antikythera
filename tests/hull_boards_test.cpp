@@ -96,6 +96,12 @@ BOOST_AUTO_TEST_CASE(command_line_paths_and_limits,
                        "--storage-port", "20:/run/hull/boards/oar-net/storage-1.sock",
                        "--storage-port", "22:/run/hull/boards/oar-net/storage-3.sock"}),
                boost::test_tools::per_element());
+    // The storage VM serving the storage target (task 17).
+    wired.storage_target_port = 2;
+    const auto with_target = ak::hull::board_argv(wired, config);
+    BOOST_TEST((std::vector<std::string>{with_target.end() - 4, with_target.end() - 2}) ==
+                   (std::vector<std::string>{"--storage-target-port", "2"}),
+               boost::test_tools::per_element());
     // oar-blk takes neither.
     auto bare = blk_rule();
     bare.uplink = "x";

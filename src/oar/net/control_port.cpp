@@ -57,6 +57,10 @@ ControlPort::~ControlPort() {
 }
 
 auto ControlPort::transmit(const TxFrame& frame) -> void {
+    if (_intercept && _intercept(frame.frame)) {
+        ++_counters.intercepted;
+        return;
+    }
     if (frame.frame.size() >= eth_size) {
         const auto type = get16(frame.frame, macs_size);
         if (type == ethertype_vlan || type == ethertype_qinq) {

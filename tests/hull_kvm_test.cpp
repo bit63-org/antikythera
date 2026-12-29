@@ -1017,6 +1017,11 @@ BOOST_AUTO_TEST_CASE(several_storage_vms, *boost::unit_test::timeout(unit_timeou
     BOOST_TEST_REQUIRE((net->board == ak::proto::SoftwareBoard::oar_net));
     BOOST_TEST((net->storage_vlans ==
                 std::vector<ak::hull::BoardRule::StorageVlan>{{.number = 1, .vlan = 20}}));
+    // Its storage VM serves the host's storage target (task 17); the
+    // other storage VM, on a PCI function of its own, does not.
+    BOOST_TEST(net->storage_target_port.value_or(0) == 1U);
+    BOOST_TEST(k.storage_vms[0].target);
+    BOOST_TEST(!k.storage_vms[1].target);
     BOOST_TEST(refusal(with_storage("storage-vm 1 cpus 6-8 slot 9 functions 2\n"
                                     "storage-vm 2 cpus 9-11 slot 10 functions 1\n"
                                     "storage-vm-net 1 oar-net vlan 20\n"

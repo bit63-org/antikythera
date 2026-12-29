@@ -137,6 +137,16 @@ BOOST_AUTO_TEST_CASE(the_image_boots_with_its_command_line,
     BOOST_REQUIRE(back.has_value());
     BOOST_TEST(back->server_id.value_or(0) == 77U);
     BOOST_TEST((back->ips == rule.net.ips));
+    BOOST_TEST(!back->target);
+
+    // The storage VM serving the host's storage target (task 17).
+    rule.target = true;
+    const auto target = ak::hull::storage_vm_payload(rule, 77);
+    BOOST_TEST(target.cmdline.find(" ak.target=1 hugepages=1024") != std::string::npos);
+    const auto served = proto::parse_storage_vm_cmdline(target.cmdline);
+    BOOST_REQUIRE(served.has_value());
+    BOOST_TEST(served->target);
+    rule.target = false;
 
     // hull.conf's `blank-drives format` (harbor and the bench).
     rule.net.ips.clear();

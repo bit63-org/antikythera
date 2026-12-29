@@ -187,6 +187,10 @@ struct BoardRule {
         friend auto operator==(const StorageVlan&, const StorageVlan&) -> bool = default;
     };
     std::vector<StorageVlan> storage_vlans{};
+    // oar-net only. Set by finish(): which of storage_vlans (1-based)
+    // belongs to the storage VM serving the storage target, the first
+    // one (storage-vm-nvme task 17).
+    std::optional<std::size_t> storage_target_port{};
     // oar-net only, filled from sysfs by resolve_board_uplinks(): what
     // --uplink names (vfio:BDF, dpdk:BDF, or the netdev for xdp) and, for
     // a VFIO uplink, its IOMMU group, which the board's jail is given.
@@ -230,6 +234,10 @@ struct StorageVmRule {
     // volume store on a drive it finds without one (ak.format_blank)
     // instead of leaving it for the controller to assign.
     bool format_blank_drives{false};
+    // Set by finish() for the storage VM that serves the host's storage
+    // target (BoardRule::storage_target_port): ak.target=1 on its
+    // command line.
+    bool target{false};
     friend auto operator==(const StorageVmRule&, const StorageVmRule&) -> bool = default;
 };
 

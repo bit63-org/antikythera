@@ -44,6 +44,12 @@
 // reaches it only on the ports its attachments open. Without it guests'
 // storage packets are dropped.
 //
+// --storage-target-port N (storage-vm-nvme task 17, storage_vm_target.hpp)
+// is the kvm host's form: the storage VM on the Nth --storage-port serves
+// the target itself, and the role carries guests' packets to it and back
+// on that port, answering its neighbor lookups for the guests' aliases.
+// Not with --storage-target.
+//
 // --vtep is this board's underlay IPv6 address; the Vtep listens on it at
 // --port (6081) and sends from --source-ports sockets (0: the listening one)
 // so ECMP sees flows apart (udp_endpoint.hpp). --scope is the interface
@@ -448,6 +454,7 @@ constexpr std::string_view arg_control_function = "--control-function";
 constexpr std::string_view arg_control_mac = "--control-mac";
 constexpr std::string_view arg_control_addr = "--control-addr";
 constexpr std::string_view arg_storage_port = "--storage-port";
+constexpr std::string_view arg_storage_target_port = "--storage-target-port";
 constexpr std::string_view arg_guest_port = "--guest-port";
 constexpr std::string_view arg_guest_port_io = "--guest-port-io";
 constexpr std::size_t max_storage_ports = 8;  // hull's storage VMs
@@ -474,7 +481,7 @@ auto role_usage() -> int {
         "       [--xdp-underlay IFNAME | --uplink IFNAME|vfio:BDF|dpdk:BDF [--uplink-prefix N]\n"
         "        [--uplink-gateway ADDR]\n"
         "        [--control-vlan N --control-function SOCKET [--control-mac MAC]]\n"
-        "        [--storage-port VLAN:SOCKET ...]]\n"
+        "        [--storage-port VLAN:SOCKET ... [--storage-target-port N]]]\n"
         "       [--guest-port REP,vf|REP,virtio-net,PF[.VF]|REP,veth,[NS:]IF ...\n"
         "        [--guest-port-io automatic|packet|xdp]] [--storage-target NETNS]\n"
         "       [{} ADDR {} FILE {} FILE {} FILE [{} HOST:PORT ...]]\n"
@@ -601,6 +608,9 @@ struct RoleOptions {
     // --storage-port: a storage VM's network function on a VLAN of the
     // uplink (storage-vm-nvme task 5), served like the control port.
     std::vector<std::pair<std::uint16_t, std::string>> storage_ports;
+    // --storage-target-port: the storage port (1-based) whose storage VM
+    // serves the storage target (storage-vm-nvme task 17).
+    std::optional<std::size_t> storage_target_port;
     // --guest-port: guest NICs on card representors (dpu-profiles task 7).
     std::vector<net::GuestPortSpec> guest_ports;
     std::optional<net::edge::EdgeIo> guest_port_io;
@@ -737,6 +747,12 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
                 return std::nullopt;
             }
             o.storage_ports.emplace_back(static_cast<std::uint16_t>(*v), value.substr(colon + 1));
+        } else if (arg == arg_storage_target_port) {
+            auto v = parse_bounded(value, max_storage_ports);
+            if (!v || *v == 0) {
+                return std::nullopt;
+            }
+            o.storage_target_port = static_cast<std::size_t>(*v);
         } else if (arg == arg_guest_port) {
             auto spec = net::parse_guest_port_spec(value);
             if (!spec) {
@@ -842,6 +858,11 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
     }
     // Storage ports too, each on a VLAN of its own.
     if (!o.storage_ports.empty() && (!o.uplink || o.edge)) {
+        return std::nullopt;
+    }
+    // One storage target: the card's namespace or a storage VM.
+    if (o.storage_target_port &&
+        (*o.storage_target_port > o.storage_ports.size() || o.storage_target)) {
         return std::nullopt;
     }
     std::set<std::uint16_t> vlans;
@@ -1209,6 +1230,17 @@ auto run_role(const RoleOptions& opts) -> int {
         std::println(stderr, "{}: storage target in {}{}", role_log, *opts.storage_target,
                      tun->ipv6 ? "" : " (IPv4 only)");
     }
+    // A storage port's VM serving the target (storage-vm-nvme task 17):
+    // its port comes after the control port among the VLAN ports.
+    std::optional<net::NetRoleConfig::StorageVm> storage_vm;
+    ControlFunction* target_port = nullptr;
+    if (opts.storage_target_port) {
+        const std::size_t at = (opts.control_vlan ? 1U : 0U) + *opts.storage_target_port - 1;
+        target_port = vlan_ports[at].get();
+        storage_vm = net::NetRoleConfig::StorageVm{
+            .gateway = net::storage_gateway_mac(control_mac_for(*opts.vtep)),
+            .function = specs[at].mac};
+    }
     auto role = net::NetRole::create(
         {.vtep = *opts.vtep,
          .server_id = *opts.server_id,
@@ -1223,7 +1255,8 @@ auto run_role(const RoleOptions& opts) -> int {
          .mtu_grace = {},
          .clock = {},
          .metadata = metadata,
-         .storage_tun_fd = storage_tun},
+         .storage_tun_fd = storage_tun,
+         .storage_vm = storage_vm},
         raw,
         [verifier](std::span<const std::byte> msg, std::span<const std::byte, 64> sig,
                    std::uint16_t key_id) { return verifier->verify(msg, sig, key_id).has_value(); },
@@ -1231,6 +1264,14 @@ auto run_role(const RoleOptions& opts) -> int {
     if (!role) {
         std::println(stderr, "{}: {}", role_log, role.error());
         return EXIT_FAILURE;
+    }
+    if (target_port != nullptr) {
+        auto* target = (*role)->storage_vm_target();
+        target->attach(*target_port->function);
+        target_port->port->set_intercept(
+            [target](std::span<const std::byte> frame) { return target->from_storage_vm(frame); });
+        std::println(stderr, "{}: storage target in storage VM {}", role_log,
+                     *opts.storage_target_port);
     }
     if (opts.has_identity) {
         (*role)->set_identity(opts.identity);

@@ -346,8 +346,14 @@ auto NetRole::create(NetRoleConfig config, const std::vector<NetTransport*>& tra
     // MapUpdates and InstanceMetadata frames.
     role->_metadata =
         std::make_unique<MetadataStore>(role->_config.server_id, function_count, role->_verifier);
+    if (role->_config.storage_tun_fd >= 0 && role->_config.storage_vm) {
+        ::close(std::exchange(role->_config.storage_tun_fd, -1));
+        return std::unexpected("storage target: a TUN or a storage VM, not both");
+    }
     if (role->_config.storage_tun_fd >= 0) {
         role->start_storage();
+    } else if (role->_config.storage_vm) {
+        role->start_storage_vm();
     }
     if (role->_config.metadata) {
         if (auto r = role->start_metadata(); !r) {
@@ -516,6 +522,17 @@ auto NetRole::start_storage() -> void {
     _vswitch->set_storage_endpoint(_st_tap.get());
 }
 
+auto NetRole::start_storage_vm() -> void {
+    _st_aliases = std::make_unique<AliasTable>();
+    _st_vm = std::make_unique<StorageVmTarget>(
+        _config.storage_vm->gateway, _config.storage_vm->function, *_st_aliases,
+        [this](geneve::NicId nic, std::span<const std::byte> packet) {
+            return _vswitch->inject_storage(nic, packet);
+        },
+        _config.clock);
+    _vswitch->set_storage_endpoint(_st_vm.get());
+}
+
 auto NetRole::set_storage_access(oar::FunctionNumber fn, StorageAccess access) -> bool {
     if (fn >= _slots.size() || !_slots[fn].nic) {
         return false;
@@ -525,7 +542,7 @@ auto NetRole::set_storage_access(oar::FunctionNumber fn, StorageAccess access) -
 }
 
 auto NetRole::storage_access(const oar::StorageAccessRequest& request) -> oar::Status {
-    if (!_st_tap) {
+    if (!_st_tap && !_st_vm) {
         return oar::Status::unsupported;
     }
     const StorageAccess access{.iscsi = request.allows(oar::StoragePort::iscsi),

@@ -126,6 +126,10 @@ auto board_argv(const BoardRule& rule, const BoardLaunchConfig& config)
             argv.push_back(
                 std::format("{}:{}", s.vlan, board_storage_socket(config.dir, s.number).native()));
         }
+        if (rule.storage_target_port) {
+            argv.emplace_back("--storage-target-port");
+            argv.push_back(std::to_string(*rule.storage_target_port));
+        }
     }
     argv.insert(argv.end(), rule.args.begin(), rule.args.end());
     return argv;

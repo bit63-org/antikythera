@@ -144,7 +144,31 @@ TpmProxySession::~TpmProxySession() {
 }
 
 auto TpmProxySession::pump() -> bool {
-    return pump_ctrl() && pump_data() && pump_backend();
+    const auto ended = [this](std::uint64_t& where) {
+        ++where;
+        _stats->last_errno = errno;
+        return false;
+    };
+    if (!pump_ctrl()) {
+        return ended(_stats->ended_control);
+    }
+    if (!pump_data()) {
+        return ended(_stats->ended_data);
+    }
+    if (!pump_backend()) {
+        return ended(_stats->ended_backend);
+    }
+    return true;
+}
+
+auto describe(const TpmProxyStats& s) -> std::string {
+    return std::to_string(s.sessions) + " session(s), " + std::to_string(s.control) + " control, " +
+           std::to_string(s.forwarded) + " forwarded, " + std::to_string(s.refused) + " refused, " +
+           std::to_string(s.absorbed) + " absorbed; ended by control " +
+           std::to_string(s.ended_control) + ", data " + std::to_string(s.ended_data) + ", TPM " +
+           std::to_string(s.ended_backend) +
+           (s.last_errno != 0 ? std::string{", last "} + std::strerror(s.last_errno)
+                              : std::string{});
 }
 
 auto TpmProxySession::pump_ctrl() -> bool {

@@ -243,7 +243,8 @@ enum class ServiceVmLostReason : std::uint8_t {
 struct ServiceVmLost {
     proto::ServiceKind service{proto::ServiceKind::khold};
     ServiceVmLostReason reason{ServiceVmLostReason::exited};
-    int wait_status{0};  // the VMM's, or -errno if it could not be reaped
+    int wait_status{0};                // the VMM's, or -errno if it could not be reaped
+    std::optional<TpmProxyStats> tpm;  // its TPM proxy's, if it had one
 };
 using ServiceVmEvent = std::variant<ServiceVmUp, ServiceVmLost>;
 

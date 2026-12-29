@@ -135,8 +135,10 @@ struct Harness {
 
 BOOST_AUTO_TEST_CASE(a_lost_service_vm_is_a_host_fault,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
-    const auto f = ak::hull::service_vm_fault(ServiceVmLost{
-        .service = Kind::s3_storage, .reason = ServiceVmLostReason::fenced, .wait_status = 9});
+    const auto f = ak::hull::service_vm_fault(ServiceVmLost{.service = Kind::s3_storage,
+                                                            .reason = ServiceVmLostReason::fenced,
+                                                            .wait_status = 9,
+                                                            .tpm = std::nullopt});
     BOOST_TEST(f.code == mb::FaultCode::device_lost);
     BOOST_TEST(f.slot == mb::no_slot);
     BOOST_TEST(f.detail == 0x5356'0202'0000'0009ULL);

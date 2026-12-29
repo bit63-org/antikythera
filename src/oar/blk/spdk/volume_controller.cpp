@@ -94,7 +94,10 @@ struct VolumeController::Impl {
     spdk_nvmf_tgt* target{nullptr};
     spdk_nvmf_subsystem* subsystem{nullptr};
     spdk_nvme_transport_id trid{};
-    bool listening{false};  // the target listens on trid for this controller
+    bool listening{false};                        // the target listens on trid for this controller
+    std::optional<spdk_nvme_transport_id> trid2;  // ControllerParams::also_listen
+    bool listening2{false};
+    bool second_added{false};  // add_listener has been asked for trid2
     std::optional<AttachKey> host_key;
     std::optional<AttachKey> ctrlr_key;
     std::move_only_function<void(Created)> created;
@@ -102,6 +105,9 @@ struct VolumeController::Impl {
     std::unique_ptr<VolumeController> self;  // held while create/destroy runs
 
     static auto add_host(Impl& impl, std::string_view volume_id, const HostAccess& host) -> int;
+    // The subsystem's listeners in turn (trid, then trid2), then start.
+    static auto add_listener(Impl& impl, bool second) -> void;
+    static auto start(Impl& impl) -> void;
 
     // Undoes what create() got to, then reports `why`.
     static auto fail(std::unique_ptr<VolumeController> c, ControllerFailure why) -> void {
@@ -126,6 +132,11 @@ struct VolumeController::Impl {
             static_cast<void>(spdk_nvmf_subsystem_remove_listener(impl.subsystem, &impl.trid));
             static_cast<void>(spdk_nvmf_tgt_stop_listen(impl.target, &impl.trid));
             impl.listening = false;
+        }
+        if (impl.listening2) {
+            static_cast<void>(spdk_nvmf_subsystem_remove_listener(impl.subsystem, &*impl.trid2));
+            static_cast<void>(spdk_nvmf_tgt_stop_listen(impl.target, &*impl.trid2));
+            impl.listening2 = false;
         }
         if (impl.subsystem == nullptr) {
             then();
@@ -236,6 +247,15 @@ auto VolumeController::create(const ControllerParams& params,
         done(std::unexpected(ok.error()));
         return;
     }
+    if (!params.also_listen.empty()) {
+        spdk_nvme_transport_id t2{};
+        if (spdk_nvme_transport_id_parse(&t2, params.also_listen.c_str()) != 0 ||
+            t2.trtype != SPDK_NVME_TRANSPORT_TCP || impl.trid.trtype != SPDK_NVME_TRANSPORT_TCP) {
+            done(failure(Kind::bad_listen));
+            return;
+        }
+        impl.trid2 = t2;
+    }
     impl.target = spdk_nvmf_get_tgt(nullptr);
     if (impl.target == nullptr) {
         done(failure(Kind::no_target));
@@ -303,35 +323,53 @@ auto VolumeController::create(const ControllerParams& params,
         return;
     }
     impl.listening = true;
+    if (impl.trid2) {
+        if (const int rc = spdk_nvmf_tgt_listen_ext(impl.target, &*impl.trid2, &lopts); rc != 0) {
+            Impl::fail(std::move(c), {.kind = Kind::listen_failed, .rc = rc});
+            return;
+        }
+        impl.listening2 = true;
+    }
     impl.self = std::move(c);
-    spdk_nvmf_subsystem_add_listener(
-        impl.subsystem, &impl.trid,
-        [](void* arg, int status) {
-            auto* i = static_cast<Impl*>(arg);
-            auto me = std::move(i->self);
-            if (status != 0) {
-                Impl::fail(std::move(me), {.kind = Kind::listen_failed, .rc = status});
+    Impl::add_listener(impl, false);
+}
+
+auto VolumeController::Impl::add_listener(Impl& impl, bool second) -> void {
+    // Each listener's callback adds the next, the last starts the subsystem.
+    spdk_nvmf_tgt_subsystem_listen_done_fn added = [](void* arg, int status) {
+        auto* i = static_cast<Impl*>(arg);
+        if (status != 0) {
+            Impl::fail(std::move(i->self), {.kind = Kind::listen_failed, .rc = status});
+            return;
+        }
+        if (i->trid2 && !i->second_added) {
+            i->second_added = true;
+            Impl::add_listener(*i, true);
+            return;
+        }
+        Impl::start(*i);
+    };
+    spdk_nvmf_subsystem_add_listener(impl.subsystem, second ? &*impl.trid2 : &impl.trid, added,
+                                     &impl);
+}
+
+auto VolumeController::Impl::start(Impl& impl) -> void {
+    const int rc = spdk_nvmf_subsystem_start(
+        impl.subsystem,
+        [](spdk_nvmf_subsystem* /*s*/, void* arg2, int st) {
+            auto* j = static_cast<Impl*>(arg2);
+            auto c2 = std::move(j->self);
+            if (st != 0) {
+                Impl::fail(std::move(c2), {.kind = Kind::start_failed, .rc = st});
                 return;
             }
-            i->self = std::move(me);
-            const int rc = spdk_nvmf_subsystem_start(
-                i->subsystem,
-                [](spdk_nvmf_subsystem* /*s*/, void* arg2, int st) {
-                    auto* j = static_cast<Impl*>(arg2);
-                    auto c2 = std::move(j->self);
-                    if (st != 0) {
-                        Impl::fail(std::move(c2), {.kind = Kind::start_failed, .rc = st});
-                        return;
-                    }
-                    auto done2 = std::move(j->created);
-                    done2(std::move(c2));
-                },
-                i);
-            if (rc != 0) {
-                Impl::fail(std::move(i->self), {.kind = Kind::start_failed, .rc = rc});
-            }
+            auto done2 = std::move(j->created);
+            done2(std::move(c2));
         },
         &impl);
+    if (rc != 0) {
+        Impl::fail(std::move(impl.self), {.kind = Kind::start_failed, .rc = rc});
+    }
 }
 
 auto VolumeController::destroy(std::unique_ptr<VolumeController> controller,

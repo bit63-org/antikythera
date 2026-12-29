@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -96,8 +97,24 @@ auto guest_access() -> sb::HostAccess {
     return {.host_nqn = std::string{guest_nqn}, .secret = std::string{secret_a}};
 }
 
-auto listen_on(int port) -> std::string {
-    return "trtype:TCP adrfam:IPv4 traddr:127.0.0.1 trsvcid:" + std::to_string(port);
+auto listen_on(int port, std::string_view address = "127.0.0.1") -> std::string {
+    const bool v6 = address.find(':') != std::string_view::npos;
+    return std::format("trtype:TCP adrfam:{} traddr:{} trsvcid:{}", v6 ? "IPv6" : "IPv4", address,
+                       port);
+}
+
+// True if this machine can listen on ::1 (some CI sandboxes have no IPv6).
+auto have_ipv6_loopback() -> bool {
+    const int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_in6 a{};
+    a.sin6_family = AF_INET6;
+    a.sin6_addr = in6addr_loopback;
+    const bool ok = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+    ::close(fd);
+    return ok;
 }
 
 constexpr std::string_view config = R"({"subsystems": [
@@ -198,7 +215,8 @@ struct Volume {
     std::unique_ptr<sb::VolumeController> controller;
     int port{0};
 
-    Volume(char last, bool read_only, std::optional<sb::HostAccess> host = guest_access())
+    Volume(char last, bool read_only, std::optional<sb::HostAccess> host = guest_access(),
+           std::string_view also_on = {})
         : id{volume_id(last)}, bdev{"ak-" + id}, port{free_port()} {
         auto mem = std::make_unique<MemoryBackend>(blocks * bs);
         backend = mem.get();
@@ -224,6 +242,7 @@ struct Volume {
         auto c = create({.volume_id = id,
                          .bdev_name = bdev,
                          .listen = listen_on(port),
+                         .also_listen = also_on.empty() ? std::string{} : listen_on(port, also_on),
                          .host = std::move(host)});
         BOOST_REQUIRE_MESSAGE(c.has_value(),
                               "create: " << (c ? "" : sb::to_string(c.error().kind)));
@@ -271,6 +290,7 @@ struct Host {
         std::string_view host_nqn{guest_nqn};
         std::string_view secret{secret_a};
         std::string_view ctrlr_secret{};
+        std::string_view address{"127.0.0.1"};  // the listener's
     };
     std::optional<sb::AttachKey> key;
     std::optional<sb::AttachKey> ctrlr_key;
@@ -283,7 +303,7 @@ struct Host {
     // Connects to `port` with `creds`; false if it could not.
     auto connect(int port, std::string_view nqn, const Credentials& creds) -> bool {
         spdk_nvme_transport_id trid{};
-        const std::string s = listen_on(port) + " subnqn:" + std::string{nqn};
+        const std::string s = listen_on(port, creds.address) + " subnqn:" + std::string{nqn};
         if (spdk_nvme_transport_id_parse(&trid, s.c_str()) != 0) {
             return false;
         }
@@ -562,6 +582,42 @@ BOOST_AUTO_TEST_CASE(only_the_attachments_host_with_its_secret_connects) {
     BOOST_TEST_REQUIRE(h.connect(v.port, v.controller->nqn()));
     DmaBuffer buf{bs};
     BOOST_TEST(h.io(false, 0, 1, buf.p).ok());
+}
+
+// Task 17: the storage target answers on its IPv6 address too, with the
+// same host and secret; here a second loopback address stands in for it,
+// and ::1 where the machine has IPv6.
+BOOST_AUTO_TEST_CASE(a_second_listener_takes_the_same_host) {
+    BOOST_TEST_REQUIRE(app().ok());
+    const auto kind = [](const sb::ControllerParams& p) {
+        auto c = Volume::create(p);
+        return std::string{c ? "created" : sb::to_string(c.error().kind)};
+    };
+    BOOST_TEST(kind({.volume_id = volume_id('9'),
+                     .bdev_name = "x",
+                     .listen = listen_on(free_port()),
+                     .also_listen = "trtype:VFIOUSER traddr:/tmp/x",
+                     .host = guest_access()}) == "bad_listen");
+    for (const std::string_view second : {std::string_view{"127.0.0.2"}, std::string_view{"::1"}}) {
+        if (second == "::1" && !have_ipv6_loopback()) {
+            BOOST_TEST_MESSAGE("no IPv6 loopback: the ::1 case is skipped");
+            continue;
+        }
+        Volume v{'a', false, guest_access(), second};
+        {
+            Host first;
+            BOOST_TEST_REQUIRE(first.connect(v.port, v.controller->nqn()));
+        }
+        {
+            Host wrong;
+            BOOST_TEST(!wrong.connect(v.port, v.controller->nqn(),
+                                      {.secret = secret_b, .address = second}));
+        }
+        Host h;
+        BOOST_TEST_REQUIRE(h.connect(v.port, v.controller->nqn(), {.address = second}));
+        DmaBuffer buf{bs};
+        BOOST_TEST(h.io(false, 0, 1, buf.p).ok());
+    }
 }
 
 BOOST_AUTO_TEST_CASE(bidirectional_authentication_checks_the_controller_too) {

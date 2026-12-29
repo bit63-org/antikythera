@@ -12,7 +12,7 @@
 //                 [--server-id N --controller-key ID:HEX [--controller-key ID:HEX ...]
 //                  --storage-ca FILE --storage-key FILE --storage-cert FILE]
 //                 [--image-cache DIR [--image-cache-bytes N] --image-store ID=PATH ...]
-//                 [--targets N --target-address IPV4]
+//                 [--targets N --target-address IPV4 [--target-address6 IPV6]]
 //
 // --spdk-config is SPDK's JSON configuration: it attaches the drives
 // (bdev_nvme_attach_controller over the passed-through NVMe functions)
@@ -52,7 +52,8 @@
 // or credentials (a gap noted in tasks.md).
 //
 // Target functions (task 17): --targets N with --target-address serves
-// NVMe/TCP and iSCSI attachments on that address (storage_role.hpp).
+// NVMe/TCP and iSCSI attachments on that address (storage_role.hpp), and
+// on --target-address6 too when it is given.
 //
 //   ak-storage-vm --boot [--cmdline FILE] [--pci-root DIR]
 //
@@ -74,10 +75,11 @@
 // ak.server_id, and controller keys and a storage CA compiled into the
 // image (storage_vm_trust.hpp), the role takes network volumes, its
 // storage key made fresh under /run each boot and enrolled through helm.
-// The interface also holds the storage target address (169.254.169.252,
-// and fd00:ec2::252 where the kernel has IPv6), on which the role offers
-// storage_vm_targets target functions; without a storage network it
-// offers none.
+// With ak.target=1 the interface also holds the storage target address
+// (169.254.169.252, and fd00:ec2::252 where the kernel has IPv6) with the
+// guest alias prefixes routed on-link (storage_vm_net.hpp), and the role
+// offers storage_vm_targets target functions on both addresses; without
+// it, or without a storage network, it offers none.
 //
 // SIGINT or SIGTERM: every function is cleaned (controllers stopped, keys
 // wiped), the stores are unloaded, then SPDK stops.
@@ -170,6 +172,7 @@ struct Options {
     std::map<std::uint16_t, std::string> image_stores;
     std::uint16_t targets{0};
     std::string target_address;
+    std::string target_address6;
 };
 
 constexpr std::string_view boot_reactor_mask = "0x2";  // vCPU 1
@@ -189,7 +192,7 @@ auto usage() -> int {
                  "       [--server-id N --controller-key ID:HEX [...] --storage-ca FILE\n"
                  "        --storage-key FILE --storage-cert FILE]\n"
                  "       [--image-cache DIR [--image-cache-bytes N] --image-store ID=PATH ...]\n"
-                 "       [--targets N --target-address IPV4]\n"
+                 "       [--targets N --target-address IPV4 [--target-address6 IPV6]]\n"
                  "   or: {} --boot [--cmdline FILE] [--pci-root DIR]",
                  log_name, log_name);
     return exit_usage;
@@ -283,6 +286,8 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             o.targets = static_cast<std::uint16_t>(*n);
         } else if (arg == "--target-address") {
             o.target_address = value;
+        } else if (arg == "--target-address6") {
+            o.target_address6 = value;
         } else if (arg == "--image-cache") {
             o.image_cache = value;
         } else if (arg == "--image-cache-bytes") {
@@ -315,8 +320,9 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
     if (o.image_stores.empty() != o.image_cache.empty()) {
         return std::nullopt;  // both or neither
     }
-    if ((o.targets == 0) != o.target_address.empty()) {
-        return std::nullopt;  // both or neither
+    if ((o.targets == 0) != o.target_address.empty() ||
+        (!o.target_address6.empty() && o.targets == 0)) {
+        return std::nullopt;  // both or neither, and IPv6 only beside them
     }
     if (o.boot) {
         if (any_network || !o.image_cache.empty() || o.targets != 0) {
@@ -411,17 +417,24 @@ auto boot(Options& o) -> std::expected<void, std::string> {
         }
         std::println(stderr, "{}: storage network on {}{}", log_name, *ifname,
                      addrs.empty() ? std::string{", addresses from router advertisements"} : addrs);
-        // The storage target (task 17), on the same interface.
-        const std::array target{proto::storage_target_ip};
-        if (auto t = ak::oar::blk::configure_storage_network(*ifname, target); !t) {
-            return std::unexpected("storage target address: " + t.error());
+        // The storage target (task 17), on the same interface, when hull
+        // names this storage VM as the host's (ak.target=1).
+        if (b->target) {
+            auto t = ak::oar::blk::configure_storage_target(*ifname);
+            if (!t) {
+                return std::unexpected("storage target address: " + t.error());
+            }
+            o.targets = proto::storage_vm_targets;
+            o.target_address = std::string{proto::storage_target_ip_text};
+            if (t->ipv6) {
+                o.target_address6 = std::string{proto::storage_target_ip6_text};
+            }
+            std::println(
+                stderr, "{}: storage target {}{}, {} target function(s)", log_name,
+                proto::storage_target_ip_text,
+                t->ipv6 ? std::format(" and {}", proto::storage_target_ip6_text) : std::string{},
+                o.targets);
         }
-        const std::array target6{proto::storage_target_ip6};
-        const bool v6 = ak::oar::blk::configure_storage_network(*ifname, target6).has_value();
-        o.targets = proto::storage_vm_targets;
-        o.target_address = std::string{proto::storage_target_ip_text};
-        std::println(stderr, "{}: storage target {}{}, {} target function(s)", log_name,
-                     proto::storage_target_ip_text, v6 ? " and fd00:ec2::252" : "", o.targets);
     } else if (!b->ips.empty()) {
         return std::unexpected(std::string{"storage network: no single Ethernet interface"});
     } else {
@@ -707,7 +720,8 @@ auto control(Context& ctx, spdk_thread* app) -> void {
              .identity = identity ? &*identity : nullptr,
              .images = images.sources,
              .targets = o.targets,
-             .target_address = o.target_address},
+             .target_address = o.target_address,
+             .target_address6 = o.target_address6},
             app);
         const int listener = service ? listen_sideband(o.sideband_unix) : -1;
         if (service) {

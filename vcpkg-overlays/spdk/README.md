@@ -65,6 +65,11 @@ iSCSI target.
   asserted; both now fail with `EINVAL` (the storage-vm-nvme virtio-blk
   option). A device stopped on its own thread stops its ring poller at
   once, before the device is freed.
+- **Patch `0009`:** ours, not upstream: a portal group made through
+  `spdk/iscsi_target.h` can listen on more than one address
+  (`spdk_iscsi_target_add_portal_group_hosts`), so the storage target
+  answers guests on its IPv4 and IPv6 addresses (storage-vm-nvme task
+  17) with one target node per attachment.
 - **Options:** `configure-options.cmake`, shared with
   `.github/scripts/build-spdk.sh`. Everything that needs hardware or
   libraries the storage VM does not have is off (RDMA, FC, io_uring, Ceph,
@@ -88,5 +93,5 @@ portfile carries no antikythera copyright notice.
 
 To bump SPDK, change the three `*_REF` lines together (DPDK and ISA-L to
 the commits the new release's tree pins), set `version-string`, check
-whether patches `0001`, `0002`, `0004` and `0005` are upstream, refresh `0003`, `0007` and `0008`, and re-run
+whether patches `0001`, `0002`, `0004` and `0005` are upstream, refresh `0003` and `0006` to `0009`, and re-run
 `.github/scripts/build-spdk.sh` and `spdk_link_test`.

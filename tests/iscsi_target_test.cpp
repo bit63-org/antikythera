@@ -31,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <openssl/evp.h>
@@ -345,17 +346,27 @@ struct ScsiResult {
 
 class Initiator {
 public:
-    explicit Initiator(std::uint16_t port) : _fd{::socket(AF_INET, SOCK_STREAM, 0)} {
+    // Connects to `host` (an IPv4 or IPv6 address) at `port`.
+    explicit Initiator(std::uint16_t port, const std::string& host = "127.0.0.1")
+        : _fd{::socket(host.find(':') == std::string::npos ? AF_INET : AF_INET6, SOCK_STREAM, 0)} {
         BOOST_REQUIRE(_fd >= 0);
         timeval tv{.tv_sec = 10, .tv_usec = 0};
         ::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         int one = 1;
         ::setsockopt(_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_port = htons(port);
-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        _connected = ::connect(_fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+        if (host.find(':') == std::string::npos) {
+            sockaddr_in a{};
+            a.sin_family = AF_INET;
+            a.sin_port = htons(port);
+            BOOST_REQUIRE(::inet_pton(AF_INET, host.c_str(), &a.sin_addr) == 1);
+            _connected = ::connect(_fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+        } else {
+            sockaddr_in6 a{};
+            a.sin6_family = AF_INET6;
+            a.sin6_port = htons(port);
+            BOOST_REQUIRE(::inet_pton(AF_INET6, host.c_str(), &a.sin6_addr) == 1);
+            _connected = ::connect(_fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+        }
     }
     Initiator(const Initiator&) = delete;
     auto operator=(const Initiator&) -> Initiator& = delete;
@@ -734,6 +745,57 @@ BOOST_AUTO_TEST_CASE(the_attachments_initiator_logs_in_and_data_round_trips) {
     // Through the AK bdev: the backend holds ciphertext, not the data.
     const std::span<const std::byte> stored{v.backend->data.data() + std::size_t{7} * bs, bs};
     BOOST_TEST(!std::ranges::equal(stored, std::as_bytes(std::span{out})));
+}
+
+// Task 17 (SPDK patch 0009): one portal group listens on the storage
+// target's IPv4 and IPv6 addresses; a second loopback address stands in
+// for the IPv6 one, and ::1 too where the machine has IPv6.
+BOOST_AUTO_TEST_CASE(one_portal_listens_on_every_address) {
+    BOOST_TEST_REQUIRE(app().ok());
+    std::vector<std::string> more{"127.0.0.2"};
+    bool v6 = false;
+    if (const int fd = ::socket(AF_INET6, SOCK_STREAM, 0); fd >= 0) {
+        sockaddr_in6 a{};
+        a.sin6_family = AF_INET6;
+        a.sin6_addr = in6addr_loopback;
+        v6 = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+        ::close(fd);
+    }
+    if (v6) {
+        more.emplace_back("[::1]");
+    } else {
+        BOOST_TEST_MESSAGE("no IPv6 loopback: the ::1 case is skipped");
+    }
+    const auto port = free_port();
+    std::unique_ptr<sb::IscsiPortal> both;
+    app().run([&] {
+        auto p = sb::IscsiPortal::create(
+            {.tag = 2, .host = "127.0.0.1", .port = port, .more_hosts = more});
+        if (p) {
+            both = std::move(*p);
+        }
+    });
+    BOOST_TEST_REQUIRE(both != nullptr);
+    auto t = create_target({.volume_id = volume_id('8'),
+                            .bdev_name = "x",
+                            .portal_tag = 2,
+                            .tag = 8,
+                            .initiator = access()});
+    // No bdev "x": the target node is refused, but the portals listen.
+    BOOST_TEST(!t.has_value());
+    for (const std::string& host : {std::string{"127.0.0.1"}, std::string{"127.0.0.2"},
+                                    std::string{v6 ? "::1" : "127.0.0.1"}}) {
+        Initiator i{port, host};
+        BOOST_TEST(i.connected(), "connect to " << host);
+    }
+    // A bad address leaves nothing behind: tag 3 is free afterwards.
+    sb::IscsiPortal::Created bad = std::unexpected(sb::IscsiFailure{});
+    app().run([&] {
+        bad = sb::IscsiPortal::create(
+            {.tag = 3, .host = "127.0.0.1", .port = free_port(), .more_hosts = {""}});
+    });
+    BOOST_TEST((!bad && bad.error().kind == sb::IscsiFailure::Kind::bad_params));
+    app().run([&] { both.reset(); });
 }
 
 BOOST_AUTO_TEST_CASE(only_the_attachments_initiator_with_its_secret_logs_in) {

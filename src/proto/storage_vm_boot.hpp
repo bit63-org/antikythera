@@ -30,6 +30,13 @@
 //                      drive with a store is loaded as without it, so a
 //                      restart keeps its volumes. hull.conf's storage-vm
 //                      `blank-drives format`
+//   ak.target=1        optional (task 17): this storage VM serves the
+//                      host's storage target (NVMe/TCP and iSCSI target
+//                      functions). oar-net hands guests' target traffic
+//                      to one storage VM only, the one hull names in its
+//                      --storage-target-port, so hull sets this on that
+//                      one and no other; without it the storage VM offers
+//                      no target functions.
 //   hugepages=P        the kernel's own: 2 MiB pages for SPDK, half of
 //                      the storage VM's memory
 //
@@ -96,6 +103,7 @@ inline constexpr StorageVmIp storage_target_ip6{
     .prefix = 128,
     .gateway = {}};
 inline constexpr std::string_view storage_target_ip_text = "169.254.169.252";
+inline constexpr std::string_view storage_target_ip6_text = "fd00:ec2::252";
 // Target functions a storage VM offers (oar::target_function_bit | t).
 inline constexpr std::uint16_t storage_vm_targets = 64;
 
@@ -107,6 +115,7 @@ struct StorageVmBoot {
     std::optional<std::uint64_t> server_id{};
     std::vector<StorageVmIp> ips{};  // at most one per family
     bool format_blank{false};
+    bool target{false};  // ak.target=1
     friend auto operator==(const StorageVmBoot&, const StorageVmBoot&) -> bool = default;
 };
 
@@ -216,6 +225,9 @@ struct SidebandAddress {
     }
     if (boot.format_blank) {
         line += " ak.format_blank=1";
+    }
+    if (boot.target) {
+        line += " ak.target=1";
     }
     line += std::format(" hugepages={}", storage_vm_hugepages(memory_mib));
     return line;
@@ -328,6 +340,11 @@ namespace detail {
                 return std::unexpected(std::format("ak.gw={}: bad or repeated", value));
             }
             gateways.emplace_back(*family, gw);
+        } else if (key == "ak.target" && !boot.target) {
+            if (value != "1") {
+                return std::unexpected(std::string{"ak.target is 1"});
+            }
+            boot.target = true;
         } else {
             return std::unexpected(std::format("{}: unknown or repeated", key));
         }

@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "oar/blk/spdk/volume_controller.hpp"
 
@@ -84,12 +85,17 @@ auto to_string(IscsiFailure::Kind k) noexcept -> const char* {
 }
 
 auto IscsiPortal::create(IscsiPortalParams params) -> Created {
-    if (params.tag <= 0 || params.host.empty() || params.port == 0) {
+    if (params.tag <= 0 || params.host.empty() || params.port == 0 ||
+        std::ranges::any_of(params.more_hosts, &std::string::empty)) {
         return failure(Kind::bad_params);
     }
     const std::string port = std::to_string(params.port);
-    const int rc =
-        spdk_iscsi_target_add_portal_group(params.tag, params.host.c_str(), port.c_str());
+    std::vector<const char*> hosts{params.host.c_str()};
+    for (const auto& h : params.more_hosts) {
+        hosts.push_back(h.c_str());
+    }
+    const int rc = spdk_iscsi_target_add_portal_group_hosts(params.tag, hosts.data(), hosts.size(),
+                                                            port.c_str());
     if (rc == -EEXIST) {
         return failure(Kind::exists);
     }

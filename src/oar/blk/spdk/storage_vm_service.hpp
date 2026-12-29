@@ -77,6 +77,7 @@ struct StorageVmServiceConfig {
     // NVMe/TCP transport is added beside vfio-user's.
     std::uint16_t targets{0};
     std::string target_address{};
+    std::string target_address6{};  // the IPv6 one too, or empty
 };
 
 class StorageVmService {

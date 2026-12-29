@@ -50,12 +50,14 @@
 #include <string>
 #include <string_view>
 
+#include "proto/storage_target.hpp"
+
 struct spdk_nvmf_subsystem;
 
 namespace ak::oar::blk::spdk {
 
 inline constexpr std::string_view volume_model = "Kythira Block Volume";
-inline constexpr std::string_view volume_nqn_prefix = "nqn.2026-12.org.bit63.kythira:";
+inline constexpr std::string_view volume_nqn_prefix = proto::storage_volume_nqn_prefix;
 
 // `vol-` and 17 lowercase hex digits.
 [[nodiscard]] auto is_volume_id(std::string_view id) noexcept -> bool;
@@ -76,6 +78,9 @@ struct ControllerParams {
     std::string volume_id;  // is_volume_id()
     std::string bdev_name;  // the volume's AK bdev
     std::string listen;     // an SPDK transport ID string
+    // A second TCP listener, or empty: the storage target's IPv6 address
+    // beside its IPv4 one (task 17), with the same host and secrets.
+    std::string also_listen{};
     // None: any host (the listener is a private socket). Required on a
     // TCP listener, which anything on the network can reach.
     std::optional<HostAccess> host{};

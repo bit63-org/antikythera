@@ -10,20 +10,26 @@
 #define BOOST_TEST_MODULE guest_port_test
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "ed25519_test_support.hpp"
 #include "hull/signature_verifier.hpp"
 #include "net_frames.hpp"
+#include "oar/net/control_port.hpp"
 #include "oar/net/guest_port.hpp"
 #include "oar/net/net_role.hpp"
+#include "oar/net/uplink_endpoint.hpp"
 #include "proto/map_update.hpp"
 #include "test_support.hpp"
 
@@ -376,6 +382,83 @@ BOOST_AUTO_TEST_CASE(a_guest_port_bounds_what_it_delivers) {
     BOOST_TEST(raw->sent.empty());  // queued until flushed
     port.flush();
     BOOST_TEST(raw->sent.size() == 1U);
+}
+
+// A storage VM's function on a BlueField-2 host (storage-vm-nvme task
+// 19d, ak-oar-net --storage-rep): its representor is a guest port that
+// oar-net bridges to the storage VLAN with a ControlPort, as it bridges a
+// kvm host's vfio-user storage port. What the VM sends leaves tagged; what
+// the uplink has on that VLAN reaches the VM untagged once flushed.
+BOOST_AUTO_TEST_CASE(a_storage_representor_bridges_to_its_vlan) {
+    class Uplink final : public net::UplinkPort {
+    public:
+        auto send(std::span<const std::byte> frame) -> bool override {
+            sent.emplace_back(frame.begin(), frame.end());
+            return true;
+        }
+        auto flush() -> void override {}
+        auto receive(std::size_t budget, const std::function<void(std::span<std::byte>)>& handle)
+            -> std::size_t override {
+            std::size_t n = 0;
+            while (n < budget && !inbox.empty()) {
+                auto f = std::move(inbox.front());
+                inbox.pop_front();
+                handle(f);
+                ++n;
+            }
+            return n;
+        }
+        [[nodiscard]] auto poll_fd() const noexcept -> int override { return -1; }
+        [[nodiscard]] auto mac() const noexcept -> const net::MacAddress& override { return _mac; }
+        std::deque<std::vector<std::byte>> inbox;
+        std::vector<std::vector<std::byte>> sent;
+
+    private:
+        net::MacAddress _mac{std::byte{0x02}, std::byte{0}, std::byte{0},
+                             std::byte{0},    std::byte{0}, std::byte{1}};
+    };
+    constexpr std::uint16_t storage_vlan = 300;
+    auto up = std::make_unique<Uplink>();
+    auto* wire = up.get();
+    net::Ipv6Address vtep{};
+    vtep[0] = std::byte{0x20};
+    vtep[15] = std::byte{1};
+    auto uplink = net::UplinkEndpoint::create(std::move(up), {.vtep = vtep, .mtu = 1500});
+    BOOST_TEST_REQUIRE(uplink.has_value());
+
+    auto io = std::make_unique<FakeFramePort>();
+    auto* rep = io.get();
+    auto control = std::make_unique<RecordingControl>();
+    auto* macs = control.get();
+    net::GuestPort port{std::move(io), std::move(control), 1500};
+    BOOST_TEST_REQUIRE(port.control().set_mac(mac_of(0x52)).has_value());
+    BOOST_TEST((macs->macs == std::vector<net::MacAddress>{mac_of(0x52)}));
+    net::ControlPort bridge{**uplink, storage_vlan};
+    bridge.attach(port);
+
+    std::vector<std::byte> f(60, std::byte{0xA5});
+    std::copy_n(mac_of(0x52).begin(), 6, f.begin() + 6);
+    f[12] = std::byte{0x08};
+    f[13] = std::byte{0x00};
+    rep->inbound.push_back(f);
+    BOOST_TEST(port.pump(bridge, net::geneve::NicId{1}, 8) == 1U);
+    BOOST_TEST_REQUIRE(wire->sent.size() == 1U);
+    BOOST_TEST((net::vlan_of(wire->sent[0]) == std::optional<std::uint16_t>{storage_vlan}));
+
+    std::vector<std::byte> tagged(f.size() + net::vlan_tag_size);
+    BOOST_TEST_REQUIRE(net::tag_vlan(f, storage_vlan, tagged).has_value());
+    wire->inbox.push_back(tagged);
+    std::vector<std::byte> other(f.size() + net::vlan_tag_size);
+    BOOST_TEST_REQUIRE(net::tag_vlan(f, storage_vlan + 1, other).has_value());
+    wire->inbox.push_back(other);
+    std::vector<std::byte> buffer(2048);
+    BOOST_TEST(!(*uplink)->receive(buffer).has_value());
+    BOOST_TEST(rep->sent.empty());  // queued until the pass flushes
+    port.flush();
+    BOOST_TEST_REQUIRE(rep->sent.size() == 1U);
+    BOOST_TEST((rep->sent[0] == f));
+    BOOST_TEST(bridge.counters().from_wire == 1U);
+    BOOST_TEST(bridge.counters().to_wire == 1U);
 }
 
 BOOST_FIXTURE_TEST_CASE(guest_ports_are_the_roles_functions, Card) {

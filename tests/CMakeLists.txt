@@ -24,10 +24,11 @@ endif()
 # CARDLESS: a test of code built only with CONFIG_AK_CARDLESS_HOSTS
 # (.kiro/specs/cardless-host-option/ Requirement 4.2): not registered
 # without it, and linked with the gated libraries with it. STORAGE_VM: the
-# same for CONFIG_AK_HOST_STORAGE_VM (Requirement 5). A test with both
-# needs both.
+# same for CONFIG_AK_HOST_STORAGE_VM (Requirement 5), and DIRECT for
+# CONFIG_AK_DIRECT_DRIVES (storage-vm-nvme Requirement 20). A test with
+# several needs all of them.
 function(ak_add_test name)
-  cmake_parse_arguments(ARG "CARDLESS;STORAGE_VM" "" "SOURCES;LIBS;ARGS" ${ARGN})
+  cmake_parse_arguments(ARG "CARDLESS;STORAGE_VM;DIRECT" "" "SOURCES;LIBS;ARGS" ${ARGN})
   if(ARG_CARDLESS)
     if(NOT AK_CARDLESS_HOSTS)
       return()
@@ -39,6 +40,12 @@ function(ak_add_test name)
       return()
     endif()
     list(APPEND ARG_LIBS ak::hull_storage_vm)
+  endif()
+  if(ARG_DIRECT)
+    if(NOT AK_DIRECT_DRIVES)
+      return()
+    endif()
+    list(APPEND ARG_LIBS ak::hull_direct)
   endif()
   add_executable(${name} ${ARG_SOURCES})
   target_link_libraries(${name} PRIVATE ${ARG_LIBS} Boost::unit_test_framework ak::warnings)
@@ -184,6 +191,7 @@ ak_add_test(host_setup_test   SOURCES host_setup_test.cpp   LIBS ak::hull)
 ak_add_test(hull_kvm_test CARDLESS SOURCES hull_kvm_test.cpp LIBS ak::hull)
 ak_add_test(service_vm_config_test SOURCES service_vm_config_test.cpp LIBS ak::hull)
 ak_add_test(nvme_admin_test SOURCES nvme_admin_test.cpp LIBS ak::host_pci)
+ak_add_test(direct_drives_test DIRECT SOURCES direct_drives_test.cpp LIBS ak::hull)
 ak_add_test(service_vm_supervisor_test CARDLESS SOURCES service_vm_supervisor_test.cpp LIBS ak::hull)
 ak_add_test(service_vm_commands_test CARDLESS SOURCES service_vm_commands_test.cpp LIBS ak::hull)
 ak_add_test(socket_split_test CARDLESS SOURCES socket_split_test.cpp LIBS ak::hull)

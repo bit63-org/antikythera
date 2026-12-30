@@ -69,6 +69,10 @@ auto HardwareIdentityTracker::set_service_vm(std::uint8_t service, std::uint8_t 
     _split = split;
 }
 
+auto HardwareIdentityTracker::set_direct_drive(std::uint8_t slot, std::uint16_t function) -> void {
+    _direct_drives.insert((std::uint32_t{slot} << 16U) | function);
+}
+
 auto HardwareIdentityTracker::set_host(const HostIdentity& host) -> void {
     _host = host;
 }
@@ -102,8 +106,10 @@ auto hardware_part(proto::HardwareIdentity id) -> proto::HardwareIdentity {
         c.restriction = proto::HostRestriction::unknown;
         c.flags &= static_cast<std::uint8_t>(~proto::card_debug_image);
     }
-    // The service VMs are the layout's, which metal changes on purpose.
+    // The service VMs are the layout's, which metal changes on purpose,
+    // and the guest block interfaces the image's.
     id.service_vms = 0;
+    id.block_interfaces = 0;
     id.split = proto::split_not_mixed;
     return id;
 }
@@ -124,6 +130,12 @@ auto HardwareIdentityTracker::current() const -> proto::HardwareIdentity {
         id.service_vms =
             static_cast<std::uint8_t>(std::min(_service_vms.size(), proto::max_service_vms));
         id.split = id.service_vms != 0 ? _split : proto::split_not_mixed;
+    }
+    // A field of 0 means virtio-blk only, so a host with direct drives
+    // names virtio-blk too.
+    if (!_direct_drives.empty()) {
+        id.block_interfaces = proto::block_interface_bit(proto::GuestBlockInterface::virtio_blk) |
+                              proto::block_interface_bit(proto::GuestBlockInterface::direct_drive);
     }
     if (_host) {
         id.memory_bytes = _host->memory_bytes;

@@ -7,7 +7,8 @@
 // the real parsers. With the option on, the same file checks that the
 // list of kvm keywords hull refuses is the list its parser reads, so the
 // two cannot drift. CONFIG_AK_HOST_STORAGE_VM is checked the same way
-// for the storage-vm lines (Requirement 5.4).
+// for the storage-vm lines (Requirement 5.4), and CONFIG_AK_DIRECT_DRIVES
+// for the direct-drive line (storage-vm-nvme Requirement 20).
 
 #define BOOST_TEST_MODULE cardless_off_test
 #include <boost/test/unit_test.hpp>
@@ -129,6 +130,24 @@ BOOST_AUTO_TEST_CASE(the_refused_storage_keywords_are_the_parsers) {
     BOOST_TEST(!p.line(mailbox).has_value());
 }
 
+#endif
+
+// storage-vm-nvme Requirement 20 / cardless-host-option Requirement 6.2:
+// a build without CONFIG_AK_DIRECT_DRIVES refuses a direct-drive line by
+// naming the option.
+BOOST_AUTO_TEST_CASE(the_build_says_whether_it_has_direct_drives) {
+    BOOST_TEST(ak::direct_drives_built == (AK_DIRECT_DRIVES != 0));
+}
+
+#if !AK_DIRECT_DRIVES
+BOOST_AUTO_TEST_CASE(hull_refuses_a_direct_drive_line_by_name) {
+    const auto text = std::string{hull_head} + "direct-drive 4 port 0000:00:04.0 id 144d:a80a\n";
+    const auto c = ak::hull::parse_host_config(text);
+    BOOST_TEST_REQUIRE(!c.has_value());
+    BOOST_TEST(c.error().line == 3U);
+    BOOST_TEST(contains(c.error().reason, ak::direct_drives_off));
+    BOOST_TEST(contains(c.error().reason, "direct-drive"));
+}
 #endif
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -443,6 +443,7 @@ struct Helm {
     std::vector<std::uint8_t> roles_lost;                                // on_role_lost calls
     std::vector<std::pair<VmId, std::uint8_t>> storage_ports;            // on_storage_ports calls
     std::vector<std::pair<VmId, std::vector<helm::GuestLogin>>> logins;  // on_storage_logins
+    std::vector<mb::DirectDriveEvent> direct_drives;                     // on_direct_drive
     helm::CommandRouter router;
 
     explicit Helm(std::size_t max_queued = helm::RouterConfig{}.max_queued, bool with_blk = true,
@@ -465,7 +466,9 @@ struct Helm {
                      .on_storage_logins =
                          [this](VmId vm, std::vector<helm::GuestLogin> l) {
                              logins.emplace_back(vm, std::move(l));
-                         }},
+                         },
+                     .on_direct_drive =
+                         [this](const mb::DirectDriveEvent& e) { direct_drives.push_back(e); }},
                  pool,
                  keys,
                  host,
@@ -3053,4 +3056,136 @@ BOOST_AUTO_TEST_CASE(provisioned_is_audited, *boost::unit_test::timeout(unit_tim
     h.router.on_host_slot(host_slot(p));
     BOOST_TEST(h.router.stats().provisioned == 1U);
     BOOST_TEST(h.audit_text().find("ev=provisioned") != std::string::npos);
+}
+
+// storage-vm-nvme task 20b (Requirement 20.2-20.4): hull's direct drives
+// in helm's pool. hull says each drive's state; CREATE_VM takes ready
+// ones; after the VM, hull's sanitize stands for the role's cleaning.
+namespace {
+
+constexpr std::uint8_t drive_slot = 9;
+
+auto drive_ref(std::uint16_t fn) -> mb::DeviceRef {
+    return {.slot = drive_slot, .type = mb::DeviceType::nvme_drive, .function = fn};
+}
+
+auto drive_event(std::uint16_t fn, mb::DirectDriveState state, std::uint8_t slot = drive_slot)
+    -> mb::DirectDriveEvent {
+    return {
+        .slot = slot,
+        .state = state,
+        .function = fn,
+        .size_bytes = 4ULL << 40U,
+        .serial = mb::drive_text_field<mb::drive_serial_size>("S64DNE0R10000" + std::to_string(fn)),
+        .firmware = mb::drive_text_field<mb::drive_firmware_size>("GDC5602Q"),
+        .model = mb::drive_text_field<mb::drive_model_size>("PM9A3")};
+}
+
+auto capacities(const FakeReports& r) -> std::vector<proto::Capacity> {
+    std::vector<proto::Capacity> out;
+    for (const auto& b : r.all) {
+        if (const auto* c = std::get_if<proto::Capacity>(&b)) {
+            out.push_back(*c);
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(direct_drives_join_the_pool_as_hull_says,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    h.router.on_host_slot(host_slot(drive_event(0, mb::DirectDriveState::sanitizing)));
+    h.router.on_host_slot(host_slot(drive_event(1, mb::DirectDriveState::held)));
+    BOOST_TEST(h.pool.find(helm::make_function_id(drive_slot, 0)).has_value());
+    BOOST_TEST(h.direct_drives.size() == 2U);
+    auto caps = capacities(h.reports);
+    BOOST_TEST_REQUIRE(caps.size() == 2U);
+    BOOST_TEST(caps.back().slot == drive_slot);
+    BOOST_TEST_REQUIRE(caps.back().drives.size() == 2U);
+    BOOST_TEST((caps.back().drives[0].state == proto::DriveState::ok));
+    BOOST_TEST(caps.back().drives[0].capacity_bytes == 4ULL << 40U);
+    BOOST_TEST((caps.back().drives[1].state == proto::DriveState::failed));
+
+    // The periodic resend changes nothing, so it reports nothing.
+    h.router.on_host_slot(host_slot(drive_event(1, mb::DirectDriveState::held)));
+    BOOST_TEST(capacities(h.reports).size() == 2U);
+    BOOST_TEST(h.direct_drives.size() == 2U);
+
+    // A slot with a role is the role's: no drive there.
+    const auto before = h.router.stats().inconsistencies;
+    h.router.on_host_slot(host_slot(drive_event(0, mb::DirectDriveState::ready, blk_slot)));
+    BOOST_TEST(h.router.stats().inconsistencies == before + 1);
+    BOOST_TEST(capacities(h.reports).size() == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(create_vm_takes_only_ready_drives,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    h.router.on_host_slot(host_slot(drive_event(0, mb::DirectDriveState::sanitizing)));
+    mb::CreateVm create{
+        .vm_id = vm_one, .vcpus = vcpus, .memory_mib = memory_mib, .drives = {drive_ref(0)}};
+    (void)h.send(create);
+    BOOST_TEST(h.host.posted.empty());
+    BOOST_TEST((status_of(h.reports.last_outcome()) == mb::Status::conflict));
+    BOOST_TEST(!h.keys.find_vm_key(vm_one).has_value());  // undone
+    // Not one hull named.
+    create.drives = {drive_ref(5)};
+    (void)h.send(create);
+    BOOST_TEST((status_of(h.reports.last_outcome()) == mb::Status::unknown_device));
+
+    h.router.on_host_slot(host_slot(drive_event(0, mb::DirectDriveState::ready)));
+    BOOST_TEST((h.state(drive_slot, 0) == FunctionState::free));
+    create.drives = {drive_ref(0)};
+    // hull refuses: the drive is free again, with no cleaning between.
+    (void)h.run(create, mb::Status::internal_error);
+    BOOST_TEST((h.state(drive_slot, 0) == FunctionState::free));
+    (void)h.run(create);
+    BOOST_TEST((h.state(drive_slot, 0) == FunctionState::assigned));
+    // Another VM cannot have it.
+    create.vm_id = vm_two;
+    (void)h.send(create);
+    BOOST_TEST((status_of(h.reports.last_outcome()) == mb::Status::conflict));
+}
+
+BOOST_AUTO_TEST_CASE(a_drive_is_free_again_once_hull_sanitized_it,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    for (const bool ok : {true, false}) {
+        BOOST_TEST_CONTEXT((ok ? "sanitized" : "held")) {
+            Helm h;
+            h.router.on_host_slot(host_slot(drive_event(0, mb::DirectDriveState::ready)));
+            (void)h.run(mb::CreateVm{.vm_id = vm_one,
+                                     .vcpus = vcpus,
+                                     .memory_mib = memory_mib,
+                                     .drives = {drive_ref(0)}});
+            h.router.on_host_slot(host_slot(drive_event(0, mb::DirectDriveState::in_use)));
+            BOOST_TEST(capacities(h.reports).back().drives.at(0).allocated_bytes == 4ULL << 40U);
+            (void)h.run(mb::DestroyVm{.vm_id = vm_one, .persist_volumes = false});
+            BOOST_TEST((h.state(drive_slot, 0) == FunctionState::releasing));
+
+            // hull's order: the sanitize's result, the drive's state, then
+            // DEVICE_RELEASED.
+            h.router.on_host_slot(host_slot(mb::DriveSanitized{
+                .service = mb::sanitized_direct_drive,
+                .slot = drive_slot,
+                .result = ok ? mb::SanitizeResult::ok : mb::SanitizeResult::failed,
+                .action = 4,
+                .serial = mb::drive_serial_field("S64DNE0R100000")}));
+            const auto* d = std::get_if<proto::DriveSanitizedReport>(&h.reports.all.back());
+            BOOST_TEST_REQUIRE(d != nullptr);
+            BOOST_TEST(d->direct);
+            BOOST_TEST(d->slot == drive_slot);
+            BOOST_TEST(proto::encode_report({.server_id = server, .report_seq = 1, .body = *d})
+                           .has_value());
+            h.router.on_host_slot(host_slot(
+                drive_event(0, ok ? mb::DirectDriveState::ready : mb::DirectDriveState::held)));
+            h.router.on_host_slot(host_slot(
+                mb::DeviceReleased{.vm_id = vm_one,
+                                   .device = drive_ref(0),
+                                   .reset = ok ? mb::ResetResult::ok : mb::ResetResult::failed}));
+            BOOST_TEST(
+                (h.state(drive_slot, 0) == (ok ? FunctionState::free : FunctionState::faulted)));
+        }
+    }
 }

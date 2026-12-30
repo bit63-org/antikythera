@@ -33,6 +33,7 @@ constexpr std::size_t serial_at = 4;
 constexpr std::size_t serial_bytes = 20;
 constexpr std::size_t model_bytes = 40;
 constexpr std::size_t firmware_bytes = 8;
+constexpr std::size_t tnvmcap_at = 280;
 constexpr std::size_t sanicap_at = 328;
 constexpr std::uint32_t sanicap_crypto = 0x1;
 constexpr std::uint32_t sanicap_block = 0x2;
@@ -127,7 +128,12 @@ auto decode_controller_identity(std::span<const std::byte> data)
     auto serial = r.bytes(serial_bytes);
     auto model = r.bytes(model_bytes);
     auto firmware = r.bytes(firmware_bytes);
-    if (!serial || !model || !firmware || !r.skip(sanicap_at - r.position())) {
+    if (!serial || !model || !firmware || !r.skip(tnvmcap_at - r.position())) {
+        return truncated;
+    }
+    auto tnvmcap_low = r.le64();
+    auto tnvmcap_high = r.le64();
+    if (!tnvmcap_low || !tnvmcap_high || !r.skip(sanicap_at - r.position())) {
         return truncated;
     }
     auto sanicap = r.le32();
@@ -142,6 +148,7 @@ auto decode_controller_identity(std::span<const std::byte> data)
     id.sanitize.crypto_erase = (*sanicap & sanicap_crypto) != 0;
     id.sanitize.block_erase = (*sanicap & sanicap_block) != 0;
     id.sanitize.overwrite = (*sanicap & sanicap_overwrite) != 0;
+    id.total_bytes = *tnvmcap_high != 0 ? UINT64_MAX : *tnvmcap_low;
     return id;
 }
 

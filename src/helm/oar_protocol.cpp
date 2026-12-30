@@ -35,8 +35,11 @@ auto check_size(std::span<const std::byte> body, std::size_t want) noexcept
     return {};
 }
 
+// A role serves no direct drive: those are hull's (storage-vm-nvme
+// Requirement 20), so the oar wire does not carry the type.
 auto known_function_type(std::uint8_t v) noexcept -> bool {
-    return std::ranges::any_of(all_function_types,
+    return v != std::to_underlying(FunctionType::nvme_drive) &&
+           std::ranges::any_of(all_function_types,
                                [v](FunctionType t) { return std::to_underlying(t) == v; });
 }
 
@@ -74,6 +77,8 @@ auto config_matches(FunctionType type, const FunctionConfig& config) noexcept ->
         case FunctionType::gpu_whole:
         case FunctionType::gpu_vf:
             return std::holds_alternative<std::monostate>(config);
+        case FunctionType::nvme_drive:
+            return false;
     }
     return false;
 }
@@ -123,6 +128,7 @@ auto config_size(FunctionType type) noexcept -> std::size_t {
             return blk_config_size;
         case FunctionType::gpu_whole:
         case FunctionType::gpu_vf:
+        case FunctionType::nvme_drive:
             return 0;
     }
     return 0;

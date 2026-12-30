@@ -56,6 +56,8 @@ auto cleaning_action(FunctionType t) noexcept -> CleaningAction {
             return CleaningAction::scrub_gpu;
         case FunctionType::gpu_vf:
             return CleaningAction::scrub_gpu_vf;
+        case FunctionType::nvme_drive:
+            return CleaningAction::none_sanitized;
     }
     // Unreachable for valid enumerators; the most thorough action is the
     // safe default for a corrupted value.
@@ -72,6 +74,8 @@ auto to_string(FunctionType t) noexcept -> const char* {
             return "gpu_whole";
         case FunctionType::gpu_vf:
             return "gpu_vf";
+        case FunctionType::nvme_drive:
+            return "nvme_drive";
     }
     return "unknown";
 }
@@ -128,6 +132,8 @@ auto to_string(CleaningAction a) noexcept -> const char* {
             return "scrub_gpu";
         case CleaningAction::scrub_gpu_vf:
             return "scrub_gpu_vf";
+        case CleaningAction::none_sanitized:
+            return "none_sanitized";
     }
     return "unknown";
 }

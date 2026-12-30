@@ -138,6 +138,7 @@ enum class Type : std::uint16_t {
     drive_sanitized = 0x0205,   // one service VM drive's sanitize finished
     service_vm_state = 0x0206,  // a service VM's state, on each change and each connect
     provisioned = 0x0207,       // kvm: the frame hull measured this boot (epoch, SHA-256)
+    direct_drive = 0x0208,      // one direct drive's state (storage-vm-nvme Requirement 20)
 };
 
 [[nodiscard]] auto is_command(Type t) noexcept -> bool;
@@ -227,11 +228,45 @@ enum class BootMode : std::uint8_t {
     volume = 1,  // boot from an attached (endpoint-provided) volume via guest firmware
 };
 
+// A PCIe function on the backplane: which slot, which function in it, and
+// what kind of function the command expects it to be. hull checks all three
+// against its boot inventory (hull-host-agent Requirement 5.4).
+//   slot u8 | device_type u8 | function u16  (4 bytes)
+enum class DeviceType : std::uint8_t {
+    nic_vf = 1,
+    blk_fn = 2,
+    gpu_whole = 3,  // reserved: GPU support is designed, not yet built
+    gpu_vf = 4,     // reserved
+    // A direct-attached drive (storage-vm-nvme Requirement 20): a whole
+    // host NVMe drive passed straight to one VM, named only by CREATE_VM.
+    nvme_drive = 5,
+};
+
+struct DeviceRef {
+    std::uint8_t slot{0};
+    DeviceType type{DeviceType::nic_vf};
+    std::uint16_t function{0};
+
+    friend auto operator==(const DeviceRef&, const DeviceRef&) -> bool = default;
+};
+
+// CREATE_VM: vm_id u64 | vcpus u16 | memory_mib u32 | boot_mode u8 |
+// drive_count u8 | drives [drive_count] x device (4)
+// (16 + 4 x drive_count bytes). The drives are direct-attached drives
+// (.kiro/specs/storage-vm-nvme/ Requirement 20, DeviceType::nvme_drive),
+// each named once, at most max_vm_direct_drives: a whole host NVMe drive
+// that the VM holds from its creation to its destruction. CREATE_VM is
+// the only command that hands one out; ATTACH_DEVICE and DETACH_DEVICE
+// refuse the type. drive_count was a reserved zero byte, so the 16-byte
+// body of a controller that predates it still means no drives.
+inline constexpr std::size_t max_vm_direct_drives = 16;
+
 struct CreateVm {
     std::uint64_t vm_id{0};
     std::uint16_t vcpus{0};
     std::uint32_t memory_mib{0};
     BootMode boot_mode{BootMode::volume};
+    std::vector<DeviceRef> drives{};  // DeviceType::nvme_drive each
     friend auto operator==(const CreateVm&, const CreateVm&) -> bool = default;
 };
 
@@ -261,25 +296,6 @@ enum class BodyError : std::uint8_t {
 // Every other body. Layouts are listed field by field; all integers are
 // little-endian and every reserved byte must be zero. Identifiers (VM,
 // volume, NIC) are controller-assigned and never zero.
-
-// A PCIe function on the backplane: which slot, which function in it, and
-// what kind of function the command expects it to be. hull checks all three
-// against its boot inventory (hull-host-agent Requirement 5.4).
-//   slot u8 | device_type u8 | function u16  (4 bytes)
-enum class DeviceType : std::uint8_t {
-    nic_vf = 1,
-    blk_fn = 2,
-    gpu_whole = 3,  // reserved: GPU support is designed, not yet built
-    gpu_vf = 4,     // reserved
-};
-
-struct DeviceRef {
-    std::uint8_t slot{0};
-    DeviceType type{DeviceType::nic_vf};
-    std::uint16_t function{0};
-
-    friend auto operator==(const DeviceRef&, const DeviceRef&) -> bool = default;
-};
 
 // What hull does when the guest has not ejected a function by the timeout
 // (hull-host-agent Requirement 7.2).
@@ -880,11 +896,14 @@ struct ServiceVmState {
 [[nodiscard]] auto decode_service_vm_state(std::span<const std::byte> payload) noexcept
     -> std::expected<ServiceVmState, BodyError>;
 
-// DRIVE_SANITIZED: service u8 | result u8 | action u8 | rsvd u8 |
+// DRIVE_SANITIZED: service u8 | result u8 | action u8 | slot u8 |
 // serial [20] (the drive's Identify SN, ASCII, padded with spaces)
 // (24 bytes). `action` is the last Sanitize action run
 // (oar::blk::SanitizeAction: 2 block erase, 3 overwrite, 4 crypto erase),
-// or 0 when none could be.
+// or 0 when none could be. `service` is a service VM's proto::ServiceKind,
+// or sanitized_direct_drive (0) for a direct drive (storage-vm-nvme
+// Requirement 20.3), whose backplane slot is then `slot`; a service VM's
+// event has slot 0 (it was a reserved byte).
 inline constexpr std::size_t drive_serial_size = 20;
 inline constexpr std::size_t drive_sanitized_body_len = 4 + drive_serial_size;
 
@@ -896,8 +915,11 @@ enum class SanitizeResult : std::uint8_t {
     unreachable = 3,  // the drive's admin queue could not be used
 };
 
+inline constexpr std::uint8_t sanitized_direct_drive = 0;
+
 struct DriveSanitized {
-    std::uint8_t service{1};  // proto::ServiceKind
+    std::uint8_t service{1};  // proto::ServiceKind, or sanitized_direct_drive
+    std::uint8_t slot{0};     // a direct drive's slot; 0 for a service VM's
     SanitizeResult result{SanitizeResult::ok};
     std::uint8_t action{0};
     std::array<std::byte, drive_serial_size> serial{};
@@ -937,6 +959,52 @@ struct ServiceVmStateEvent {
 [[nodiscard]] auto service_vm_network_field(std::string_view bdf)
     -> std::array<std::byte, service_vm_network_size>;
 
+// DIRECT_DRIVE (storage-vm-nvme Requirement 20.4): hull sends one per
+// direct drive whenever its state changes and, for every drive, whenever
+// helm's mailbox connects, so helm can put the drives in its pool, report
+// them in capacity and set hardware_identity's direct_drive bit.
+//   slot u8 | state u8 (DirectDriveState) | function u16 | rsvd u32 |
+//   size_bytes u64 (Identify Controller TNVMCAP; 0 when the drive does not
+//   report it) | serial [20] | firmware [8] | model [40] (Identify
+//   Controller SN, FR and MN: printable ASCII, padded with spaces)
+// (84 bytes).
+inline constexpr std::size_t drive_firmware_size = 8;
+inline constexpr std::size_t drive_model_size = 40;
+inline constexpr std::size_t direct_drive_event_len =
+    16 + drive_serial_size + drive_firmware_size + drive_model_size;
+
+// Values are part of the wire protocol: never renumber.
+enum class DirectDriveState : std::uint8_t {
+    ready = 1,       // clean, in the pool: CREATE_VM may name it
+    in_use = 2,      // a VM holds it
+    sanitizing = 3,  // hull is sanitizing it (at boot, or after its VM)
+    held = 4,        // its sanitize or firmware check failed: never handed out again this boot
+};
+
+struct DirectDriveEvent {
+    std::uint8_t slot{0};
+    DirectDriveState state{DirectDriveState::ready};
+    std::uint16_t function{0};
+    std::uint64_t size_bytes{0};
+    std::array<std::byte, drive_serial_size> serial{};
+    std::array<std::byte, drive_firmware_size> firmware{};
+    std::array<std::byte, drive_model_size> model{};
+    friend auto operator==(const DirectDriveEvent&, const DirectDriveEvent&) -> bool = default;
+};
+
+// A space-padded NVMe text field of N bytes: the first N characters of
+// `text`, non-printables as '?'.
+template<std::size_t N>
+[[nodiscard]] auto drive_text_field(std::string_view text) -> std::array<std::byte, N> {
+    std::array<std::byte, N> out{};
+    out.fill(std::byte{' '});
+    for (std::size_t i = 0; i < N && i < text.size(); ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        out[i] = std::byte{c >= 0x20 && c <= 0x7E ? c : static_cast<unsigned char>('?')};
+    }
+    return out;
+}
+
 // ---- Any body -------------------------------------------------------------
 
 using Body =
@@ -945,7 +1013,7 @@ using Body =
                  CreateNetwork, DeleteNetwork, Response, VmExited, DeviceReleased, HostFault,
                  ScrubDone, BootReleased, ConvertVolume, StandingChunk, StandingStart, CellKeyChunk,
                  HostPowerRelay, HelmGroupRelay, HelmDiskBoot, VmCensus, ServiceVmCommand,
-                 DriveSanitized, ServiceVmStateEvent, Provisioned>;
+                 DriveSanitized, ServiceVmStateEvent, Provisioned, DirectDriveEvent>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

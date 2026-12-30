@@ -74,6 +74,11 @@
 // and from each VM's vsock port 2050 (so the mailbox must be ethernet or
 // packet).
 //
+// An inventory with nvme_drive entries (direct-drive lines, storage-vm-
+// nvme Requirement 20; a build with AK_DIRECT_DRIVES) gives the agent its
+// direct drives: it reads each one's identity and sanitizes it before
+// CREATE_VM may name it, and again after each VM (hull/direct_drives.hpp).
+//
 // --cell-id (kythira fleet-cells Requirement 5; hull-init passes the one in
 // helm's provisioning file) also trusts the keys the compiled-in root keys
 // certify for that cell, which helm sends with CELL_KEY_CHUNK. Without it
@@ -141,6 +146,10 @@
 #endif
 #include "hull/host_port_sidebands.hpp"
 #endif
+#if AK_DIRECT_DRIVES
+#include "hull/direct_drives.hpp"
+#endif
+#include "hull/drive_sanitize.hpp"
 #include "hull/signature_verifier.hpp"
 #include "hull/vfio_mailbox.hpp"
 #include "hull/vfio_pci_function.hpp"
@@ -349,6 +358,38 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     }
     return fd;
 }
+
+#if AK_DIRECT_DRIVES
+// The direct drives (storage-vm-nvme Requirement 20): the inventory's
+// nvme_drive functions, sanitized and checked over hull's admin queue.
+struct DirectDriveStack {
+    // Neither sanitizer nor probe moves, so the stack is made in place.
+    explicit DirectDriveStack(const std::string& sysfs)
+        : sanitizer{
+              {.sysfs = sysfs, .dev = "/dev", .admin = {}, .deadline = std::chrono::hours{12}}},
+          probe{{.sysfs = sysfs, .dev = "/dev", .admin = {}}} {}
+
+    NvmeDriveSanitizer sanitizer;
+    NvmeDriveProbe probe;
+    std::optional<DirectDrives> drives;
+};
+
+auto make_direct_drives(const DeviceInventory& inventory, const Options& opt)
+    -> std::unique_ptr<DirectDriveStack> {
+    std::vector<InventoryEntry> entries;
+    for (const auto& e : inventory.entries()) {
+        if (e.ref.type == mb::DeviceType::nvme_drive) {
+            entries.push_back(e);
+        }
+    }
+    if (entries.empty()) {
+        return nullptr;
+    }
+    auto stack = std::make_unique<DirectDriveStack>(opt.sysfs.string());
+    stack->drives.emplace(std::move(entries), stack->sanitizer, stack->probe);
+    return stack;
+}
+#endif
 
 #if AK_HOST_STORAGE_VM
 // The storage VMs and what serves them (storage-vm-nvme tasks 5 and 19),
@@ -765,6 +806,15 @@ auto take_helm_frame(const Options& opt, const KvmConfig& kvm, std::span<const s
     SysfsFunctionResetter resetter{opt.sysfs};
     VmSupervisor tenants{allocator, tenant_vmms, resetter, inventory, opt.payload};
     AgentHandler handler{tenants};
+#if AK_DIRECT_DRIVES
+    // Started now: their events wait in the supervisor for helm's mailbox.
+    const auto direct = make_direct_drives(inventory, opt);
+    if (direct) {
+        tenants.set_direct_drives(&*direct->drives);
+        direct->drives->start();
+        (void)tenants.poll_drives();
+    }
+#endif
     // --vmm-stderr (a debug image): tenants' serial consoles go to the VMM's
     // stdout, the host's console, as the helm guests' and storage VMs' do,
     // so harbor reads what its tenant program prints (the latency numbers).
@@ -1068,6 +1118,12 @@ auto main(int argc, char** argv) -> int {
     SysfsFunctionResetter resetter{opt.sysfs};
     VmSupervisor supervisor{allocator, launcher, resetter, inventory, opt.payload};
     AgentHandler handler{supervisor};
+#if AK_DIRECT_DRIVES
+    const auto direct = make_direct_drives(inventory, opt);
+    if (direct) {
+        supervisor.set_direct_drives(&*direct->drives);
+    }
+#endif
 #if AK_HOST_STORAGE_VM
     std::unique_ptr<StorageStack> storage;
     std::optional<HostPortSidebands> storage_sidebands;
@@ -1144,6 +1200,14 @@ auto main(int argc, char** argv) -> int {
     if (!opt.boot_function.empty() && opt.boot_epoch != 0) {
         (void)client.send_event(mb::BootReleased{.boot_epoch = opt.boot_epoch});
     }
+#if AK_DIRECT_DRIVES
+    // Each drive's identity, then its boot sanitize: a crash may have left
+    // a tenant's data on it (storage-vm-nvme Requirement 20.3).
+    if (direct) {
+        direct->drives->start();
+        flush(supervisor, client);
+    }
+#endif
 
     for (;;) {
         std::vector<pollfd> fds{{.fd = mailbox_fd, .events = POLLIN, .revents = 0}};
@@ -1187,6 +1251,7 @@ auto main(int argc, char** argv) -> int {
         }
         supervisor.poll_exits();
         supervisor.poll_detaches();
+        (void)supervisor.poll_drives();
 #if AK_HOST_STORAGE_VM
         if (storage) {
             storage->host->step();

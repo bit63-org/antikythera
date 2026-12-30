@@ -630,6 +630,11 @@ auto main(int argc, char** argv) -> int {
     if (!found) {
         die(found.error().step + ": " + found.error().detail);
     }
+    // Direct drives (storage-vm-nvme Requirement 20.1): each one's own,
+    // bound and checked alone in its IOMMU group below with the slots'.
+    if (auto d = check_direct_drives(*config, *found); !d) {
+        die(d.error());
+    }
 
     // A `packet` mailbox is the host port under its own kernel driver
     // (dpu-profiles Requirement 2, fallback): not vfio-pci's, and not in

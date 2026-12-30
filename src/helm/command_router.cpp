@@ -1218,6 +1218,20 @@ auto CommandRouter::prepare(std::uint64_t seq, const mailbox::Body& body, Undo& 
         }
         undo.created_vm_key = c->vm_id;
         audit(AuditRecord::of(AuditEvent::vm_key_created).with_seq(seq).with_vm(c->vm_id));
+        // Direct drives (storage-vm-nvme Requirement 20.2): each one hull
+        // last said was ready, and free here.
+        for (const auto& d : c->drives) {
+            const auto id = function_id(d);
+            const auto info = _pool->find(id);
+            const auto hull = _direct_drives.find(id);
+            if (!info || info->type != FunctionType::nvme_drive || hull == _direct_drives.end()) {
+                return std::unexpected(Status::unknown_device);
+            }
+            if (hull->second.state != mailbox::DirectDriveState::ready || !assign(id, c->vm_id)) {
+                return std::unexpected(Status::conflict);
+            }
+            undo.drives.push_back(id);
+        }
         return {};
     }
 
@@ -1706,6 +1720,13 @@ auto CommandRouter::compensate(std::uint64_t seq, Undo& undo) -> void {
     }
     if (undo.reserved && pool_event(*undo.reserved, PoolEvent::attach_failed)) {
         start_cleaning(*undo.reserved);
+    }
+    // hull cold-plugs a CREATE_VM's drives only once it said ok, and its
+    // VM never ran with them: no sanitize stands between.
+    for (const auto id : undo.drives) {
+        if (pool_event(id, PoolEvent::attach_failed)) {
+            start_cleaning(id);
+        }
     }
     if (undo.created_volume_key && _keys->destroy_volume_key(*undo.created_volume_key)) {
         audit(AuditRecord::of(AuditEvent::volume_key_destroyed)
@@ -2272,11 +2293,17 @@ auto CommandRouter::on_event(const mailbox::Body& body) -> void {
         while (!serial.empty() && serial.back() == ' ') {
             serial.remove_suffix(1);
         }
-        _reports->report(
-            proto::DriveSanitizedReport{.service = static_cast<proto::ServiceKind>(d->service),
-                                        .result = static_cast<proto::ServiceVmSanitize>(d->result),
-                                        .action = d->action,
-                                        .serial = proto::identity_text(serial)});
+        const bool direct = d->service == mailbox::sanitized_direct_drive;
+        _reports->report(proto::DriveSanitizedReport{
+            .service =
+                direct ? proto::ServiceKind::khold : static_cast<proto::ServiceKind>(d->service),
+            .direct = direct,
+            .slot = direct ? d->slot : std::uint8_t{0},
+            .result = static_cast<proto::ServiceVmSanitize>(d->result),
+            .action = d->action,
+            .serial = proto::identity_text(serial)});
+    } else if (const auto* dd = std::get_if<mailbox::DirectDriveEvent>(&body)) {
+        on_direct_drive(*dd);
     } else if (const auto* f = std::get_if<mailbox::HostFault>(&body)) {
         _reports->report(proto::HostFaultReport{
             .code = static_cast<proto::FaultCode>(f->code), .slot = f->slot, .detail = f->detail});
@@ -2462,6 +2489,20 @@ auto CommandRouter::start_cleaning(FunctionId id) -> void {
         _deadlines[id] = now() + _config.clean_timeout;
         return;
     }
+    if (info->type == FunctionType::nvme_drive) {
+        // hull sanitized it and checked its firmware before it said ready
+        // or sent DEVICE_RELEASED ok (storage-vm-nvme Requirement 20.3);
+        // a drive still sanitizing waits here for hull's ready.
+        const auto hull = _direct_drives.find(id);
+        if (hull != _direct_drives.end() &&
+            hull->second.state == mailbox::DirectDriveState::ready) {
+            (void)pool_event(id, PoolEvent::clean_done);
+        } else if (hull != _direct_drives.end() &&
+                   hull->second.state == mailbox::DirectDriveState::held) {
+            (void)pool_event(id, PoolEvent::clean_failed);
+        }
+        return;
+    }
     auto* port = port_for(slot_of(id));
     if (port == nullptr) {
         (void)pool_event(id, PoolEvent::clean_failed);
@@ -2478,6 +2519,60 @@ auto CommandRouter::start_cleaning(FunctionId id) -> void {
         (void)pool_event(id, ok.error().code == LinkErrc::timed_out ? PoolEvent::timed_out
                                                                     : PoolEvent::clean_failed);
     }
+}
+
+auto CommandRouter::on_direct_drive(const mailbox::DirectDriveEvent& e) -> void {
+    using mailbox::DirectDriveState;
+    const auto id = make_function_id(e.slot, e.function);
+    // A drive is hull's, never a role's: a slot with a port is not one.
+    if (port_for(e.slot) != nullptr) {
+        ++_stats.inconsistencies;
+        return;
+    }
+    const auto before = _direct_drives.find(id);
+    const bool changed = before == _direct_drives.end() || before->second != e;
+    _direct_drives[id] = e;
+    if (!_pool->find(id)) {
+        if (!_pool->add(id, FunctionType::nvme_drive)) {
+            ++_stats.inconsistencies;
+            return;
+        }
+    }
+    const auto info = _pool->find(id);
+    if (info && info->state == FunctionState::cleaning &&
+        (e.state == DirectDriveState::ready || e.state == DirectDriveState::held)) {
+        start_cleaning(id);
+    }
+    if (changed) {
+        report_direct_capacity(e.slot);
+        if (_config.on_direct_drive) {
+            _config.on_direct_drive(e);
+        }
+    }
+}
+
+auto CommandRouter::report_direct_capacity(std::uint8_t slot) -> void {
+    proto::Capacity c{.slot = slot, .link_mbps = 0, .drives = {}, .storage_vm = std::nullopt};
+    for (const auto& [id, e] : _direct_drives) {
+        if (e.slot != slot || e.function > 0xFF) {
+            continue;
+        }
+        const bool held = e.state == mailbox::DirectDriveState::held;
+        const bool used = e.state == mailbox::DirectDriveState::in_use;
+        c.drives.push_back(
+            proto::DriveCapacity{.drive = static_cast<std::uint8_t>(e.function),
+                                 .state = held ? proto::DriveState::failed : proto::DriveState::ok,
+                                 .critical_warning = 0,
+                                 .capacity_bytes = e.size_bytes,
+                                 .allocated_bytes = used ? e.size_bytes : 0,
+                                 .reserved_bytes = 0,
+                                 .read_iops = 0,
+                                 .write_iops = 0,
+                                 .read_mib_per_s = 0,
+                                 .write_mib_per_s = 0,
+                                 .replicas = 0});
+    }
+    _reports->report(c);
 }
 
 auto CommandRouter::report_transition(FunctionId id, FunctionState from, const FunctionInfo& after,

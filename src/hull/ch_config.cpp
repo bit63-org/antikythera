@@ -117,6 +117,9 @@ auto device_id(const helm::mailbox::DeviceRef& ref) -> std::string {
         case DeviceType::gpu_vf:
             type = "gpuvf";
             break;
+        case DeviceType::nvme_drive:
+            type = "nvme";
+            break;
     }
     return "ak-s" + std::to_string(ref.slot) + "-" + type + "-f" + std::to_string(ref.function);
 }

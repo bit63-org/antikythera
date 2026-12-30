@@ -93,6 +93,9 @@ struct ControllerIdentity {
     std::string model;     // the same
     std::string firmware;  // the same
     SanitizeCaps sanitize;
+    // TNVMCAP (bytes 280-295), the NVM capacity in bytes: 0 when the drive
+    // does not report it, saturated at 2^64 - 1.
+    std::uint64_t total_bytes{0};
 
     friend auto operator==(const ControllerIdentity&, const ControllerIdentity&) -> bool = default;
 };

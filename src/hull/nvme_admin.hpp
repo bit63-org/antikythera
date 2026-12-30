@@ -59,6 +59,7 @@ inline constexpr std::uint8_t opcode_get_log_page = 0x02;
 inline constexpr std::uint8_t opcode_identify = 0x06;
 inline constexpr std::uint8_t opcode_sanitize = 0x84;
 inline constexpr std::uint8_t log_sanitize_status = 0x81;
+inline constexpr std::uint8_t log_firmware_slot = 0x03;
 
 inline constexpr std::size_t page = 4096;
 inline constexpr std::size_t sq_entry = 64;
@@ -118,6 +119,10 @@ public:
     [[nodiscard]] auto start_sanitize(oar::blk::SanitizeAction action)
         -> std::expected<void, NvmeAdminError>;
     [[nodiscard]] auto sanitize_status() -> std::expected<oar::blk::SanitizeStatus, NvmeAdminError>;
+    // The Firmware Slot Information log page's active slot (AFI bits 2:0,
+    // 1 to 7), what a direct drive's release checks the tenant did not
+    // change (storage-vm-nvme Requirement 20.3). bad_data for slot 0.
+    [[nodiscard]] auto active_firmware_slot() -> std::expected<std::uint8_t, NvmeAdminError>;
 
     // The status field (SCT << 8 | SC) of the last command that failed.
     [[nodiscard]] auto status() const noexcept -> std::uint16_t { return _status; }

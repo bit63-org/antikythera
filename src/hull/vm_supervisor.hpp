@@ -10,10 +10,15 @@
 //   CREATE_VM   allocate whole cores and 1 GiB pages (or refuse with
 //               insufficient_resources, taking nothing), start a jailed
 //               Cloud Hypervisor (VmmLauncher), give it the VM's
-//               configuration with vm.create, answer ok. The VM is then
-//               `created`: it holds no devices and has not booted; it
-//               boots from the volume the controller attaches next (task 9).
-//               Any failing step undoes the ones before it.
+//               configuration with vm.create, cold-plug the direct drives
+//               it names (storage-vm-nvme Requirement 20: each must be
+//               ready, else conflict; none without set_direct_drives:
+//               unsupported), answer ok. The VM is then `created`: it
+//               holds only those drives and has not booted; it boots
+//               from the volume the controller attaches next (task 9).
+//               Any failing step undoes the ones before it. A drive's
+//               release waits for its sanitize (DirectDriveHost), so its
+//               DEVICE_RELEASED comes later than the other functions'.
 //   DESTROY_VM  kill the VMM, reap it, answer ok, then reset every function
 //               the VM held and send one DEVICE_RELEASED per function, then
 //               return its cores, pages, cgroup and UID.
@@ -139,6 +144,37 @@ public:
     [[nodiscard]] virtual auto serving(const InventoryEntry& entry) const -> bool = 0;
 };
 
+// The direct drives' side of a tenant's nvme_drive devices
+// (storage-vm-nvme Requirement 20; hull/direct_drives.hpp implements it,
+// only with CONFIG_AK_DIRECT_DRIVES).
+class DirectDriveHost {
+public:
+    DirectDriveHost() = default;
+    DirectDriveHost(const DirectDriveHost&) = delete;
+    auto operator=(const DirectDriveHost&) -> DirectDriveHost& = delete;
+    DirectDriveHost(DirectDriveHost&&) = delete;
+    auto operator=(DirectDriveHost&&) -> DirectDriveHost& = delete;
+    virtual ~DirectDriveHost() = default;
+
+    // Whether CREATE_VM may give `drive` to a VM: sanitized, firmware
+    // unchanged, held by none.
+    [[nodiscard]] virtual auto ready(const InventoryEntry& drive) const -> bool = 0;
+    // VM `vm_id` holds it from now on.
+    virtual auto taken(const InventoryEntry& drive, std::uint64_t vm_id) -> void = 0;
+    // VM `vm_id`'s VMM is gone and the drive's group is back with root;
+    // `reset_ok` is its function reset. The drive's DEVICE_RELEASED comes
+    // out of take_events() once its sanitize and firmware check are done.
+    virtual auto released(const InventoryEntry& drive, std::uint64_t vm_id, bool reset_ok)
+        -> void = 0;
+    // Advances every sanitize; whether any finished.
+    virtual auto poll() -> bool = 0;
+    // DIRECT_DRIVE, DRIVE_SANITIZED, DEVICE_RELEASED and HOST_FAULT
+    // events, oldest first.
+    [[nodiscard]] virtual auto take_events() -> std::vector<helm::mailbox::Body> = 0;
+    // Every drive's DIRECT_DRIVE again (a new mailbox connection).
+    virtual auto resend_states() -> void = 0;
+};
+
 struct SupervisorStats {
     std::uint64_t created{0};
     std::uint64_t destroyed{0};
@@ -218,6 +254,17 @@ public:
         _storage = storage;
         _mem_dir = std::move(mem_dir);
     }
+
+    // A host with direct drives (storage-vm-nvme Requirement 20): CREATE_VM
+    // may name `drives`' nvme_drive functions, which are cold-plugged
+    // before the VM boots and released through `drives` when it ends.
+    // Without it a CREATE_VM naming any drive is refused as unsupported.
+    auto set_direct_drives(DirectDriveHost* drives) -> void { _drives = drives; }
+    // Advances the drives' sanitizes and queues their events with the
+    // supervisor's. Call it on every loop turn while set.
+    auto poll_drives() -> bool;
+    // Every drive's state again, for a new mailbox connection.
+    auto resend_drive_states() -> void;
 
     // A software board restarted: its functions vanished under the VMs
     // holding them. Asks each VMM to remove every such function (the guest
@@ -315,6 +362,7 @@ private:
     VmExtras _extras;
     std::filesystem::path _user_dir{"/run/hull/boards"};
     StorageFunctions* _storage{nullptr};
+    DirectDriveHost* _drives{nullptr};
     std::filesystem::path _mem_dir{default_memory_dir};
     std::string _failure;
 };

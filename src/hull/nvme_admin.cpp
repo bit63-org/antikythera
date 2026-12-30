@@ -291,6 +291,25 @@ auto NvmeAdmin::sanitize_status() -> std::expected<oar::blk::SanitizeStatus, Nvm
     return *s;
 }
 
+auto NvmeAdmin::active_firmware_slot() -> std::expected<std::uint8_t, NvmeAdminError> {
+    // The log is 512 bytes: ask for exactly that, as older drives refuse
+    // a read past a log's end with Invalid Field.
+    constexpr std::uint32_t firmware_slot_log_bytes = 512;
+    constexpr std::uint32_t numdl = (firmware_slot_log_bytes / 4U) - 1U;
+    if (auto r = run({.opcode = nvme::opcode_get_log_page,
+                      .nsid = 0xFFFF'FFFFU,
+                      .data = true,
+                      .cdw10 = nvme::log_firmware_slot | (numdl << 16U)});
+        !r) {
+        return std::unexpected(r.error());
+    }
+    const auto slot = static_cast<std::uint8_t>(data_page()[0]) & 0x7U;
+    if (slot == 0) {
+        return std::unexpected(NvmeAdminError::bad_data);
+    }
+    return static_cast<std::uint8_t>(slot);
+}
+
 auto read_drive_serial(HostFunction& function, NvmeAdmin::Options options)
     -> std::expected<std::string, NvmeAdminError> {
     NvmeAdmin admin{function, options};

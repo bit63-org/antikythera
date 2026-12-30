@@ -78,7 +78,8 @@ auto expected_next(FunctionType type, FunctionState from, PoolEvent event)
             }
             break;
         case FunctionState::faulted:
-            if (event == PoolEvent::power_cycle_done) {
+            // A held direct drive is not made clean by a power cycle.
+            if (event == PoolEvent::power_cycle_done && type != FunctionType::nvme_drive) {
                 return FunctionState::cleaning;
             }
             break;
@@ -248,6 +249,8 @@ BOOST_AUTO_TEST_CASE(release_cleans_before_free_for_every_type,
                 return CleaningAction::scrub_gpu;
             case FunctionType::gpu_vf:
                 return CleaningAction::scrub_gpu_vf;
+            case FunctionType::nvme_drive:
+                return CleaningAction::none_sanitized;
         }
         return CleaningAction::scrub_gpu;
     };

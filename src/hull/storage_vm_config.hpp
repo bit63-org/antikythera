@@ -110,6 +110,10 @@ struct StorageVmRule {
     // by KvmConfigParser::finish() (BoardRule::storage_target_port), on
     // bluefield2 the first storage VM. ak.target=1 on its command line.
     bool target{false};
+    // Set on bluefield2 for every storage VM (storage-vm-nvme Requirement
+    // 19.3): its sideband carries helm's Ethernet sideband frames, which
+    // hull copies to and from the host port. ak.sideband=ether.
+    bool ether_sideband{false};
     friend auto operator==(const StorageVmRule&, const StorageVmRule&) -> bool = default;
 };
 

@@ -37,6 +37,13 @@
 //                      --storage-target-port, so hull sets this on that
 //                      one and no other; without it the storage VM offers
 //                      no target functions.
+//   ak.sideband=ether  optional (Requirement 19): the host is a BlueField-2
+//                      whose helm is on its card, and the sideband on vsock
+//                      2050 carries helm's authenticated Ethernet sideband
+//                      frames (helm/sideband_frame.hpp, slot byte N), which
+//                      hull copies to and from the host port, instead of
+//                      bare OarLink packets from a helm guest. The storage
+//                      VM runs the session's data end itself
 //   hugepages=P        the kernel's own: 2 MiB pages for SPDK, half of
 //                      the storage VM's memory
 //
@@ -115,7 +122,8 @@ struct StorageVmBoot {
     std::optional<std::uint64_t> server_id{};
     std::vector<StorageVmIp> ips{};  // at most one per family
     bool format_blank{false};
-    bool target{false};  // ak.target=1
+    bool target{false};          // ak.target=1
+    bool ether_sideband{false};  // ak.sideband=ether
     friend auto operator==(const StorageVmBoot&, const StorageVmBoot&) -> bool = default;
 };
 
@@ -228,6 +236,9 @@ struct SidebandAddress {
     }
     if (boot.target) {
         line += " ak.target=1";
+    }
+    if (boot.ether_sideband) {
+        line += " ak.sideband=ether";
     }
     line += std::format(" hugepages={}", storage_vm_hugepages(memory_mib));
     return line;
@@ -345,6 +356,11 @@ namespace detail {
                 return std::unexpected(std::string{"ak.target is 1"});
             }
             boot.target = true;
+        } else if (key == "ak.sideband" && !boot.ether_sideband) {
+            if (value != "ether") {
+                return std::unexpected(std::string{"ak.sideband is ether"});
+            }
+            boot.ether_sideband = true;
         } else {
             return std::unexpected(std::format("{}: unknown or repeated", key));
         }

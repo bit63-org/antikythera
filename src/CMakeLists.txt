@@ -414,6 +414,7 @@ endif()
 if(AK_HOST_STORAGE_VM)
   add_library(ak_hull_storage_vm
     hull/storage_attach.cpp
+    hull/host_port_sidebands.cpp
     hull/storage_vm_host.cpp
     hull/storage_vm_supervisor.cpp)
   add_library(ak::hull_storage_vm ALIAS ak_hull_storage_vm)

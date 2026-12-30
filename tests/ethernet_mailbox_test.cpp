@@ -39,6 +39,7 @@
 #include "helm/mailbox.hpp"
 #include "helm/mailbox_frame.hpp"
 #include "helm/mailbox_transport.hpp"
+#include "helm/sideband_frame.hpp"
 #include "hull/ethernet_transport.hpp"
 #include "hull/mailbox_client.hpp"
 #include "hull/provision_fetch.hpp"
@@ -467,6 +468,38 @@ BOOST_AUTO_TEST_CASE(garbage_is_counted_and_ignored) {
     BOOST_TEST(hull.stats().bad_frames == 2U);
     BOOST_TEST(helm.stats().unexpected == 1U);  // helm receives no commands
     BOOST_TEST(handler.seen.empty());
+}
+
+// storage-vm-nvme task 19b: on a host_storage card the host port also
+// carries helm's sideband frames to the storage VMs (same ethertype,
+// magic AKSB). hull hands them to its sideband sink unread, helm's
+// mailbox leaves them to the sideband's own socket, and neither counts
+// them as bad nor lets them disturb the mailbox.
+BOOST_AUTO_TEST_CASE(sideband_frames_share_the_host_port) {
+    std::vector<std::byte> aksb(ak::helm::sideband_frame::hello_frame_size, std::byte{0x5A});
+    for (std::size_t i = 0; i < 4; ++i) {
+        aksb[i] = static_cast<std::byte>(ak::helm::sideband_frame::magic >> (8U * i));
+    }
+    aksb[5] = std::byte{2};  // storage VM 2
+    BOOST_TEST(ak::helm::sideband_frame::has_magic(aksb));
+    BOOST_TEST(ak::helm::sideband_frame::frame_slot(aksb) == 2U);
+    std::vector<std::vector<std::byte>> sunk;
+    hull.set_sideband_sink(
+        [&sunk](std::span<const std::byte> f) { sunk.emplace_back(f.begin(), f.end()); });
+    hull_wire.inbox.push_back(aksb);
+    helm_wire.inbox.push_back(aksb);
+    BOOST_TEST(mailbox.post_command(destroy(1)));
+    settle();
+    BOOST_TEST_REQUIRE(sunk.size() == 1U);
+    BOOST_TEST((sunk[0] == aksb));
+    BOOST_TEST(hull.stats().sideband_frames == 1U);
+    BOOST_TEST(hull.stats().bad_frames == 0U);
+    BOOST_TEST(helm.stats().sideband_frames == 1U);
+    BOOST_TEST(helm.stats().unexpected == 0U);
+    BOOST_TEST((handler.seen == std::vector<std::uint64_t>{1}));
+    // And hull's own sideband frames reach the link as they are.
+    BOOST_TEST(hull.send_sideband(aksb));
+    BOOST_TEST((hull_wire.sent.back() == aksb));
 }
 
 BOOST_AUTO_TEST_CASE(a_full_queue_drops_the_oldest) {

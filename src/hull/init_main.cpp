@@ -552,6 +552,29 @@ auto main(int argc, char** argv) -> int {
     }
 #endif  // AK_CARDLESS_HOSTS: a build without it has no kvm lines to read
 
+    // A BlueField-2 host's storage VMs (storage-vm-nvme Requirement 19):
+    // the image is in this hull UKI's initramfs (the hull-storage variant),
+    // so it was measured into PCR 11 with hull; hull-agent checks its
+    // signature before a storage VM boots from it. parse_host_config only
+    // gives them with AK_HOST_STORAGE_VM.
+    for (const auto& rule : config->storage_vms) {
+        const auto sv = inspect_host_image(ak::proto::HostImageKind::storage_vm, rule.image);
+        if (!sv) {
+            die(rule.image.string() + ": " + to_string(sv.error()));
+        }
+        std::printf(
+            "hull-init: storage VM %u image version %llu, %llu bytes, matches its descriptor\n",
+            unsigned{rule.number}, static_cast<unsigned long long>(sv->image_version),
+            static_cast<unsigned long long>(sv->size));
+    }
+    if (!config->storage_vms.empty()) {
+        const auto keys = parse_controller_keys(ak::helm::compiled_image_keys());
+        if (!keys || keys->empty()) {
+            die("storage-vm: no image keys compiled in (AK_HELM_IMAGE_KEYS)");
+        }
+        std::fflush(stdout);
+    }
+
     for (const auto& rule : config->sriov) {
         const auto pf = find_sriov_pf(rule, opt.sysfs);
         if (!pf) {
@@ -646,6 +669,12 @@ auto main(int argc, char** argv) -> int {
         const auto& allow = config->kvm->service_vms;
         all.insert(all.end(), allow.drives.begin(), allow.drives.end());
         all.insert(all.end(), allow.ports.begin(), allow.ports.end());
+    }
+    // A BlueField-2 host's storage VMs: their drives and the card's host
+    // function each takes for its storage network, as on kvm.
+    for (const auto& sv : config->storage_vms) {
+        all.insert(all.end(), sv.drives.begin(), sv.drives.end());
+        all.push_back(sv.net.bdf);
     }
     for (const auto& bdf : all) {
         if (auto b = bind_to_vfio(bdf, opt.sysfs); !b) {
@@ -883,6 +912,10 @@ auto main(int argc, char** argv) -> int {
     } else {
         args.insert(args.end(),
                     {"--mailbox", found->mailbox_bdf, "--mailbox-transport", transport});
+        // bluefield2's storage VMs: the agent reads their lines itself.
+        if (!config->storage_vms.empty()) {
+            args.insert(args.end(), {"--storage-conf", allow_list.file.string()});
+        }
     }
     if (from_helm) {
         args.insert(args.end(), {"--inventory", inventory.string(), "--provision-from-helm",

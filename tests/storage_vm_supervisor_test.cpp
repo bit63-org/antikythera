@@ -155,6 +155,14 @@ BOOST_AUTO_TEST_CASE(the_image_boots_with_its_command_line,
     BOOST_TEST(blank.cmdline ==
                "ak.storage_vm=2 ak.slot=9 ak.functions=16 ak.format_blank=1 hugepages=1024");
     BOOST_TEST(proto::parse_storage_vm_cmdline(blank.cmdline).value().format_blank);
+    rule.format_blank_drives = false;
+
+    // A BlueField-2 host's storage VM: helm's Ethernet sideband (Requirement 19).
+    rule.ether_sideband = true;
+    const auto ether = ak::hull::storage_vm_payload(rule);
+    BOOST_TEST(ether.cmdline ==
+               "ak.storage_vm=2 ak.slot=9 ak.functions=16 ak.sideband=ether hugepages=1024");
+    BOOST_TEST(proto::parse_storage_vm_cmdline(ether.cmdline).value().ether_sideband);
 }
 
 BOOST_AUTO_TEST_CASE(numbers, *boost::unit_test::timeout(unit_timeout_seconds)) {

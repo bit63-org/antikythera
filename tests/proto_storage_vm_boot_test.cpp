@@ -174,3 +174,25 @@ BOOST_AUTO_TEST_CASE(storage_target_flag_round_trips,
     BOOST_TEST(error_of(ok + "ak.target=yes") == "ak.target is 1");
     BOOST_TEST(error_of(ok + "ak.target=1 ak.target=1") == "ak.target: unknown or repeated");
 }
+
+// Requirement 19: a BlueField-2 host's storage VM, whose sideband carries
+// helm's Ethernet sideband frames.
+BOOST_AUTO_TEST_CASE(ether_sideband_flag_round_trips,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    proto::StorageVmBoot boot{.number = 2, .slot = 5, .functions = 4};
+    BOOST_TEST(proto::format_storage_vm_cmdline(boot, 4096).find("ak.sideband") ==
+               std::string::npos);
+    boot.ether_sideband = true;
+    boot.target = true;
+    const auto line = proto::format_storage_vm_cmdline(boot, 4096);
+    BOOST_TEST(line ==
+               "ak.storage_vm=2 ak.slot=5 ak.functions=4 ak.target=1 ak.sideband=ether "
+               "hugepages=1024");
+    const auto r = proto::parse_storage_vm_cmdline(line);
+    BOOST_REQUIRE(r.has_value());
+    BOOST_TEST((*r == boot));
+    const std::string ok = "ak.storage_vm=1 ak.slot=4 ak.functions=2 ";
+    BOOST_TEST(error_of(ok + "ak.sideband=vsock") == "ak.sideband is ether");
+    BOOST_TEST(error_of(ok + "ak.sideband=ether ak.sideband=ether") ==
+               "ak.sideband: unknown or repeated");
+}

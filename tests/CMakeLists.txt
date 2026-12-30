@@ -194,6 +194,8 @@ ak_add_test(tenant_memory_test SOURCES tenant_memory_test.cpp LIBS ak::hull)
 ak_add_test(storage_relay_host_test STORAGE_VM SOURCES storage_relay_host_test.cpp LIBS ak::hull)
 ak_add_test(storage_attach_test STORAGE_VM SOURCES storage_attach_test.cpp LIBS ak::hull)
 ak_add_test(storage_vm_host_test CARDLESS STORAGE_VM SOURCES storage_vm_host_test.cpp LIBS ak::hull)
+# storage-vm-nvme task 19b: a BlueField-2 host's storage VM sidebands.
+ak_add_test(host_port_sidebands_test STORAGE_VM SOURCES host_port_sidebands_test.cpp LIBS ak::hull)
 ak_add_test(hull_power_test CARDLESS SOURCES hull_power_test.cpp LIBS ak::hull)
 ak_add_test(kvm_host_test CARDLESS SOURCES kvm_host_test.cpp LIBS ak::hull)
 # helm-kvm-guests task 4: software boards under hull, the sideband relay.

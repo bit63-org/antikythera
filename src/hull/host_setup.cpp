@@ -260,13 +260,15 @@ auto check_bluefield2_storage_vms(const HostConfig& cfg, std::vector<StorageVmRu
             if (s.slot == v.slot) {
                 return std::unexpected("a storage VM's slot is also a slot line's");
             }
-            if (s.port == v.net.bdf ||
-                std::ranges::find(v.drives, s.port) != v.drives.end()) {
+            if (s.port == v.net.bdf || std::ranges::find(v.drives, s.port) != v.drives.end()) {
                 return std::unexpected("a storage VM's function is also a slot line's port");
             }
         }
     }
     vms.front().target = true;
+    for (auto& v : vms) {
+        v.ether_sideband = true;
+    }
     return {};
 }
 

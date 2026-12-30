@@ -43,6 +43,12 @@
 // transport's epoch. hull-init's own requests (an HTTP-booted card host)
 // are made before the agent, on a link of its own.
 //
+// Storage VMs on a BlueField-2 host (storage-vm-nvme Requirement 19.3):
+// helm's sideband frames to them share this link, same ethertype, another
+// magic. poll() hands each such frame to the sideband sink, unread, and
+// send_sideband() puts one on the link; hull holds no session key, so it
+// can only pass them on or drop them (HostPortSidebands).
+//
 // Not thread-safe: the agent's loop owns it.
 
 #include <chrono>
@@ -51,6 +57,7 @@
 #include <deque>
 #include <functional>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "helm/frame_link.hpp"
@@ -72,6 +79,7 @@ struct EthernetTransportStats {
     std::uint64_t dropped_unacked{0};  // pushed out of a full queue
     std::uint64_t send_failures{0};
     std::uint64_t provision_answers{0};  // provision frames kept for the agent
+    std::uint64_t sideband_frames{0};    // helm's sideband frames handed to the sink
 };
 
 class EthernetTransport final : public MailboxTransport {
@@ -95,6 +103,13 @@ public:
 
     // Handles every frame waiting and resends what is due.
     auto poll() -> void;
+
+    // Where helm's sideband frames go (none: they are dropped and counted
+    // as bad frames, as before storage VMs). Called from poll().
+    using SidebandSink = std::function<void(std::span<const std::byte>)>;
+    auto set_sideband_sink(SidebandSink sink) -> void { _sideband_sink = std::move(sink); }
+    // One sideband frame to helm, as it came from a storage VM.
+    auto send_sideband(std::span<const std::byte> frame) -> bool { return _link->send(frame); }
 
     // Asks helm for chunk `chunk` of this boot's provisioning content, as
     // request `number` (helm's answer repeats it).
@@ -132,6 +147,7 @@ private:
     [[nodiscard]] auto now() const -> Clock::time_point;
 
     helm::FrameLink* _link;
+    SidebandSink _sideband_sink;
     std::uint32_t _epoch;
     std::chrono::milliseconds _resend;
     std::function<Clock::time_point()> _clock;

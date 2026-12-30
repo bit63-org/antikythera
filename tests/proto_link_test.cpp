@@ -225,9 +225,11 @@ BOOST_AUTO_TEST_CASE(rotate_vtep_key_round_trips_and_is_strict) {
     BOOST_TEST(
         (proto::encode_rotate_vtep_key({.server_id = 0, .slot = 0, .key_epoch = 1}).error() ==
          DecodeError::bad_server_id));
-    // The record framing knows it, and 36 stays unknown.
+    // The record framing knows it, and 37 stays unknown (36 is
+    // service_vm_layout, hull-host-agent task 13a).
     BOOST_TEST(proto::encode_record(RecordType::rotate_vtep_key, *b).has_value());
-    BOOST_TEST(!proto::encode_record(static_cast<RecordType>(36), {}).has_value());
+    BOOST_TEST(static_cast<std::uint16_t>(RecordType::service_vm_layout) == 36U);
+    BOOST_TEST(!proto::encode_record(static_cast<RecordType>(37), {}).has_value());
 }
 
 // fleet-scale-networking task 2: the records are numbered by the spec, a
@@ -247,7 +249,7 @@ BOOST_AUTO_TEST_CASE(credential_records_are_framed) {
     BOOST_REQUIRE(back.size() == 1U);
     BOOST_TEST((back[0].type == RecordType::credential_revocations));
     BOOST_TEST(back[0].payload.size() == full.size());
-    for (const std::uint16_t t : {std::uint16_t{29}, std::uint16_t{36}}) {
+    for (const std::uint16_t t : {std::uint16_t{29}, std::uint16_t{37}}) {
         BOOST_TEST(!proto::encode_record(static_cast<RecordType>(t), {}).has_value());
     }
 }

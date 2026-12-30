@@ -102,6 +102,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     }
                 }
             }
+            if ((*r)->type == ak::proto::RecordType::service_vm_layout) {
+                if (auto l = ak::proto::decode_service_vm_layout((*r)->payload); l) {
+                    auto again = ak::proto::encode_service_vm_layout(*l);
+                    if (!again || *again != (*r)->payload) {
+                        std::abort();
+                    }
+                }
+            }
             if ((*r)->type == ak::proto::RecordType::edge_group) {
                 if (auto g = ak::proto::decode_edge_group((*r)->payload); g) {
                     auto again = ak::proto::encode_edge_group(*g);

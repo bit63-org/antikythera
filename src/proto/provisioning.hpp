@@ -96,6 +96,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/wire.hpp"
@@ -196,6 +197,25 @@ struct Provisioning {
 
 namespace detail {
 
+// A service VM layout's bytes (version 3 and 4 frames, and the
+// service_vm_layout record that carries it to helm,
+// proto/service_vm_layout.hpp): printable ASCII lines, each ending in
+// '\n'. Empty is no layout.
+[[nodiscard]] inline auto check_layout_text(std::string_view layout) noexcept
+    -> std::expected<void, DecodeError> {
+    if (layout.size() > max_layout_size) {
+        return std::unexpected(DecodeError::bad_service_vm);
+    }
+    if (!layout.empty()) {
+        const bool text = std::ranges::all_of(
+            layout, [](char c) { return c == '\n' || (c >= 0x20 && c <= 0x7E); });
+        if (!text || layout.back() != '\n') {
+            return std::unexpected(DecodeError::bad_text);
+        }
+    }
+    return {};
+}
+
 [[nodiscard]] inline auto check_provisioning(const Provisioning& p) noexcept
     -> std::expected<void, DecodeError> {
     if (p.server_id == 0) {
@@ -213,14 +233,7 @@ namespace detail {
     if (p.profile_sha256 && detail::all_zero(*p.profile_sha256)) {
         return std::unexpected(DecodeError::bad_model_profile);
     }
-    if (!p.layout.empty()) {
-        const bool text = std::ranges::all_of(
-            p.layout, [](char c) { return c == '\n' || (c >= 0x20 && c <= 0x7E); });
-        if (!text || p.layout.back() != '\n') {
-            return std::unexpected(DecodeError::bad_text);
-        }
-    }
-    return {};
+    return check_layout_text(p.layout);
 }
 
 }  // namespace detail

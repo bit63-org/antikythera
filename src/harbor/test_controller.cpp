@@ -2645,6 +2645,7 @@ auto TestController::handle(const proto::Record& rec)
         case proto::RecordType::vpc_stream:
         case proto::RecordType::frame_notice:
         case proto::RecordType::edge_group:
+        case proto::RecordType::service_vm_layout:
             break;
     }
     return std::unexpected("helm sent a controller-only record");

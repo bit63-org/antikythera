@@ -137,6 +137,7 @@ enum class Type : std::uint16_t {
     boot_released = 0x0204,     // hull is done with the boot function
     drive_sanitized = 0x0205,   // one service VM drive's sanitize finished
     service_vm_state = 0x0206,  // a service VM's state, on each change and each connect
+    provisioned = 0x0207,       // kvm: the frame hull measured this boot (epoch, SHA-256)
 };
 
 [[nodiscard]] auto is_command(Type t) noexcept -> bool;
@@ -701,6 +702,22 @@ struct BootReleased {
     friend auto operator==(const BootReleased&, const BootReleased&) -> bool = default;
 };
 
+// PROVISIONED: boot_epoch u64 (never 0) | sha256 [32] (never all zero)
+// (40 bytes). On a `kvm` host whose hull asked helm for its provisioning
+// frame (.kiro/specs/hull-host-agent/ Requirement 12.3, task 13): hull
+// sends it after it extended PCR 15 with the frame's SHA-256, on every
+// connection of the active helm guest, right after HOST_FAULT
+// agent_restarted. It tells helm that PCR 15 is final for this boot, so
+// helm checks the digest against the frame it sent and renews its
+// attestation: kythira metal then records this boot's PCR 15.
+inline constexpr std::size_t provisioned_body_len = 40;
+
+struct Provisioned {
+    std::uint64_t boot_epoch{0};
+    std::array<std::byte, 32> sha256{};
+    friend auto operator==(const Provisioned&, const Provisioned&) -> bool = default;
+};
+
 // HOST_POWER: one proto::HostPower frame, exactly proto::host_power_size
 // (0x60) bytes, signature included. HELM_GROUP: one proto::HelmGroup
 // frame, exactly proto::helm_group_size (0x80) bytes. Each must decode
@@ -928,7 +945,7 @@ using Body =
                  CreateNetwork, DeleteNetwork, Response, VmExited, DeviceReleased, HostFault,
                  ScrubDone, BootReleased, ConvertVolume, StandingChunk, StandingStart, CellKeyChunk,
                  HostPowerRelay, HelmGroupRelay, HelmDiskBoot, VmCensus, ServiceVmCommand,
-                 DriveSanitized, ServiceVmStateEvent>;
+                 DriveSanitized, ServiceVmStateEvent, Provisioned>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

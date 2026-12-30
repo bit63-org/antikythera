@@ -65,6 +65,15 @@
 // everything else from the frame: server ID, epoch, floor, cell and
 // service VMs.
 //
+// With --storage-conf naming a hull.conf with `profile bluefield2` and
+// storage-vm lines (storage-vm-nvme Requirement 19, task 19b; a build with
+// AK_HOST_STORAGE_VM) the agent also runs those storage VMs beside its
+// tenants, verified against the helm image keys as on kvm, with their
+// CPUs and pages kept from tenants. Their sidebands are helm's Ethernet
+// sideband frames on the mailbox's link, which HostPortSidebands copies to
+// and from each VM's vsock port 2050 (so the mailbox must be ethernet or
+// packet).
+//
 // --cell-id (kythira fleet-cells Requirement 5; hull-init passes the one in
 // helm's provisioning file) also trusts the keys the compiled-in root keys
 // certify for that cell, which helm sends with CELL_KEY_CHUNK. Without it
@@ -130,6 +139,7 @@
 #if AK_CARDLESS_HOSTS
 #include "hull/guest_sidebands.hpp"
 #endif
+#include "hull/host_port_sidebands.hpp"
 #endif
 #include "hull/signature_verifier.hpp"
 #include "hull/vfio_mailbox.hpp"
@@ -171,7 +181,8 @@ struct Options {
     fs::path sysfs{"/sys"};
     bool vmm_stderr{false};
     std::optional<std::uint32_t> cell_id;
-    fs::path hull_conf;  // kvm
+    fs::path hull_conf;     // kvm
+    fs::path storage_conf;  // bluefield2 with storage VMs
     BoardLaunchConfig boards;
     fs::path storage_relay{"/usr/sbin/ak-storage-relay"};  // kvm with storage VMs
     fs::path provisioning_frame;        // kvm with a service layout (hull-init's copy)
@@ -251,6 +262,8 @@ auto parse_args(int argc, char** argv) -> Options {
             o.sysfs = value();
         } else if (a == "--hull-conf") {
             o.hull_conf = value();
+        } else if (a == "--storage-conf") {
+            o.storage_conf = value();
         } else if (a == "--board-dir") {
             o.boards.dir = value();
         } else if (a == "--oar-net") {
@@ -294,6 +307,10 @@ auto parse_args(int argc, char** argv) -> Options {
     }
     if (!o.provisioning_frame.empty() && o.hull_conf.empty()) {
         die("--provisioning-frame goes with --hull-conf");
+    }
+    if (!o.storage_conf.empty() && (!o.hull_conf.empty() || (!o.ethernet && !o.packet))) {
+        die("--storage-conf goes with --mailbox-transport ethernet or packet (kvm's storage VMs "
+            "are in --hull-conf)");
     }
     if (o.packet == o.mailbox_interface.empty()) {
         die("--mailbox-interface goes with --mailbox-transport packet, and only with it");
@@ -965,7 +982,33 @@ auto main(int argc, char** argv) -> int {
     if (!topology || !isolated || !pages) {
         die("cannot read the CPU topology, isolated CPUs or 1 GiB pages from sysfs");
     }
-    ResourceAllocator allocator{*topology, *isolated, *pages};
+    // A BlueField-2 host's storage VMs (Requirement 19): tenants get the
+    // CPUs and pages they leave.
+    std::vector<StorageVmRule> storage_rules;
+    if (!opt.storage_conf.empty()) {
+#if AK_HOST_STORAGE_VM
+        const auto c = parse_host_config(slurp(opt.storage_conf));
+        if (!c) {
+            die(opt.storage_conf.string() + ":" + std::to_string(c.error().line) + ": " +
+                c.error().reason);
+        }
+        if (!c->bluefield2 || c->storage_vms.empty()) {
+            die(opt.storage_conf.string() + " has no profile bluefield2 storage VMs");
+        }
+        storage_rules = c->storage_vms;
+#else
+        die("--storage-conf: " + std::string{ak::host_storage_vm_off});
+#endif
+    }
+    auto tenant_cpus = *isolated;
+    std::erase_if(tenant_cpus, [held = storage_vm_cpus(storage_rules)](CpuId c) {
+        return std::ranges::find(held, c) != held.end();
+    });
+    const auto storage_pages = storage_vm_hugepages(storage_rules);
+    if (*pages < storage_pages) {
+        die("fewer free 1 GiB pages than the storage VMs need");
+    }
+    ResourceAllocator allocator{*topology, tenant_cpus, *pages - storage_pages};
 
     const int cgroup_parent = vm_cgroup_parent(opt.cgroup);
     std::error_code ec;
@@ -1025,6 +1068,31 @@ auto main(int argc, char** argv) -> int {
     SysfsFunctionResetter resetter{opt.sysfs};
     VmSupervisor supervisor{allocator, launcher, resetter, inventory, opt.payload};
     AgentHandler handler{supervisor};
+#if AK_HOST_STORAGE_VM
+    std::unique_ptr<StorageStack> storage;
+    std::optional<HostPortSidebands> storage_sidebands;
+    if (!storage_rules.empty()) {
+        const auto image_keys = parse_controller_keys(ak::helm::compiled_image_keys());
+        if (!image_keys || image_keys->empty()) {
+            die("no helm image keys compiled in (AK_HELM_IMAGE_KEYS): the storage VM image "
+                "cannot be verified");
+        }
+        auto image_verifier = SignatureVerifier::create(*image_keys);
+        if (!image_verifier) {
+            die(std::string{"helm image keys: "} + to_string(image_verifier.error()));
+        }
+        storage =
+            make_storage_stack(storage_rules, opt, launch, uids, *image_verifier, opt.server_id);
+        supervisor.set_storage_functions(storage->attach.get());
+        storage_sidebands.emplace(storage->numbers, [&ethernet](std::span<const std::byte> f) {
+            return ethernet->send_sideband(f);
+        });
+        ethernet->set_sideband_sink([&storage_sidebands](std::span<const std::byte> f) {
+            storage_sidebands->from_port(f);
+        });
+        storage->host->set_sidebands(&*storage_sidebands);
+    }
+#endif
     // A command at or below the floor was relayed before this boot (or is
     // a replay of one), so it is refused (cold-start Requirement 6.2).
     SequenceTracker sequence{opt.sequence_floor};
@@ -1084,10 +1152,18 @@ auto main(int argc, char** argv) -> int {
         }
         // The Ethernet mailbox resends what helm has not acknowledged, so
         // its loop wakes at the resend interval.
-        const int timeout_ms = ethernet
-                                   ? static_cast<int>(EthernetTransport::default_resend.count())
-                               : supervisor.has_pending_detaches() ? 250
-                                                                   : 1000;
+        int timeout_ms = ethernet ? static_cast<int>(EthernetTransport::default_resend.count())
+                         : supervisor.has_pending_detaches() ? 250
+                                                             : 1000;
+#if AK_HOST_STORAGE_VM
+        if (storage) {
+            for (const int fd : storage->host->fds()) {
+                fds.push_back({.fd = fd, .events = POLLIN, .revents = 0});
+            }
+            timeout_ms = static_cast<int>(
+                storage->host->timeout(std::chrono::milliseconds{timeout_ms}).count());
+        }
+#endif
         const int r = ::poll(fds.data(), fds.size(), timeout_ms);
         if (r < 0 && errno != EINTR) {
             die(std::string{"poll: "} + std::strerror(errno));
@@ -1111,6 +1187,25 @@ auto main(int argc, char** argv) -> int {
         }
         supervisor.poll_exits();
         supervisor.poll_detaches();
+#if AK_HOST_STORAGE_VM
+        if (storage) {
+            storage->host->step();
+            // Each storage VM that went down is a host fault for helm
+            // (Requirement 7.6), as on kvm.
+            for (const auto& f : storage->host->take_faults()) {
+                std::fprintf(stderr, "hull-agent: storage VM in slot %u down, restarting\n",
+                             unsigned{f.slot});
+                (void)client.send_event(f);
+            }
+            if (const auto n = supervisor.poll_storage(); n > 0) {
+                std::fprintf(
+                    stderr, "hull-agent: %zu storage function attach(es) or boot(s) finished\n", n);
+            }
+            if (const auto why = supervisor.take_failure(); !why.empty()) {
+                std::fprintf(stderr, "hull-agent: %s\n", why.c_str());
+            }
+        }
+#endif
         flush(supervisor, client);
     }
 }

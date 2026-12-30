@@ -3,6 +3,9 @@
 
 #include "hull/ethernet_transport.hpp"
 
+#include "helm/sideband_frame.hpp"
+
+#include <algorithm>
 #include <array>
 #include <iterator>
 #include <utility>
@@ -155,14 +158,22 @@ auto EthernetTransport::resend(mf::FrameKind kind, Outbox& box, Clock::time_poin
 }
 
 auto EthernetTransport::poll() -> void {
-    std::array<std::byte, mf::max_frame_size> buffer{};
+    // Room for helm's sideband frames too, which are longer.
+    std::array<std::byte, std::max(mf::max_frame_size, helm::sideband_frame::max_frame_size)>
+        buffer{};
     while (const auto n = _link->receive(buffer)) {
         ++_stats.frames_in;
         if (*n > buffer.size()) {
             ++_stats.bad_frames;
             continue;
         }
-        const auto frame = mf::decode(std::span{buffer}.first(*n));
+        const auto bytes = std::span{buffer}.first(*n);
+        if (_sideband_sink && helm::sideband_frame::has_magic(bytes)) {
+            ++_stats.sideband_frames;
+            _sideband_sink(bytes);
+            continue;
+        }
+        const auto frame = mf::decode(bytes);
         if (!frame) {
             ++_stats.bad_frames;
             continue;

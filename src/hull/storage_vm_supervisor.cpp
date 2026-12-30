@@ -142,7 +142,8 @@ auto storage_vm_payload(const StorageVmRule& rule, std::optional<std::uint64_t> 
                                                      .server_id = server_id,
                                                      .ips = rule.net.ips,
                                                      .format_blank = rule.format_blank_drives,
-                                                     .target = rule.target},
+                                                     .target = rule.target,
+                                                     .ether_sideband = rule.ether_sideband},
                                                     rule.memory_mib),
         .initramfs = {}};
 }

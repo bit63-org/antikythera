@@ -23,14 +23,22 @@ endif()
 
 # CARDLESS: a test of code built only with CONFIG_AK_CARDLESS_HOSTS
 # (.kiro/specs/cardless-host-option/ Requirement 4.2): not registered
-# without it, and linked with the gated libraries with it.
+# without it, and linked with the gated libraries with it. STORAGE_VM: the
+# same for CONFIG_AK_HOST_STORAGE_VM (Requirement 5). A test with both
+# needs both.
 function(ak_add_test name)
-  cmake_parse_arguments(ARG "CARDLESS" "" "SOURCES;LIBS;ARGS" ${ARGN})
+  cmake_parse_arguments(ARG "CARDLESS;STORAGE_VM" "" "SOURCES;LIBS;ARGS" ${ARGN})
   if(ARG_CARDLESS)
     if(NOT AK_CARDLESS_HOSTS)
       return()
     endif()
     list(APPEND ARG_LIBS ak::hull_kvm)
+  endif()
+  if(ARG_STORAGE_VM)
+    if(NOT AK_HOST_STORAGE_VM)
+      return()
+    endif()
+    list(APPEND ARG_LIBS ak::hull_storage_vm)
   endif()
   add_executable(${name} ${ARG_SOURCES})
   target_link_libraries(${name} PRIVATE ${ARG_LIBS} Boost::unit_test_framework ak::warnings)
@@ -88,8 +96,8 @@ ak_add_test(virtio_blk_async_test    SOURCES virtio_blk_async_test.cpp    LIBS a
 # storage-vm-nvme task 7: the volume engine behind the AK bdev.
 ak_add_test(volume_engine_test       SOURCES volume_engine_test.cpp       LIBS ak::oar_blk)
 ak_add_test(drive_health_test        SOURCES drive_health_test.cpp        LIBS ak::oar_blk)
-ak_add_test(storage_vm_drives_test CARDLESS SOURCES storage_vm_drives_test.cpp LIBS ak::oar_blk_storage_vm)
-ak_add_test(storage_vm_net_test CARDLESS SOURCES storage_vm_net_test.cpp LIBS ak::oar_blk_storage_vm)
+ak_add_test(storage_vm_drives_test STORAGE_VM SOURCES storage_vm_drives_test.cpp LIBS ak::oar_blk_storage_vm)
+ak_add_test(storage_vm_net_test STORAGE_VM SOURCES storage_vm_net_test.cpp LIBS ak::oar_blk_storage_vm)
 ak_add_test(file_backend_test        SOURCES file_backend_test.cpp        LIBS ak::oar_blk)
 ak_add_test(net_role_test            SOURCES net_role_test.cpp            LIBS ak::oar_net_role ak::hull OpenSSL::Crypto)
 ak_add_test(guest_port_test          SOURCES guest_port_test.cpp          LIBS ak::oar_net_role ak::hull OpenSSL::Crypto)
@@ -118,8 +126,8 @@ ak_add_test(host_firmware_test SOURCES host_firmware_test.cpp LIBS ak::helm)
 ak_add_test(bmc_power_on_test SOURCES bmc_power_on_test.cpp LIBS ak::helm)
 ak_add_test(mailbox_bodies_test SOURCES mailbox_bodies_test.cpp LIBS ak::helm)
 ak_add_test(mctp_test         SOURCES mctp_test.cpp         LIBS ak::helm)
-ak_add_test(storage_relay_test CARDLESS SOURCES storage_relay_test.cpp LIBS ak::hull)
-ak_add_test(storage_relay_process_test CARDLESS SOURCES storage_relay_process_test.cpp LIBS ak::hull)
+ak_add_test(storage_relay_test STORAGE_VM SOURCES storage_relay_test.cpp LIBS ak::hull)
+ak_add_test(storage_relay_process_test STORAGE_VM SOURCES storage_relay_process_test.cpp LIBS ak::hull)
 ak_add_test(signature_verifier_test SOURCES signature_verifier_test.cpp LIBS ak::hull)
 ak_add_test(cell_key_trust_test SOURCES cell_key_trust_test.cpp LIBS ak::hull)
 ak_add_test(command_auth_test       SOURCES command_auth_test.cpp       LIBS ak::hull)
@@ -133,8 +141,11 @@ ak_add_test(ethernet_mailbox_vsock_test CARDLESS SOURCES ethernet_mailbox_test.c
 if(TARGET ethernet_mailbox_vsock_test)
   target_compile_definitions(ethernet_mailbox_vsock_test PRIVATE AK_TEST_OVER_VSOCK)
 endif()
-ak_add_test(vsock_link_test CARDLESS SOURCES vsock_link_test.cpp LIBS ak::hull ak::helm)
-ak_add_test(vsock_binding_test CARDLESS SOURCES vsock_binding_test.cpp LIBS ak::helm)
+# The vsock link is built with either option (cardless-host-option task 6).
+if(AK_CARDLESS_HOSTS OR AK_HOST_STORAGE_VM)
+  ak_add_test(vsock_link_test SOURCES vsock_link_test.cpp LIBS ak::vsock ak::hull ak::helm)
+  ak_add_test(vsock_binding_test SOURCES vsock_binding_test.cpp LIBS ak::vsock ak::helm)
+endif()
 ak_add_test(helm_disk_boot_test CARDLESS SOURCES helm_disk_boot_test.cpp LIBS ak::hull ak::helm)
 ak_add_test(virtio_net_driver_test SOURCES virtio_net_driver_test.cpp
             LIBS ak::hull ak::helm ak::oar_net)
@@ -178,11 +189,11 @@ ak_add_test(service_vm_commands_test CARDLESS SOURCES service_vm_commands_test.c
 ak_add_test(socket_split_test CARDLESS SOURCES socket_split_test.cpp LIBS ak::hull)
 ak_add_test(service_vm_host_test CARDLESS SOURCES service_vm_host_test.cpp LIBS ak::hull)
 # storage-vm-nvme task 5: the storage VM supervisor.
-ak_add_test(storage_vm_supervisor_test CARDLESS SOURCES storage_vm_supervisor_test.cpp LIBS ak::hull)
+ak_add_test(storage_vm_supervisor_test STORAGE_VM SOURCES storage_vm_supervisor_test.cpp LIBS ak::hull)
 ak_add_test(tenant_memory_test SOURCES tenant_memory_test.cpp LIBS ak::hull)
-ak_add_test(storage_relay_host_test CARDLESS SOURCES storage_relay_host_test.cpp LIBS ak::hull)
-ak_add_test(storage_attach_test CARDLESS SOURCES storage_attach_test.cpp LIBS ak::hull)
-ak_add_test(storage_vm_host_test CARDLESS SOURCES storage_vm_host_test.cpp LIBS ak::hull)
+ak_add_test(storage_relay_host_test STORAGE_VM SOURCES storage_relay_host_test.cpp LIBS ak::hull)
+ak_add_test(storage_attach_test STORAGE_VM SOURCES storage_attach_test.cpp LIBS ak::hull)
+ak_add_test(storage_vm_host_test CARDLESS STORAGE_VM SOURCES storage_vm_host_test.cpp LIBS ak::hull)
 ak_add_test(hull_power_test CARDLESS SOURCES hull_power_test.cpp LIBS ak::hull)
 ak_add_test(kvm_host_test CARDLESS SOURCES kvm_host_test.cpp LIBS ak::hull)
 # helm-kvm-guests task 4: software boards under hull, the sideband relay.
@@ -562,8 +573,8 @@ if(AK_HAS_LIBVFIO_USER)
   endif()
 
   # storage-vm-nvme task 3: the vsock transport and memory window patches.
-  if(AK_HAS_VFU_WINDOWS AND AK_CARDLESS_HOSTS)
-    ak_add_test(vfu_storage_test CARDLESS SOURCES vfu_storage_test.cpp
+  if(AK_HAS_VFU_WINDOWS AND AK_HOST_STORAGE_VM)
+    ak_add_test(vfu_storage_test STORAGE_VM SOURCES vfu_storage_test.cpp
                 LIBS ak_libvfio_user ak::common ak::hull)
     target_compile_options(vfu_storage_test PRIVATE -Wno-pedantic)
     # Patch 0005: interrupts as notify records, tested against the relay.
@@ -603,7 +614,7 @@ if(AK_HAS_SPDK)
               LIBS ak::oar_blk_spdk)
   target_compile_options(virtio_controller_test PRIVATE -Wno-pedantic)
   # Task 9: the storage VM's oar-blk role as helm drives it.
-  ak_add_test(storage_role_test CARDLESS SOURCES storage_role_test.cpp
+  ak_add_test(storage_role_test STORAGE_VM SOURCES storage_role_test.cpp
               LIBS ak::oar_blk_spdk_role ak::hold_server)
   # dpu-profiles task 8: a volume's iSCSI target as a guest's initiator
   # sees it (the test's own minimal initiator, CHAP over loopback).
@@ -611,7 +622,7 @@ if(AK_HAS_SPDK)
               LIBS ak::oar_blk_spdk OpenSSL::Crypto)
   target_compile_options(iscsi_target_test PRIVATE -Wno-pedantic)
   # Task 9: the storage VM's program as a service, helm on its sideband.
-  ak_add_test(storage_vm_service_test CARDLESS SOURCES storage_vm_service_test.cpp
+  ak_add_test(storage_vm_service_test STORAGE_VM SOURCES storage_vm_service_test.cpp
               LIBS ak::oar_blk_spdk_role)
   # Two of these SPDK apps started at once fail to start (spdk_app_start
   # with default options; seen under ctest -j4): never run them side by
@@ -619,8 +630,8 @@ if(AK_HAS_SPDK)
   set_tests_properties(ak_bdev_test lvol_backend_test drive_admin_test
                        volume_controller_test virtio_controller_test iscsi_target_test
                        PROPERTIES RESOURCE_LOCK spdk_app)
-  # The storage VM's own (CONFIG_AK_CARDLESS_HOSTS).
-  if(AK_CARDLESS_HOSTS)
+  # The storage VM's own (CONFIG_AK_HOST_STORAGE_VM).
+  if(AK_HOST_STORAGE_VM)
     foreach(t storage_role_test storage_vm_service_test)
       target_compile_options(${t} PRIVATE -Wno-pedantic)
       set_tests_properties(${t} PROPERTIES RESOURCE_LOCK spdk_app)

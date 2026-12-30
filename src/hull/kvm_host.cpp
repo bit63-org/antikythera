@@ -16,7 +16,10 @@
 #include "hull/hull_power.hpp"
 #include "hull/software_board.hpp"
 #include "hull/service_vm_host.hpp"
+#if AK_HOST_STORAGE_VM
+#include "hull/guest_sidebands.hpp"
 #include "hull/storage_vm_host.hpp"
+#endif
 #include "hull/vm_supervisor.hpp"
 
 namespace ak::hull {
@@ -78,9 +81,11 @@ auto KvmHost::drop_guest() -> void {
     _heard.reset();
     _mailbox_listener.reset();
     _sideband_listeners.clear();
-    if (_storage != nullptr) {
-        _storage->drop_guest();
+#if AK_HOST_STORAGE_VM
+    if (_storage_sidebands != nullptr) {
+        _storage_sidebands->drop_guest();
     }
+#endif
     if (_service != nullptr) {
         _service->drop_guest();
     }
@@ -128,9 +133,11 @@ auto KvmHost::on_promoted(std::uint32_t epoch, const fs::path& vsock,
         }
         _sideband_listeners.push_back(std::move(listener));
     }
-    if (_storage != nullptr) {
-        _storage->on_promoted(vsock);
+#if AK_HOST_STORAGE_VM
+    if (_storage_sidebands != nullptr) {
+        _storage_sidebands->on_promoted(vsock);
     }
+#endif
     if (_service != nullptr) {
         _service->on_promoted(vsock);
     }
@@ -297,6 +304,7 @@ auto KvmHost::step() -> void {
     service_mailbox();
     // 4. The storage VMs, then the tenants, and a power order once its
     // answer is out.
+#if AK_HOST_STORAGE_VM
     if (_storage != nullptr) {
         _storage->step();
         // Each storage VM that went down is a host fault for helm
@@ -309,6 +317,7 @@ auto KvmHost::step() -> void {
             }
         }
     }
+#endif
     if (_service != nullptr) {
         _service->step();
         // Each service VM loss is a host fault (hull-host-agent 11.5).
@@ -375,9 +384,11 @@ auto KvmHost::fds() const -> std::vector<int> {
         fds.push_back(r->guest_fd());
         fds.push_back(r->board_fd());
     }
+#if AK_HOST_STORAGE_VM
     if (_storage != nullptr) {
         add(_storage->fds());
     }
+#endif
     if (_service != nullptr) {
         add(_service->fds());
     }
@@ -389,7 +400,11 @@ auto KvmHost::timeout() const -> std::chrono::milliseconds {
     // The mailbox resends on a short timer; the rest (launch retries,
     // heartbeats, a power order's grace, pending detaches) is coarser.
     const auto idle = _client ? _config.resend : std::chrono::milliseconds{250};
+#if AK_HOST_STORAGE_VM
     auto t = _storage != nullptr ? _storage->timeout(idle) : idle;
+#else
+    auto t = idle;
+#endif
     return _service != nullptr ? _service->timeout(t) : t;
 }
 

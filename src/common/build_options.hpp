@@ -25,4 +25,10 @@ inline constexpr bool cardless_hosts_built = AK_CARDLESS_HOSTS != 0;
 // without the option: hull.conf and helm.conf lines, image kinds.
 inline constexpr std::string_view cardless_hosts_off = "built without AK_CARDLESS_HOSTS";
 
+inline constexpr bool host_storage_vm_built = AK_HOST_STORAGE_VM != 0;
+
+// The same for the storage VM (cardless-host-option Requirement 5.4):
+// storage-vm lines and the host_storage card placement.
+inline constexpr std::string_view host_storage_vm_off = "built without AK_HOST_STORAGE_VM";
+
 }  // namespace ak

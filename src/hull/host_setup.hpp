@@ -54,9 +54,18 @@
 //       so has no boot function, the frame helm answers on the mailbox
 //       link (hull/provision_fetch.hpp), measured the same way;
 //   profile kvm, helm-guest, helm-control-port, helm-disk, board,
-//   tpm-proxy, storage-vm, storage-vm-drive, storage-vm-net
+//   tpm-proxy, service-vm-*
 //       a server with no helm card that runs helm in its own guests
-//       (hull/kvm_config.hpp); it has no mailbox line;
+//       (hull/kvm_config.hpp; CONFIG_AK_CARDLESS_HOSTS); it has no
+//       mailbox line;
+//   profile bluefield2
+//       a BlueField-2 server whose card runs helm and oar-net only, its
+//       oar-blk in storage VMs here (storage-vm-nvme Requirement 19).
+//       Needed for storage-vm lines without profile kvm; the mailbox is
+//       then the card's Ethernet mailbox;
+//   storage-vm, storage-vm-drive, storage-vm-net
+//       the storage VMs (hull/storage_vm_config.hpp;
+//       CONFIG_AK_HOST_STORAGE_VM), under profile kvm or bluefield2;
 //
 // `#` starts a comment; blank lines are ignored; anything else is an
 // error. The parser is strict and fuzzed (fuzz/fuzz_host_config.cpp).
@@ -93,6 +102,7 @@
 #include "proto/provisioning.hpp"
 #include "hull/device_inventory.hpp"
 #include "hull/kvm_config.hpp"
+#include "hull/storage_vm_config.hpp"
 #include "hull/signature_verifier.hpp"
 
 namespace ak::hull {
@@ -133,6 +143,9 @@ struct HostConfig {
     ServerIdSource server_id_source{ServerIdSource::cmdline};
     std::filesystem::path server_id_file;  // for ServerIdSource::file
     std::optional<KvmConfig> kvm;          // `profile kvm`; `mailbox` is then unset
+    bool bluefield2{false};                // `profile bluefield2`
+    // profile bluefield2's storage VMs (kvm's are kvm->storage_vms).
+    std::vector<StorageVmRule> storage_vms;
     friend auto operator==(const HostConfig&, const HostConfig&) -> bool = default;
 };
 

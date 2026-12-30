@@ -17,9 +17,12 @@
 #include <string>
 #include <utility>
 
+#include "common/build_options.hpp"
 #include "hull/device_inventory.hpp"
 #include "hull/host_setup.hpp"
+#if AK_CARDLESS_HOSTS
 #include "hull/software_board.hpp"
+#endif
 #include "hull/storage_relay/window_table.hpp"
 
 namespace ak::hull {
@@ -251,14 +254,17 @@ auto to_string(WindowError e) noexcept -> const char* {
     return "unknown";
 }
 
+#if AK_CARDLESS_HOSTS
 auto storage_net_socket(const fs::path& board_dir, std::uint8_t number) -> fs::path {
     return board_storage_socket(board_dir, number);
 }
+#endif
 
-auto storage_vm_plans(const KvmConfig& config, const fs::path& sysfs, const fs::path& board_dir)
+auto storage_vm_plans(std::span<const StorageVmRule> rules, const fs::path& sysfs,
+                      [[maybe_unused]] const fs::path& board_dir)
     -> std::expected<std::vector<StorageVmPlan>, std::string> {
     std::vector<StorageVmPlan> out;
-    for (const auto& rule : config.storage_vms) {
+    for (const auto& rule : rules) {
         const auto prefix = "ak-sv" + std::to_string(rule.number);
         const auto pci = [&sysfs](
                              std::string id,
@@ -284,11 +290,16 @@ auto storage_vm_plans(const KvmConfig& config, const fs::path& sysfs, const fs::
             }
             plan.functions.push_back(std::move(*net));
         } else {
+#if AK_CARDLESS_HOSTS
             plan.functions.push_back(
                 HelmFunction{.device_id = prefix + "-net",
                              .bdf = {},
                              .iommu_group = 0,
                              .socket = storage_net_socket(board_dir, rule.number)});
+#else
+            return std::unexpected(
+                prefix + "-net: storage-vm-net oar-net: " + std::string{cardless_hosts_off});
+#endif
         }
         out.push_back(std::move(plan));
     }

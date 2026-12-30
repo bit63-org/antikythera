@@ -262,24 +262,34 @@ target_link_libraries(ak_helm
   PUBLIC ak::common ak::kconfig ak::proto ak::tls ak::objstore ak::objstore_s3
   PRIVATE OpenSSL::SSL OpenSSL::Crypto ak::warnings ak::hardening)
 
+# helm's vsock link and binding (helm-kvm-guests task 2): a helm guest's
+# mailbox and sidebands, and the storage VM's sideband (storage-vm-nvme
+# task 9), so built with either CONFIG_AK_CARDLESS_HOSTS or
+# CONFIG_AK_HOST_STORAGE_VM (.kiro/specs/cardless-host-option/).
+if(AK_CARDLESS_HOSTS OR AK_HOST_STORAGE_VM)
+  add_library(ak_vsock helm/vsock_link.cpp helm/vsock_binding.cpp)
+  add_library(ak::vsock ALIAS ak_vsock)
+  target_link_libraries(ak_vsock
+    PUBLIC ak::helm
+    PRIVATE ak::warnings ak::hardening)
+endif()
+
 # helm's kvm profile (.kiro/specs/helm-kvm-guests/), built only with
-# CONFIG_AK_CARDLESS_HOSTS (.kiro/specs/cardless-host-option/): the vsock
-# mailbox and sidebands, and the helm disk and its boot slots. The
-# storage VM's vsock end uses the same link.
+# CONFIG_AK_CARDLESS_HOSTS (.kiro/specs/cardless-host-option/): the
+# helm disk and its boot slots, and the provisioner hull asks for its
+# frame, beside the vsock link above.
 if(AK_CARDLESS_HOSTS)
   add_library(ak_helm_kvm
     helm/helm_disk.cpp
     helm/helm_disk_boot.cpp
-    helm/kvm_provisioning.cpp
-    helm/vsock_link.cpp
-    helm/vsock_binding.cpp)
+    helm/kvm_provisioning.cpp)
   add_library(ak::helm_kvm ALIAS ak_helm_kvm)
   target_link_libraries(ak_helm_kvm
-    PUBLIC ak::helm
+    PUBLIC ak::helm ak::vsock
     PRIVATE OpenSSL::Crypto ak::warnings ak::hardening)
   # ak_helm's daemon calls into it at the #if AK_CARDLESS_HOSTS branch
   # points, so with the option on every user of ak_helm links it too, as
-  # when it was one library. The two static libraries depend on each other;
+  # when it was one library. The static libraries depend on each other;
   # CMake repeats them on the link line.
   target_link_libraries(ak_helm PUBLIC ak_helm_kvm)
 endif()
@@ -357,6 +367,7 @@ add_library(ak_hull
   hull/resource_allocator.cpp
   hull/sequence_tracker.cpp
   hull/service_vm_config.cpp
+  hull/storage_vm_config.cpp
   hull/initrd_cpio.cpp
   hull/cell_keys.cpp
   hull/signature_verifier.cpp
@@ -372,17 +383,55 @@ target_link_libraries(ak_hull
   PUBLIC ak::common ak::kconfig ak::helm ak::host_pci OpenSSL::Crypto
   PRIVATE ak::warnings ak::hardening)
 
+# The storage VM's host side (.kiro/specs/storage-vm-nvme/), built only
+# with CONFIG_AK_HOST_STORAGE_VM (.kiro/specs/cardless-host-option/
+# Requirement 5): the supervisor, the relay and tenant memory windows,
+# the attach flow and the host loop, and helm's sidebands to the storage
+# VMs over a BlueField-2's host port. ak_hull itself refuses storage-vm
+# lines when the option is off. helm's end on a kvm host's helm guest
+# (guest_sidebands) needs CONFIG_AK_CARDLESS_HOSTS too, and is in
+# ak_hull_kvm.
+#
+# The hybrid vsock helpers and the relay's pieces under them
+# (storage_relay_host, storage_relay/) are built with either option: the
+# service VM host on a cardless host reaches its VMs through the same
+# hybrid vsock calls and file descriptor type.
+if(AK_HOST_STORAGE_VM OR AK_CARDLESS_HOSTS)
+  add_library(ak_hull_relay
+    hull/storage_relay_host.cpp
+    hull/storage_relay/control.cpp
+    hull/storage_relay/notify.cpp
+    hull/storage_relay/relay.cpp
+    hull/storage_relay/relay_jail.cpp
+    hull/storage_relay/relay_session.cpp
+    hull/storage_relay/vfio_user_wire.cpp
+    hull/storage_relay/window_table.cpp)
+  add_library(ak::hull_relay ALIAS ak_hull_relay)
+  target_link_libraries(ak_hull_relay
+    PUBLIC ak::hull
+    PRIVATE ak::warnings ak::hardening)
+endif()
+if(AK_HOST_STORAGE_VM)
+  add_library(ak_hull_storage_vm
+    hull/storage_attach.cpp
+    hull/storage_vm_host.cpp
+    hull/storage_vm_supervisor.cpp)
+  add_library(ak::hull_storage_vm ALIAS ak_hull_storage_vm)
+  target_link_libraries(ak_hull_storage_vm
+    PUBLIC ak::hull ak::hull_relay ak::vsock
+    PRIVATE ak::warnings ak::hardening)
+endif()
+
 # hull on a host with no helm card, built only with
 # CONFIG_AK_CARDLESS_HOSTS (.kiro/specs/cardless-host-option/
 # Requirement 2): the kvm profile (helm-kvm-guests: helm guest
 # supervisor, software boards, sideband relay, TPM proxy, helm disk
-# boot, host power), the storage VM (storage-vm-nvme: supervisor,
-# relay, tenant memory windows) and the service VM host
-# (hull-host-agent Requirement 11). ak_hull itself refuses their
-# configuration lines when the option is off. The storage VM moves to
-# its own option with cardless-host-option task 6.
+# boot, host power) and the service VM host (hull-host-agent
+# Requirement 11). ak_hull itself refuses their configuration lines when
+# the option is off. Storage VMs on kvm need CONFIG_AK_HOST_STORAGE_VM
+# as well (task 6).
 if(AK_CARDLESS_HOSTS)
-  add_library(ak_hull_kvm
+  set(_ak_hull_kvm_sources
     hull/helm_disk_boot.cpp
     hull/helm_supervisor.cpp
     hull/hull_power.cpp
@@ -394,23 +443,20 @@ if(AK_CARDLESS_HOSTS)
     hull/sideband_relay.cpp
     hull/socket_split.cpp
     hull/software_board.cpp
-    hull/storage_attach.cpp
-    hull/storage_relay_host.cpp
-    hull/storage_vm_host.cpp
-    hull/storage_vm_supervisor.cpp
     hull/tpm_filter.cpp
-    hull/tpm_proxy.cpp
-    hull/storage_relay/control.cpp
-    hull/storage_relay/notify.cpp
-    hull/storage_relay/relay.cpp
-    hull/storage_relay/relay_jail.cpp
-    hull/storage_relay/relay_session.cpp
-    hull/storage_relay/vfio_user_wire.cpp
-    hull/storage_relay/window_table.cpp)
+    hull/tpm_proxy.cpp)
+  if(AK_HOST_STORAGE_VM)
+    list(APPEND _ak_hull_kvm_sources hull/guest_sidebands.cpp)
+  endif()
+  add_library(ak_hull_kvm ${_ak_hull_kvm_sources})
+  unset(_ak_hull_kvm_sources)
   add_library(ak::hull_kvm ALIAS ak_hull_kvm)
   target_link_libraries(ak_hull_kvm
-    PUBLIC ak::hull ak::helm_kvm
+    PUBLIC ak::hull ak::helm_kvm ak::hull_relay
     PRIVATE ak::warnings ak::hardening)
+  if(AK_HOST_STORAGE_VM)
+    target_link_libraries(ak_hull_kvm PUBLIC ak::hull_storage_vm)
+  endif()
   # As ak_helm and ak_helm_kvm above: ak_hull's branch points (host_setup,
   # agent_handler, the image checks) call into it with the option on.
   target_link_libraries(ak_hull PUBLIC ak_hull_kvm)
@@ -445,9 +491,12 @@ install(TARGETS hull-init hull-agent RUNTIME DESTINATION sbin)
 if(AK_CARDLESS_HOSTS)
   target_link_libraries(hull-init PRIVATE ak::hull_kvm)
   target_link_libraries(hull-agent PRIVATE ak::hull_kvm)
+endif()
+if(AK_HOST_STORAGE_VM)
+  target_link_libraries(hull-agent PRIVATE ak::hull_storage_vm)
   # The storage VM relay (storage-vm-nvme task 4): hull starts it jailed.
   add_executable(ak-storage-relay hull/storage_relay/relay_main.cpp)
-  target_link_libraries(ak-storage-relay PRIVATE ak::hull_kvm ak::warnings ak::hardening)
+  target_link_libraries(ak-storage-relay PRIVATE ak::hull_storage_vm ak::warnings ak::hardening)
   install(TARGETS ak-storage-relay RUNTIME DESTINATION sbin)
 endif()
 
@@ -594,12 +643,12 @@ target_link_libraries(ak_oar_blk
   PRIVATE ak::warnings ak::hardening)
 
 # The storage VM's drives and network (storage-vm-nvme tasks 8 and 10),
-# only with CONFIG_AK_CARDLESS_HOSTS: the storage VM runs on kvm hosts.
-if(AK_CARDLESS_HOSTS)
+# only with CONFIG_AK_HOST_STORAGE_VM.
+if(AK_HOST_STORAGE_VM)
   add_library(ak_oar_blk_storage_vm oar/blk/storage_vm_drives.cpp oar/blk/storage_vm_net.cpp)
   add_library(ak::oar_blk_storage_vm ALIAS ak_oar_blk_storage_vm)
   target_link_libraries(ak_oar_blk_storage_vm
-    PUBLIC ak::oar_blk ak::helm_kvm
+    PUBLIC ak::oar_blk ak::vsock
     PRIVATE ak::warnings ak::hardening)
 endif()
 
@@ -991,10 +1040,10 @@ if(AK_HAS_SPDK)
   if(AK_HAS_VFU_DIRECT)
     target_compile_definitions(ak_oar_blk_spdk PUBLIC AK_HAS_VFU_DIRECT=1)
   endif()
-  # The storage VM itself runs only on hosts built with
-  # CONFIG_AK_CARDLESS_HOSTS (.kiro/specs/cardless-host-option/; its own
-  # option comes with task 6). The AK bdev and controllers above stay.
-  if(AK_CARDLESS_HOSTS)
+  # The storage VM itself is built only with CONFIG_AK_HOST_STORAGE_VM
+  # (.kiro/specs/cardless-host-option/ Requirement 5). The AK bdev and
+  # controllers above stay.
+  if(AK_HOST_STORAGE_VM)
     # The storage VM's oar-blk role as helm drives it (task 9), apart from
     # the data path as ak_oar_blk_role is, since it takes helm's library.
     add_library(ak_oar_blk_spdk_role oar/blk/spdk/storage_role.cpp

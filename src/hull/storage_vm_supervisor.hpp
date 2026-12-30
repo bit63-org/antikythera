@@ -65,8 +65,9 @@
 #include <vector>
 
 #include "hull/ch_config.hpp"
-#include "hull/helm_supervisor.hpp"
-#include "hull/kvm_config.hpp"
+#include "hull/host_image.hpp"
+#include "hull/passthrough_function.hpp"
+#include "hull/storage_vm_config.hpp"
 #include "hull/resource_allocator.hpp"
 #include "hull/tenant_memory.hpp"
 #include "hull/vmm_launcher.hpp"
@@ -245,18 +246,23 @@ struct StorageVmPlan {
     std::vector<HelmFunction> functions;  // drives, then the network function
 };
 
+#if AK_CARDLESS_HOSTS
 // Storage VM `number`'s network function served by oar-net on one VLAN
-// of its uplink (`storage-vm-net <n> oar-net vlan <v>`): its vfio-user
-// socket in the board directory.
+// of its uplink (`storage-vm-net <n> oar-net vlan <v>`, kvm only): its
+// vfio-user socket in the board directory.
 [[nodiscard]] auto storage_net_socket(const std::filesystem::path& board_dir, std::uint8_t number)
     -> std::filesystem::path;
+#endif
 
 // Every storage VM's plan from hull.conf: its drives ("ak-sv<n>-drive-<i>")
 // and then its network function ("ak-sv<n>-net"). A PCI drive or NIC must
 // be alone in its IOMMU group (Requirement 1.4: the storage VM reaches
 // nothing else, and no tenant shares a group with it); the first that is
 // not is named in the error. An oar-net function is its socket.
-[[nodiscard]] auto storage_vm_plans(const KvmConfig& config, const std::filesystem::path& sysfs,
+// (A VLAN on oar-net's uplink is kvm's, CONFIG_AK_CARDLESS_HOSTS: without
+// it such a rule is an error, though hull.conf never parses to one.)
+[[nodiscard]] auto storage_vm_plans(std::span<const StorageVmRule> rules,
+                                    const std::filesystem::path& sysfs,
                                     const std::filesystem::path& board_dir)
     -> std::expected<std::vector<StorageVmPlan>, std::string>;
 

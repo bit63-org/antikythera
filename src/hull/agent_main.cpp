@@ -123,9 +123,14 @@
 #include "hull/socket_split.hpp"
 #include "hull/service_vm_host.hpp"
 #include "hull/service_vm_supervisor.hpp"
+#if AK_HOST_STORAGE_VM
 #include "hull/storage_attach.hpp"
 #include "hull/storage_vm_host.hpp"
 #include "hull/storage_vm_supervisor.hpp"
+#if AK_CARDLESS_HOSTS
+#include "hull/guest_sidebands.hpp"
+#endif
+#endif
 #include "hull/signature_verifier.hpp"
 #include "hull/vfio_mailbox.hpp"
 #include "hull/vfio_pci_function.hpp"
@@ -327,6 +332,71 @@ auto vm_cgroup_parent(const fs::path& root) -> int {
     }
     return fd;
 }
+
+#if AK_HOST_STORAGE_VM
+// The storage VMs and what serves them (storage-vm-nvme tasks 5 and 19),
+// on kvm or bluefield2: each VM from its verified image as a kernel (their
+// VMMs may read every one), its supervisor, the relays that join tenants'
+// controllers to it, and the host loop that steps them. Each member is
+// made once and never moved, since the later ones keep references to the
+// earlier.
+struct StorageStack {
+    std::vector<std::uint8_t> numbers;
+    std::unique_ptr<JailedVmmLauncher> vmms;
+    std::unique_ptr<JailedStorageVmLauncher> launcher;
+    std::unique_ptr<StorageVmSupervisor> vms;
+    std::unique_ptr<JailedRelayLauncher> relay_launcher;
+    std::unique_ptr<StorageAttach> attach;
+    std::unique_ptr<StorageVmHost> host;
+};
+
+auto make_storage_stack(std::span<const StorageVmRule> rules, const Options& opt,
+                        const VmmLaunchConfig& tenant_launch, UidPool& uids,
+                        SignatureVerifier& image_verifier, mb::ServerId server_id)
+    -> std::unique_ptr<StorageStack> {
+    auto plans = storage_vm_plans(rules, opt.sysfs, opt.boards.dir);
+    if (!plans) {
+        die(plans.error());
+    }
+    auto s = std::make_unique<StorageStack>();
+    std::map<std::uint8_t, BootPayload> payloads;
+    VmmLaunchConfig launch = tenant_launch;
+    launch.payload = {};
+    launch.mems = "0";  // as the helm group and boards
+    // A debug build's storage VM console, as the helm guests'.
+    launch.stdout_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
+    std::set<std::uint8_t> relay_interrupts;
+    for (const auto& rule : rules) {
+        if (const auto img = load_storage_vm_image(rule.image, image_verifier); !img) {
+            die(rule.image.string() + ": " + to_string(img.error()));
+        }
+        payloads[rule.number] = storage_vm_payload(rule, server_id);
+        launch.extra_paths.push_back({.path = rule.image, .access = PathAccess::read_only});
+        s->numbers.push_back(rule.number);
+        if (!rule.direct_interrupts) {
+            relay_interrupts.insert(rule.number);
+        }
+    }
+    const auto log = [](const std::string& line) {
+        std::fprintf(stderr, "hull-agent: %s\n", line.c_str());
+    };
+    s->vmms = std::make_unique<JailedVmmLauncher>(launch, uids);
+    s->launcher = std::make_unique<JailedStorageVmLauncher>(
+        *s->vmms, std::move(payloads), opt.run_dir, default_doorbell_dir, opt.vmm_stderr);
+    s->vms = std::make_unique<StorageVmSupervisor>(
+        StorageVmSupervisorConfig{.vms = std::move(*plans)}, *s->launcher);
+    s->relay_launcher = std::make_unique<JailedRelayLauncher>(uids, opt.storage_relay,
+                                                              opt.vmm_stderr ? STDERR_FILENO : -1);
+    s->attach = std::make_unique<StorageAttach>(
+        StorageAttachConfig{.run_dir = opt.run_dir / "storage",
+                            .relay_interrupts = std::move(relay_interrupts),
+                            .log = log},
+        *s->vms, *s->relay_launcher, s->numbers);
+    s->host = std::make_unique<StorageVmHost>(
+        StorageVmHostConfig{.numbers = s->numbers, .log = log}, *s->vms, *s->attach);
+    return s;
+}
+#endif  // AK_HOST_STORAGE_VM
 
 #if AK_CARDLESS_HOSTS
 auto say(const std::string& line) -> void {
@@ -701,58 +771,18 @@ auto take_helm_frame(const Options& opt, const KvmConfig& kvm, std::span<const s
     JailedBoardLauncher board_launcher{board_launch, uids};
     BoardSupervisor boards{std::move(rules), board_launcher};
 
-    // The storage VMs, each from its image as a kernel; their VMMs may read
-    // every one. None configured: nothing is made and tenants' memory
-    // stays as it is.
-    auto storage_plans = storage_vm_plans(kvm, opt.sysfs, opt.boards.dir);
-    if (!storage_plans) {
-        die(storage_plans.error());
+#if AK_HOST_STORAGE_VM
+    // The storage VMs (CONFIG_AK_HOST_STORAGE_VM too). None configured:
+    // nothing is made and tenants' memory stays as it is.
+    auto storage = make_storage_stack(kvm.storage_vms, opt, tenant_launch, uids, *image_verifier,
+                                      id.server_id);
+    std::optional<GuestSidebands> storage_sidebands;
+    if (!storage->numbers.empty()) {
+        tenants.set_storage_functions(storage->attach.get());
+        storage_sidebands.emplace(storage->numbers);
+        storage->host->set_sidebands(&*storage_sidebands);
     }
-    std::map<std::uint8_t, BootPayload> storage_payloads;
-    VmmLaunchConfig storage_launch = tenant_launch;
-    storage_launch.payload = {};
-    // A debug build's storage VM console, as the helm guests'.
-    storage_launch.stdout_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
-    for (const auto& rule : kvm.storage_vms) {
-        if (const auto img = load_storage_vm_image(rule.image, *image_verifier); !img) {
-            die(rule.image.string() + ": " + to_string(img.error()));
-        }
-        storage_payloads[rule.number] = storage_vm_payload(rule, id.server_id);
-        storage_launch.extra_paths.push_back({.path = rule.image, .access = PathAccess::read_only});
-    }
-    JailedVmmLauncher storage_vmms{storage_launch, uids};
-    JailedStorageVmLauncher storage_launcher{storage_vmms, std::move(storage_payloads), opt.run_dir,
-                                             default_doorbell_dir, opt.vmm_stderr};
-    std::vector<std::uint8_t> storage_numbers;
-    std::set<std::uint8_t> relay_interrupts;
-    for (const auto& rule : kvm.storage_vms) {
-        storage_numbers.push_back(rule.number);
-        if (!rule.direct_interrupts) {
-            relay_interrupts.insert(rule.number);
-        }
-    }
-    StorageVmSupervisor storage_vms{{.vms = std::move(*storage_plans)}, storage_launcher};
-    JailedRelayLauncher relay_launcher{uids, opt.storage_relay,
-                                       opt.vmm_stderr ? STDERR_FILENO : -1};
-    StorageAttach storage_attach{{.run_dir = opt.run_dir / "storage",
-                                  .relay_interrupts = std::move(relay_interrupts),
-                                  .log =
-                                      [](const std::string& line) {
-                                          std::fprintf(stderr, "hull-agent: %s\n", line.c_str());
-                                      }},
-                                 storage_vms,
-                                 relay_launcher,
-                                 storage_numbers};
-    StorageVmHost storage_host{{.numbers = storage_numbers,
-                                .log =
-                                    [](const std::string& line) {
-                                        std::fprintf(stderr, "hull-agent: %s\n", line.c_str());
-                                    }},
-                               storage_vms,
-                               storage_attach};
-    if (!storage_numbers.empty()) {
-        tenants.set_storage_functions(&storage_attach);
-    }
+#endif
 
     // The service VMs, each from its service's verified image as a kernel
     // and the measured frame as its initrd.
@@ -851,9 +881,11 @@ auto take_helm_frame(const Options& opt, const KvmConfig& kvm, std::span<const s
         disk_boot.emplace(*vars);
         host.set_helm_disk_boot(&*disk_boot);
     }
-    if (!storage_numbers.empty()) {
-        host.set_storage_vms(&storage_host);
+#if AK_HOST_STORAGE_VM
+    if (!storage->numbers.empty()) {
+        host.set_storage_vms(storage->host.get(), &*storage_sidebands);
     }
+#endif
     if (service_count > 0) {
         host.set_service_vms(&service_host);
     }

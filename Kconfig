@@ -30,4 +30,31 @@ config AK_CARDLESS_HOSTS
 
 	  Say n unless the fleet has servers without a helm card.
 
+	  The storage VM is AK_HOST_STORAGE_VM's: a kvm host with storage
+	  VMs needs both options.
+
+config AK_HOST_STORAGE_VM
+	bool "Storage VM (oar-blk in a VM on the host)"
+	default n
+	help
+	  Build the storage VM: oar-blk (the storage oar) in a VM of its
+	  own on the host, beside the host's NVMe drives, in place of
+	  oar-blk on a card or in a software board. hull's storage VM
+	  supervisor, relay and memory windows, ak-storage-vm and
+	  ak-storage-relay, the hull-storage UKI variant, and helm's
+	  host_storage card placement, in which a BlueField-2 runs helm
+	  and oar-net and no oar-blk (.kiro/specs/storage-vm-nvme/
+	  Requirement 19).
+
+	  Independent of AK_CARDLESS_HOSTS: on alone, hull accepts
+	  storage-vm lines only under profile bluefield2 and still refuses
+	  profile kvm. With both, kvm hosts may run storage VMs too.
+
+	  Off, none of that is compiled or linked. hull-init refuses
+	  storage-vm lines, and helm refuses a host_storage placement and
+	  keeps oar-blk on the card. The wire codecs stay in every build.
+
+	  Volume keys in use then live in host memory, in the storage VM,
+	  not on the card. Say n unless the fleet wants that.
+
 endmenu # Host profiles

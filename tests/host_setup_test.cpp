@@ -1103,3 +1103,56 @@ BOOST_AUTO_TEST_CASE(gives_the_active_guest_its_disk_and_control_port,
 
 BOOST_AUTO_TEST_SUITE_END()
 #endif  // AK_CARDLESS_HOSTS
+
+#if AK_HOST_STORAGE_VM
+// storage-vm-nvme Requirement 19: a BlueField-2 host's storage VMs.
+BOOST_AUTO_TEST_SUITE(bluefield2_storage_vms, *boost::unit_test::timeout(unit_timeout_seconds))
+
+constexpr std::string_view bf2_head = R"(mailbox 15b3:a2d6
+server-id mailbox
+profile bluefield2
+slot 0 port 0000:00:01.0 type nic_vf id 8086:1889
+)";
+
+BOOST_AUTO_TEST_CASE(storage_vms_parse_and_the_first_serves_the_target) {
+    const auto cfg = parse_host_config(std::string{bf2_head} +
+                                       "storage-vm 1 cpus 6-8 slot 9 functions 2\n"
+                                       "storage-vm-drive 1 pci 0000:05:00.0\n"
+                                       "storage-vm-net 1 pci 0000:06:00.1\n"
+                                       "storage-vm 2 cpus 9-11 slot 10 functions 2\n"
+                                       "storage-vm-net 2 pci 0000:06:00.2\n");
+    BOOST_TEST_REQUIRE(cfg.has_value(), cfg.error().reason);
+    BOOST_TEST(cfg->bluefield2);
+    BOOST_TEST(!cfg->kvm.has_value());
+    BOOST_TEST_REQUIRE(cfg->storage_vms.size() == 2U);
+    BOOST_TEST(cfg->storage_vms[0].number == 1U);
+    BOOST_TEST(cfg->storage_vms[0].target);
+    BOOST_TEST(!cfg->storage_vms[1].target);
+    BOOST_TEST(cfg->storage_vms[0].drives == std::vector<std::string>{"0000:05:00.0"});
+    BOOST_TEST(cfg->storage_vms[1].net.bdf == "0000:06:00.2");
+    // profile bluefield2 alone stays a plain card host.
+    const auto plain = parse_host_config(bf2_head);
+    BOOST_TEST_REQUIRE(plain.has_value(), plain.error().reason);
+    BOOST_TEST(plain->storage_vms.empty());
+}
+
+BOOST_AUTO_TEST_CASE(storage_vms_keep_off_the_slot_lines) {
+    const std::string vm = "storage-vm 1 cpus 6-8 slot 9 functions 2\n";
+    BOOST_TEST(reason(std::string{bf2_head} + vm + "storage-vm-net 1 oar-net vlan 20\n") ==
+               "on profile bluefield2 storage-vm-net is pci <bdf>, a host function of the card");
+    BOOST_TEST(reason(std::string{bf2_head} + "storage-vm 1 cpus 6-8 slot 0 functions 2\n" +
+                      "storage-vm-net 1 pci 0000:06:00.1\n") ==
+               "a storage VM's slot is also a slot line's");
+    BOOST_TEST(reason(std::string{bf2_head} + vm + "storage-vm-net 1 pci 0000:00:01.0\n") ==
+               "a storage VM's function is also a slot line's port");
+    BOOST_TEST(reason(std::string{bf2_head} + vm + "storage-vm-drive 1 pci 0000:00:01.0\n" +
+                      "storage-vm-net 1 pci 0000:06:00.1\n") ==
+               "a storage VM's function is also a slot line's port");
+    BOOST_TEST(reason(std::string{bf2_head} + "profile bluefield2\n") == "second profile line");
+    // Without a profile, a host has no storage VMs.
+    BOOST_TEST(reason(std::string{good_config} + vm + "storage-vm-net 1 pci 0000:06:00.1\n") ==
+               "storage-vm lines need profile kvm or profile bluefield2");
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+#endif  // AK_HOST_STORAGE_VM

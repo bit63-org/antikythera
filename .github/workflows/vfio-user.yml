@@ -165,8 +165,10 @@ jobs:
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user" \
             -DPython3_EXECUTABLE="$(.github/scripts/kconfig-python.sh)" \
             -DAK_KCONFIG=configs/ci_full_defconfig
-          # The storage VM is cardless code (cardless-host-option task 3).
+          # The storage VM is under AK_HOST_STORAGE_VM (cardless-host-option
+          # task 6); its kvm half is cardless code too.
           grep -x '#define AK_CARDLESS_HOSTS 1' build/generated/ak/autoconf.hpp
+          grep -x '#define AK_HOST_STORAGE_VM 1' build/generated/ak/autoconf.hpp
           grep -q '^AK_HAS_VFU_WINDOWS:INTERNAL=1' build/CMakeCache.txt
           grep -q '^AK_HAS_SPDK:INTERNAL=ON' build/CMakeCache.txt
           grep -q '^AK_HAS_VFU_NOTIFY:INTERNAL=1' build/CMakeCache.txt

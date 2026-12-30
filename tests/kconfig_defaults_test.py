@@ -46,6 +46,7 @@ class DefaultsReader(unittest.TestCase):
         lines = fragment("defaults.py", REPO / "Kconfig")
         self.assertIn("set(KCONFIG_AK_CARDLESS_HOSTS OFF)", lines)
         self.assertIn("set(KCONFIG_AK_CARDLESS_HOSTS_ASSIGNED FALSE)", lines)
+        self.assertIn("set(KCONFIG_AK_HOST_STORAGE_VM OFF)", lines)
 
     def test_depends_on_turns_a_default_off(self):
         proc, text = run_defaults(

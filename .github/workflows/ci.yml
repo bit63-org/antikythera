@@ -32,6 +32,10 @@
 #   build (default config)
 #                      GCC 14 with the Kconfig defaults, as a release
 #                      builds: no cardless code (not yet required)
+#   build (storage VM only)
+#                      GCC 14 with configs/ci_storage_vm_only_defconfig:
+#                      host storage VMs without the cardless code, as a
+#                      BlueField-2 storage host builds (not yet required)
 #   lint               clang-format, kconfig-check, shellcheck, and the
 #                      result of the four clang-tidy (N) shards it waits for
 #   kernel-interop     in kernel-interop.yml: it needs a GitHub-hosted VM, and
@@ -125,6 +129,14 @@ jobs:
             packages: g++-14
             cmake_flags: ""
             defconfig: ""
+          # Host storage VMs alone (cardless-host-option task 6): the
+          # storage VM area builds without the cardless code, and
+          # cardless_off_test checks the kvm refusals with it on.
+          - compiler: storage VM only
+            cxx: g++-14
+            packages: g++-14
+            cmake_flags: ""
+            defconfig: configs/ci_storage_vm_only_defconfig
     steps:
       - uses: actions/checkout@v4
 
@@ -198,7 +210,8 @@ jobs:
 
       # Every option on (configs/ci_full_defconfig) on the gcc-14 and
       # clang-19 legs, so every test still runs on every PR; none on the
-      # default config leg, which does not install kconfiglib at all.
+      # default config leg, which does not install kconfiglib at all; the
+      # storage VM only leg turns on AK_HOST_STORAGE_VM alone.
       - name: Configure
         env:
           DEFCONFIG: ${{ matrix.defconfig }}
@@ -482,6 +495,7 @@ jobs:
             -DPython3_EXECUTABLE="$(.github/scripts/kconfig-python.sh)" \
             -DAK_KCONFIG=configs/ci_full_defconfig
           grep -x '#define AK_CARDLESS_HOSTS 1' build/generated/ak/autoconf.hpp
+          grep -x '#define AK_HOST_STORAGE_VM 1' build/generated/ak/autoconf.hpp
           cmake --build build --target hull-init hull-agent
           harbor/deps.sh ch
 

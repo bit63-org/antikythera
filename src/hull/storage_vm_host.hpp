@@ -3,23 +3,23 @@
 
 #pragma once
 
-// StorageVmHost: the storage VMs' part of hull-agent's loop on `kvm`
-// (.kiro/specs/storage-vm-nvme/ task 5; design "Placement", "Restart").
-// KvmHost steps it beside the helm group and the tenants:
+// StorageVmHost: the storage VMs' part of hull-agent's loop
+// (.kiro/specs/storage-vm-nvme/ tasks 5 and 19; design "Placement",
+// "Restart", "The storage VM on a BlueField-2 server"). KvmHost steps it
+// beside the helm group and the tenants on `kvm`; on `bluefield2` the
+// agent's own loop does:
 //
 //   - StorageVmSupervisor starts each storage VM, restarts it when it
 //     exits and keeps its windows; its events (up, lost) go to
 //     StorageAttach, which joins the relay's controllers to the storage
 //     VM and takes them down again.
-//   - helm reaches storage VM n's oar-blk role through hull, as it
-//     reaches a software board: the active helm guest connects to vsock
-//     port storage_vm_sideband_vsock_port(n) on the host, and hull
-//     connects that stream to the storage VM's sideband port
-//     (proto::storage_vm_sideband_port, 2050). hull listens for the
-//     active guest only, as for the boards (on_promoted / drop_guest), so
-//     a standby reaches no storage VM. A connection made while the
-//     storage VM is down is closed at once; helm dials again, as after a
-//     board restart. The storage VM going down ends its relays.
+//   - helm reaches storage VM n's oar-blk role through hull, by a
+//     StorageSidebandEnd (cardless-host-option task 6): on `kvm` the
+//     active helm guest's vsock (GuestSidebands, hull/guest_sidebands.hpp,
+//     built only with both options), on `bluefield2` the host port's
+//     sideband frames (HostPortSidebands, hull/host_port_sidebands.hpp).
+//     The end is told when each storage VM comes up (with its vsock
+//     socket) and goes down, and is stepped and polled with the host.
 //   - Heartbeats (task 11): while storage VM n is up hull listens on its
 //     "<vsock>_2051" for the storage VM's heartbeat connection and gives
 //     each beat to the supervisor, which fences a VM that stops.
@@ -43,20 +43,31 @@
 #include <vector>
 
 #include "helm/mailbox.hpp"
-#include "helm/vsock_link.hpp"
-#include "hull/sideband_relay.hpp"
 #include "hull/storage_attach.hpp"
 #include "hull/storage_vm_supervisor.hpp"
 
 namespace ak::hull {
 
-// The helm guest's vsock port for storage VM n's oar-blk sideband (helm's
-// `slot <n> vsock:<port>`): past the boards' ports from 1025.
-inline constexpr std::uint32_t storage_vm_sideband_vsock_base = 1040;
-[[nodiscard]] constexpr auto storage_vm_sideband_vsock_port(std::uint8_t number) noexcept
-    -> std::uint32_t {
-    return storage_vm_sideband_vsock_base + number;
-}
+// helm's end of the storage VMs' sidebands. Each call comes from
+// StorageVmHost::step(), on the agent's loop.
+class StorageSidebandEnd {
+public:
+    StorageSidebandEnd() = default;
+    StorageSidebandEnd(const StorageSidebandEnd&) = delete;
+    auto operator=(const StorageSidebandEnd&) -> StorageSidebandEnd& = delete;
+    StorageSidebandEnd(StorageSidebandEnd&&) = delete;
+    auto operator=(StorageSidebandEnd&&) -> StorageSidebandEnd& = delete;
+    virtual ~StorageSidebandEnd() = default;
+
+    // Storage VM `number` is up, its vsock socket `vsock` (hybrid vsock,
+    // the agent's own); its sideband port is proto::storage_vm_sideband_port.
+    virtual auto storage_vm_up(std::uint8_t number, const std::filesystem::path& vsock) -> void = 0;
+    // It went down: nothing of it may stay joined to helm.
+    virtual auto storage_vm_down(std::uint8_t number) -> void = 0;
+    // Moves what is waiting, without blocking.
+    virtual auto step() -> void = 0;
+    [[nodiscard]] virtual auto fds() const -> std::vector<int> = 0;
+};
 
 // How often step() runs while a detached function waits for its storage
 // VM to let go of the tenant's windows (StorageAttach::releasing).
@@ -72,9 +83,6 @@ struct StorageVmHostConfig {
 };
 
 struct StorageVmHostStats {
-    std::uint64_t sideband_connections{0};
-    std::uint64_t sideband_failures{0};  // the storage VM was down or did not answer
-    std::uint64_t listen_failures{0};
     std::uint64_t claim_failures{0};  // the storage VM's vsock socket could not be taken
     std::uint64_t heartbeat_connections{0};
     std::uint64_t heartbeat_failures{0};  // its listener could not be made
@@ -91,11 +99,9 @@ public:
     auto operator=(StorageVmHost&&) -> StorageVmHost& = delete;
     ~StorageVmHost() = default;
 
-    // A helm guest is active: listen on its vsock socket (`<vsock>_<port>`)
-    // for each storage VM's sideband.
-    auto on_promoted(const std::filesystem::path& helm_vsock) -> void;
-    // The active guest is gone: its listeners and relays close.
-    auto drop_guest() -> void;
+    // Where helm's sidebands go; null (the default): nowhere. Outlives the
+    // host.
+    auto set_sidebands(StorageSidebandEnd* end) noexcept -> void { _sidebands = end; }
 
     // The storage VMs (launch, reap, restart), their events to the
     // relays, the relays, and the sidebands.
@@ -111,16 +117,9 @@ public:
 
     // Storage VM `number`'s vsock socket while it is up.
     [[nodiscard]] auto vsock(std::uint8_t number) const -> std::optional<std::filesystem::path>;
-    [[nodiscard]] auto relays() const noexcept -> std::size_t;
     [[nodiscard]] auto stats() const noexcept -> const StorageVmHostStats& { return _stats; }
 
 private:
-    struct Sideband {
-        std::uint8_t number{0};
-        std::unique_ptr<helm::VsockListener> listener;
-        std::vector<std::unique_ptr<SidebandRelay>> relays;
-    };
-
     // A storage VM's heartbeat listener and its one connection.
     struct Heartbeat {
         Fd listener;
@@ -128,7 +127,6 @@ private:
         bool beaten{false};  // a beat came since this boot
     };
 
-    auto accept(Sideband& s) -> void;
     auto listen_heartbeat(std::uint8_t number, const std::filesystem::path& vsock) -> void;
     auto read_heartbeats() -> void;
     auto say(const std::string& line) const -> void;
@@ -137,8 +135,8 @@ private:
     StorageVmSupervisor* _vms;
     StorageAttach* _attach;
     std::map<std::uint8_t, std::filesystem::path> _up;  // vsock socket by number
-    std::vector<Sideband> _sidebands;                   // for the active guest only
-    std::map<std::uint8_t, Heartbeat> _heartbeats;      // while up
+    StorageSidebandEnd* _sidebands{nullptr};
+    std::map<std::uint8_t, Heartbeat> _heartbeats;  // while up
     std::vector<helm::mailbox::HostFault> _faults;
     StorageVmHostStats _stats;
 };

@@ -242,11 +242,42 @@ auto valid_bdf(std::string_view bdf) noexcept -> bool {
     return (bdf[8] == '0' || bdf[8] == '1') && bdf[11] >= '0' && bdf[11] <= '7';
 }
 
+namespace {
+
+// Storage VMs on a BlueField-2 host (storage-vm-nvme Requirement 19): each
+// storage VM's network a host function of the card (there is no oar-net
+// board here), nothing in a slot line's slot or on a slot line's port, and
+// the first VM serving the storage target (Requirements 19.4, 19.5).
+// hull-init checks the mailbox is the card's Ethernet one.
+auto check_bluefield2_storage_vms(const HostConfig& cfg, std::vector<StorageVmRule>& vms)
+    -> std::expected<void, std::string> {
+    for (const auto& v : vms) {
+        if (v.net.kind != StorageNetKind::pci) {
+            return std::unexpected(
+                "on profile bluefield2 storage-vm-net is pci <bdf>, a host function of the card");
+        }
+        for (const auto& s : cfg.slots) {
+            if (s.slot == v.slot) {
+                return std::unexpected("a storage VM's slot is also a slot line's");
+            }
+            if (s.port == v.net.bdf ||
+                std::ranges::find(v.drives, s.port) != v.drives.end()) {
+                return std::unexpected("a storage VM's function is also a slot line's port");
+            }
+        }
+    }
+    vms.front().target = true;
+    return {};
+}
+
+}  // namespace
+
 auto parse_host_config(std::string_view text) -> std::expected<HostConfig, ParseFailure> {
     HostConfig cfg;
 #if AK_CARDLESS_HOSTS
     KvmConfigParser kvm;
 #endif
+    StorageVmLines storage;
     bool have_mailbox = false;
     bool have_server_id = false;
     auto bad = [](std::size_t n, std::string why) {
@@ -357,6 +388,24 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
                 have_server_id = true;
                 return {};
             }
+            if (w[0] == "profile" && w.size() == 2 && w[1] == "bluefield2") {
+                if (cfg.bluefield2) {
+                    return bad(n, "second profile line");
+                }
+                cfg.bluefield2 = true;
+                return {};
+            }
+            if (is_storage_vm_keyword(w[0])) {
+#if AK_HOST_STORAGE_VM
+                if (auto s = storage.line(w); s && !*s) {
+                    return bad(n, std::move(s->error()));
+                }
+                return {};
+#else
+                // cardless-host-option Requirement 5.4.
+                return bad(n, std::string{w[0]} + ": " + std::string{host_storage_vm_off});
+#endif
+            }
 #if AK_CARDLESS_HOSTS
             if (auto k = kvm.line(w)) {
                 if (!*k) {
@@ -376,13 +425,37 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
     if (!r) {
         return std::unexpected(r.error());
     }
+    auto storage_vms = storage.finish();
+    if (!storage_vms) {
+        return std::unexpected(ParseFailure{.line = 0, .reason = std::move(storage_vms.error())});
+    }
+    // Whether kvm took the storage VMs (moved into its config).
+    bool kvm_profile = false;
 #if AK_CARDLESS_HOSTS
-    auto k = kvm.finish();
-    if (!k) {
+    if (cfg.bluefield2 && kvm.profile()) {
+        return std::unexpected(ParseFailure{.line = 0, .reason = "second profile line"});
+    }
+    if (kvm.profile()) {
+        kvm_profile = true;
+        auto k = kvm.finish(std::move(*storage_vms));
+        if (!k) {
+            return std::unexpected(ParseFailure{.line = 0, .reason = std::move(k.error())});
+        }
+        cfg.kvm = std::move(*k);
+    } else if (auto k = kvm.finish(); !k) {
         return std::unexpected(ParseFailure{.line = 0, .reason = std::move(k.error())});
     }
-    cfg.kvm = std::move(*k);
 #endif
+    if (!kvm_profile && !storage_vms->empty()) {
+        if (!cfg.bluefield2) {
+            return std::unexpected(ParseFailure{
+                .line = 0, .reason = "storage-vm lines need profile kvm or profile bluefield2"});
+        }
+        if (auto b = check_bluefield2_storage_vms(cfg, *storage_vms); !b) {
+            return std::unexpected(ParseFailure{.line = 0, .reason = std::move(b.error())});
+        }
+        cfg.storage_vms = std::move(*storage_vms);
+    }
     // On kvm helm is a guest of this host and the mailbox is its vsock
     // (helm-kvm-guests task 3), so there is no function to name.
     if (cfg.kvm && have_mailbox) {

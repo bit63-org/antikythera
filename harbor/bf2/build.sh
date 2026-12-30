@@ -311,7 +311,7 @@ if [[ -n "${hull_bin}" ]]; then
     done
     cmake -S "${REPO_DIR}" -B "${out}/hull-build" "${hull_cmake[@]}" >/dev/null
     # A profile image carries the storage VM relay when the tree builds
-    # one (hull/build-image.sh): only a tree with AK_CARDLESS_HOSTS, or
+    # one (hull/build-image.sh): only a tree with AK_HOST_STORAGE_VM, or
     # one from before that option.
     relay=()
     cmake --build "${out}/hull-build" --target help | grep -qw ak-storage-relay &&

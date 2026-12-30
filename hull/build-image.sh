@@ -47,6 +47,7 @@
 #            [--cloud-hypervisor FILE] [--cmdline-extra TEXT]
 #            [--console DEV] [--stub EFI_STUB] [--sysroot DIR] [--vmm-stderr]
 #            [--provisioning FILE] [--release]
+#            [--storage-vm FILE --storage-vm-descriptor FILE]
 #   --bin-dir          the build tree's src/ (hull-init, hull-agent;
 #                      ak-storage-relay for a hull.conf with storage VMs)
 #   --kernel           harbor/kernel/build.sh --variant hull --build's
@@ -72,8 +73,21 @@
 #                      measures it into PCR 15 before reading it
 #   --release          a release image: see above. Needs BIN_DIR/../
 #                      CMakeCache.txt to show AK_BAKED_HOST_CONFIG=OFF
+#   --storage-vm       the hull-storage variant (storage-vm-nvme
+#                      Requirement 19.6, task 19e): a BlueField-2 host
+#                      whose oar-blk runs in storage VMs boots over UEFI
+#                      HTTP Boot, which fetches one file, so the storage
+#                      VM image (hull/build-storage-vm.sh's storage-vm.raw)
+#                      and --storage-vm-descriptor (its signed descriptor)
+#                      go into the initramfs at /.extra/sysext/, where
+#                      hull.conf's storage-vm lines look by default, and
+#                      are measured into PCR 11 with hull. Needs the
+#                      patched Cloud Hypervisor and ak-storage-relay. The
+#                      image is hull-storage.efi; a release builds it as
+#                      a second hull release line
 #
-# Output in --out: hull.efi (the image), initramfs.cpio.zst, cmdline,
+# Output in --out: hull.efi (the image; hull-storage.efi with
+# --storage-vm), initramfs.cpio.zst, cmdline,
 # pcr11 and SHA256SUMS. Same inputs and SOURCE_DATE_EPOCH give the same
 # initramfs, the same unsigned UKI and so the same PCR 11; only the
 # signature differs between builds (sbsign's PKCS#7 carries a signing
@@ -108,6 +122,7 @@ cmdline_extra=""
 vmm_stderr=0
 provisioning=""
 release=0
+storage_vm="" storage_vm_descriptor=""
 console="ttyS0,115200"
 stub="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
 # Read by card/lib.sh's install_bin and copy_libs.
@@ -131,6 +146,8 @@ while [[ $# -gt 0 ]]; do
         --vmm-stderr) vmm_stderr=1; shift ;;
         --provisioning) provisioning="$2"; shift 2 ;;
         --release) release=1; shift ;;
+        --storage-vm) storage_vm="$2"; shift 2 ;;
+        --storage-vm-descriptor) storage_vm_descriptor="$2"; shift 2 ;;
         --console) console="$2"; shift 2 ;;
         --stub) stub="$2"; shift 2 ;;
         --sysroot) sysroot="$2"; shift 2 ;;
@@ -160,13 +177,15 @@ if [[ -f "${bin_dir}/../CMakeCache.txt" ]]; then
     esac
 fi
 # Whether this tree's hull can run storage VMs at all: only with
-# AK_CARDLESS_HOSTS (cardless-host-option), which kconfig writes into
-# the tree's generated/ak/autoconf.hpp; a tree from before that option
-# always could.
+# AK_HOST_STORAGE_VM (cardless-host-option task 6), which kconfig writes
+# into the tree's generated/ak/autoconf.hpp; a tree from before that
+# option always could.
 storage_vms=yes
-if grep -Eqs '^#define AK_CARDLESS_HOSTS 0$' "${bin_dir}/../generated/ak/autoconf.hpp"; then
+if grep -Eqs '^#define AK_HOST_STORAGE_VM 0$' "${bin_dir}/../generated/ak/autoconf.hpp"; then
     storage_vms=no
 fi
+[[ -z "${storage_vm}" || "${storage_vms}" == yes ]] ||
+    die "--storage-vm: ${bin_dir}/.. is built without AK_HOST_STORAGE_VM"
 if [[ "${release}" -eq 1 ]]; then
     for opt in "hull-conf:${hull_conf}" "provisioning:${provisioning}" \
         "guest-kernel:${guest_kernel}"; do
@@ -192,6 +211,11 @@ if [[ -n "${guest_kernel}" ]]; then
 else
     [[ -z "${guest_initramfs}" ]] || die "--guest-initramfs needs --guest-kernel"
     [[ -f "${guest_firmware}" ]] || die "--guest-firmware FILE (or --guest-kernel) is required"
+fi
+if [[ -n "${storage_vm}" || -n "${storage_vm_descriptor}" ]]; then
+    [[ -f "${storage_vm}" ]] || die "--storage-vm FILE: no such file (${storage_vm:-none given})"
+    [[ -f "${storage_vm_descriptor}" ]] ||
+        die "--storage-vm-descriptor FILE: no such file (${storage_vm_descriptor:-none given})"
 fi
 [[ -n "${out}" ]] || die "--out DIR is required"
 if [[ "${unsigned}" -eq 0 ]]; then
@@ -226,6 +250,7 @@ install_bin "${bin_dir}/hull-agent" /usr/bin/hull-agent
 has_storage_vms=no
 [[ -n "${hull_conf}" ]] && grep -Eq '^[[:space:]]*storage-vm[[:space:]]' "${hull_conf}" &&
     has_storage_vms=yes
+[[ -n "${storage_vm}" ]] && has_storage_vms=yes
 if [[ "${has_storage_vms}" == yes || (-z "${hull_conf}" && "${storage_vms}" == yes) ]]; then
     [[ -f "${bin_dir}/ak-storage-relay" ]] ||
         die "${hull_conf:-a profile image} may have storage VMs: ${bin_dir}/ak-storage-relay not built"
@@ -238,7 +263,7 @@ fi
 ch_sum="$(sha256sum "${cloud_hypervisor}" | cut -d' ' -f1)"
 if [[ "${has_storage_vms}" == yes ]]; then
     [[ "${ch_sum}" == "${CH_AK_BIN_SHA256}" ]] ||
-        die "${hull_conf} has storage VMs: ${cloud_hypervisor} (SHA-256 ${ch_sum}) is not the patched Cloud Hypervisor ${CH_PIN_VERSION} (${CH_AK_BIN_SHA256}; hull/cloud-hypervisor/build.sh)"
+        die "${hull_conf:-the hull-storage image} has storage VMs: ${cloud_hypervisor} (SHA-256 ${ch_sum}) is not the patched Cloud Hypervisor ${CH_PIN_VERSION} (${CH_AK_BIN_SHA256}; hull/cloud-hypervisor/build.sh)"
 else
     [[ "${ch_sum}" == "${CH_BIN_SHA256}" || "${ch_sum}" == "${CH_AK_BIN_SHA256}" ]] ||
         die "${cloud_hypervisor}: SHA-256 ${ch_sum}, not Cloud Hypervisor ${CH_PIN_VERSION}'s ${CH_BIN_SHA256} or its patched build's ${CH_AK_BIN_SHA256}"
@@ -259,6 +284,17 @@ else
 fi
 [[ -n "${hull_conf}" ]] && install -m 0644 "${hull_conf}" "${root}/etc/hull/hull.conf"
 [[ -n "${provisioning}" ]] && install -m 0600 "${provisioning}" "${root}/etc/hull/provisioning"
+# The hull-storage variant: the storage VM image and its descriptor where
+# src/hull/storage_vm_config.hpp's default_storage_vm_image names them. On
+# a kvm host systemd-stub puts them there from the ESP; here they are
+# part of the initramfs, so PCR 11 covers them.
+image_name=hull.efi
+if [[ -n "${storage_vm}" ]]; then
+    mkdir -p "${root}/.extra/sysext"
+    install -m 0644 "${storage_vm}" "${root}/.extra/sysext/storage-vm.raw"
+    install -m 0644 "${storage_vm_descriptor}" "${root}/.extra/sysext/storage-vm.raw.akhi.raw"
+    image_name=hull-storage.efi
+fi
 
 # Requirement 1.4, checked rather than trusted: nothing a shell, remote
 # login or package manager would need made it in.
@@ -287,14 +323,15 @@ printf '%s' "${cmdline}" >"${out}/cmdline"
 os_release="${out}/os-release"
 printf 'ID=antikythera-hull\nNAME="Antikythera hull"\nVERSION_ID=%s\n' \
     "$(git -C "${repo}" describe --always --dirty 2>/dev/null || echo unknown)" >"${os_release}"
+[[ -n "${storage_vm}" ]] && printf 'VARIANT_ID=storage\n' >>"${os_release}"
 sign_args=()
 if [[ "${unsigned}" -eq 0 ]]; then
     sign_args=(--signtool=sbsign --secureboot-private-key="${key}" --secureboot-certificate="${cert}")
 else
     warn "--unsigned: Secure Boot will refuse this image; for tests only"
 fi
-uki="${out}/hull.efi"
-rm -f "${uki}"
+uki="${out}/${image_name}"
+rm -f "${out}/hull.efi" "${out}/hull-storage.efi"
 ukify build --linux="${kernel}" --initrd="${cpio}.zst" --stub="${stub}" --efi-arch=x64 \
     --cmdline="${cmdline}" --os-release="@${os_release}" \
     "${sign_args[@]}" --output="${uki}" >/dev/null
@@ -302,5 +339,5 @@ ukify build --linux="${kernel}" --initrd="${cpio}.zst" --stub="${stub}" --efi-ar
 
 # --- 4. the measurement -----------------------------------------------------
 python3 -I "${hull_dir}/pcr11.py" "${uki}" >"${out}/pcr11"
-(cd "${out}" && sha256sum hull.efi initramfs.cpio.zst cmdline pcr11 >SHA256SUMS)
+(cd "${out}" && sha256sum "${image_name}" initramfs.cpio.zst cmdline pcr11 >SHA256SUMS)
 log "UKI ${uki}, PCR 11 $(cat "${out}/pcr11")"

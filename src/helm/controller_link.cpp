@@ -410,6 +410,17 @@ auto ControllerSession::handle(const proto::Record& rec) -> std::expected<void, 
             _sink->on_helm_group(*group, rec.payload);
             return {};
         }
+        case proto::RecordType::service_vm_layout: {
+            auto layout = proto::decode_service_vm_layout(rec.payload);
+            if (!layout) {
+                return std::unexpected(SessionError::bad_record);
+            }
+            if (layout->server_id != _server_id) {
+                return std::unexpected(SessionError::wrong_server);
+            }
+            _sink->on_service_vm_layout(*layout, rec.payload);
+            return {};
+        }
         case proto::RecordType::vtep_credential: {
             auto credential = proto::decode_vtep_credential(rec.payload);
             if (!credential) {

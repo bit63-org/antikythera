@@ -61,9 +61,10 @@ struct EthernetMailboxStats {
     std::uint64_t out_of_order{0};  // beyond a gap; hull resends
     std::uint64_t resends{0};       // command frames sent again
     std::uint64_t hellos{0};
-    std::uint64_t heartbeats{0};          // sent
-    std::uint64_t provision_requests{0};  // answered, with or without a frame
-    std::uint64_t provision_refused{0};   // for a chunk past the content's end
+    std::uint64_t heartbeats{0};               // sent
+    std::uint64_t provision_requests{0};       // answered, with or without a frame
+    std::uint64_t provision_refused{0};        // for a chunk past the content's end
+    std::uint64_t provision_unprovisioned{0};  // answered "unprovisioned" (no server ID yet)
     std::uint64_t send_failures{0};
 };
 
@@ -100,6 +101,16 @@ public:
     // chunks when longer than one answer (host-model-profiles task 7).
     // Empty: none yet, and a request is answered "not yet".
     auto set_provisioning(std::vector<std::byte> content) -> void;
+    // kvm (hull-host-agent task 13): while helm has no server ID (the host
+    // has not enrolled), a request finds no content is answered
+    // "unprovisioned" instead of "not yet", so hull goes on with server ID
+    // 0 and asks again later. Content set later is answered as usual.
+    auto set_unprovisioned(bool unprovisioned) -> void;
+    // True once a provision_request arrived while there was no content
+    // (and helm was not unprovisioned), since the last call: on `kvm` the
+    // first one of a helm guest's life is what makes helm begin this
+    // host boot (helm/kvm_provisioning.hpp). Cleared by the call.
+    [[nodiscard]] auto take_provision_asked() -> bool;
 
     // Handles every frame waiting on the link.
     auto pump() -> void;
@@ -145,6 +156,8 @@ private:
     std::uint32_t _epoch;
     std::optional<Pending> _pending;
     std::vector<std::byte> _provisioning;
+    bool _unprovisioned{false};
+    bool _provision_asked{false};
     std::uint32_t _responses_seen{0};  // the last response number handed on
     std::uint32_t _events_seen{0};
     // resume_epoch(): the next response or event sets its count.

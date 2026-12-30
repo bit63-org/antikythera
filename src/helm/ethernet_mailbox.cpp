@@ -80,10 +80,30 @@ auto EthernetMailbox::set_provisioning(std::vector<std::byte> content) -> void {
     _provisioning = std::move(content);
 }
 
+auto EthernetMailbox::set_unprovisioned(bool unprovisioned) -> void {
+    const std::scoped_lock lock{_mutex};
+    _unprovisioned = unprovisioned;
+}
+
+auto EthernetMailbox::take_provision_asked() -> bool {
+    const std::scoped_lock lock{_mutex};
+    return std::exchange(_provision_asked, false);
+}
+
 auto EthernetMailbox::handle_locked(const mf::Frame& f) -> std::optional<Delivery> {
     if (f.kind == mf::FrameKind::provision_request) {
         // Before the epoch: answered whatever this boot's epoch is, with
         // the request's own number.
+        if (_provisioning.empty() && _unprovisioned) {
+            ++_stats.provision_unprovisioned;
+            (void)send_locked(mf::Frame{.kind = mf::FrameKind::provision,
+                                        .doorbell = f.doorbell,
+                                        .status = mf::ProvisionStatus::unprovisioned});
+            return std::nullopt;
+        }
+        if (_provisioning.empty()) {
+            _provision_asked = true;
+        }
         auto answer = mf::provision_answer(_provisioning, f.chunk, f.doorbell);
         if (!answer) {
             ++_stats.provision_refused;

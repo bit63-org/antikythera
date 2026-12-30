@@ -2243,6 +2243,12 @@ auto CommandRouter::on_event(const mailbox::Body& body) -> void {
         ++_stats.boot_releases;
         _stats.last_boot_release = b->boot_epoch;
         audit(AuditRecord::of(AuditEvent::boot_released).with_count(b->boot_epoch));
+    } else if (const auto* p = std::get_if<mailbox::Provisioned>(&body)) {
+        ++_stats.provisioned;
+        audit(AuditRecord::of(AuditEvent::provisioned).with_count(p->boot_epoch));
+        if (_config.on_provisioned) {
+            _config.on_provisioned(*p);
+        }
     } else if (const auto* v = std::get_if<mailbox::ServiceVmStateEvent>(&body)) {
         // hull-host-agent task 12e: hull's word, as it said it.
         proto::ServiceVmStateReport state{.service = static_cast<proto::ServiceKind>(v->service),

@@ -299,6 +299,8 @@ ak_add_test(card_status_test SOURCES card_status_test.cpp LIBS ak::helm)
 ak_add_test(sideband_ethernet_test SOURCES sideband_ethernet_test.cpp LIBS ak::helm)
 ak_add_test(sideband_port_test SOURCES sideband_port_test.cpp LIBS ak::helm)
 ak_add_test(card_placement_keeper_test SOURCES card_placement_keeper_test.cpp LIBS ak::helm)
+ak_add_test(service_vm_layout_test SOURCES service_vm_layout_test.cpp
+            LIBS ak::helm ak::proto OpenSSL::Crypto)
 ak_add_test(proto_vtep_credential_test SOURCES proto_vtep_credential_test.cpp LIBS ak::proto)
 ak_add_test(proto_cell_key_test SOURCES proto_cell_key_test.cpp LIBS ak::proto)
 ak_add_test(proto_vectors_test    SOURCES proto_vectors_test.cpp    LIBS ak::proto ak::hull)

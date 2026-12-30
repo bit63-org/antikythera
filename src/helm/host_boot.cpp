@@ -403,6 +403,9 @@ auto HostBooter::prepare(const std::optional<proto::ImageDigest>& failed)
     provisioning->mailbox = _config.mailbox;
     provisioning->cell_id = _config.cell_id;
     provisioning->profile_sha256 = _images->slot(choice->slot)->profile;
+    if (_layout != nullptr) {
+        provisioning->layout = _layout->layout();
+    }
     if (auto ok = _write(choice->uki, *provisioning, choice->profile); !ok) {
         return std::unexpected(HostBootFailure{.error = HostBootError::boot_disk,
                                                .boot_disk = ok.error(),

@@ -228,7 +228,7 @@
 - [ ] 13. Provisioning a `kvm` host from helm (design "Where a cardless
   host's frame comes from"). Re-check link type 36 and event 0x0207
   against `main` first. _Requirements: 11.1, 12_
-  - [ ] 13a. Codec: `provision` chunks (`chunk`/`chunks` in the
+  - [x] 13a. Codec: `provision` chunks (`chunk`/`chunks` in the
     mailbox frame header, 64-byte bodies) and the body's status word (not
     yet, chunk, unprovisioned); the `PROVISIONED` event 0x0207; the
     `service_vm_layout` link record 36 with its signature and generation
@@ -237,21 +237,33 @@
       host-model-profiles task 7 (`helm/mailbox_frame.hpp`
       `provision_answer`, `ProvisionAssembly`); reuse them. Left here:
       `PROVISIONED` and `service_vm_layout`.
-  - [ ] 13b. helm: keep the newest verified `service_vm_layout` in the
+    - BUILT 2026-12-30: `proto/service_vm_layout.hpp` (AKSL v1, vector
+      113), link record 36, event 0x0207, `fuzz_service_vm_layout`.
+  - [x] 13b. helm: keep the newest verified `service_vm_layout` in the
     sealed store; on `kvm`, answer a frameless `provision_request` with
     `begin_host_boot()` and a v3 frame, chunked; spend no epoch for a
     hull whose hello carries one; on `provisioned`, check the digest and
     renew the attestation. The card's frame writer takes the layout from
     the same record.
-  - [ ] 13c. hull: allow `server-id mailbox` on `kvm` (hull-init passes
+    - BUILT 2026-12-30: `helm/service_vm_layout_keeper`,
+      `helm/kvm_provisioning` (gated), `EthernetMailbox` unprovisioned
+      answer; helm-main wires both and renews on `PROVISIONED`. See
+      design "Decisions made building task 13" for helm's unenrolled
+      limit.
+  - [x] 13c. hull: allow `server-id mailbox` on `kvm` (hull-init passes
     `--provision-from-helm`); the agent asks the active guest, reassembles,
     extends PCR 15, decodes, sends `PROVISIONED`, then starts service VMs
     and opens the command path; the unprovisioned state (server ID 0,
     asking every 5 s) and a late frame.
-  - [ ] 13d. hull-init on an HTTP-booted BlueField-2: ask for chunks, so
+    - BUILT 2026-12-30: `HelmFrameFetch` and `KvmHost::adopt`
+      (`hull/kvm_host`), hull-agent `--provision-from-helm`, hull-init
+      on `kvm` with `server-id mailbox`.
+  - [x] 13d. hull-init on an HTTP-booted BlueField-2: ask for chunks, so
     such a host can carry a layout (lifts the 64-byte limit of task 12a).
     - BUILT by host-model-profiles task 7 (hull-init asks for chunks
       and measures frame + profile); only the layout itself is left.
+    - BUILT 2026-12-30: `HostBooter::set_layout` puts the kept record's
+      lines into the card's frame.
   - [ ] 13e. harbor case (Requirement 12.6) replacing case 12f's baked
     frame; runs need Clark's go. kythira's side is metal task 16c, which
     must send `service_vm_layout`; metal already takes PCR 15 from the

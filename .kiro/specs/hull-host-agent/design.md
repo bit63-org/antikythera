@@ -590,3 +590,55 @@ provisioning frame version 3.
   URL and CA in the S3 one), so harbor builds them with kythira's own
   script rather than taking prebuilt ones; only kythira's node binaries,
   which need its vcpkg tree, come from its CI.
+
+### Decisions made building task 13
+
+Built 2026-12-30, behind `CONFIG_AK_CARDLESS_HOSTS` (cardless-host-option)
+except the codecs and the layout keeper, which a card host uses too.
+
+- **Numbers re-checked.** Link type 36 and event 0x0207 were still free
+  on `main` (84e4301). Link type 37 is now the first unknown one.
+- **helm begins the boot lazily.** helm's `KvmProvisioner` begins a host
+  boot only once hull asks with no content, the first time in this helm
+  guest's life. A guest promoted while hull already holds its frame is
+  never asked (hull asks only before it has one), so it spends no epoch.
+  `begin_host_boot()` is the card path's own call, and the frame is v3
+  with `ethernet` as its mailbox (hull's agent takes the link from
+  hull.conf) and the cell helm was configured with.
+- **hull starts the transfer over on each connection.** A new mailbox
+  connection may be a different helm guest whose frame has another
+  epoch but the same number of chunks, so `HelmFrameFetch` drops every
+  chunk it holds when the connection changes, rather than mixing two
+  frames.
+- **The fetch has its own server-ID-0 mailbox client.** While hull waits
+  for the frame it answers helm's heartbeats (so the helm supervisor's
+  60 s grace and 5 s beats work as before) and refuses every command,
+  with a client whose server ID is 0. Once the frame is whole, `KvmHost`
+  adopts the same listener and connection, says hello again with the
+  frame's epoch (its low 32 bits, as on a card), then sends
+  `agent_restarted` and `PROVISIONED`. Every later connection, a
+  promoted standby's too, gets both again; a standby that wrote no frame
+  answers `unverified` and still renews, since it can only take hull's
+  word for it.
+- **The digest check.** helm compares `PROVISIONED`'s epoch and SHA-256
+  with the frame it wrote; a match or `unverified` renews the
+  attestation at once, a mismatch is logged and counted and renews
+  nothing.
+- **No TPM, no measurement.** As hull-init does with `server-id file`, the
+  agent with no `/dev/tpmrm0` decodes the frame unmeasured; harbor's L1
+  has no TPM.
+- **A model profile over the vsock mailbox is refused.** A v4 frame
+  names a profile that would have to cross after it; that is left for
+  host-model-profiles task 6. hull refuses the frame and keeps asking.
+- **Service VM PCI functions come from the frame.** The agent checks each
+  layout VF against hull.conf's service-VM allow-list and binds it to
+  vfio-pci itself, since hull-init ran before the layout was known.
+- **Known limit: an unenrolled helm.** helm-main blocks in enrollment
+  before it opens the mailbox, so an unenrolled `kvm` host's helm never
+  answers "unprovisioned" today, and hull waits for a frame (the helm
+  supervisor may fence the guest at the 60 s grace). The "unprovisioned"
+  answer, hull's server-ID-0 state and the late frame are built and unit
+  tested; opening the mailbox before enrollment is a follow-up.
+- **Found by the tests.** hull's mailbox client sent only the events it
+  knew by name, so it would have dropped `PROVISIONED` silently; the
+  list now has it.

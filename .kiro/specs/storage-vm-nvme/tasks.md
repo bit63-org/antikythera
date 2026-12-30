@@ -641,19 +641,57 @@ oar-blk's block layer.
 - [ ] 19. The storage VM in place of the card's oar-blk on a BlueField-2
   server (design "The storage VM on a BlueField-2 server"). Builds with
   `AK_HOST_STORAGE_VM` only. Re-check the numbers against `main` first.
-  - [ ] 19a. `CardPlacementKind::host_storage = 3` (codec, vectors,
+  - [x] 19a. `CardPlacementKind::host_storage = 3` (codec, vectors,
     fuzz), `hardware_identity`'s placement, helm.conf `slot S
     host-storage-vm N`; helm runs no oar-blk on the card in it.
-  - [ ] 19b. hull: the storage VM host's helm side as an interface with
+    - Built 2026-12-30: placement kind 3 (vector 120), `CardUse::
+      host_storage = 4` (a control-type card, alone), `CardRunAs::
+      host_storage` (AkPlacement word `host-storage`, init.conf `roles
+      host-storage helm`). helm refuses the placement with
+      `PolicyVerdict::unsupported` in a build without the option. The
+      helm.conf line keeps the slot's MCTP addresses: `slot S
+      host-storage-vm:N ADDR PEER EID PEER_EID` (N 1-8, needs `profile
+      bluefield2`, `mailbox-link` and `card-efivars`). The existing
+      card-placement fuzz target covers the new kind.
+  - [x] 19b. hull: the storage VM host's helm side as an interface with
     vsock and host-port ends; `storage-vm*` lines under `profile
     bluefield2`; frame forwarding between vsock 2050 and the host port
     (ethertype and magic filter, storage VM numbers from `hull.conf`).
-  - [ ] 19c. ak-storage-vm: the `sideband_ethernet` session end inside
+    - Built 2026-12-30: `StorageSidebandEnd`, with `GuestSidebands` (kvm)
+      and `hull/host_port_sidebands` (bluefield2). The host port's one
+      FrameLink carries both magics: `EthernetTransport` hands AKSB
+      frames to a sideband sink before it decodes mailbox frames, and
+      helm's `EthernetMailbox` skips them. A frame crosses only when its
+      slot byte is the storage VM's number. hull-agent gets
+      `--storage-conf` from hull-init and keeps the storage VMs' cores
+      and pages from tenants.
+  - [x] 19c. ak-storage-vm: the `sideband_ethernet` session end inside
     the VM, over vsock; helm's end on the host port's representor.
-  - [ ] 19d. oar-net: the storage VM's host function as an
+    - Built 2026-12-30: boot command line `ak.sideband=ether` (or
+      `--sideband-ether N`). Each end makes a fresh X25519 key (the VM's
+      per boot, helm's per start) and accepts any peer key: the host can
+      read the VM's memory anyway (Requirement 19.7), and hull holds no
+      key, so it can drop frames but not read them. An active MITM by
+      the host is not prevented; it gains nothing reading memory does
+      not. Compiled here without SPDK only up to SPDK's own calls.
+  - [x] 19d. oar-net: the storage VM's host function as an
     infrastructure function (storage VLAN, guest storage address).
-  - [ ] 19e. `hull-storage` UKI variant (`hull/build-image.sh
+    - Built 2026-12-30: `ak-oar-net --storage-rep VLAN:REP,KIND[,...]`
+      (REP in `--guest-port` syntax). The role sets the function's MAC
+      and bridges the representor to the VLAN with a `ControlPort`.
+      `--storage-target-port` counts it among the storage ports, so the
+      guest storage address can route to it. It is never a tenant
+      function. Who writes the card's oar-net line for a given host is
+      19f's (harbor) and the controller's.
+  - [x] 19e. `hull-storage` UKI variant (`hull/build-image.sh
     --storage-vm`), its release line, installer and docs.
+    - Built 2026-12-30: `--storage-vm FILE --storage-vm-descriptor FILE`
+      puts both in the initramfs at `/.extra/sysext/`, the default
+      `storage-vm` path, and writes `hull-storage.efi` (os-release
+      `VARIANT_ID=storage`). No installer: the card serves it over HTTP
+      Boot. The release line is a second hull line; antikythera has no
+      release build script yet, so kythira's pipeline adds it when it
+      builds hull (docs/hull-image.md).
   - [ ] 19f. harbor `bluefield2` mode with a storage VM (runs need
     Clark's go), then the bench card when one exists.
   - _Requirements: 19_

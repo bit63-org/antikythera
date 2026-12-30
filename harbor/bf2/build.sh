@@ -23,15 +23,19 @@
 #                         /etc/ak/harbor-image, so its digest differs: what
 #                         `harbor/bluefield2.sh card-update` assigns
 #   OUT/hull-build/       with --hull: hull-init and hull-agent with
-#                         harbor's controller key compiled in, and the
-#                         tenant program (ak-harbor-tenant)
+#                         harbor's key compiled in as the controller and
+#                         image key, the tenant program (ak-harbor-tenant),
+#                         ak-model-profile and ak-image-sign
 #   OUT/kernel-tenant/    with --hull: the helm-guest kernel variant (a
 #                         PVH vmlinux with virtio-net), tenants' kernel
 #   OUT/tenant.cpio       with --hull: their initramfs, ak-harbor-tenant
 #                         as /init
 #   OUT/hull/             with --hull: the host's signed hull UKI
-#                         (hull/build-image.sh, with OUT/db.key), on the
-#                         hull-packet kernel (OUT/kernel-hull), for
+#                         (hull/build-image.sh, with OUT/db.key, no
+#                         hull.conf in it), on the hull kernel
+#                         (OUT/kernel-hull), and profiles/<model>/profile,
+#                         the signed model profiles of models/harbor-bf2
+#                         and models/harbor-bf2-one, for
 #                         `harbor/bluefield2.sh hull-boot`
 #
 # then prints the `harbor/bluefield2.sh prepare` arguments that use them.
@@ -269,39 +273,47 @@ printf 'update\n' >"${out}/overlay-update/etc/ak/harbor-image"
     --key "${out}/db.key" --cert "${out}/db.crt" "${image_args[@]+"${image_args[@]}"}" \
     "${extra_bins[@]+"${extra_bins[@]}"}"
 # --- the host's hull image -------------------------------------------------
-# hull-init asks the card's helm for its provisioning frame over the
-# mailbox (server-id mailbox), which is the host's e1000e (prepare
-# --host-mailbox e1000e) under its kernel driver: a BlueField-2 with no
-# virtio-net emulation, where hull reaches helm over AF_PACKET on the
-# ConnectX port (dpu-profiles Requirement 2, fallback). Slot 1 is the
-# guest NIC functions (vm.sh: each on a root port of its own at 00:18.0,
-# 00:19.0, ..., so each is alone in its IOMMU group), the card's oar-net
-# guest ports, helm's slot 1. Tenants boot a kernel, not firmware: the
-# helm-guest variant, with ak-harbor-tenant as /init, which takes its
-# address from its MAC and pings its peer (bluefield2.sh hull-boot
-# --guests). Two 1 GiB pages and two isolated cores (of the host's
-# four) are theirs, and their VMMs' errors go to the host's console
-# (--vmm-stderr). hull-agent only takes commands
-# signed by a controller key compiled into it (Requirement 4.1), so
-# hull-init and hull-agent are built again in OUT/hull-build, configured
-# like the --hull tree but with harbor's controller key (pki/controller-
-# ed25519.pem, which ak-test-controller signs with): the --hull tree itself
-# is left as it is, so no harbor key ends up in it.
+# One hull image for every model (host-model-profiles task 10): the image
+# bakes in no hull.conf (AK_BAKED_HOST_CONFIG=OFF, as a release builds
+# it), and hull-init takes its allow-list from a signed model profile
+# that helm sends over the mailbox with the provisioning frame (task 7).
+# The mailbox is the host's virtio-net function with the reserved MAC
+# 02:41:4b:4d:42:01 (vm.sh), which hull finds by the mailbox table's
+# Ethernet row and drives with its own VFIO driver, as on a BlueField-2
+# with virtio-net emulation (task 3). The models are models/harbor-bf2
+# (slot 1 = the guest NIC functions at 00:18.0 and 00:19.0, the card's
+# oar-net guest ports, each on a root port of its own so each is alone
+# in its IOMMU group) and models/harbor-bf2-one (00:18.0 alone), each
+# built with ak-model-profile for release 1, the image_version
+# hull-boot assigns, and signed with harbor's key (pki/controller-
+# ed25519.pem, which helm takes as its image key too) into
+# OUT/hull/profiles/<model>/profile. Tenants boot a kernel, not
+# firmware: the helm-guest variant, with ak-harbor-tenant as /init, which
+# takes its address from its MAC and pings its peer (bluefield2.sh
+# hull-boot --guests). Two 1 GiB pages and two isolated cores (of the
+# host's four) are theirs, and their VMMs' errors go to the host's
+# console (--vmm-stderr). hull-agent only takes commands signed by a
+# controller key compiled into it (Requirement 4.1), and hull-init only
+# a profile signed by an image key compiled into it, so hull-init and
+# hull-agent are built again in OUT/hull-build, configured like the
+# --hull tree but with harbor's key as both: the --hull tree itself is
+# left as it is, so no harbor key ends up in it.
 hull_args=()
 if [[ -n "${hull_bin}" ]]; then
     hull_cache="$(dirname "${hull_bin}")/CMakeCache.txt"
     [[ -f "${hull_cache}" ]] || die "--hull: no CMakeCache.txt above ${hull_bin}"
     cache_value() { sed -n "s/^$1:[A-Z]*=//p" "${hull_cache}" | head -1; }
-    hull_cmake=(-DAK_TESTS=OFF "-DAK_HULL_CONTROLLER_KEYS=1:${signing_pub}")
+    hull_cmake=(-DAK_TESTS=OFF -DAK_BAKED_HOST_CONFIG=OFF "-DAK_HULL_CONTROLLER_KEYS=1:${signing_pub}"
+        "-DAK_HELM_IMAGE_KEYS=1:${signing_pub}")
     [[ -n "$(cache_value CMAKE_GENERATOR)" ]] && hull_cmake+=(-G "$(cache_value CMAKE_GENERATOR)")
     for v in CMAKE_BUILD_TYPE CMAKE_CXX_COMPILER CMAKE_C_COMPILER; do
         [[ -n "$(cache_value "${v}")" ]] && hull_cmake+=("-D${v}=$(cache_value "${v}")")
     done
     cmake -S "${REPO_DIR}" -B "${out}/hull-build" "${hull_cmake[@]}" >/dev/null
     cmake --build "${out}/hull-build" --parallel "${jobs}" --target hull-init hull-agent \
-        ak-harbor-tenant >/dev/null
+        ak-harbor-tenant ak-model-profile ak-image-sign >/dev/null
     hull_bin="${out}/hull-build/src"
-    "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --variant hull-packet --arch x86_64 \
+    "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --variant hull --arch x86_64 \
         --out "${out}/kernel-hull" --build -j "${jobs}"
     "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --variant helm-guest --arch x86_64 \
         --out "${out}/kernel-tenant" --build -j "${jobs}"
@@ -310,17 +322,23 @@ if [[ -n "${hull_bin}" ]]; then
     install -m 0755 "${hull_bin}/ak-harbor-tenant" "${out}/tenant-root/init"
     python3 -I "${REPO_DIR}/hull/mkcpio.py" --root "${out}/tenant-root" --out "${out}/tenant.cpio" \
         --node dev/console:0600:c:5:1
-    {
-        printf 'mailbox 8086:10d3 packet\nserver-id mailbox\n'
-        printf 'slot 1 port 0000:00:18.0 type nic_vf id 1af4:1041\n'
-        printf 'slot 1 port 0000:00:19.0 type nic_vf id 1af4:1041\n'
-    } >"${out}/hull.conf"
     "${REPO_DIR}/hull/build-image.sh" --bin-dir "${hull_bin}" \
-        --kernel "${out}/kernel-hull/arch/x86/boot/bzImage" --hull-conf "${out}/hull.conf" \
+        --kernel "${out}/kernel-hull/arch/x86/boot/bzImage" \
         --guest-kernel "${out}/kernel-tenant/vmlinux" --guest-initramfs "${out}/tenant.cpio" \
         --cmdline-extra "hugepages=2 isolcpus=2-3" --vmm-stderr \
         --key "${out}/db.key" --cert "${out}/db.crt" --out "${out}/hull"
-    hull_args=(--host-cert "${out}/db.crt" --host-tpm --host-mailbox e1000e)
+    rm -rf "${out}/hull/profiles"
+    for model in harbor-bf2 harbor-bf2-one; do
+        dir="${out}/hull/profiles/${model}"
+        "${hull_bin}/ak-model-profile" --release 1 --key-id 1 "${REPO_DIR}/models/${model}" "${dir}"
+        "${hull_bin}/ak-image-sign" --signed-bytes profile "${dir}" >"${dir}/signed-bytes"
+        openssl pkeyutl -sign -rawin -inkey "${pki}/controller-ed25519.pem" \
+            -in "${dir}/signed-bytes" -out "${dir}/profile.sig"
+        "${hull_bin}/ak-image-sign" --image-keys "1:${signing_pub}" --sig-profile "${dir}/profile.sig" \
+            "${dir}" >/dev/null
+        [[ -f "${dir}/profile" ]] || die "ak-image-sign wrote no ${dir}/profile"
+    done
+    hull_args=(--host-cert "${out}/db.crt" --host-tpm)
 fi
 log "built; prepare with:"
 printf '  harbor/bluefield2.sh prepare --arch %s --image-dir %s --installer %s --cert %s --pki %s%s\n' \

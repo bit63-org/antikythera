@@ -61,13 +61,21 @@
 #                 Requirement 4, Clark's carrier choice of 2026-12-25): a
 #                 test controller (BIN, ak-test-controller, signing with
 #                 DIR's controller-ed25519.pem) assigns DIR's hull.efi
-#                 (harbor/bf2/build.sh --hull), the boot layer
-#                 (bf2/boot_layer.py) serves it, the card's helm fetches it
-#                 and serves it to the host's UEFI HTTP Boot; under Secure
-#                 Boot the host's PCR 11 must match the build's pcr11, and
-#                 hull-init must measure the provisioning frame it asks
-#                 helm for into PCR 15 before using it. Needs prepare
-#                 --host-cert, --host-tpm and --host-mailbox e1000e.
+#                 (harbor/bf2/build.sh --hull) with the model profile
+#                 DIR/profiles/harbor-bf2/profile, the boot layer
+#                 (bf2/boot_layer.py) serves both, the card's helm fetches
+#                 them and serves the image to the host's UEFI HTTP Boot;
+#                 under Secure Boot the host's PCR 11 must match the
+#                 build's pcr11, hull-init must measure the provisioning
+#                 frame and the profile it asks helm for over the mailbox
+#                 into PCR 15 before using them, and take its allow-list
+#                 from the profile (host-model-profiles task 10). At the
+#                 end the controller assigns the same image with the
+#                 profile of models/harbor-bf2-one and power-cycles the
+#                 host, which must boot the other model from the same
+#                 image: the same PCR 11, the other profile, one guest
+#                 NIC function. Needs prepare --host-cert and --host-tpm,
+#                 and the host's virtio-net mailbox (the default).
 #                 --load then runs task 11's load test (Requirement 6.7)
 #                 with hull up: the controller times vm-status commands,
 #                 which helm relays to hull over the mailbox, first with
@@ -1008,14 +1016,26 @@ guests_test() {
 }
 
 # The boot layer (bf2/boot_layer.py) serving each FILE under its SHA-256,
-# as kythira's image store would; helm reaches it at 10.0.2.102:80.
+# as kythira's image store would, an image under v1/images/<sha256>/data
+# and a FILE after --profile, a model profile, under v1/profiles/<sha256>;
+# helm reaches it at 10.0.2.102:80.
 start_boot_layer() {
-    local f digest i
+    local f digest i profile=no
     rm -rf "${run}/boot-layer" "${run}/boot-layer.port"
     for f in "$@"; do
+        if [[ "${f}" == --profile ]]; then
+            profile=yes
+            continue
+        fi
         digest="$(sha256sum "${f}" | cut -d' ' -f1)"
-        mkdir -p "${run}/boot-layer/images/v1/images/${digest}"
-        cp "${f}" "${run}/boot-layer/images/v1/images/${digest}/data"
+        if [[ "${profile}" == yes ]]; then
+            mkdir -p "${run}/boot-layer/images/v1/profiles"
+            cp "${f}" "${run}/boot-layer/images/v1/profiles/${digest}"
+        else
+            mkdir -p "${run}/boot-layer/images/v1/images/${digest}"
+            cp "${f}" "${run}/boot-layer/images/v1/images/${digest}/data"
+        fi
+        profile=no
     done
     python3 -I "${bf2}/boot_layer.py" --root "${run}/boot-layer" \
         --port-file "${run}/boot-layer.port" --log "${run}/boot-layer.log" \
@@ -1222,82 +1242,23 @@ combined_again() {
     log "combined: oar-net is back on the card and helm links to it"
 }
 
-cmd_hull_boot() {
-    local hull_dir="" pki="" controller="" load=no guests=no migrate=no i
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --hull-dir) hull_dir="$2"; shift 2 ;;
-            --pki) pki="$2"; shift 2 ;;
-            --controller) controller="$2"; shift 2 ;;
-            --load) load=yes; shift ;;
-            --guests) guests=yes; shift ;;
-            --migrate) migrate=yes; shift ;;
-            *) die "hull-boot: unknown argument: $1" ;;
-        esac
-    done
-    [[ -f "${hull_dir}/hull.efi" && -f "${hull_dir}/pcr11" ]] ||
-        die "--hull-dir: harbor/bf2/build.sh --hull's OUT/hull"
-    [[ -f "${pki}/controller-ed25519.pem" && -f "${pki}/controller.pem" ]] ||
-        die "--pki: harbor/bf2/build.sh's OUT/pki"
-    [[ -x "${controller}" ]] || die "--controller: the build tree's ak-test-controller"
-    load_env
-    [[ "${BF2_HOST_SECURE_BOOT}" == yes && "${BF2_HOST_TPM}" == yes &&
-        "${BF2_HOST_MAILBOX}" == e1000e ]] ||
-        die "hull-boot: prepare with --host-cert, --host-tpm and --host-mailbox e1000e"
-    [[ "${migrate}" == no || "${guests}" == yes ]] || die "hull-boot --migrate needs --guests"
-    rm -f "${run}/agent.port" "${run}/load.go" "${run}/load.on" "${run}"/guest*.pcap
-    clear_phases
-    if [[ "${guests}" == yes ]]; then
-        [[ "${BF2_GUEST_NICS}" -ge 2 ]] || die "hull-boot --guests: prepare with --guest-nics 2 or more"
-        [[ "${BF2_HOST_ACCEL}" == kvm ]] ||
-            die "hull-boot --guests: tenants need nested KVM in the host (a KVM harbor host)"
-    fi
-    if [[ "${load}" == yes || "${guests}" == yes ]]; then
-        [[ -z "${BF2_OOB_BRIDGE}" ]] ||
-            die "hull-boot --load and --guests: the agent is reached through QEMU's user network (prepare --oob-bridge none)"
-        python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' \
-            >"${run}/agent.port"
-    fi
-    cmd_install
-
-    # The boot layer, holding the image under the key helm asks for.
-    local digest
-    digest="$(sha256sum "${hull_dir}/hull.efi" | cut -d' ' -f1)"
-    start_boot_layer "${hull_dir}/hull.efi"
-
-    # The controller: it waits for helm to register, assigns the image,
-    # then waits on a report that never comes (vm_exited: no tenant runs),
-    # only to keep the link up until the scenario stops it.
-    # With --load it then times vm-status (VM 1 is unknown to hull, so
-    # helm relays each to hull over the mailbox and back), idle once
-    # load.go appears and under load once load.on does, then ends.
-    {
-        printf 'boot-image 1 1 %s\n' "${hull_dir}/hull.efi"
-        [[ "${guests}" == yes ]] && guests_script
-        [[ "${migrate}" == yes ]] && migrate_script
-        if [[ "${load}" == yes ]]; then
-            printf 'wait-file %s\n' "${run}/load.go"
-            for i in $(seq 1 10); do printf 'vm-status 1\nexpect unknown_vm\nsleep 500\n'; done
-            printf 'wait-file %s\n' "${run}/load.on"
-            for i in $(seq 1 30); do printf 'vm-status 1\nexpect unknown_vm\nsleep 500\n'; done
-        elif [[ "${guests}" == no ]]; then
-            printf 'wait vm_exited\n'
-        fi
-    } >"${run}/controller.script"
-    start_controller "${controller}" "${pki}"
-
-    cmd_up
-    cmd_power on
-    wait_serving
+# The host up on hull image $1 with model profile $2 (both SHA-256s), of
+# model $3 with $4 guest NIC functions, since the consoles' marks: helm
+# fetched both from the boot layer and served the image to the host's
+# HTTP Boot; Secure Boot ran it (systemd's stub measured it into PCR 11,
+# which must be the build's), hull-init measured the frame helm sent
+# over the mailbox into PCR 15, took its allow-list from the profile the
+# frame names, and found the mailbox by the table's Ethernet row; and
+# hull-agent serves the mailbox.
+hull_model_booted() {
+    local digest="$1" profile_digest="$2" model="$3" functions="$4"
     wait_console card "boot function: hull ${digest:0:16} \(1\)" 900
-    grep -q "server 7 registered" "${run}/controller.log" ||
-        die "helm filled the boot function without the controller's link"
     grep -q "GET /images/v1/images/${digest}/data" "${run}/boot-layer.log" ||
         die "helm did not fetch the image from the boot layer"
-    log "card: helm fetched the assigned hull image and serves it on the host port"
+    grep -q "GET /images/v1/profiles/${profile_digest}" "${run}/boot-layer.log" ||
+        die "helm did not fetch ${model}'s profile ${profile_digest:0:16} from the boot layer"
+    log "card: helm fetched the assigned hull image and ${model}'s profile and serves the image on the host port"
 
-    # The host: Secure Boot ran the signed UKI (systemd's stub measured it
-    # into PCR 11), and hull-init measured helm's answer into PCR 15.
     wait_console host "hull-init: PCR 11 sha256 " 900
     local want got
     want="$(tr -d '[:space:]' <"${hull_dir}/pcr11")"
@@ -1313,20 +1274,114 @@ cmd_hull_boot() {
     expect="$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(bytes(32) + bytes.fromhex(sys.argv[1])).hexdigest())' "${frame}")"
     [[ -n "${frame}" && "${pcr15}" == "${expect}" ]] ||
         die "host PCR 15 is ${pcr15:-unread}, want ${expect} for the frame ${frame:-unread}"
-    wait_console host "hull-init: mailbox [0-9a-f:.]+ \(packet\), [0-9]+ function\(s\), server 7, boot epoch [1-9]" 120
+    wait_console host "hull-init: model ${model}, release 1, profile sha256 ${profile_digest}" 120
+    wait_console host "hull-init: mailbox [0-9a-f:.]+ \(ethernet\), ${functions} function\(s\), server 7, boot epoch [1-9]" 120
     # hull-agent up on the mailbox: it takes the controller key the
     # harbor build compiled into it, attached, and serves.
     wait_console host "hull-agent: server 7, boot epoch [1-9][0-9]*, sequence floor" 300
     ! console_since host | grep -aq "Kernel panic" || die "the host's hull panicked: $(console_since host | grep -a 'hull-agent:' | tail -1)"
-    log "host: hull-init measured helm's provisioning frame into PCR 15 (${pcr15:0:16}), and hull-agent serves the mailbox"
+    log "host: hull-init measured helm's frame into PCR 15 (${pcr15:0:16}), took model ${model}'s allow-list (${functions} guest NIC function(s)) from its profile, and hull-agent serves the mailbox"
+}
+
+cmd_hull_boot() {
+    local hull_dir="" pki="" controller="" load=no guests=no migrate=no i
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --hull-dir) hull_dir="$2"; shift 2 ;;
+            --pki) pki="$2"; shift 2 ;;
+            --controller) controller="$2"; shift 2 ;;
+            --load) load=yes; shift ;;
+            --guests) guests=yes; shift ;;
+            --migrate) migrate=yes; shift ;;
+            *) die "hull-boot: unknown argument: $1" ;;
+        esac
+    done
+    [[ -f "${hull_dir}/hull.efi" && -f "${hull_dir}/pcr11" ]] ||
+        die "--hull-dir: harbor/bf2/build.sh --hull's OUT/hull"
+    local profile="${hull_dir}/profiles/harbor-bf2/profile" second="${hull_dir}/profiles/harbor-bf2-one/profile"
+    [[ -f "${profile}" && -f "${second}" ]] ||
+        die "--hull-dir: no model profiles in ${hull_dir}/profiles (harbor/bf2/build.sh --hull)"
+    [[ -f "${pki}/controller-ed25519.pem" && -f "${pki}/controller.pem" ]] ||
+        die "--pki: harbor/bf2/build.sh's OUT/pki"
+    [[ -x "${controller}" ]] || die "--controller: the build tree's ak-test-controller"
+    load_env
+    [[ "${BF2_HOST_SECURE_BOOT}" == yes && "${BF2_HOST_TPM}" == yes &&
+        "${BF2_HOST_MAILBOX}" == virtio ]] ||
+        die "hull-boot: prepare with --host-cert and --host-tpm, and the virtio mailbox"
+    [[ "${migrate}" == no || "${guests}" == yes ]] || die "hull-boot --migrate needs --guests"
+    rm -f "${run}/agent.port" "${run}/load.go" "${run}/load.on" "${run}/model2.go" "${run}"/guest*.pcap
+    clear_phases
+    if [[ "${guests}" == yes ]]; then
+        [[ "${BF2_GUEST_NICS}" -ge 2 ]] || die "hull-boot --guests: prepare with --guest-nics 2 or more"
+        [[ "${BF2_HOST_ACCEL}" == kvm ]] ||
+            die "hull-boot --guests: tenants need nested KVM in the host (a KVM harbor host)"
+    fi
+    if [[ "${load}" == yes || "${guests}" == yes ]]; then
+        [[ -z "${BF2_OOB_BRIDGE}" ]] ||
+            die "hull-boot --load and --guests: the agent is reached through QEMU's user network (prepare --oob-bridge none)"
+        python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' \
+            >"${run}/agent.port"
+    fi
+    cmd_install
+
+    # The boot layer, holding the image and both models' profiles under
+    # the keys helm asks for.
+    local digest profile_digest second_digest
+    digest="$(sha256sum "${hull_dir}/hull.efi" | cut -d' ' -f1)"
+    profile_digest="$(sha256sum "${profile}" | cut -d' ' -f1)"
+    second_digest="$(sha256sum "${second}" | cut -d' ' -f1)"
+    start_boot_layer "${hull_dir}/hull.efi" --profile "${profile}" --profile "${second}"
+
+    # The controller: it waits for helm to register, assigns the image,
+    # then waits on a report that never comes (vm_exited: no tenant runs),
+    # only to keep the link up until the scenario stops it.
+    # With --load it then times vm-status (VM 1 is unknown to hull, so
+    # helm relays each to hull over the mailbox and back), idle once
+    # load.go appears and under load once load.on does, then ends.
+    # Before the load test (the controller ends with it): the second
+    # model, the same image assigned with the other profile once
+    # model2.go appears, and a host power cycle to boot it.
+    {
+        printf 'boot-image 1 1 %s %s\n' "${hull_dir}/hull.efi" "${profile}"
+        [[ "${guests}" == yes ]] && guests_script
+        [[ "${migrate}" == yes ]] && migrate_script
+        printf 'wait-file %s\n' "${run}/model2.go"
+        printf 'boot-image 2 1 %s %s\n' "${hull_dir}/hull.efi" "${second}"
+        printf 'host-power cycle\nexpect ok\n'
+        if [[ "${load}" == yes ]]; then
+            printf 'wait-file %s\n' "${run}/load.go"
+            for i in $(seq 1 10); do printf 'vm-status 1\nexpect unknown_vm\nsleep 500\n'; done
+            printf 'wait-file %s\n' "${run}/load.on"
+            for i in $(seq 1 30); do printf 'vm-status 1\nexpect unknown_vm\nsleep 500\n'; done
+        elif [[ "${guests}" == no ]]; then
+            printf 'wait vm_exited\n'
+        fi
+    } >"${run}/controller.script"
+    start_controller "${controller}" "${pki}"
+
+    cmd_up
+    cmd_power on
+    wait_serving
+    hull_model_booted "${digest}" "${profile_digest}" harbor-bf2 2
+    grep -q "server 7 registered" "${run}/controller.log" ||
+        die "helm filled the boot function without the controller's link"
     [[ "${guests}" == yes ]] && guests_test
     [[ "${migrate}" == yes ]] && migrate_test
+
+    # Two models, one image (host-model-profiles task 10): the controller
+    # assigns the same image with harbor-bf2-one's profile and power-
+    # cycles the host, which boots it with that model's allow-list.
+    console_mark card
+    console_mark host
+    : >"${run}/model2.go"
+    hull_model_booted "${digest}" "${second_digest}" harbor-bf2-one 1
+    log "two models: the same hull image booted harbor-bf2 and then harbor-bf2-one, each with its own profile"
     [[ "${load}" == yes ]] && load_test
 
     stop_helper "${run}/controller.pid"
     stop_helper "${run}/boot-layer.pid"
     rm -f "${run}/controller.port" "${run}/boot-layer.port" "${run}/agent.port" \
-        "${run}/load.go" "${run}/load.on"
+        "${run}/load.go" "${run}/load.on" "${run}/model2.go"
     clear_phases
     cmd_down
     log "hull-boot PASS"

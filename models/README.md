@@ -12,9 +12,17 @@ models/<name>/card-init.conf   ak-card-init's per-machine lines; optional
 ```
 
 `<name>` is the model's name in the profile and in the controller's
-host records: 1 to 24 of `[a-z0-9-]`, not starting with `-`. Every
-`hull.conf` here says `server-id partition` until profiles can come over
-the mailbox on an HTTP Boot (task 7).
+host records: 1 to 24 of `[a-z0-9-]`, not starting with `-`. A model
+whose hosts boot from a disk says `server-id partition` (the frame and
+profile are on its ak-provisioning partition); one whose hosts HTTP-boot
+from a BlueField-2 says `server-id mailbox` (helm sends both over the
+mailbox, task 7).
+
+| Model            | What it is                                                   |
+|------------------|--------------------------------------------------------------|
+| `harbor-kvm`     | harbor's kvm host (`harbor/kvm.sh`), built only with AK_CARDLESS_HOSTS |
+| `harbor-bf2`     | harbor's BlueField-2 host (`harbor/bluefield2.sh hull-boot`), two guest NIC functions |
+| `harbor-bf2-one` | the same host with one guest NIC function: hull-boot's second model on the same image |
 
 Building and signing one (the release pipeline does the same, with the
 signer in AWS KMS):

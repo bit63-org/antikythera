@@ -613,6 +613,41 @@ BOOST_AUTO_TEST_CASE(a_stopped_mirror_target_drops_its_attachments,
     BOOST_TEST(rig.master.delete_volume(10, rig.now).has_value());
 }
 
+// The end that no longer serves goes with delete_migrated(): its replicas
+// are deleted as delete_volume() deletes them, but the lineage lives on
+// in the other backend, so its key stays and a migration back can create
+// a volume in it. delete_volume() would destroy the key of a lineage whose
+// last hold volume goes, under the volume now serving on khold.
+BOOST_AUTO_TEST_CASE(a_migrated_volume_goes_without_its_lineage,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Rig rig{{1, 2, 3}};
+    rig.create(10, m::general_class(), 77);
+    const auto members = rig.vol(10).members;
+    rig.t.clear();
+    BOOST_TEST(rig.master.delete_migrated(99, rig.now).error() == m::Error::unknown_volume);
+    BOOST_REQUIRE(rig.master.delete_migrated(10, rig.now).has_value());
+    BOOST_TEST(rig.master.volume(10) == nullptr);
+    BOOST_TEST(rig.t.ops_of<proto::DeleteReplica>().size() == members.size());
+    BOOST_TEST(rig.t.destroyed.empty());
+    BOOST_TEST(!rig.master.lineage_erased(77));
+    // Nothing of the lineage is left behind here, and it stays open: the
+    // volume can come back (a migration from khold creates it again).
+    BOOST_TEST(rig.master.export_state(rig.now).lineages.empty());
+    rig.create(11, m::general_class(), 77);
+    // An attached volume goes no more than with delete_volume().
+    BOOST_REQUIRE(rig.master.attach(11, 0xA1, compute, proto::AttachMode::rw, rig.now).has_value());
+    BOOST_TEST(rig.master.delete_migrated(11, rig.now).error() == m::Error::attached);
+    // A lineage another volume still holds keeps its record either way,
+    // and an ordinary delete of its last volume erases it as before.
+    rig.create(12, m::general_class(), 77);
+    BOOST_REQUIRE(rig.master.detach(11, 0xA1, rig.now).has_value());
+    BOOST_REQUIRE(rig.master.delete_migrated(11, rig.now).has_value());
+    BOOST_TEST(rig.master.export_state(rig.now).lineages.size() == 1U);
+    BOOST_REQUIRE(rig.master.delete_volume(12, rig.now).has_value());
+    BOOST_TEST(rig.t.destroyed == std::vector<std::uint64_t>{77});
+    BOOST_TEST(rig.master.lineage_erased(77));
+}
+
 BOOST_AUTO_TEST_CASE(resends_configs_a_member_has_not_applied,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     Rig rig{{1, 2, 3}};

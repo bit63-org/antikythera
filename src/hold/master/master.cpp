@@ -421,6 +421,15 @@ auto Master::create_volume(const VolumeSpec& spec, Time now) -> std::expected<vo
 }
 
 auto Master::delete_volume(std::uint64_t volume, Time now) -> std::expected<void, Error> {
+    return remove_volume(volume, true, now);
+}
+
+auto Master::delete_migrated(std::uint64_t volume, Time now) -> std::expected<void, Error> {
+    return remove_volume(volume, false, now);
+}
+
+auto Master::remove_volume(std::uint64_t volume, bool erase, Time now)
+    -> std::expected<void, Error> {
     auto v = live(volume);
     if (!v) {
         return std::unexpected(v.error());
@@ -444,7 +453,24 @@ auto Master::delete_volume(std::uint64_t volume, Time now) -> std::expected<void
     for (const auto& a : doomed.away) {
         delete_replica(doomed, a.server_id, a.replica_gen, now);
     }
-    maybe_erase(doomed.spec.lineage_id);
+    const auto lineage = doomed.spec.lineage_id;
+    if (erase) {
+        maybe_erase(lineage);
+        return {};
+    }
+    // The other backend holds the lineage now. Forget it here once nothing
+    // of it is left (no volume, snapshot or sweep), without erasing it.
+    const bool used =
+        std::ranges::any_of(_volumes,
+                            [&](const auto& kv) { return kv.second.spec.lineage_id == lineage; }) ||
+        std::ranges::any_of(_snapshots, [&](const auto& kv) {
+            return std::ranges::find(kv.second.parts, lineage, &SnapshotPart::lineage_id) !=
+                   kv.second.parts.end();
+        });
+    const auto it = _lineages.find(lineage);
+    if (!used && it != _lineages.end() && !it->second.gc_running && !it->second.gc_wanted) {
+        _lineages.erase(it);
+    }
     return {};
 }
 

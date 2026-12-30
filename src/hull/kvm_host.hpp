@@ -42,6 +42,22 @@
 //     latest state, and their sidebands follow promotion like the boards'
 //     (hull/storage_vm_host.hpp).
 //
+// Provisioned from helm (.kiro/specs/hull-host-agent/ Requirement 12,
+// task 13c; design "Where a cardless host's frame comes from"). With
+// `server-id mailbox` the agent has no frame when it starts, so before it
+// builds anything that needs one it runs HelmFrameFetch (below) on the
+// helm group alone: it follows promotion as KvmHost does, attaches a
+// MailboxClient with server ID 0 (which refuses every command) so the
+// guest's heartbeats are heard, and asks the active guest for this boot's
+// content in chunks. The agent then measures the frame into PCR 15,
+// decodes it, plans the service VMs from its layout, and hands the
+// guest's mailbox connection to KvmHost with adopt(). From then on every
+// connection is numbered with the frame's boot epoch (KvmHostConfig::
+// boot_epoch), not the promotion's, so a helm that connects later finds
+// this boot's epoch in the hello and spends none; and after
+// agent_restarted each connection is told PROVISIONED, so whichever
+// guest is active renews its attestation once PCR 15 is final.
+//
 // Not thread-safe: the agent's loop owns it.
 
 #include <chrono>
@@ -82,6 +98,12 @@ struct KvmHostConfig {
     // hull-agent's console: harbor's kvm mode and an operator read the
     // group's state there (task 12). Empty: nothing is logged.
     std::function<void(const std::string&)> log;
+    // Provisioned from helm (task 13c): the frame's boot epoch, whose low
+    // 32 bits number every mailbox connection instead of the promotion's
+    // epoch, and the PROVISIONED event each connection is told after
+    // agent_restarted. Unset: the promotion's epoch and no event.
+    std::optional<std::uint64_t> boot_epoch;
+    std::optional<helm::mailbox::Provisioned> provisioned;
 };
 
 struct KvmHostStats {
@@ -135,11 +157,20 @@ public:
     [[nodiscard]] auto epoch() const noexcept -> std::uint32_t { return _epoch; }
     // HELM_DISK_BOOT goes here (not owned; null: answered unsupported).
     auto set_helm_disk_boot(HelmDiskBootHandler* handler) noexcept -> void { _disk_boot = handler; }
+    // Takes over the active guest HelmFrameFetch found (task 13c): its
+    // listener and its connection, as if this host had seen the promotion
+    // and accepted the connection itself. Call once, after the setters,
+    // before the first step().
+    auto adopt(std::uint32_t promotion_epoch, const std::filesystem::path& vsock,
+               std::unique_ptr<helm::VsockListener> listener, std::unique_ptr<helm::VsockLink> link)
+        -> void;
 
     [[nodiscard]] auto stats() const noexcept -> const KvmHostStats& { return _stats; }
 
 private:
-    auto on_promoted(std::uint32_t epoch, const std::filesystem::path& vsock) -> void;
+    auto on_promoted(std::uint32_t epoch, const std::filesystem::path& vsock,
+                     std::unique_ptr<helm::VsockListener> mailbox = nullptr) -> void;
+    auto join_mailbox(std::unique_ptr<helm::VsockLink> link) -> void;
     auto drop_guest() -> void;
     auto note(const std::string& line) const -> void;
     auto accept_mailbox() -> void;
@@ -177,6 +208,102 @@ private:
     std::uint64_t _failures_noted{0};
     std::string _failure_noted;
     KvmHostStats _stats;
+};
+
+// HelmFrameFetch: the agent's first phase on a host provisioned from
+// helm (task 13c, above). Every pass, step() runs the helm group (exits,
+// promotions, fences, heartbeats, the TPM proxies) and, on the active
+// guest's connection, asks for chunk n of the content: chunk 0 first,
+// the next as soon as one arrives, and the same one again every `resend`
+// while unanswered. helm's "not yet" is asked again after `resend`; its
+// "unprovisioned" (no server ID: the host has not enrolled) after
+// `unprovisioned_retry`, meanwhile hull runs with server ID 0. A new
+// connection (another guest promoted, or helm restarted) starts the
+// transfer over from chunk 0, so chunks of two helms' frames are never
+// put together. done() once the content is whole; then take() hands over
+// the content and the connection.
+struct HelmFrameFetchConfig {
+    std::chrono::milliseconds resend{250};
+    std::chrono::milliseconds unprovisioned_retry{std::chrono::seconds{5}};
+    std::function<void(const std::string&)> log;
+};
+
+struct HelmFrameFetchStats {
+    std::uint64_t connections{0};
+    std::uint64_t requests{0};
+    std::uint64_t chunks{0};
+    std::uint64_t waiting{0};        // "not yet" answers
+    std::uint64_t unprovisioned{0};  // "unprovisioned" answers
+    std::uint64_t restarts{0};       // transfers begun again (a new connection or new content)
+    std::uint64_t ignored{0};        // answers to a chunk not asked for
+};
+
+struct FetchedFrame {
+    std::vector<std::byte> content;  // what helm sent: the frame (and nothing else, on kvm)
+    std::uint32_t promotion_epoch{0};
+    std::filesystem::path vsock;
+    std::unique_ptr<helm::VsockListener> listener;
+    std::unique_ptr<helm::VsockLink> link;
+};
+
+class HelmFrameFetch {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    // Every reference outlives the fetch. `verifier` and a sequence
+    // tracker of its own back the server-ID-0 client, which refuses every
+    // command before either is asked. `clock` stands in for the steady
+    // clock in tests.
+    HelmFrameFetch(HelmFrameFetchConfig config, HelmSupervisor& helm,
+                   const SignatureVerifier& verifier,
+                   std::function<Clock::time_point()> clock = {});
+    HelmFrameFetch(const HelmFrameFetch&) = delete;
+    auto operator=(const HelmFrameFetch&) -> HelmFrameFetch& = delete;
+    HelmFrameFetch(HelmFrameFetch&&) = delete;
+    auto operator=(HelmFrameFetch&&) -> HelmFrameFetch& = delete;
+    ~HelmFrameFetch();
+
+    auto step() -> void;
+    [[nodiscard]] auto done() const noexcept -> bool { return _done; }
+    // True while the active helm says it has no server ID for this host.
+    [[nodiscard]] auto unprovisioned() const noexcept -> bool { return _unprovisioned; }
+    // The content and the connection, once done(). Call once.
+    [[nodiscard]] auto take() -> FetchedFrame;
+
+    [[nodiscard]] auto fds() const -> std::vector<int>;
+    [[nodiscard]] auto timeout() const -> std::chrono::milliseconds;
+    [[nodiscard]] auto stats() const noexcept -> const HelmFrameFetchStats& { return _stats; }
+    [[nodiscard]] auto client() const noexcept -> const MailboxClient* { return _client.get(); }
+
+private:
+    auto note(const std::string& line) const -> void;
+    auto drop_guest() -> void;
+    auto drop_connection() -> void;
+    auto ask(Clock::time_point t) -> void;
+    [[nodiscard]] auto now() const -> Clock::time_point;
+
+    HelmFrameFetchConfig _config;
+    HelmSupervisor* _helm;
+    const SignatureVerifier* _verifier;
+    std::function<Clock::time_point()> _clock;
+    SequenceTracker _sequence{0};
+    class RefuseAll;
+    std::unique_ptr<RefuseAll> _refuse;
+
+    std::uint32_t _promotion_epoch{0};
+    std::filesystem::path _vsock;
+    std::unique_ptr<helm::VsockListener> _listener;
+    std::unique_ptr<helm::VsockLink> _link;
+    std::unique_ptr<EthernetTransport> _transport;
+    std::unique_ptr<MailboxClient> _client;
+    std::optional<Clock::time_point> _heard;
+
+    helm::mailbox_frame::ProvisionAssembly _assembly;
+    std::uint32_t _number{0};
+    std::optional<Clock::time_point> _next_ask;
+    bool _done{false};
+    bool _unprovisioned{false};
+    HelmFrameFetchStats _stats;
 };
 
 }  // namespace ak::hull

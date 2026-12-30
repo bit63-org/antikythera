@@ -35,6 +35,14 @@
 // agent only has to call service() when fd() is readable and on a timer
 // for resends.
 //
+// Provisioning on `kvm` (.kiro/specs/hull-host-agent/ task 13c): the
+// agent asks the active helm guest for this boot's frame on the same
+// link, with send_provision_request(); helm's provision answers, which
+// carry epoch 0 like the requests, are kept for take_provision_answers()
+// (at most max_provision_answers; older ones are dropped) whatever the
+// transport's epoch. hull-init's own requests (an HTTP-booted card host)
+// are made before the agent, on a link of its own.
+//
 // Not thread-safe: the agent's loop owns it.
 
 #include <chrono>
@@ -43,6 +51,7 @@
 #include <deque>
 #include <functional>
 #include <optional>
+#include <vector>
 
 #include "helm/frame_link.hpp"
 #include "helm/mailbox.hpp"
@@ -62,6 +71,7 @@ struct EthernetTransportStats {
     std::uint64_t resends{0};          // responses, events and hellos sent again
     std::uint64_t dropped_unacked{0};  // pushed out of a full queue
     std::uint64_t send_failures{0};
+    std::uint64_t provision_answers{0};  // provision frames kept for the agent
 };
 
 class EthernetTransport final : public MailboxTransport {
@@ -69,6 +79,7 @@ public:
     using Clock = std::chrono::steady_clock;
     static constexpr std::chrono::milliseconds default_resend{50};
     static constexpr std::size_t max_unacked = 32;
+    static constexpr std::size_t max_provision_answers = 64;
 
     // `link` outlives the transport. `epoch` is the boot epoch from the
     // provisioning frame (its low 32 bits travel in each frame).
@@ -84,6 +95,12 @@ public:
 
     // Handles every frame waiting and resends what is due.
     auto poll() -> void;
+
+    // Asks helm for chunk `chunk` of this boot's provisioning content, as
+    // request `number` (helm's answer repeats it).
+    auto send_provision_request(std::uint16_t chunk, std::uint32_t number) -> void;
+    // helm's provision answers since the last call, oldest first.
+    [[nodiscard]] auto take_provision_answers() -> std::vector<helm::mailbox_frame::Frame>;
 
     [[nodiscard]] auto fd() const noexcept -> int { return _link->fd(); }
     [[nodiscard]] auto hello_acknowledged() const noexcept -> bool { return _hello_acked; }
@@ -128,6 +145,7 @@ private:
     Outbox _events;
     std::optional<Clock::time_point> _last_heartbeat;
     std::uint32_t _heartbeat{0};
+    std::deque<helm::mailbox_frame::Frame> _provision_answers;
     EthernetTransportStats _stats;
 };
 

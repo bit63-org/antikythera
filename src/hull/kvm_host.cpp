@@ -101,11 +101,16 @@ auto listen_for_guest(const fs::path& path) -> std::unique_ptr<helm::VsockListen
 
 }  // namespace
 
-auto KvmHost::on_promoted(std::uint32_t epoch, const fs::path& vsock) -> void {
+auto KvmHost::on_promoted(std::uint32_t epoch, const fs::path& vsock,
+                          std::unique_ptr<helm::VsockListener> mailbox) -> void {
     drop_guest();
     ++_stats.promotions;
-    _epoch = epoch;
-    auto mailbox = listen_for_guest(port_socket(vsock, helm_mailbox_vsock_port));
+    // Provisioned from helm (task 13c): every connection carries this
+    // boot's epoch, so a helm finds it in the hello and spends none.
+    _epoch = _config.boot_epoch ? static_cast<std::uint32_t>(*_config.boot_epoch) : epoch;
+    if (!mailbox) {
+        mailbox = listen_for_guest(port_socket(vsock, helm_mailbox_vsock_port));
+    }
     if (!mailbox) {
         // The guest can never reach helm's mailbox: without heartbeats the
         // supervisor fences it and tries the next.
@@ -131,37 +136,52 @@ auto KvmHost::on_promoted(std::uint32_t epoch, const fs::path& vsock) -> void {
     }
 }
 
+auto KvmHost::adopt(std::uint32_t promotion_epoch, const fs::path& vsock,
+                    std::unique_ptr<helm::VsockListener> listener,
+                    std::unique_ptr<helm::VsockLink> link) -> void {
+    on_promoted(promotion_epoch, vsock, std::move(listener));
+    if (_mailbox_listener && link) {
+        join_mailbox(std::move(link));
+    }
+}
+
+auto KvmHost::join_mailbox(std::unique_ptr<helm::VsockLink> link) -> void {
+    // A new connection replaces the last: the guest reconnected after
+    // closing it (or after a bad length closed it).
+    _client.reset();
+    _transport.reset();
+    _link = std::move(link);
+    ++_stats.mailbox_connections;
+    _transport = std::make_unique<EthernetTransport>(*_link, _epoch, _config.resend);
+    _client = std::make_unique<MailboxClient>(*_transport, _config.server_id, *_verifier,
+                                              *_sequence, *_handler);
+    _client->set_helm_group(_helm);
+    _client->set_host_power(_power);
+    _client->set_cell_keys(_cell_keys);
+    _client->set_helm_disk_boot(_disk_boot);
+    if (!_client->attach()) {
+        _client.reset();
+        _transport.reset();
+        _link.reset();
+        return;
+    }
+    note("helm mailbox: connected (connection " + std::to_string(_stats.mailbox_connections) + ")");
+    (void)_client->send_event(
+        mb::HostFault{.code = mb::FaultCode::agent_restarted, .slot = mb::no_slot, .detail = 0});
+    if (_config.provisioned) {
+        (void)_client->send_event(*_config.provisioned);
+    }
+    if (_service != nullptr) {
+        _service->resend_states();
+    }
+}
+
 auto KvmHost::accept_mailbox() -> void {
     if (!_mailbox_listener) {
         return;
     }
     while (auto link = _mailbox_listener->accept()) {
-        // A new connection replaces the last: the guest reconnected after
-        // closing it (or after a bad length closed it).
-        _client.reset();
-        _transport.reset();
-        _link = std::move(*link);
-        ++_stats.mailbox_connections;
-        _transport = std::make_unique<EthernetTransport>(*_link, _epoch, _config.resend);
-        _client = std::make_unique<MailboxClient>(*_transport, _config.server_id, *_verifier,
-                                                  *_sequence, *_handler);
-        _client->set_helm_group(_helm);
-        _client->set_host_power(_power);
-        _client->set_cell_keys(_cell_keys);
-        _client->set_helm_disk_boot(_disk_boot);
-        if (!_client->attach()) {
-            _client.reset();
-            _transport.reset();
-            _link.reset();
-            continue;
-        }
-        note("helm mailbox: connected (connection " + std::to_string(_stats.mailbox_connections) +
-             ")");
-        (void)_client->send_event(mb::HostFault{
-            .code = mb::FaultCode::agent_restarted, .slot = mb::no_slot, .detail = 0});
-        if (_service != nullptr) {
-            _service->resend_states();
-        }
+        join_mailbox(std::move(*link));
     }
 }
 
@@ -371,6 +391,199 @@ auto KvmHost::timeout() const -> std::chrono::milliseconds {
     const auto idle = _client ? _config.resend : std::chrono::milliseconds{250};
     auto t = _storage != nullptr ? _storage->timeout(idle) : idle;
     return _service != nullptr ? _service->timeout(t) : t;
+}
+
+// ---- HelmFrameFetch ------------------------------------------------------
+
+// The server-ID-0 client's handler: never asked, since a hull with no
+// server ID refuses every command before its handler (command_auth.cpp).
+class HelmFrameFetch::RefuseAll final : public CommandHandler {
+public:
+    auto handle(const mb::Message& /*msg*/, const mb::Body& /*body*/) -> CommandOutcome override {
+        return CommandOutcome{.status = mb::Status::conflict, .payload = {}};
+    }
+};
+
+HelmFrameFetch::HelmFrameFetch(HelmFrameFetchConfig config, HelmSupervisor& helm,
+                               const SignatureVerifier& verifier,
+                               std::function<Clock::time_point()> clock)
+    : _config{std::move(config)},
+      _helm{&helm},
+      _verifier{&verifier},
+      _clock{std::move(clock)},
+      _refuse{std::make_unique<RefuseAll>()} {}
+
+HelmFrameFetch::~HelmFrameFetch() = default;
+
+auto HelmFrameFetch::now() const -> Clock::time_point {
+    return _clock ? _clock() : Clock::now();
+}
+
+auto HelmFrameFetch::note(const std::string& line) const -> void {
+    if (_config.log) {
+        _config.log(line);
+    }
+}
+
+auto HelmFrameFetch::drop_connection() -> void {
+    _client.reset();
+    _transport.reset();
+    _link.reset();
+    _heard.reset();
+    if (_assembly.next_chunk() != 0) {
+        ++_stats.restarts;
+    }
+    _assembly = {};
+    _next_ask.reset();
+}
+
+auto HelmFrameFetch::drop_guest() -> void {
+    drop_connection();
+    _listener.reset();
+    _unprovisioned = false;
+}
+
+auto HelmFrameFetch::ask(Clock::time_point t) -> void {
+    ++_stats.requests;
+    _transport->send_provision_request(_assembly.next_chunk(), ++_number);
+    _next_ask = t + _config.resend;
+}
+
+auto HelmFrameFetch::step() -> void {
+    if (_done) {
+        return;
+    }
+    _helm->poll();
+    (void)_helm->check_heartbeats();
+    for (const auto& e : _helm->take_events()) {
+        if (const auto* p = std::get_if<HelmPromoted>(&e)) {
+            note("helm guest " + std::to_string(p->guest) +
+                 " active: asking it for this boot's provisioning frame");
+            drop_guest();
+            _promotion_epoch = p->epoch;
+            _vsock = p->vsock_socket;
+            _listener = listen_for_guest(port_socket(_vsock, helm_mailbox_vsock_port));
+            if (!_listener) {
+                note("helm mailbox: cannot listen on vsock port " +
+                     std::to_string(helm_mailbox_vsock_port));
+            }
+        } else if (std::get<HelmFenced>(e).was_active) {
+            note("helm guest " + std::to_string(std::get<HelmFenced>(e).guest) + " fenced");
+            drop_guest();
+        }
+    }
+    _helm->pump_tpm();
+    if (_listener) {
+        while (auto link = _listener->accept()) {
+            drop_connection();
+            ++_stats.connections;
+            _link = std::move(*link);
+            // Server ID 0 refuses every command; epoch 0 until the frame
+            // gives this boot's.
+            _transport = std::make_unique<EthernetTransport>(*_link, 0);
+            _client = std::make_unique<MailboxClient>(*_transport, mb::no_server_id, *_verifier,
+                                                      _sequence, *_refuse);
+            if (!_client->attach()) {
+                drop_connection();
+                continue;
+            }
+            note("helm mailbox: connected (connection " + std::to_string(_stats.connections) +
+                 "), server ID 0 until the frame arrives");
+        }
+    }
+    if (!_client) {
+        return;
+    }
+    while (_client->service()) {
+    }
+    if (const auto heard = _transport->last_heartbeat(); heard && heard != _heard) {
+        _heard = heard;
+        _helm->note_heartbeat();
+    }
+    const auto t = now();
+    namespace mf = helm::mailbox_frame;
+    for (const auto& f : _transport->take_provision_answers()) {
+        switch (_assembly.offer(f)) {
+            case mf::ProvisionAssembly::Step::waiting:
+                ++_stats.waiting;
+                break;
+            case mf::ProvisionAssembly::Step::unprovisioned:
+                ++_stats.unprovisioned;
+                if (!_unprovisioned) {
+                    note(
+                        "helm has no server ID for this host yet (not enrolled): server ID 0, "
+                        "asking again every " +
+                        std::to_string(_config.unprovisioned_retry.count()) + " ms");
+                }
+                _unprovisioned = true;
+                _next_ask = t + _config.unprovisioned_retry;
+                break;
+            case mf::ProvisionAssembly::Step::more:
+                ++_stats.chunks;
+                _unprovisioned = false;
+                ask(t);  // the next chunk at once
+                break;
+            case mf::ProvisionAssembly::Step::restarted:
+            case mf::ProvisionAssembly::Step::too_large:
+                ++_stats.restarts;
+                ask(t);
+                break;
+            case mf::ProvisionAssembly::Step::ignored:
+                ++_stats.ignored;
+                break;
+            case mf::ProvisionAssembly::Step::done:
+                ++_stats.chunks;
+                _unprovisioned = false;
+                _done = true;
+                note("provisioning frame from helm (" + std::to_string(_assembly.content().size()) +
+                     " bytes, " + std::to_string(_stats.chunks) + " chunk(s))");
+                return;
+        }
+    }
+    if (_link->closed()) {
+        note("helm mailbox: closed");
+        drop_connection();
+        return;
+    }
+    if (!_next_ask || t >= *_next_ask) {
+        ask(t);
+    }
+}
+
+auto HelmFrameFetch::take() -> FetchedFrame {
+    FetchedFrame out{.content = _assembly.content(),
+                     .promotion_epoch = _promotion_epoch,
+                     .vsock = _vsock,
+                     .listener = std::move(_listener),
+                     .link = nullptr};
+    // The transport and client go; the connection stays for KvmHost, whose
+    // own transport says hello again with this boot's epoch.
+    _client.reset();
+    _transport.reset();
+    out.link = std::move(_link);
+    return out;
+}
+
+auto HelmFrameFetch::fds() const -> std::vector<int> {
+    std::vector<int> fds = _helm->exit_fds();
+    const auto tpm = _helm->tpm_fds();
+    fds.insert(fds.end(), tpm.begin(), tpm.end());
+    if (_listener) {
+        fds.push_back(_listener->fd());
+    }
+    if (_link && _link->fd() >= 0) {
+        fds.push_back(_link->fd());
+    }
+    std::erase(fds, -1);
+    return fds;
+}
+
+auto HelmFrameFetch::timeout() const -> std::chrono::milliseconds {
+    if (!_client || !_next_ask) {
+        return std::chrono::milliseconds{50};
+    }
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(*_next_ask - now());
+    return std::clamp(left, std::chrono::milliseconds{1}, std::chrono::milliseconds{250});
 }
 
 }  // namespace ak::hull

@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -46,6 +47,7 @@
 #include "hull/signature_verifier.hpp"
 #include "hull/vm_supervisor.hpp"
 #include "hull/vmm_launcher.hpp"
+#include "proto/provisioning.hpp"
 #include "test_support.hpp"
 
 namespace fs = std::filesystem;
@@ -175,7 +177,9 @@ struct Harness {
           board_listener{listen_seqpacket(board_socket)},
           host{{.server_id = this_server,
                 .board_sidebands = {board_socket},
-                .log = [this](const std::string& line) { log.push_back(line); }},
+                .log = [this](const std::string& line) { log.push_back(line); },
+                .boot_epoch = {},
+                .provisioned = {}},
                helm,
                tenants,
                handler,
@@ -429,4 +433,286 @@ BOOST_AUTO_TEST_CASE(launch_failures_are_logged_once_per_reason,
     now += std::chrono::seconds{2};
     h.host.step();
     BOOST_TEST(std::ranges::count(h.log, "helm guest VMM started (launch 1)") == 1);
+}
+
+// ---- .kiro/specs/hull-host-agent/ task 13c: provisioned from helm --------
+
+namespace {
+
+// A version 3 frame with a layout: 150 bytes, three chunks.
+auto helm_frame(std::uint64_t epoch) -> std::vector<std::byte> {
+    ak::proto::Provisioning p{.server_id = this_server,
+                              .boot_epoch = epoch,
+                              .sequence_floor = 40,
+                              .mailbox = ak::proto::MailboxTransport::ethernet,
+                              .cell_id = {},
+                              .layout = std::string(110, 'x') + "\n",
+                              .profile_sha256 = {}};
+    return ak::proto::encode_provisioning(p).value();
+}
+
+// The provision requests in `frames`.
+auto requests(const std::vector<frame::Frame>& frames) -> std::vector<frame::Frame> {
+    std::vector<frame::Frame> out;
+    std::ranges::copy_if(frames, std::back_inserter(out), [](const frame::Frame& f) {
+        return f.kind == frame::FrameKind::provision_request;
+    });
+    return out;
+}
+
+// helm's side of a transfer: answers each request in `asked` from
+// `content`, as EthernetMailbox does.
+auto answer(VsockLink& guest, const std::vector<frame::Frame>& asked,
+            std::span<const std::byte> content) -> void {
+    for (const auto& r : asked) {
+        const auto a = frame::provision_answer(content, r.chunk, r.doorbell);
+        BOOST_REQUIRE(a.has_value());
+        Harness::send(guest, *a);
+    }
+}
+
+struct Fetch {
+    explicit Fetch(Harness& h)
+        : fetch{{.resend = std::chrono::milliseconds{250},
+                 .unprovisioned_retry = std::chrono::seconds{5},
+                 .log = [&h](const std::string& line) { h.log.push_back(line); }},
+                h.helm,
+                h.verifier,
+                [this] { return now; }} {}
+    ak::hull::HelmFrameFetch::Clock::time_point now{ak::hull::HelmFrameFetch::Clock::now()};
+    ak::hull::HelmFrameFetch fetch;
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_frame_comes_from_the_active_guest_in_chunks,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    Fetch f{h};
+    f.fetch.step();
+    h.guests.live.at(1)->up = true;
+    f.fetch.step();
+    auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(guest.has_value());
+    f.fetch.step();
+    BOOST_TEST(f.fetch.stats().connections == 1U);
+    // hello with epoch 0, then the first ask: chunk 0, before the epoch.
+    auto got = Harness::frames(**guest);
+    BOOST_REQUIRE(!got.empty());
+    BOOST_TEST((got[0].kind == frame::FrameKind::hello));
+    BOOST_TEST(got[0].epoch == 0U);
+    auto asked = requests(got);
+    BOOST_REQUIRE(asked.size() == 1U);
+    BOOST_TEST(asked[0].chunk == 0U);
+
+    // "Not yet": asked again only after the resend interval.
+    answer(**guest, asked, {});
+    f.fetch.step();
+    BOOST_TEST(f.fetch.stats().waiting == 1U);
+    BOOST_TEST(requests(Harness::frames(**guest)).empty());
+    f.now += std::chrono::milliseconds{250};
+    f.fetch.step();
+    asked = requests(Harness::frames(**guest));
+    BOOST_REQUIRE(asked.size() == 1U);
+
+    // Each chunk brings the next ask at once, until the content is whole.
+    const auto content = helm_frame(9);
+    BOOST_REQUIRE(content.size() > 2 * frame::provision_capacity);
+    for (int i = 0; i < 10 && !f.fetch.done(); ++i) {
+        answer(**guest, asked, content);
+        f.fetch.step();
+        asked = requests(Harness::frames(**guest));
+    }
+    BOOST_REQUIRE(f.fetch.done());
+    BOOST_TEST(f.fetch.stats().chunks == 3U);
+    BOOST_TEST(!f.fetch.unprovisioned());
+    // Heartbeats meanwhile reach the supervisor.
+    auto fetched = f.fetch.take();
+    BOOST_TEST((fetched.content == content));
+    BOOST_TEST(fetched.promotion_epoch == 1U);
+    BOOST_TEST((fetched.link != nullptr));
+    BOOST_TEST((fetched.listener != nullptr));
+}
+
+BOOST_AUTO_TEST_CASE(unprovisioned_waits_with_server_id_zero_then_takes_the_frame,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    Fetch f{h};
+    f.fetch.step();
+    h.guests.live.at(1)->up = true;
+    f.fetch.step();
+    auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(guest.has_value());
+    f.fetch.step();
+    auto asked = requests(Harness::frames(**guest));
+    BOOST_REQUIRE(asked.size() == 1U);
+    Harness::send(**guest, {.kind = frame::FrameKind::ack,
+                            .epoch = 0,
+                            .doorbell = 0,
+                            .acked = frame::FrameKind::hello});
+    Harness::send(**guest, {.kind = frame::FrameKind::provision,
+                            .doorbell = asked[0].doorbell,
+                            .status = frame::ProvisionStatus::unprovisioned});
+    f.fetch.step();
+    BOOST_TEST(f.fetch.unprovisioned());
+    BOOST_TEST(f.fetch.stats().unprovisioned == 1U);
+
+    // A signed command meanwhile is refused: hull has no server ID.
+    const ak::test::TestSigner signer{ak::test::rfc_test1_secret};
+    const auto body = mb::encode_body(mb::CreateVm{.vm_id = 1, .vcpus = 1, .memory_mib = 1024});
+    const auto slot = signer.signed_slot({.type = mb::Type::create_vm,
+                                          .seq = 1,
+                                          .body_len = static_cast<std::uint16_t>(body.size()),
+                                          .key_id = 1,
+                                          .server_id = this_server},
+                                         body);
+    Harness::send(**guest,
+                  {.kind = frame::FrameKind::command, .epoch = 0, .doorbell = 1, .slot = slot});
+    f.fetch.step();
+    BOOST_REQUIRE(f.fetch.client() != nullptr);
+    BOOST_TEST(f.fetch.client()->stats().signed_accepted == 0U);
+
+    // Not asked again for 5 s; then the enrolled helm has a frame.
+    f.now += std::chrono::seconds{4};
+    f.fetch.step();
+    BOOST_TEST(requests(Harness::frames(**guest)).empty());
+    f.now += std::chrono::seconds{1};
+    f.fetch.step();
+    asked = requests(Harness::frames(**guest));
+    BOOST_REQUIRE(asked.size() == 1U);
+    const auto content = helm_frame(3);
+    for (int i = 0; i < 10 && !f.fetch.done(); ++i) {
+        answer(**guest, asked, content);
+        f.fetch.step();
+        asked = requests(Harness::frames(**guest));
+    }
+    BOOST_TEST(f.fetch.done());
+    BOOST_TEST(!f.fetch.unprovisioned());
+    BOOST_TEST((f.fetch.take().content == content));
+}
+
+// A new connection is a new helm (another guest, or this one restarted):
+// its frame may have another epoch, so chunks of the old one are dropped.
+BOOST_AUTO_TEST_CASE(a_new_connection_starts_the_transfer_over,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    Fetch f{h};
+    f.fetch.step();
+    h.guests.live.at(1)->up = true;
+    f.fetch.step();
+    auto first = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(first.has_value());
+    f.fetch.step();
+    const auto old_content = helm_frame(5);
+    answer(**first, requests(Harness::frames(**first)), old_content);
+    f.fetch.step();
+    BOOST_TEST(f.fetch.stats().chunks == 1U);
+
+    auto second = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(second.has_value());
+    f.fetch.step();
+    BOOST_TEST(f.fetch.stats().connections == 2U);
+    BOOST_TEST(f.fetch.stats().restarts == 1U);
+    auto asked = requests(Harness::frames(**second));
+    BOOST_REQUIRE(asked.size() == 1U);
+    BOOST_TEST(asked[0].chunk == 0U);
+    const auto content = helm_frame(6);
+    for (int i = 0; i < 10 && !f.fetch.done(); ++i) {
+        answer(**second, asked, content);
+        f.fetch.step();
+        asked = requests(Harness::frames(**second));
+    }
+    BOOST_REQUIRE(f.fetch.done());
+    BOOST_TEST((f.fetch.take().content == content));
+}
+
+// After the fetch, KvmHost takes the connection: hello again with the
+// frame's epoch, agent_restarted, then PROVISIONED; a later promotion's
+// connection gets the same epoch and PROVISIONED again.
+BOOST_AUTO_TEST_CASE(the_host_adopts_the_guest_with_the_frames_epoch,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    Fetch f{h};
+    f.fetch.step();
+    h.guests.live.at(1)->up = true;
+    f.fetch.step();
+    auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(guest.has_value());
+    f.fetch.step();
+    const std::uint64_t boot_epoch = 0x1'0000'0009;
+    const auto content = helm_frame(boot_epoch);
+    auto asked = requests(Harness::frames(**guest));
+    for (int i = 0; i < 10 && !f.fetch.done(); ++i) {
+        answer(**guest, asked, content);
+        f.fetch.step();
+        asked = requests(Harness::frames(**guest));
+    }
+    BOOST_REQUIRE(f.fetch.done());
+    auto fetched = f.fetch.take();
+
+    mb::Provisioned told{.boot_epoch = boot_epoch, .sha256 = {}};
+    told.sha256.fill(std::byte{0x5A});
+    ak::hull::SequenceTracker sequence{40};
+    KvmHost host{{.server_id = this_server,
+                  .board_sidebands = {},
+                  .log = {},
+                  .boot_epoch = boot_epoch,
+                  .provisioned = told},
+                 h.helm,
+                 h.tenants,
+                 h.handler,
+                 h.verifier,
+                 sequence};
+    host.adopt(fetched.promotion_epoch, fetched.vsock, std::move(fetched.listener),
+               std::move(fetched.link));
+    BOOST_TEST(host.epoch() == 9U);  // the low 32 bits
+    BOOST_REQUIRE(host.client() != nullptr);
+    auto got = Harness::frames(**guest);
+    const auto hello = std::ranges::find_if(
+        got, [](const frame::Frame& x) { return x.kind == frame::FrameKind::hello; });
+    BOOST_REQUIRE(hello != got.end());
+    BOOST_TEST(hello->epoch == 9U);
+    Harness::send(**guest, {.kind = frame::FrameKind::ack,
+                            .epoch = 9,
+                            .doorbell = hello->doorbell,
+                            .acked = frame::FrameKind::hello});
+    // Events go one at a time, each once the last is acknowledged.
+    std::vector<mb::Body> events;
+    for (int round = 0; round < 10 && events.size() < 2; ++round) {
+        for (const auto& x : got) {
+            if (x.kind != frame::FrameKind::event) {
+                continue;
+            }
+            const auto msg = mb::decode(x.slot);
+            BOOST_REQUIRE(msg.has_value());
+            events.push_back(mb::decode_body(*msg).value());
+            Harness::send(**guest, {.kind = frame::FrameKind::ack,
+                                    .epoch = 9,
+                                    .doorbell = x.doorbell,
+                                    .acked = frame::FrameKind::event});
+        }
+        host.step();
+        got = Harness::frames(**guest);
+    }
+    BOOST_REQUIRE(events.size() == 2U);
+    BOOST_TEST((std::get<mb::HostFault>(events[0]).code == mb::FaultCode::agent_restarted));
+    BOOST_TEST((std::get<mb::Provisioned>(events[1]) == told));
+
+    // The guest is fenced and the seat's next boot is promoted: its
+    // mailbox is numbered with this boot's epoch, not the promotion's.
+    BOOST_REQUIRE(h.helm.fence(1));
+    host.step();
+    host.step();
+    h.guests.live.at(1)->up = true;
+    host.step();
+    BOOST_TEST(host.epoch() == 9U);
+    auto again = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(again.has_value());
+    host.step();
+    const auto second = Harness::frames(**again);
+    BOOST_REQUIRE(!second.empty());
+    BOOST_TEST(second[0].epoch == 9U);
+    BOOST_TEST(std::ranges::count_if(second, [](const frame::Frame& x) {
+                   return x.kind == frame::FrameKind::event;
+               }) >= 1);
 }

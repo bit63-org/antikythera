@@ -682,7 +682,7 @@ BlueField-2 card (Arm)                   host (x86, hull)
 
 - **Placement.** `CardPlacementKind::host_storage = 3`: helm runs no
   oar-blk slot on the card and expects a storage VM's sideband per
-  `slot S host-storage-vm N` line of `helm.conf`. Like `split`, it is
+  `slot S host-storage-vm:N ADDR PEER EID PEER_EID` line of `helm.conf`. Like `split`, it is
   signed by the controller, kept in helm's sealed store and applied at
   the next card boot. A move into or out of it is a drain, decommission
   and re-enrollment (Requirement 11.5), because a volume's keys would
@@ -860,7 +860,7 @@ on 2026-12-25 against `main` and `helm-kvm-guests` task 1 (which took
 | `hull.conf` directives | `storage-vm`, `storage-vm-drive`, `storage-vm-net` |
 | oar-net storage target | 169.254.169.252 and fd00:ec2::252 (beside the metadata address; .253 and .123 stay free for the meanings AWS gives them), NVMe/TCP port 4420, iSCSI port 3260 |
 | `CardPlacementKind` (Requirement 19) | 3 `host_storage` |
-| helm.conf (Requirement 19) | `slot S host-storage-vm N` |
+| helm.conf (Requirement 19) | `slot S host-storage-vm:N ADDR PEER EID PEER_EID` |
 | hull UKI variants | `hull-storage` (hull plus the storage VM image) |
 | `GuestBlockInterface` (Requirement 20) | 5 `direct_drive` |
 | Mailbox `DeviceType` (Requirement 20) | 5 `nvme_drive` |

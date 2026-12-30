@@ -89,6 +89,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::boot_released:
         case Type::drive_sanitized:
         case Type::service_vm_state:
+        case Type::provisioned:
             return true;
     }
     return false;
@@ -520,6 +521,21 @@ auto decode_scrub_done(const Message& msg) noexcept -> std::expected<ScrubDone, 
     }
     out.device = *dev;
     out.result = static_cast<ScrubResult>(result);
+    return out;
+}
+
+auto decode_provisioned(const Message& msg) noexcept -> std::expected<Provisioned, BodyError> {
+    auto r = check_shape(msg, Type::provisioned, provisioned_body_len);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    Provisioned out;
+    out.boot_epoch = *r->le64();
+    std::ranges::copy(*r->bytes(out.sha256.size()), out.sha256.begin());
+    if (out.boot_epoch == 0 ||
+        std::ranges::all_of(out.sha256, [](std::byte b) { return b == std::byte{0}; })) {
+        return invalid();
+    }
     return out;
 }
 
@@ -974,6 +990,8 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
             return to_body(decode_scrub_done(msg));
         case Type::boot_released:
             return to_body(decode_boot_released(msg));
+        case Type::provisioned:
+            return to_body(decode_provisioned(msg));
     }
     // decode() admits only known types, but a hand-built Message may not.
     return std::unexpected(BodyError::wrong_type);
@@ -1012,6 +1030,7 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const ServiceVmCommand&) { return Type::service_vm; },
                           [](const DriveSanitized&) { return Type::drive_sanitized; },
                           [](const ServiceVmStateEvent&) { return Type::service_vm_state; },
+                          [](const Provisioned&) { return Type::provisioned; },
                       },
                       body);
 }
@@ -1129,6 +1148,10 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                        w.u8(reserved_byte);
                    },
                    [&](const BootReleased& b) { w.le64(b.boot_epoch); },
+                   [&](const Provisioned& b) {
+                       w.le64(b.boot_epoch);
+                       w.bytes(b.sha256);
+                   },
                    [&](const StandingChunk& b) {
                        w.le32(b.total);
                        w.le32(b.offset);

@@ -107,6 +107,10 @@
 //                                      many helm guests a `kvm` server runs
 //                                      and the standbys' image, relayed to
 //                                      hull as HELM_GROUP
+//   service_vm_layout controller -> helm  a ServiceVmLayout
+//                                      (service_vm_layout.hpp): the host's
+//                                      service VM lines, written into the
+//                                      next host boot's provisioning frame
 //
 //   security_policy controller -> helm a SecurityPolicy
 //                                      (security_policy.hpp), for the
@@ -120,8 +124,8 @@
 // fleet-scale-networking; the AZ cold start (.kiro/specs/cold-start/) owns
 // 23-24 and server provisioning (.kiro/specs/server-provisioning/) 21-22
 // and 25; the BlueField-2 control card (.kiro/specs/bluefield2-control-card/)
-// owns 26 and 28, and helm on KVM guests (.kiro/specs/helm-kvm-guests/)
-// 27.
+// owns 26 and 28, helm on KVM guests (.kiro/specs/helm-kvm-guests/)
+// 27, and the hull host agent (.kiro/specs/hull-host-agent/ task 13) 36.
 // The known types are not one contiguous range.
 //
 // host_power, decommission and host_firmware_apply are signed with the
@@ -129,8 +133,8 @@
 // carry a sequence number from the envelope space; helm verifies them
 // itself, since helm is the one that acts on them.
 //
-// standing_set, power_policy, boot_image, card_placement and helm_group
-// are signed and kept by helm in its sealed store across power loss; helm
+// standing_set, power_policy, boot_image, card_placement, helm_group and
+// service_vm_layout are signed and kept by helm in its sealed store across power loss; helm
 // verifies them itself (it acts on them with no controller), and hull
 // verifies a standing set or a helm group again before it acts on one.
 //
@@ -215,6 +219,7 @@
 #include "proto/edge_group.hpp"
 #include "proto/edge_mapping.hpp"
 #include "proto/security_policy.hpp"
+#include "proto/service_vm_layout.hpp"
 #include "proto/standing_set.hpp"
 #include "proto/tunnel_peers.hpp"
 #include "proto/volume_key.hpp"
@@ -273,7 +278,8 @@ inline constexpr std::size_t max_record_payload =
               max_cell_key_revocations_size,
               frame_notice_record_size,
               max_vpc_stream_size,
-              max_edge_group_size});
+              max_edge_group_size,
+              max_service_vm_layout_size});
 
 // Values are part of the wire protocol: never renumber.
 enum class RecordType : std::uint16_t {
@@ -311,6 +317,7 @@ enum class RecordType : std::uint16_t {
     frame_notice = 33,
     edge_group = 34,
     rotate_vtep_key = 35,
+    service_vm_layout = 36,
     cell_key_certificate = 40,
     cell_key_revocations = 41,
 };
@@ -381,7 +388,8 @@ namespace detail {
            t == RecordType::vtep_credential || t == RecordType::credential_revocations ||
            t == RecordType::rotate_vtep_key || t == RecordType::cell_key_certificate ||
            t == RecordType::cell_key_revocations || t == RecordType::frame_notice ||
-           t == RecordType::vpc_stream || t == RecordType::edge_group;
+           t == RecordType::vpc_stream || t == RecordType::edge_group ||
+           t == RecordType::service_vm_layout;
 }
 
 }  // namespace detail

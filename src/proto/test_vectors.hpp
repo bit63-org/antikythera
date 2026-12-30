@@ -783,4 +783,20 @@ inline constexpr std::string_view edgegroup94 =
 inline constexpr std::string_view edgegroup94_signature =
     "c53af98a5751b07a44b406ad2d20184328497b09c6cb2c6a41522e339c037de1f4380347451c921cafa1eb06"
     "47fc25ba927daf3ba6745f9f6e6378208b1c1b02";
+// Vector 113: a ServiceVmLayout (format v1, hull-host-agent task 13a)
+// signed with key 1 (key_id 1): server 7, generation 3, one khold
+// service VM.
+inline constexpr std::uint16_t layout113_key_id = 1;
+inline constexpr std::uint64_t layout113_server_id = 7;
+inline constexpr std::uint64_t layout113_generation = 3;
+inline constexpr std::string_view layout113_text =
+    "service-vm khold cpus 8-10 mem 8192M drives S1 net vf 0000:41:00.0/3\n";
+inline constexpr std::string_view layout113 =
+    "414b534c01000100070000000000000003000000000000004500000000000000736572766963652d766d206b"
+    "686f6c64206370757320382d3130206d656d20383139324d20647269766573205331206e6574207666203030"
+    "30303a34313a30302e302f330ac8b326c21bf82c819b27aca6edbd05e8c75812e0f369a0559b0c4e08d7423b"
+    "a13290fc02ff1fa39ca6c1b35232a4f91017edd6585bb7ad3f688ffe549309e007";
+inline constexpr std::string_view layout113_signature =
+    "c8b326c21bf82c819b27aca6edbd05e8c75812e0f369a0559b0c4e08d7423ba13290fc02ff1fa39ca6c1b352"
+    "32a4f91017edd6585bb7ad3f688ffe549309e007";
 }  // namespace ak::proto::vectors

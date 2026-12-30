@@ -41,6 +41,7 @@
 #include "proto/tunnel_peers.hpp"
 #include "proto/test_vectors.hpp"
 #include "proto/volume_layout.hpp"
+#include "proto/service_vm_layout.hpp"
 #include "proto/volume_op.hpp"
 #include "proto/vtep_credential.hpp"
 #include "proto/vpc_config.hpp"
@@ -717,6 +718,22 @@ BOOST_AUTO_TEST_CASE(release112_reproduces_and_verifies) {
         [](std::span<const std::byte> b) { return proto::decode_host_release(b); },
         [](std::span<const std::byte> b) { return proto::host_release_signed_bytes(b); },
         [](std::span<std::byte> b, const auto& sig) { proto::set_host_release_signature(b, sig); });
+}
+
+BOOST_AUTO_TEST_CASE(layout113_reproduces_and_verifies) {
+    const proto::ServiceVmLayout fields{.key_id = vec::layout113_key_id,
+                                        .server_id = vec::layout113_server_id,
+                                        .generation = vec::layout113_generation,
+                                        .layout = std::string{vec::layout113_text},
+                                        .signature = {}};
+    check_signed_vector(
+        vec::layout113, vec::layout113_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::ServiceVmLayout& l) { return proto::encode_service_vm_layout(l); },
+        [](std::span<const std::byte> b) { return proto::decode_service_vm_layout(b); },
+        [](std::span<const std::byte> b) { return proto::service_vm_layout_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) {
+            proto::set_service_vm_layout_signature(b, sig);
+        });
 }
 
 // vpc-internet-gateways task 2: the edge flag and the edge table.

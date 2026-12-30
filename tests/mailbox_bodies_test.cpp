@@ -144,6 +144,15 @@ auto ok_response() -> mb::Response {
     return r;
 }
 
+// hull-host-agent task 13c: PROVISIONED, the frame's epoch and digest.
+auto provisioned() -> mb::Provisioned {
+    mb::Provisioned p{.boot_epoch = 0x0000'0001'0000'0009, .sha256 = {}};
+    for (std::size_t i = 0; i < p.sha256.size(); ++i) {
+        p.sha256[i] = static_cast<std::byte>(0xA0 + i);
+    }
+    return p;
+}
+
 auto every_body() -> std::vector<mb::Body> {
     mb::Response with_payload;
     with_payload.in_reply_to = sample_seq;
@@ -211,6 +220,7 @@ auto every_body() -> std::vector<mb::Body> {
         mb::HostFault{.code = mb::FaultCode::agent_restarted},
         mb::ScrubDone{.device = gpu, .result = mb::ScrubResult::ok},
         mb::BootReleased{.boot_epoch = 0x0102030405060708},
+        provisioned(),
     };
 }
 
@@ -467,6 +477,27 @@ BOOST_AUTO_TEST_CASE(policy_timeout_and_reserved_bytes,
     bytes[vtail + timeout_in_tail] = std::byte{too_long_timeout};
     bytes[vtail + timeout_in_tail + 1] = std::byte{too_long_timeout_hi};
     BOOST_TEST((decode_error(mb::Type::detach_volume, bytes) == BodyError::invalid_field));
+}
+
+BOOST_AUTO_TEST_CASE(provisioned_names_a_boot_and_a_frame,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    BOOST_TEST(!mb::is_command(mb::Type::provisioned));
+    const auto bytes = mb::encode_body(provisioned());
+    BOOST_REQUIRE(bytes.size() == mb::provisioned_body_len);
+    BOOST_TEST((std::vector<std::byte>(bytes.begin(), bytes.begin() + 8) ==
+                bytes_of(9, 0, 0, 0, 1, 0, 0, 0)));  // boot_epoch, little-endian
+    BOOST_TEST((bytes[8] == std::byte{0xA0}));       // then the SHA-256
+    // Epoch 0 is no boot, and an all-zero digest no frame.
+    auto p = provisioned();
+    p.boot_epoch = 0;
+    BOOST_TEST(
+        (decode_error(mb::Type::provisioned, mb::encode_body(p)) == BodyError::invalid_field));
+    p = provisioned();
+    p.sha256 = {};
+    BOOST_TEST(
+        (decode_error(mb::Type::provisioned, mb::encode_body(p)) == BodyError::invalid_field));
+    BOOST_TEST((decode_error(mb::Type::provisioned, std::span{bytes}.first(39)) ==
+                BodyError::wrong_length));
 }
 
 BOOST_AUTO_TEST_CASE(event_enums_and_reserved_bytes,

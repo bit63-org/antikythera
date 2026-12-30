@@ -132,6 +132,29 @@ class ModelProfileToolTest(unittest.TestCase):
         _, p = self.build(no_hull, ok=False)
         self.assertIn(b"missing", p.stderr)
 
+    def test_the_helm_section_is_slot_lines_for_kvm_only(self):
+        # host-model-profiles task 6: the helm guests' model lines.
+        slot = "slot 1 vsock:1057 8 20 10 30\n"
+        bf2 = "server-id mailbox\nslot 1 port 0000:00:18.0 type nic_vf id 1af4:1041\n"
+        _, p = self.build(self.model("bf2-helm", bf2, helm=slot), ok=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn(b"only a profile kvm model", p.stderr)
+        if not CARDLESS:
+            return
+        kvm = ("server-id partition\nprofile kvm\nhelm-guest cpus 1 memory 1024\n"
+               "helm-control-port pci 0000:00:03.0\nhelm-disk pci 0000:00:04.0\n")
+        out, _ = self.build(self.model("kvm-helm", kvm, helm="# sidebands\n" + slot))
+        self.assertTrue((out / "profile.unsigned").is_file())
+        for name, helm in (("kvm-server", "server-id 8\n"),
+                           ("kvm-controller", "controller 10.0.0.9:7443\n"),
+                           ("kvm-bad-slot", "slot 1 vsock:1057 8\n"),
+                           ("kvm-twice", slot + slot)):
+            with self.subTest(name=name):
+                out, p = self.build(self.model(name, kvm, helm=helm), ok=False)
+                self.assertEqual(p.returncode, 1)
+                self.assertIn(b"helm section line ", p.stderr)
+                self.assertFalse((out / "profile.unsigned").exists())
+
     def test_wrong_key_or_tampering_leaves_nothing_signed(self):
         out, _ = self.build(self.model("m1", "server-id partition\nslot 0 port 0000:00:02.0 type nic_vf id 1af4:1041\n"))
         other = Key(self.tmp, "other")

@@ -81,4 +81,17 @@ auto service_vm_initrd(std::span<const std::byte> provisioning_frame) -> std::ve
     return newc_archive(entries);
 }
 
+auto helm_guest_initrd(std::span<const std::byte> model_section) -> std::vector<std::byte> {
+    const std::array<CpioEntry, 4> entries{
+        CpioEntry{.path = "etc", .mode = 0755, .directory = true},
+        CpioEntry{.path = "etc/ak", .mode = 0755, .directory = true},
+        CpioEntry{.path = "etc/ak/helm.conf.d", .mode = 0755, .directory = true},
+        CpioEntry{.path = std::string{helm_guest_model_path},
+                  .mode = 0444,
+                  .directory = false,
+                  .data = {model_section.begin(), model_section.end()}},
+    };
+    return newc_archive(entries);
+}
+
 }  // namespace ak::hull

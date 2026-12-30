@@ -16,6 +16,13 @@
 #                             mailbox-vsock, vsock slots) and the files it
 #                             names
 #
+# One image serves every model: a model's own vsock slots (its boards'
+# and service VMs' sidebands) belong in models/<name>/helm.conf, the model
+# profile's helm section, which hull hands each guest as an initrd at
+# /etc/ak/helm.conf.d/model.conf and helm merges after this helm.conf
+# (host-model-profiles task 6). Slots baked here still work, for an
+# image that boots without a profile (AK_BAKED_HOST_CONFIG).
+#
 # Output in --out:
 #   helm-guest.raw            the image
 #   helm-guest.raw.akhi.raw   its unsigned descriptor (ak-image-pack

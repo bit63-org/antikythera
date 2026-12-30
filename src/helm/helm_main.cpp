@@ -1790,10 +1790,35 @@ auto main(int argc, char** argv) -> int {
         std::println(stderr, "{}: cannot read {}", log_name, args[1]);
         return exit_usage;
     }
-    auto cfg = helm::parse_helm_config(*text);
+    // A kvm host's helm guest: hull hands it the model profile's helm
+    // section beside its helm.conf (host-model-profiles task 6), and the
+    // guest's slots are the image's and the model's together.
+    const auto model_path =
+        std::filesystem::path{args[1]}.parent_path() / helm::helm_model_section_path;
+    std::error_code ec;
+    const bool has_model = std::filesystem::exists(model_path, ec);
+    std::optional<std::string> model;
+    if (has_model) {
+        model = read_file(model_path);
+        if (!model) {
+            std::println(stderr, "{}: cannot read {}", log_name, model_path.string());
+            return exit_usage;
+        }
+    }
+    auto cfg = model ? helm::parse_helm_config(*text, *model) : helm::parse_helm_config(*text);
     if (!cfg) {
-        std::println(stderr, "{}: {}: {}", log_name, args[1], cfg.error());
+        std::println(stderr, "{}: {}{}: {}", log_name, args[1],
+                     model ? " with " + model_path.string() : std::string{}, cfg.error());
         return exit_usage;
+    }
+    if (model && cfg->profile != ak::proto::Profile::kvm) {
+        std::println(stderr, "{}: {}: a model section is only for a kvm host's helm guest",
+                     log_name, model_path.string());
+        return exit_usage;
+    }
+    if (model) {
+        std::println(stderr, "{}: model section {}: {} slot(s) in all", log_name,
+                     model_path.string(), cfg->slots.size());
     }
     if (args[0] == "--check") {
         std::println("{}: ok: server {}, {} slot(s)", args[1], cfg->server_id, cfg->slots.size());

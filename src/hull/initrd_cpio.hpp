@@ -42,4 +42,16 @@ inline constexpr std::string_view service_vm_provisioning_path = "kythira/host-p
 [[nodiscard]] auto service_vm_initrd(std::span<const std::byte> provisioning_frame)
     -> std::vector<std::byte>;
 
+// Where a helm guest finds its model's helm.conf lines: beside the
+// image's /etc/ak/helm.conf (helm/helm_config.hpp helm_model_section_path).
+inline constexpr std::string_view helm_guest_model_path = "etc/ak/helm.conf.d/model.conf";
+
+// A kvm host's helm guest's initrd (host-model-profiles task 6): the
+// directories down to /etc/ak/helm.conf.d, which the image's root already
+// has up to /etc/ak (the kernel keeps an existing directory, setting only
+// its mode, root's 0755), and in it the model profile's helm section,
+// read-only.
+[[nodiscard]] auto helm_guest_initrd(std::span<const std::byte> model_section)
+    -> std::vector<std::byte>;
+
 }  // namespace ak::hull

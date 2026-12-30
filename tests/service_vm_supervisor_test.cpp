@@ -125,6 +125,27 @@ BOOST_AUTO_TEST_CASE(the_initrd_holds_the_frame_at_kythiras_path,
     BOOST_TEST((ak::hull::service_vm_initrd(frame) == archive));
 }
 
+// host-model-profiles task 6: a helm guest's initrd carries the model
+// profile's helm section beside the image's helm.conf.
+BOOST_AUTO_TEST_CASE(the_helm_guest_initrd_holds_the_model_section,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const std::string model = "slot 1 vsock:1057 8 20 10 30\n";
+    const auto bytes = std::as_bytes(std::span{model});
+    const auto archive = ak::hull::helm_guest_initrd(bytes);
+    BOOST_TEST(archive.size() % 4 == 0U);
+    const auto records = read_cpio(archive);
+    BOOST_REQUIRE(records.size() == 4U);
+    BOOST_TEST(records[0].name == "etc");
+    BOOST_TEST(records[1].name == "etc/ak");
+    BOOST_TEST(records[2].name == "etc/ak/helm.conf.d");
+    for (std::size_t i = 0; i < 3; ++i) {
+        BOOST_TEST(records[i].mode == 040755U);
+    }
+    BOOST_TEST(records[3].name == "etc/ak/helm.conf.d/model.conf");
+    BOOST_TEST(records[3].mode == 0100444U);
+    BOOST_TEST(records[3].data == model);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 namespace {

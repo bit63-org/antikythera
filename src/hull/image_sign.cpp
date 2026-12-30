@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "card/init_config.hpp"
+#include "helm/helm_config.hpp"
 #include "common/wire.hpp"
 #include "hull/host_image.hpp"
 #include "hull/host_setup.hpp"
@@ -438,6 +439,17 @@ auto check_profile_sections(const proto::ModelProfile& profile)
     // (host-model-profiles task 3) and the frame from the partition.
     if (h->mailbox) {
         return std::unexpected("hull section: a model profile has no mailbox line");
+    }
+    // The helm guests' model lines (host-model-profiles task 6): only a
+    // kvm host runs helm guests, and only slot lines are the model's.
+    if (!profile.helm.empty()) {
+        if (!h->kvm) {
+            return std::unexpected(
+                "helm section: only a profile kvm model has helm guests to give it to");
+        }
+        if (auto m = helm::check_helm_model_section(profile.helm); !m) {
+            return std::unexpected("helm section " + m.error());
+        }
     }
     // Only the per-machine lines (link, address, roles), as ak-card-init
     // takes them (host-model-profiles task 8).

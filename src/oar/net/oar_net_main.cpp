@@ -50,6 +50,14 @@
 // on that port, answering its neighbor lookups for the guests' aliases.
 // Not with --storage-target.
 //
+// --storage-rep VLAN:REP,KIND[,...] (storage-vm-nvme task 19d) is the
+// BlueField-2 form of --storage-port, for a host whose oar-blk runs in a
+// storage VM on the host: the VM's network function is a host function
+// of the card, and REP (in --guest-port's syntax) is its representor
+// here. The role sets the function's MAC, bridges the representor to
+// VLAN on the uplink and never offers it to a tenant, as for a storage
+// port; --storage-target-port counts both kinds in the order given.
+//
 // --vtep is this board's underlay IPv6 address; the Vtep listens on it at
 // --port (6081) and sends from --source-ports sockets (0: the listening one)
 // so ECMP sees flows apart (udp_endpoint.hpp). --scope is the interface
@@ -456,6 +464,7 @@ constexpr std::string_view arg_control_mac = "--control-mac";
 constexpr std::string_view arg_control_addr = "--control-addr";
 constexpr std::string_view arg_storage_port = "--storage-port";
 constexpr std::string_view arg_storage_target_port = "--storage-target-port";
+constexpr std::string_view arg_storage_rep = "--storage-rep";
 constexpr std::string_view arg_guest_port = "--guest-port";
 constexpr std::string_view arg_guest_port_io = "--guest-port-io";
 constexpr std::size_t max_storage_ports = 8;  // hull's storage VMs
@@ -470,6 +479,7 @@ constexpr std::uint64_t max_eid = 0xFE;
 constexpr std::size_t key_hex_digits = 2 * ak::hull::ed25519_public_key_size;
 constexpr std::size_t udp_budget = 64;
 constexpr std::size_t outside_budget = 256;
+constexpr std::size_t rep_budget = 64;          // a storage representor's frames a pass
 constexpr std::size_t udp_buffer_size = 65536;  // any UDP payload, so none is cut
 constexpr auto no_wait = std::chrono::milliseconds{0};
 
@@ -482,7 +492,8 @@ auto role_usage() -> int {
         "       [--xdp-underlay IFNAME | --uplink IFNAME|vfio:BDF|dpdk:BDF [--uplink-prefix N]\n"
         "        [--uplink-gateway ADDR]\n"
         "        [--control-vlan N --control-function SOCKET [--control-mac MAC]]\n"
-        "        [--storage-port VLAN:SOCKET ... [--storage-target-port N]]]\n"
+        "        [--storage-port VLAN:SOCKET | --storage-rep VLAN:REP,KIND[,...] ...\n"
+        "         [--storage-target-port N]]]\n"
         "       [--guest-port REP,vf|REP,virtio-net,PF[.VF]|REP,veth,[NS:]IF ...\n"
         "        [--guest-port-io automatic|packet|xdp]] [--storage-target NETNS]\n"
         "       [{} ADDR {} FILE {} FILE {} FILE [{} HOST:PORT ...]]\n"
@@ -608,7 +619,16 @@ struct RoleOptions {
     std::optional<net::MacAddress> control_mac;
     // --storage-port: a storage VM's network function on a VLAN of the
     // uplink (storage-vm-nvme task 5), served like the control port.
-    std::vector<std::pair<std::uint16_t, std::string>> storage_ports;
+    // --storage-rep: on a BlueField-2 card, a host storage VM's network
+    // function is a host function of the card's own (storage-vm-nvme task
+    // 19d); its representor takes the place of the vfio-user socket.
+    // Either way the port counts among the storage ports, in order given.
+    struct StoragePort {
+        std::uint16_t vlan{0};
+        std::string socket;                             // --storage-port
+        std::optional<net::GuestPortSpec> representor;  // --storage-rep
+    };
+    std::vector<StoragePort> storage_ports;
     // --storage-target-port: the storage port (1-based) whose storage VM
     // serves the storage target (storage-vm-nvme task 17).
     std::optional<std::size_t> storage_target_port;
@@ -747,12 +767,36 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
             if (!v || *v == 0) {
                 return std::nullopt;
             }
-            o.storage_ports.emplace_back(static_cast<std::uint16_t>(*v), value.substr(colon + 1));
+            o.storage_ports.push_back({.vlan = static_cast<std::uint16_t>(*v),
+                                       .socket = std::string{value.substr(colon + 1)},
+                                       .representor = std::nullopt});
+        } else if (arg == arg_storage_rep) {
+            if (!ak::host_storage_vm_built) {
+                std::println(stderr, "{}: {}: {}", role_log, arg_storage_rep,
+                             ak::host_storage_vm_off);
+                return std::nullopt;
+            }
+            const auto colon = value.find(':');
+            if (colon == std::string::npos || o.storage_ports.size() == max_storage_ports) {
+                return std::nullopt;
+            }
+            auto v = parse_bounded(value.substr(0, colon), net::max_vlan);
+            if (!v || *v == 0) {
+                return std::nullopt;
+            }
+            auto spec = net::parse_guest_port_spec(value.substr(colon + 1));
+            if (!spec) {
+                std::println(stderr, "{}: {}: {}", role_log, arg_storage_rep, spec.error());
+                return std::nullopt;
+            }
+            o.storage_ports.push_back(
+                {.vlan = static_cast<std::uint16_t>(*v), .socket = {}, .representor = *spec});
         } else if (arg == arg_storage_target_port) {
-            if (!ak::cardless_hosts_built) {
-                // The target is a kvm host's storage VM.
-                std::println(stderr, "{}: {}: {}", role_log, arg_storage_target_port,
-                             ak::cardless_hosts_off);
+            if (!ak::cardless_hosts_built && !ak::host_storage_vm_built) {
+                // The target is a kvm host's storage VM, or a BlueField-2
+                // host's (task 19d).
+                std::println(stderr, "{}: {}: {} and {}", role_log, arg_storage_target_port,
+                             ak::cardless_hosts_off, ak::host_storage_vm_off);
                 return std::nullopt;
             }
             auto v = parse_bounded(value, max_storage_ports);
@@ -876,8 +920,8 @@ auto parse_role(int argc, char** argv) -> std::optional<RoleOptions> {
     if (o.control_vlan) {
         vlans.insert(*o.control_vlan);
     }
-    for (const auto& [vlan, _] : o.storage_ports) {
-        if (!vlans.insert(vlan).second) {
+    for (const auto& port : o.storage_ports) {
+        if (!vlans.insert(port.vlan).second) {
             return std::nullopt;
         }
     }
@@ -924,6 +968,10 @@ public:
 struct VlanPortSpec {
     std::uint16_t vlan{0};
     std::string socket;
+    // A storage VM's function on a BlueField-2 host (task 19d): the
+    // card's representor of it, opened as a guest port is. The card sets
+    // the function's MAC, so the VM cannot choose one.
+    std::optional<net::GuestPortSpec> representor;
     net::MacAddress mac{};
     std::string label;  // for logs: "control", "storage 1"
 };
@@ -932,7 +980,16 @@ struct ControlFunction {
     std::unique_ptr<ak::oar::vfu::VirtioBinding> binding;
     std::unique_ptr<net::ControlPort> port;
     std::unique_ptr<net::VirtioNetFunction> function;
+    std::unique_ptr<net::GuestPort> representor;  // in place of the three above
     bool attached{false};
+
+    // Where frames for the VM go: the function, or the representor.
+    [[nodiscard]] auto rx() noexcept -> net::RxPort& {
+        if (representor) {
+            return *representor;
+        }
+        return *function;
+    }
 };
 
 // Its NIC ID only labels its frames inside oar-net; no tenant NIC has it.
@@ -956,14 +1013,17 @@ auto vlan_port_specs(const RoleOptions& opts) -> std::vector<VlanPortSpec> {
     if (opts.control_vlan) {
         out.push_back({.vlan = *opts.control_vlan,
                        .socket = *opts.control_function,
+                       .representor = std::nullopt,
                        .mac = opts.control_mac.value_or(base),
                        .label = "control"});
     }
     for (std::size_t i = 0; i < opts.storage_ports.size(); ++i) {
         auto mac = base;
         mac[0] = std::byte{static_cast<std::uint8_t>(0x02U + (4U * (i + 1)))};
-        out.push_back({.vlan = opts.storage_ports[i].first,
-                       .socket = opts.storage_ports[i].second,
+        const auto& port = opts.storage_ports[i];
+        out.push_back({.vlan = port.vlan,
+                       .socket = port.socket.empty() ? port.representor->representor : port.socket,
+                       .representor = port.representor,
                        .mac = mac,
                        .label = std::format("storage {}", i + 1)});
     }
@@ -971,13 +1031,33 @@ auto vlan_port_specs(const RoleOptions& opts) -> std::vector<VlanPortSpec> {
 }
 
 auto open_control_function(const RoleOptions& opts, const VlanPortSpec& spec,
-                           net::DatagramEndpoint& underlay)
+                           net::DatagramEndpoint& underlay, ak::helm::CommandRunner& runner)
     -> std::expected<std::unique_ptr<ControlFunction>, std::string> {
     auto* uplink = dynamic_cast<net::UplinkEndpoint*>(&underlay);
     if (uplink == nullptr) {
         return std::unexpected("a VLAN port needs --uplink");
     }
     auto c = std::make_unique<ControlFunction>();
+    if (spec.representor) {
+        // The storage VM's own MAC, set from the card before its first
+        // frame, then the representor bridged to the VLAN like a function.
+        const auto mtu = static_cast<std::uint16_t>(*opts.underlay_mtu);
+        auto opened = net::open_guest_port(
+            *spec.representor, opts.guest_port_io.value_or(net::edge::EdgeIo::automatic), mtu,
+            runner);
+        if (!opened) {
+            return std::unexpected(opened.error());
+        }
+        c->representor = std::move(opened->port);
+        if (auto ok = c->representor->control().set_mac(spec.mac); !ok) {
+            return std::unexpected(
+                std::format("MAC {}: {}", net::format_mac(spec.mac), ok.error()));
+        }
+        c->port = std::make_unique<net::ControlPort>(*uplink, spec.vlan);
+        c->port->attach(*c->representor);
+        c->attached = true;
+        return c;
+    }
     auto b = ak::oar::vfu::VirtioBinding::create(spec.socket,
                                                  std::format("{}[{}]", role_log, spec.label));
     if (!b) {
@@ -1165,15 +1245,16 @@ auto run_role(const RoleOptions& opts) -> int {
     auto udp = std::move(*opened_underlay);
     const auto specs = vlan_port_specs(opts);
     std::vector<std::unique_ptr<ControlFunction>> vlan_ports;
+    ak::helm::SpawnRunner runner;
     for (const auto& spec : specs) {
-        auto c = open_control_function(opts, spec, *udp);
+        auto c = open_control_function(opts, spec, *udp, runner);
         if (!c) {
             std::println(stderr, "{}: {} port: {}", role_log, spec.label, c.error());
             return EXIT_FAILURE;
         }
         vlan_ports.push_back(std::move(*c));
-        std::println(stderr, "{}: {} port on VLAN {} at {}", role_log, spec.label, spec.vlan,
-                     spec.socket);
+        std::println(stderr, "{}: {} port on VLAN {} at {}{}", role_log, spec.label, spec.vlan,
+                     spec.socket, spec.representor ? " (representor)" : "");
     }
 
     std::vector<std::unique_ptr<VfuTransport>> transports;
@@ -1190,7 +1271,6 @@ auto run_role(const RoleOptions& opts) -> int {
     }
     // Guest ports on representors (dpu-profiles task 7), after the
     // functions in number.
-    ak::helm::SpawnRunner runner;
     std::vector<std::unique_ptr<net::GuestPort>> guest_ports;
     std::vector<net::GuestPort*> raw_ports;
     for (const auto& spec : opts.guest_ports) {
@@ -1274,7 +1354,7 @@ auto run_role(const RoleOptions& opts) -> int {
     }
     if (target_port != nullptr) {
         auto* target = (*role)->storage_vm_target();
-        target->attach(*target_port->function);
+        target->attach(target_port->rx());
         target_port->port->set_intercept(
             [target](std::span<const std::byte> frame) { return target->from_storage_vm(frame); });
         std::println(stderr, "{}: storage target in storage VM {}", role_log,
@@ -1349,7 +1429,10 @@ auto run_role(const RoleOptions& opts) -> int {
         const std::size_t fixed = 2 + vlan_ports.size();
         std::vector<pollfd> fds(fixed + transports.size());
         for (std::size_t i = 0; i < vlan_ports.size(); ++i) {
-            fds[2 + i] = {.fd = vlan_ports[i]->binding->poll_fd(), .events = POLLIN, .revents = 0};
+            const auto& c = *vlan_ports[i];
+            fds[2 + i] = {.fd = c.representor ? c.representor->poll_fd() : c.binding->poll_fd(),
+                          .events = POLLIN,
+                          .revents = 0};
         }
         fds[0] = {.fd = ether      ? ether->fd()
                         : sideband ? sideband->fd()
@@ -1428,6 +1511,14 @@ auto run_role(const RoleOptions& opts) -> int {
         for (std::size_t i = 0; i < vlan_ports.size(); ++i) {
             auto& control = vlan_ports[i];
             const auto& label = specs[i].label;
+            if (control->representor) {
+                // What the storage VM sent, onto its VLAN; the uplink's
+                // frames for it reach the representor through the port.
+                control_more = control->representor->pump(*control->port, control_nic_id,
+                                                          rep_budget) == rep_budget ||
+                               control_more;
+                continue;
+            }
             if (!control->attached) {
                 auto at = control->binding->attach();
                 if (!at) {
@@ -1473,6 +1564,11 @@ auto run_role(const RoleOptions& opts) -> int {
         }
         udp->flush();
         more = (*role)->poll() || underlay_more || control_more;
+        for (auto& c : vlan_ports) {
+            if (c->representor) {
+                c->representor->flush();
+            }
+        }
     }
 }
 

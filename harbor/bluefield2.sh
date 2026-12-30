@@ -1242,6 +1242,22 @@ combined_again() {
     log "combined: oar-net is back on the card and helm links to it"
 }
 
+# wait_console on the host, but on failure first the host's own lines
+# (hull-init, hull-agent, the kernel's VFIO and panic lines) and helm's
+# mailbox lines into the job log, since CI keeps the consoles only as an
+# artifact.
+host_wait() {
+    if ! (wait_console host "$@"); then
+        log "host console (last hull and kernel lines):"
+        console_since host | tr -d '\r' | grep -aE 'hull-|vfio|VFIO|virtio|DMAR|panic|Kernel|Call Trace|error' |
+            tail -n 60 >&2 || true
+        log "card console (helm's mailbox and boot lines):"
+        console_since card | tr -d '\r' | grep -aE 'mailbox|provision|boot function|http-boot' |
+            tail -n 30 >&2 || true
+        die "host: no '$1' on the console"
+    fi
+}
+
 # The host up on hull image $1 with model profile $2 (both SHA-256s), of
 # model $3 with $4 guest NIC functions, since the consoles' marks: helm
 # fetched both from the boot layer and served the image to the host's
@@ -1259,13 +1275,13 @@ hull_model_booted() {
         die "helm did not fetch ${model}'s profile ${profile_digest:0:16} from the boot layer"
     log "card: helm fetched the assigned hull image and ${model}'s profile and serves the image on the host port"
 
-    wait_console host "hull-init: PCR 11 sha256 " 900
+    host_wait "hull-init: PCR 11 sha256 " 900
     local want got
     want="$(tr -d '[:space:]' <"${hull_dir}/pcr11")"
     got="$(console_since host | grep -ao 'hull-init: PCR 11 sha256 [0-9a-f]*' | head -1 | awk '{print $5}')"
     [[ "${got}" == "${want}" ]] || die "host PCR 11 is ${got}, the build predicted ${want}"
     log "host: booted the signed hull image under Secure Boot, PCR 11 ${got:0:16}"
-    wait_console host "hull-init: provisioning sha256 " 300
+    host_wait "hull-init: provisioning sha256 " 300
     local line frame pcr15 expect
     line="$(console_since host | grep -ao 'hull-init: provisioning sha256 [0-9a-f]*, PCR 15 sha256 [0-9a-f]*' | head -1)"
     frame="$(awk '{print $4}' <<<"${line}" | tr -d ,)"
@@ -1274,11 +1290,11 @@ hull_model_booted() {
     expect="$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(bytes(32) + bytes.fromhex(sys.argv[1])).hexdigest())' "${frame}")"
     [[ -n "${frame}" && "${pcr15}" == "${expect}" ]] ||
         die "host PCR 15 is ${pcr15:-unread}, want ${expect} for the frame ${frame:-unread}"
-    wait_console host "hull-init: model ${model}, release 1, profile sha256 ${profile_digest}" 120
-    wait_console host "hull-init: mailbox [0-9a-f:.]+ \(ethernet\), ${functions} function\(s\), server 7, boot epoch [1-9]" 120
+    host_wait "hull-init: model ${model}, release 1, profile sha256 ${profile_digest}" 120
+    host_wait "hull-init: mailbox [0-9a-f:.]+ \(ethernet\), ${functions} function\(s\), server 7, boot epoch [1-9]" 120
     # hull-agent up on the mailbox: it takes the controller key the
     # harbor build compiled into it, attached, and serves.
-    wait_console host "hull-agent: server 7, boot epoch [1-9][0-9]*, sequence floor" 300
+    host_wait "hull-agent: server 7, boot epoch [1-9][0-9]*, sequence floor" 300
     ! console_since host | grep -aq "Kernel panic" || die "the host's hull panicked: $(console_since host | grep -a 'hull-agent:' | tail -1)"
     log "host: hull-init measured helm's frame into PCR 15 (${pcr15:0:16}), took model ${model}'s allow-list (${functions} guest NIC function(s)) from its profile, and hull-agent serves the mailbox"
 }

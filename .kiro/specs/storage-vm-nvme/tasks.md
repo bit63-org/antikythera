@@ -698,12 +698,25 @@ oar-blk's block layer.
 
 - [ ] 20. Direct-attached drives (design "Direct-attached drives"). Builds
   with `AK_DIRECT_DRIVES` only; re-check the numbers against `main`.
-  - [ ] 20a. `direct-drive` allow-list lines, `DeviceType::nvme_drive`,
+  - [x] 20a. `direct-drive` allow-list lines, `DeviceType::nvme_drive`,
     `GuestBlockInterface::direct_drive`, CREATE_VM only, ATTACH/DETACH
     refused; parser tests and fuzz.
-  - [ ] 20b. Release path: sanitize, firmware check, `DRIVE_SANITIZED`,
+    - Built 2026-12-30: line syntax `direct-drive <slot> port <bdf> id
+      <vendor>:<device>` (the slot names the drives in device refs; the
+      design's first form had none). CREATE_VM's last byte counts the
+      drives. Covered by the existing `fuzz_host_config` and
+      `fuzz_mailbox` targets, whose parsers now read them.
+  - [x] 20b. Release path: sanitize, firmware check, `DRIVE_SANITIZED`,
     then `DEVICE_RELEASED`; failed drives kept out of the pool.
-  - [ ] 20c. helm: capacity rows and the `block_interfaces` bit.
+    - Built 2026-12-30: `hull/direct_drives` (library `ak_hull_direct`),
+      with the service VM sanitize moved to `hull/drive_sanitize` so both
+      share it. Never at boot: a drive with data then (Sanitize Status's
+      Global Data Erased bit clear) is held, since it may be another
+      part's drive named by mistake. New event `DIRECT_DRIVE` (0x0208).
+      Left: an operator command to sanitize a drive held for data.
+  - [x] 20c. helm: capacity rows and the `block_interfaces` bit.
+    - Built 2026-12-30: the router keeps hull's drive states, takes only
+      ready drives, and treats hull's sanitize as the drive's cleaning.
   - [ ] 20d. harbor case on an emulated NVMe drive (runs need Clark's go).
   - _Requirements: 20_
 

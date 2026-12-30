@@ -38,9 +38,32 @@ Build after antikythera #363 and #353 merge (design "Sequencing").
 - [ ] 7. `AK_DIRECT_DRIVES` (antikythera) and `ANTIKYTHERA_DIRECT_DRIVES`
   (kythira), default n, with their refusals and CI coverage in
   `ci_full_defconfig`. _Requirements: 6, 4_
+  - antikythera half built 2026-12-30 with storage-vm-nvme task 20: the
+    option, `ak_hull_direct`, hull.conf's refusal by name
+    (`cardless_off_test`), and `CONFIG_AK_DIRECT_DRIVES=y` in
+    `ci_full_defconfig`. It needs neither other option.
+  - kythira half built 2026-12-30: `ANTIKYTHERA_DIRECT_DRIVES` in
+    Kconfig, `KYTHIRA_ANTIKYTHERA_DIRECT_DRIVES` for the EC2 module, and
+    `ci_full_defconfig`.
 - [ ] 8. kythira EC2 acceptance policy: `accept_direct_drives` and
   `accept_host_storage_vm` (default false) in the EC2 profile and admin
   API, audited; storage modes from `hardware_identity`; refuse new
   servers, cordon servers in use; pinned false by the build options;
   unit tests. _Requirements: 7_
+  - Built 2026-12-30 in kythira's EC2 module. The profile switches are
+    `accept-direct-drives` and `accept-host-storage-vm` (cluster lines
+    only, `EC2_PROFILE`). The server group holds the policy and its
+    audit list (`set_storage_policy`, origin and reason), and the leader
+    commits the profile's settings once. The admin calls are
+    `SetStoragePolicy` and `DescribeStoragePolicy`, and `DescribeServers`
+    shows each server's `Admission`. Nothing is judged before the first
+    policy commits, so old logs replay as before, and that first policy
+    counts every server already holding an identity, an inventory or a
+    reservation as in service. A reservation also marks a server in
+    service. Tests: `ec2_storage_policy_test` and
+    `ec2_fleet_layer_test`.
+  - Left: kythira's antikythera-proto pin must move past this work
+    before its codec decodes the `direct_drive` bit (the test runs those
+    cases once it does) and the card's `host_storage` use. metal does
+    not yet show the admission status.
 

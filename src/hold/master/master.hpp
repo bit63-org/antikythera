@@ -381,9 +381,9 @@ public:
     //                awaits the copier), adopt_attachments() with the
     //                source's attachments for the mirror phase, then
     //                end_mirror() at cut-over, or detach() and
-    //                delete_volume() at a stop;
+    //                delete_migrated() at a stop;
     //   hold source  nothing during the copy; detach() of each attachment
-    //                at cut-over, then delete_volume();
+    //                at cut-over, then delete_migrated();
     //   either end   attach_copier() for the copier's session (reads on a
     //                source, hydrate writes on a target), detach() after.
     //
@@ -396,6 +396,14 @@ public:
     [[nodiscard]] auto adopt_attachments(std::uint64_t volume,
                                          std::span<const proto::VolumeAttachment> attachments,
                                          Time now) -> std::expected<void, Error>;
+    // The end of a migration that no longer serves goes, as
+    // delete_volume() deletes it, except that its lineage lives on in the
+    // other backend: the lineage key is not destroyed and the lineage
+    // stays open, so a later migration back can create a volume in it.
+    // delete_volume() would see the lineage's last hold volume go and
+    // destroy the key the other end still encrypts with.
+    [[nodiscard]] auto delete_migrated(std::uint64_t volume, Time now)
+        -> std::expected<void, Error>;
     // The cut-over: the volume stops being a mirror target (its source
     // becomes none at a new epoch) and its replicas forget what they still
     // awaited. bad_spec unless the source kind is mirror.
@@ -555,6 +563,10 @@ private:
     auto commit_snapshot(Snapshot& s, Time now) -> void;
     auto send_uploads(Time now) -> void;
     auto maybe_erase(std::uint64_t lineage) -> void;
+    // delete_volume() and delete_migrated(): `erase` lets the lineage's
+    // key go with its last volume.
+    [[nodiscard]] auto remove_volume(std::uint64_t volume, bool erase, Time now)
+        -> std::expected<void, Error>;
     auto run_gc() -> void;
     // The newest completed manifest of `volume` among remaining snapshots.
     [[nodiscard]] auto newest_manifest(std::uint64_t volume) const

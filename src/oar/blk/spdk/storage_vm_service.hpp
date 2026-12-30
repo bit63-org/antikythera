@@ -22,7 +22,14 @@
 //             VM, which hull joins to the active helm guest), one at a
 //             time, each packet a VsockLink frame (helm's VsockBinding),
 //             and answers OarLink requests with the role until `stop` is
-//             set. `tick` runs at least once a second, for the caller's
+//             set. With ether_sideband (a BlueField-2 host, storage-vm-nvme
+//             Requirement 19.3) each payload is instead one of helm's
+//             Ethernet sideband frames, which hull copies to and from the
+//             host port: the service runs the session's data end itself
+//             (EthernetSidebandBinding, slot byte = this VM's number), with
+//             a key fresh at each start, and takes any helm key (helm is on
+//             the card; the host, which carries the frames, can read this
+//             VM's memory anyway). `tick` runs at least once a second, for the caller's
 //             upkeep (the notify connection).
 //   destroy   the role cleans every function and unloads the stores, on
 //             the app thread, which must still be running.
@@ -78,6 +85,9 @@ struct StorageVmServiceConfig {
     std::uint16_t targets{0};
     std::string target_address{};
     std::string target_address6{};  // the IPv6 one too, or empty
+    // ak.sideband=ether: helm's Ethernet sideband over the stream, as
+    // session slot `ether_sideband` (the storage VM's number).
+    std::optional<std::uint8_t> ether_sideband{};
 };
 
 class StorageVmService {

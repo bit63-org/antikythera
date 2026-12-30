@@ -10,10 +10,13 @@
 #include <cerrno>
 #include <chrono>
 #include <format>
+#include <memory>
 #include <optional>
 #include <utility>
 
 #include "helm/mctp.hpp"
+#include "helm/sideband_ethernet.hpp"
+#include "helm/sideband_frame.hpp"
 #include "helm/vsock_binding.hpp"
 #include "helm/vsock_link.hpp"
 
@@ -167,15 +170,51 @@ StorageVmService::~StorageVmService() {
     _worker.reset();
 }
 
+namespace {
+
+// One connection from hull: the stream and the binding OarLink runs on.
+struct Sideband {
+    std::unique_ptr<helm::VsockLink> link;  // ether only: the binding points at it
+    std::unique_ptr<helm::Binding> binding;
+    const helm::VsockLink* stream{nullptr};
+};
+
+auto open_sideband(int fd, std::optional<std::uint8_t> ether) -> std::optional<Sideband> {
+    namespace sf = helm::sideband_frame;
+    auto link =
+        helm::VsockLink::adopt(fd, ether ? sf::max_frame_size : helm::mctp::max_packet_size);
+    if (!link) {
+        return std::nullopt;
+    }
+    Sideband s;
+    if (!ether) {
+        auto b = std::make_unique<helm::VsockBinding>(std::move(*link));
+        s.stream = &b->link();
+        s.binding = std::move(b);
+        return s;
+    }
+    const auto key = helm::make_sideband_key();
+    if (!key) {
+        return std::nullopt;
+    }
+    s.link = std::move(*link);
+    s.stream = s.link.get();
+    s.binding = std::make_unique<helm::EthernetSidebandBinding>(
+        *s.link, sf::Role::data, *ether, *key, [](const sf::PublicKey&) { return true; });
+    return s;
+}
+
+}  // namespace
+
 auto StorageVmService::serve(int listen_fd, const std::atomic<bool>& stop,
                              const std::function<void()>& tick) -> void {
-    std::unique_ptr<helm::VsockBinding> sideband;
+    std::optional<Sideband> sideband;
     std::unique_ptr<helm::OarEndpoint> endpoint;
     auto last_tick = std::chrono::steady_clock::now();
     while (!stop.load()) {
         pollfd p{
-            .fd = sideband ? sideband->link().fd() : listen_fd, .events = POLLIN, .revents = 0};
-        if (sideband && sideband->link().unsent() > 0) {
+            .fd = sideband ? sideband->stream->fd() : listen_fd, .events = POLLIN, .revents = 0};
+        if (sideband && sideband->stream->unsent() > 0) {
             p.events = static_cast<short>(p.events | POLLOUT);
         }
         if (::poll(&p, 1, 200) < 0 && errno != EINTR) {
@@ -195,24 +234,25 @@ auto StorageVmService::serve(int listen_fd, const std::atomic<bool>& stop,
             if (fd < 0) {
                 continue;
             }
-            auto link = helm::VsockLink::adopt(fd, helm::mctp::max_packet_size);
-            if (!link) {
+            sideband = open_sideband(fd, _config.ether_sideband);
+            if (!sideband) {
                 continue;
             }
-            sideband = std::make_unique<helm::VsockBinding>(std::move(*link));
-            endpoint = std::make_unique<helm::OarEndpoint>(*sideband, _config.link);
+            endpoint = std::make_unique<helm::OarEndpoint>(*sideband->binding, _config.link);
             ++_connections;
             continue;
         }
-        // Drain what arrived; each call takes one packet.
+        // Drain what arrived; each call takes one packet. On the Ethernet
+        // sideband a call also answers helm's hellos.
         for (;;) {
             auto r = endpoint->serve_one(*_role, 0ms);
             if (r) {
                 continue;
             }
-            if (r.error() != helm::BindingError::timed_out) {
-                // helm went (restart, failover to a standby): wait for the
-                // next connection, as a board does.
+            if (r.error() != helm::BindingError::timed_out || sideband->stream->closed()) {
+                // helm went (restart, failover to a standby), or hull
+                // dropped the stream: wait for the next connection, as a
+                // board does.
                 endpoint.reset();
                 sideband.reset();
             }

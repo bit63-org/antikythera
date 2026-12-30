@@ -8,7 +8,7 @@
 //   ak-storage-vm --functions N --spdk-config FILE --addr A --helm-addr A
 //                 --eid E --helm-eid E [--drive BDEV ...] [--format-drive BDEV ...]
 //                 [--queues N] [--cpus MASK] [--pci-root DIR]
-//                 [--sideband-unix PATH] [--no-notify]
+//                 [--sideband-unix PATH] [--sideband-ether N] [--no-notify]
 //                 [--server-id N --controller-key ID:HEX [--controller-key ID:HEX ...]
 //                  --storage-ca FILE --storage-key FILE --storage-cert FILE]
 //                 [--image-cache DIR [--image-cache-bytes N] --image-store ID=PATH ...]
@@ -25,7 +25,11 @@
 //
 // helm reaches the sideband through hull on vsock port 2050 (or, for
 // tests, a Unix stream socket at --sideband-unix); packets are VsockLink
-// frames. Interrupts go to the host's notify port (CID 2, port 2049) on one
+// frames. With --sideband-ether N (ak.sideband=ether under --boot: a
+// BlueField-2 host, storage-vm-nvme Requirement 19.3) each frame is one of
+// helm's Ethernet sideband frames instead, which hull copies to and from
+// the host port, and this program runs the session's data end as slot N.
+// Interrupts go to the host's notify port (CID 2, port 2049) on one
 // connection that every controller shares; it is dialled before any
 // controller exists and dialled again, at the same descriptor number,
 // whenever it drops, so the controllers' notify fd stays valid.
@@ -155,6 +159,7 @@ struct Options {
     std::string cpus{"0x1"};
     std::string pci_root{"/sys/bus/pci/devices"};
     std::string sideband_unix;
+    std::optional<std::uint8_t> ether_sideband;  // ak.sideband=ether, or --sideband-ether N
     bool notify{true};
     std::vector<std::string> drives;
     std::vector<std::string> format_drives;
@@ -188,7 +193,8 @@ auto usage() -> int {
                  "usage: {} --functions N --spdk-config FILE --addr A --helm-addr A --eid E "
                  "--helm-eid E\n"
                  "       [--drive BDEV ...] [--format-drive BDEV ...] [--queues N] [--cpus MASK]\n"
-                 "       [--pci-root DIR] [--sideband-unix PATH] [--no-notify]\n"
+                 "       [--pci-root DIR] [--sideband-unix PATH] [--sideband-ether N]\n"
+                 "       [--no-notify]\n"
                  "       [--server-id N --controller-key ID:HEX [...] --storage-ca FILE\n"
                  "        --storage-key FILE --storage-cert FILE]\n"
                  "       [--image-cache DIR [--image-cache-bytes N] --image-store ID=PATH ...]\n"
@@ -248,6 +254,12 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
             o.pci_root = value;
         } else if (arg == "--sideband-unix") {
             o.sideband_unix = value;
+        } else if (arg == "--sideband-ether") {
+            const auto n = parse_u64(value, 8);
+            if (!n || *n == 0) {
+                return std::nullopt;
+            }
+            o.ether_sideband = static_cast<std::uint8_t>(*n);
         } else if (arg == "--drive") {
             o.drives.emplace_back(value);
         } else if (arg == "--format-drive") {
@@ -363,6 +375,9 @@ auto boot(Options& o) -> std::expected<void, std::string> {
     o.functions = b->functions;
     o.queues = b->queues.value_or(sb::default_queue_cap);
     o.format_blank = b->format_blank;
+    if (b->ether_sideband) {
+        o.ether_sideband = b->number;  // helm on a BlueField-2's card (Requirement 19.3)
+    }
     const auto a = proto::storage_vm_sideband_address(b->slot);
     o.addr = a.addr;
     o.helm_addr = a.helm_addr;
@@ -721,7 +736,8 @@ auto control(Context& ctx, spdk_thread* app) -> void {
              .images = images.sources,
              .targets = o.targets,
              .target_address = o.target_address,
-             .target_address6 = o.target_address6},
+             .target_address6 = o.target_address6,
+             .ether_sideband = o.ether_sideband},
             app);
         const int listener = service ? listen_sideband(o.sideband_unix) : -1;
         if (service) {

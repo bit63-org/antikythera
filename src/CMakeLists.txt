@@ -353,6 +353,7 @@ add_library(ak_hull
   hull/command_auth.cpp
   hull/cpu_topology.cpp
   hull/device_inventory.cpp
+  hull/drive_sanitize.cpp
   hull/host_image.cpp
   hull/host_setup.cpp
   hull/packet_port.cpp
@@ -420,6 +421,19 @@ if(AK_HOST_STORAGE_VM)
   add_library(ak::hull_storage_vm ALIAS ak_hull_storage_vm)
   target_link_libraries(ak_hull_storage_vm
     PUBLIC ak::hull ak::hull_relay ak::vsock
+    PRIVATE ak::warnings ak::hardening)
+endif()
+
+# Direct-attached drives (.kiro/specs/storage-vm-nvme/ Requirement 20),
+# built only with CONFIG_AK_DIRECT_DRIVES (.kiro/specs/cardless-host-option/
+# Requirement 6): the drives' states, their sanitize and firmware check
+# on release. ak_hull itself refuses direct-drive lines when the option is
+# off; the sanitize it uses (drive_sanitize) is in ak_hull in every build.
+if(AK_DIRECT_DRIVES)
+  add_library(ak_hull_direct hull/direct_drives.cpp)
+  add_library(ak::hull_direct ALIAS ak_hull_direct)
+  target_link_libraries(ak_hull_direct
+    PUBLIC ak::hull
     PRIVATE ak::warnings ak::hardening)
 endif()
 
@@ -492,6 +506,9 @@ install(TARGETS hull-init hull-agent RUNTIME DESTINATION sbin)
 if(AK_CARDLESS_HOSTS)
   target_link_libraries(hull-init PRIVATE ak::hull_kvm)
   target_link_libraries(hull-agent PRIVATE ak::hull_kvm)
+endif()
+if(AK_DIRECT_DRIVES)
+  target_link_libraries(hull-agent PRIVATE ak::hull_direct)
 endif()
 if(AK_HOST_STORAGE_VM)
   target_link_libraries(hull-agent PRIVATE ak::hull_storage_vm)

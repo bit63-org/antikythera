@@ -291,6 +291,11 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
                           _config.identity->set_service_vm(e.service, e.split);
                       }
                   };
+                  router.on_direct_drive = [this](const mailbox::DirectDriveEvent& e) {
+                      if (_config.identity != nullptr) {
+                          _config.identity->set_direct_drive(e.slot, e.function);
+                      }
+                  };
                   return router;
               }(),
               _pool,

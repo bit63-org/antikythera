@@ -22,6 +22,8 @@
 #include <set>
 #include <span>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "helm/mailbox.hpp"
@@ -202,6 +204,7 @@ public:
     std::map<std::uint64_t, FakeVmm*> live;  // valid until the supervisor drops the VM
     bool fail_next{false};
     bool fail_create_next{false};
+    bool fail_add_next{false};
 
     auto launch(const Allocation& a)
         -> std::expected<std::unique_ptr<VmmHandle>, LaunchFailure> override {
@@ -214,6 +217,10 @@ public:
         auto vmm = std::make_unique<FakeVmm>(log, 0);
         vmm->fake_api().fail_create = fail_create_next;
         fail_create_next = false;
+        if (fail_add_next) {
+            vmm->fake_api().fail_add = VmmApiError::refused;
+            fail_add_next = false;
+        }
         live[a.vm_id] = vmm.get();
         return vmm;
     }
@@ -1205,4 +1212,174 @@ BOOST_AUTO_TEST_CASE(a_board_restart_replugs_its_functions,
     const auto events = h.supervisor.take_events();
     BOOST_TEST_REQUIRE(events.size() == 1U);
     BOOST_TEST((released(events[0]).device == KvmHarness::blk));
+}
+
+// storage-vm-nvme task 20b (Requirement 20.2-20.3): CREATE_VM's direct
+// drives are cold-plugged with the VM, never attached or detached on
+// their own, and released through the drive pool, which sanitizes each
+// before its DEVICE_RELEASED.
+namespace {
+
+class FakeDrives final : public ak::hull::DirectDriveHost {
+public:
+    std::set<std::uint16_t> ready_functions;  // of slot 9
+    std::vector<std::pair<std::uint16_t, std::uint64_t>> taken_by;
+    std::vector<std::tuple<std::uint16_t, std::uint64_t, bool>> released_by;
+    std::vector<mb::Body> pending;
+    int resends{0};
+
+    [[nodiscard]] auto ready(const InventoryEntry& d) const -> bool override {
+        return ready_functions.contains(d.ref.function);
+    }
+    auto taken(const InventoryEntry& d, std::uint64_t vm) -> void override {
+        ready_functions.erase(d.ref.function);
+        taken_by.emplace_back(d.ref.function, vm);
+    }
+    auto released(const InventoryEntry& d, std::uint64_t vm, bool reset_ok) -> void override {
+        released_by.emplace_back(d.ref.function, vm, reset_ok);
+    }
+    auto poll() -> bool override { return !pending.empty(); }
+    [[nodiscard]] auto take_events() -> std::vector<mb::Body> override {
+        return std::exchange(pending, {});
+    }
+    auto resend_states() -> void override {
+        ++resends;
+        pending.emplace_back(mb::DirectDriveEvent{.slot = 9,
+                                                  .state = mb::DirectDriveState::ready,
+                                                  .function = 0,
+                                                  .size_bytes = 0,
+                                                  .serial = {},
+                                                  .firmware = {},
+                                                  .model = {}});
+    }
+};
+
+struct DriveHarness {
+    DriveHarness()
+        : topo{topology()},
+          allocator{topo, std::vector<ak::hull::CpuId>{0, 1, 2, 3, 4, 5, 6, 7}, 8},
+          inventory{std::vector<InventoryEntry>{
+              {.ref = Harness::blk, .bdf = "0000:04:00.0", .iommu_group = 12},
+              {.ref = d0, .bdf = "0000:09:00.0", .iommu_group = 21},
+              {.ref = d1, .bdf = "0000:0a:00.0", .iommu_group = 22},
+          }},
+          supervisor{allocator,
+                     launcher,
+                     resetter,
+                     inventory,
+                     {.firmware = "/fw", .kernel = {}, .cmdline = {}, .initramfs = {}}} {
+        drives.ready_functions = {0, 1};
+        supervisor.set_direct_drives(&drives);
+    }
+
+    static constexpr mb::DeviceRef d0{.slot = 9, .type = mb::DeviceType::nvme_drive, .function = 0};
+    static constexpr mb::DeviceRef d1{.slot = 9, .type = mb::DeviceType::nvme_drive, .function = 1};
+
+    auto create(std::uint64_t vm, std::vector<mb::DeviceRef> refs) -> mb::Status {
+        return supervisor.create(
+            {.vm_id = vm, .vcpus = 2, .memory_mib = 1024, .drives = std::move(refs)});
+    }
+
+    CpuTopology topo;
+    ResourceAllocator allocator;
+    DeviceInventory inventory;
+    FakeLauncher launcher;
+    FakeResetter resetter;
+    FakeDrives drives;
+    VmSupervisor supervisor;
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(create_cold_plugs_its_direct_drives,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    DriveHarness h;
+    BOOST_TEST_REQUIRE((h.create(1, {DriveHarness::d0, DriveHarness::d1}) == mb::Status::ok));
+    BOOST_TEST((h.launcher.logs[1].calls ==
+                std::vector<std::string>{
+                    "create", "grant 21", "add ak-s9-nvme-f0 /sys/bus/pci/devices/0000:09:00.0",
+                    "grant 22", "add ak-s9-nvme-f1 /sys/bus/pci/devices/0000:0a:00.0"}));
+    BOOST_TEST((h.drives.taken_by ==
+                std::vector<std::pair<std::uint16_t, std::uint64_t>>{{0, 1}, {1, 1}}));
+    auto st = mb::decode_vm_status_payload(h.supervisor.status({.vm_id = 1}).payload).value();
+    BOOST_TEST(st.devices == 2U);
+    BOOST_TEST((st.state == mb::VmRunState::created));  // it still boots from its volume
+    BOOST_TEST((h.supervisor.attach(1, Harness::blk) == mb::Status::ok));
+    st = mb::decode_vm_status_payload(h.supervisor.status({.vm_id = 1}).payload).value();
+    BOOST_TEST((st.state == mb::VmRunState::running));
+}
+
+BOOST_AUTO_TEST_CASE(create_checks_each_direct_drive,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    DriveHarness h;
+    // Not one of the inventory's drives.
+    const mb::DeviceRef other{.slot = 9, .type = mb::DeviceType::nvme_drive, .function = 7};
+    BOOST_TEST((h.create(1, {other}) == mb::Status::unknown_device));
+    // Not ready (sanitizing or held).
+    h.drives.ready_functions = {1};
+    BOOST_TEST((h.create(1, {DriveHarness::d1, DriveHarness::d0}) == mb::Status::conflict));
+    BOOST_TEST(h.launcher.logs.empty());  // checked before anything starts
+    // Another VM's.
+    BOOST_TEST_REQUIRE((h.create(1, {DriveHarness::d1}) == mb::Status::ok));
+    h.drives.ready_functions.insert(1);  // even if the pool said ready
+    BOOST_TEST((h.create(2, {DriveHarness::d1}) == mb::Status::conflict));
+    BOOST_TEST(!h.launcher.logs.contains(2));
+
+    // A host without the drive pool has none to give.
+    Harness plain;
+    BOOST_TEST((plain.supervisor.create(
+                    {.vm_id = 3, .vcpus = 2, .memory_mib = 1024, .drives = {DriveHarness::d0}}) ==
+                mb::Status::unsupported));
+}
+
+BOOST_AUTO_TEST_CASE(a_failed_drive_plug_undoes_the_create,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    DriveHarness h;
+    h.launcher.fail_add_next = true;
+    BOOST_TEST((h.create(1, {DriveHarness::d0, DriveHarness::d1}) == mb::Status::internal_error));
+    const auto& calls = h.launcher.logs[1].calls;
+    BOOST_TEST_REQUIRE(calls.size() == 5U);
+    BOOST_TEST(calls[3] == "revoke 21");
+    BOOST_TEST(calls[4] == "revoke 22");
+    BOOST_TEST(h.launcher.logs[1].destroyed);
+    BOOST_TEST(h.drives.taken_by.empty());  // the VM never ran: still ready, no sanitize
+    // Its allocation is free again.
+    BOOST_TEST((h.create(1, {DriveHarness::d0}) == mb::Status::ok));
+}
+
+BOOST_AUTO_TEST_CASE(direct_drives_come_and_go_only_with_their_vm,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    DriveHarness h;
+    BOOST_TEST_REQUIRE((h.create(1, {DriveHarness::d0}) == mb::Status::ok));
+    BOOST_TEST_REQUIRE((h.create(2, {}) == mb::Status::ok));
+    BOOST_TEST((h.supervisor.attach(2, DriveHarness::d1) == mb::Status::unsupported));
+    BOOST_TEST((h.supervisor.detach(1, DriveHarness::d0, 5, mb::DetachPolicy::force) ==
+                mb::Status::unsupported));
+
+    // Its end: the drive is reset and handed to the pool, which sends its
+    // DEVICE_RELEASED after the sanitize.
+    BOOST_TEST((h.supervisor.destroy({.vm_id = 1}) == mb::Status::ok));
+    BOOST_TEST(h.resetter.resets == std::vector<std::string>{"0000:09:00.0"});
+    BOOST_TEST((h.drives.released_by ==
+                std::vector<std::tuple<std::uint16_t, std::uint64_t, bool>>{{0, 1, true}}));
+    BOOST_TEST(h.supervisor.take_events().empty());
+    h.drives.pending.emplace_back(
+        mb::DeviceReleased{.vm_id = 1, .device = DriveHarness::d0, .reset = mb::ResetResult::ok});
+    BOOST_TEST(h.supervisor.poll_drives());
+    const auto events = h.supervisor.take_events();
+    BOOST_TEST_REQUIRE(events.size() == 1U);
+    BOOST_TEST((released(events[0]).device == DriveHarness::d0));
+
+    // A failed reset goes to the pool too, which holds the drive.
+    h.drives.ready_functions = {1};
+    h.resetter.failing.insert("0000:0a:00.0");
+    BOOST_TEST_REQUIRE((h.create(3, {DriveHarness::d1}) == mb::Status::ok));
+    h.launcher.live[3]->exit_now(0);
+    BOOST_TEST(h.supervisor.poll_exits() == 1U);
+    BOOST_TEST((std::get<2>(h.drives.released_by.back()) == false));
+    BOOST_TEST(h.supervisor.stats().reset_failures == 1U);
+
+    h.supervisor.resend_drive_states();
+    BOOST_TEST(h.drives.resends == 1);
+    BOOST_TEST(std::holds_alternative<mb::DirectDriveEvent>(h.supervisor.take_events().back()));
 }

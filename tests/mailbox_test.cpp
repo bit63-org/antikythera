@@ -290,8 +290,10 @@ BOOST_AUTO_TEST_CASE(create_vm_validates_fields, *boost::unit_test::timeout(unit
     check(create_vm_body(sample_vm, sample_vcpus, 0), mb::BodyError::invalid_field);
     check(create_vm_body(sample_vm, sample_vcpus, sample_memory_mib, boot_unknown),
           mb::BodyError::invalid_field);
+    // The last byte counts direct drives (storage-vm-nvme 20b): one
+    // counted with none following is a short body.
     check(create_vm_body(sample_vm, sample_vcpus, sample_memory_mib, boot_volume, reserved_set),
-          mb::BodyError::invalid_field);
+          mb::BodyError::wrong_length);
     auto short_body = create_vm_body(sample_vm, sample_vcpus, sample_memory_mib);
     short_body.pop_back();
     check(short_body, mb::BodyError::wrong_length);

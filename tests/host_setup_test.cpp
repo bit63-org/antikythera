@@ -1156,3 +1156,127 @@ BOOST_AUTO_TEST_CASE(storage_vms_keep_off_the_slot_lines) {
 
 BOOST_AUTO_TEST_SUITE_END()
 #endif  // AK_HOST_STORAGE_VM
+
+#if AK_DIRECT_DRIVES
+// storage-vm-nvme Requirement 20.1: a slot of direct-attached drives.
+BOOST_AUTO_TEST_SUITE(direct_drives, *boost::unit_test::timeout(unit_timeout_seconds))
+
+constexpr std::string_view drive_line = "direct-drive 4 port 0000:00:04.0 id 144d:a80a\n";
+
+BOOST_AUTO_TEST_CASE(a_direct_drive_line_is_a_slot_of_whole_drives) {
+    const auto c = parse_host_config(std::string{good_config} + std::string{drive_line});
+    BOOST_TEST_REQUIRE(c.has_value(), c.error().reason);
+    BOOST_TEST_REQUIRE(c->slots.size() == 3U);
+    BOOST_TEST(c->slots[2].slot == 4U);
+    BOOST_TEST(c->slots[2].port == "0000:00:04.0");
+    BOOST_TEST(c->slots[2].type == mb::DeviceType::nvme_drive);
+    BOOST_TEST((c->slots[2].id == PciId{.vendor = 0x144d, .device = 0xa80a}));
+    // A second port for the same slot numbers across both.
+    const auto two = parse_host_config(std::string{good_config} + std::string{drive_line} +
+                                       "direct-drive 4 port 0000:00:05.0 id 144d:a80a\n");
+    BOOST_TEST_REQUIRE(two.has_value(), two.error().reason);
+    BOOST_TEST(two->slots.size() == 4U);
+}
+
+BOOST_AUTO_TEST_CASE(a_direct_drive_line_is_checked) {
+    const std::string head{good_config};
+    BOOST_TEST(reason(head + "slot 4 port 0000:00:04.0 type nvme_drive id 144d:a80a\n") ==
+               "a direct drive takes a direct-drive line");
+    BOOST_TEST(reason(head + "direct-drive 4 port 0000:00:04.0\n") ==
+               "direct-drive <n> port <bdf> id <vendor>:<device>");
+    BOOST_TEST(reason(head + "direct-drive 255 port 0000:00:04.0 id 144d:a80a\n") ==
+               "bad slot number");
+    BOOST_TEST(reason(head + "direct-drive 4 port 00:04.0 id 144d:a80a\n") == "bad port address");
+    BOOST_TEST(reason(head + "direct-drive 4 port 0000:00:04.0 id 144d\n") == "bad PCI ID");
+    // Slot 1 is the block function's: one slot, one kind of function.
+    BOOST_TEST(reason(head + "direct-drive 1 port 0000:00:04.0 id 144d:a80a\n") ==
+               "a slot's lines name different functions");
+    BOOST_TEST(reason(head + "direct-drive 4 port 0000:00:02.0 id 144d:a80a\n") ==
+               "port listed twice");
+}
+
+BOOST_AUTO_TEST_CASE(discovery_numbers_the_drives_below_the_port) {
+    FakeSysfs sys;
+    sys.standard_host();
+    sys.device("0000:00:04.0", {}, "8086:7a3b", 10);
+    sys.device("0000:04:00.0", "0000:00:04.0", "144d:a80a", 11, false, "vfio-pci");
+    const auto cfg = parse_host_config(std::string{good_config} + std::string{drive_line});
+    BOOST_TEST_REQUIRE(cfg.has_value());
+    const auto found = discover(*cfg, sys.root());
+    BOOST_TEST_REQUIRE(found.has_value());
+    BOOST_TEST_REQUIRE(found->functions.size() == 4U);
+    const auto& d = found->functions[3];
+    BOOST_TEST(d.bdf == "0000:04:00.0");
+    BOOST_TEST(d.ref.slot == 4U);
+    BOOST_TEST(d.ref.function == 0U);
+    BOOST_TEST(d.ref.type == mb::DeviceType::nvme_drive);
+    BOOST_TEST(check_direct_drives(*cfg, *found).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(a_direct_drive_is_no_other_parts_function) {
+    const auto cfg = parse_host_config(std::string{good_config} + std::string{drive_line});
+    BOOST_TEST_REQUIRE(cfg.has_value());
+    HostDiscovery found{.mailbox_bdf = "0000:04:00.0", .functions = {}};
+    found.functions.push_back(
+        InventoryEntry{.ref = {.slot = 4, .type = mb::DeviceType::nvme_drive, .function = 0},
+                       .bdf = "0000:04:00.0"});
+    const auto r = check_direct_drives(*cfg, found);
+    BOOST_TEST_REQUIRE(!r.has_value());
+    BOOST_TEST(r.error() == "direct drive 0000:04:00.0 is also another part's function");
+}
+
+#if AK_HOST_STORAGE_VM
+BOOST_AUTO_TEST_CASE(a_storage_vm_drive_is_no_direct_drive) {
+    const std::string bf2 =
+        "mailbox 15b3:a2d6\nserver-id mailbox\nprofile bluefield2\n"
+        "slot 0 port 0000:00:01.0 type nic_vf id 8086:1889\n"
+        "storage-vm 1 cpus 6-8 slot 9 functions 2\n"
+        "storage-vm-drive 1 pci 0000:05:00.0\n"
+        "storage-vm-net 1 pci 0000:06:00.1\n";
+    // The port itself, at parse time (the storage VM's own check sees it
+    // first) ...
+    BOOST_TEST(reason(bf2 + "direct-drive 4 port 0000:05:00.0 id 144d:a80a\n") ==
+               "a storage VM's function is also a slot line's port");
+    // ... and the drive found below another port, once discovered.
+    const auto cfg = parse_host_config(bf2 + "direct-drive 4 port 0000:00:05.0 id 144d:a80a\n");
+    BOOST_TEST_REQUIRE(cfg.has_value(), cfg.error().reason);
+    HostDiscovery found{.mailbox_bdf = "0000:00:1f.0", .functions = {}};
+    found.functions.push_back(
+        InventoryEntry{.ref = {.slot = 4, .type = mb::DeviceType::nvme_drive, .function = 0},
+                       .bdf = "0000:05:00.0"});
+    BOOST_TEST(!check_direct_drives(*cfg, found).has_value());
+}
+#endif
+
+#if AK_CARDLESS_HOSTS
+// A khold or S3 service VM's drive and the helm disk keep data across
+// reboots: neither can also be a direct drive, by port or once found.
+BOOST_AUTO_TEST_CASE(a_service_vm_drive_or_the_helm_disk_is_no_direct_drive) {
+    const std::string kvm =
+        "server-id cmdline\nprofile kvm\n"
+        "helm-guest cpus 0,48 memory 2048\n"
+        "helm-control-port pci 0000:19:00.1\n"
+        "helm-disk pci 0000:3b:00.0\n"
+        "service-vm-drive pci 0000:41:00.0\n";
+    BOOST_TEST_REQUIRE(reason(kvm) == "accepted");
+    for (const auto* port : {"0000:41:00.0", "0000:3b:00.0", "0000:19:00.1"}) {
+        BOOST_TEST_CONTEXT(port) {
+            BOOST_TEST(reason(kvm + "direct-drive 4 port " + port + " id 144d:a80a\n") !=
+                       "accepted");
+        }
+    }
+    const auto cfg = parse_host_config(kvm + "direct-drive 4 port 0000:00:05.0 id 144d:a80a\n");
+    BOOST_TEST_REQUIRE(cfg.has_value(), cfg.error().reason);
+    for (const auto* bdf : {"0000:41:00.0", "0000:3b:00.0"}) {
+        BOOST_TEST_CONTEXT(bdf) {
+            HostDiscovery found{.mailbox_bdf = {}, .functions = {}};
+            found.functions.push_back(InventoryEntry{
+                .ref = {.slot = 4, .type = mb::DeviceType::nvme_drive, .function = 0}, .bdf = bdf});
+            BOOST_TEST(!check_direct_drives(*cfg, found).has_value());
+        }
+    }
+}
+#endif
+
+BOOST_AUTO_TEST_SUITE_END()
+#endif  // AK_DIRECT_DRIVES

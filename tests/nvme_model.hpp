@@ -42,6 +42,13 @@ public:
     std::uint64_t asq = 0;
     std::uint64_t acq = 0;
     std::string serial = "SN-0042";
+    std::string model = "AK Model NVMe";
+    std::string firmware = "1.0";
+    std::uint64_t tnvmcap = 0;
+    std::uint8_t active_slot = 1;  // the firmware slot log's AFI bits 2:0
+    // Before any sanitize here: Global Data Erased (nothing written since
+    // manufacture or an earlier sanitize).
+    bool data_erased = false;
     std::uint32_t sanicap = 0x3;  // crypto erase | block erase
     bool ignore_enable = false;
     bool drop_commands = false;
@@ -147,12 +154,16 @@ private:
                 d[1] = std::byte{0x80};
                 std::memset(d + 4, ' ', 20);
                 std::memcpy(d + 4, serial.data(), std::min<std::size_t>(serial.size(), 20));
+                std::memset(d + 24, ' ', 48);
+                std::memcpy(d + 24, model.data(), std::min<std::size_t>(model.size(), 40));
+                std::memcpy(d + 64, firmware.data(), std::min<std::size_t>(firmware.size(), 8));
+                std::memcpy(d + 280, &tnvmcap, 8);
                 std::memcpy(d + 328, &sanicap, 4);
             } else if (status == 0 && opcode == nvme::opcode_get_log_page &&
                        (cdw10 & 0xFFU) == nvme::log_sanitize_status) {
                 auto* d = at(prp1);
                 std::uint16_t progress = 0xFFFF;
-                std::uint16_t sstat = 0;
+                auto sstat = static_cast<std::uint16_t>(data_erased ? 0x100U : 0U);
                 if (sanitize_polls_left > 0) {
                     --sanitize_polls_left;
                     progress = 0x8000;
@@ -163,6 +174,11 @@ private:
                 std::memcpy(d, &progress, 2);
                 std::memcpy(d + 2, &sstat, 2);
                 std::memcpy(d + 4, &sanitize_dw10, 4);
+            } else if (status == 0 && opcode == nvme::opcode_get_log_page &&
+                       (cdw10 & 0xFFU) == nvme::log_firmware_slot) {
+                auto* d = at(prp1);
+                std::memset(d, 0, 512);
+                d[0] = std::byte{active_slot};
             } else if (status == 0 && opcode == nvme::opcode_sanitize) {
                 sanitize_dw10 = cdw10;
                 sanitize_polls_left = 2;

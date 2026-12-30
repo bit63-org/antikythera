@@ -397,10 +397,13 @@
 //     network [16] (its storage network function's PCI address: printable
 //     ASCII, non-empty, zero padded)
 //   drive_sanitized  -- kind 44, once per drive when a SERVICE_VM sanitize
-//                       of it finishes
-//     service u8 | result u8 (ServiceVmSanitize) | action u8 (the last
-//     Sanitize action run: 0 none, 2 block erase, 3 overwrite, 4 crypto
-//     erase; non-zero when ok) | rsvd [5]
+//                       of it finishes, and once per direct drive each
+//                       time hull sanitizes it (storage-vm-nvme
+//                       Requirement 20.3: at boot and after its VM)
+//     service u8 (0 for a direct drive) | result u8 (ServiceVmSanitize)
+//     action u8 (the last Sanitize action run: 0 none, 2 block erase,
+//     3 overwrite, 4 crypto erase; non-zero when ok) | slot u8 (a direct
+//     drive's backplane slot; 0 for a service VM's) | rsvd [4]
 //     serial [32] (text, non-empty: the drive's NVMe serial, as in
 //     hardware_identity's drives)
 //
@@ -909,12 +912,16 @@ enum class GuestBlockInterface : std::uint8_t {
     nvme = 2,        // emulated NVMe controller (storage VM, or SNAP on a card)
     nvme_tcp = 3,    // NVMe/TCP namespace at the storage target address
     iscsi = 4,       // iSCSI LUN at the storage target address
+    // A whole host NVMe drive passed to the guest (storage-vm-nvme
+    // Requirement 20): reported in hardware_identity's set, never a
+    // volume's interface.
+    direct_drive = 5,
 };
 
 [[nodiscard]] constexpr auto block_interface_bit(GuestBlockInterface i) noexcept -> std::uint8_t {
     return static_cast<std::uint8_t>(1U << (static_cast<unsigned>(i) - 1U));
 }
-inline constexpr std::uint8_t known_block_interfaces = 0x0F;
+inline constexpr std::uint8_t known_block_interfaces = 0x1F;
 
 // A storage VM's state in its capacity report (storage-vm-nvme
 // Requirements 6.4 and 7). A storage VM that is away sends nothing; its
@@ -998,6 +1005,7 @@ enum class FunctionType : std::uint8_t {
     blk_fn = 2,
     gpu_whole = 3,
     gpu_vf = 4,
+    nvme_drive = 5,  // a direct-attached drive (storage-vm-nvme Requirement 20)
 };
 
 // helm::FunctionState.
@@ -1742,7 +1750,9 @@ struct ServiceVmStateReport {
 };
 
 struct DriveSanitizedReport {
-    ServiceKind service{ServiceKind::khold};
+    ServiceKind service{ServiceKind::khold};  // ignored when direct
+    bool direct{false};                       // a direct drive (service byte 0)
+    std::uint8_t slot{0};                     // direct only
     ServiceVmSanitize result{ServiceVmSanitize::ok};
     std::uint8_t action{0};
     IdentityText serial{};
@@ -1802,7 +1812,7 @@ namespace detail {
     return h == Health::ok || h == Health::degraded || h == Health::faulted;
 }
 [[nodiscard]] constexpr auto known(FunctionType t) noexcept -> bool {
-    return t >= FunctionType::nic_vf && t <= FunctionType::gpu_vf;
+    return t >= FunctionType::nic_vf && t <= FunctionType::nvme_drive;
 }
 [[nodiscard]] constexpr auto known(FunctionState s) noexcept -> bool {
     return s <= FunctionState::faulted;
@@ -2263,6 +2273,7 @@ namespace detail {
     return c >= HelmGroupChange::boot && c <= HelmGroupChange::board_restart;
 }
 [[nodiscard]] constexpr auto known(GuestBlockInterface i) noexcept -> bool {
+    // A volume's interfaces; direct_drive is a host's, not a volume's.
     return i >= GuestBlockInterface::virtio_blk && i <= GuestBlockInterface::iscsi;
 }
 [[nodiscard]] constexpr auto known(StorageVmState s) noexcept -> bool {
@@ -2492,7 +2503,8 @@ namespace detail {
 [[nodiscard]] inline auto check_body(const DriveSanitizedReport& r) noexcept
     -> std::expected<void, DecodeError> {
     const bool action = r.action == 0 || (r.action >= 2 && r.action <= 4);
-    if (!known(r.service) || r.result > ServiceVmSanitize::unreachable || !action ||
+    if ((!r.direct && (!known(r.service) || r.slot != 0)) ||
+        r.result > ServiceVmSanitize::unreachable || !action ||
         (r.result == ServiceVmSanitize::ok && r.action == 0) || !valid_text(r.serial) ||
         empty_text(r.serial)) {
         return std::unexpected(DecodeError::bad_service_vm);
@@ -4232,10 +4244,15 @@ inline auto write_text(wire::Writer& w, const IdentityText& t) -> void {
     }
     BodyReader in{.r = wire::Reader{body}};
     DriveSanitizedReport r{};
-    r.service = static_cast<ServiceKind>(in.u8());
+    const auto service = in.u8();
+    r.direct = service == 0;
+    r.service = r.direct ? ServiceKind::khold : static_cast<ServiceKind>(service);
     r.result = static_cast<ServiceVmSanitize>(in.u8());
     r.action = in.u8();
-    const bool zero = in.zeros(5);
+    r.slot = in.u8();
+    // The slot byte was reserved before direct drives: a service VM's
+    // report still leaves it zero.
+    const bool zero = in.zeros(4) && (r.direct || r.slot == 0);
     read_text(in, r.serial);
     if (!in.ok) {
         return std::unexpected(DecodeError::truncated);
@@ -4452,10 +4469,11 @@ inline auto write_service_vm_body(wire::Writer& w, const ServiceVmStateReport& r
 }
 
 inline auto write_service_vm_body(wire::Writer& w, const DriveSanitizedReport& r) -> void {
-    w.u8(static_cast<std::uint8_t>(r.service));
+    w.u8(r.direct ? std::uint8_t{0} : static_cast<std::uint8_t>(r.service));
     w.u8(static_cast<std::uint8_t>(r.result));
     w.u8(r.action);
-    w.bytes(std::array<std::byte, 5>{});
+    w.u8(r.direct ? r.slot : std::uint8_t{0});
+    w.bytes(std::array<std::byte, 4>{});
     write_text(w, r.serial);
 }
 

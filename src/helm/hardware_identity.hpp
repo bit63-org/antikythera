@@ -89,6 +89,11 @@ public:
     // the host's socket split byte. kvm only; not hardware, so a change is
     // reported but never against the baseline.
     auto set_service_vm(std::uint8_t service, std::uint8_t split) -> void;
+    // hull reported a direct drive (DIRECT_DRIVE, storage-vm-nvme
+    // Requirement 20.4): the report's block_interfaces then has the
+    // direct_drive bit, beside virtio_blk. It mirrors the host image's
+    // hull.conf, not hardware, so it is never compared with the baseline.
+    auto set_direct_drive(std::uint8_t slot, std::uint16_t function) -> void;
     auto set_host(const HostIdentity& host) -> void;
     // The server's BlueField cards (bluefield2-control-card Requirement
     // 1.3), read on this card boot; sorted here into serial order.
@@ -113,6 +118,7 @@ public:
 
 private:
     std::set<std::uint8_t> _service_vms;
+    std::set<std::uint32_t> _direct_drives;  // slot << 16 | function
     std::uint8_t _split{0};
     struct Slot {
         oar::Role role{oar::Role::net};

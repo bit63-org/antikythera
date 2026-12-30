@@ -168,7 +168,11 @@ BOOST_AUTO_TEST_CASE(are_pinned) {
     BOOST_TEST(static_cast<int>(GuestBlockInterface::nvme) == 2);
     BOOST_TEST(static_cast<int>(GuestBlockInterface::nvme_tcp) == 3);
     BOOST_TEST(static_cast<int>(GuestBlockInterface::iscsi) == 4);
-    BOOST_TEST(all_interfaces() == proto::known_block_interfaces);
+    // Requirement 20.6: bit 0x10 says the server can give a guest a whole
+    // drive; it names no volume interface.
+    BOOST_TEST(static_cast<int>(GuestBlockInterface::direct_drive) == 5);
+    BOOST_TEST((all_interfaces() | proto::block_interface_bit(GuestBlockInterface::direct_drive)) ==
+               proto::known_block_interfaces);
     BOOST_TEST(static_cast<int>(proto::StorageVmState::running) == 1);
     BOOST_TEST(static_cast<int>(proto::StorageVmState::draining) == 3);
     BOOST_TEST(proto::detail::known(proto::HostImageKind::storage_vm));
@@ -250,7 +254,7 @@ BOOST_AUTO_TEST_CASE(reports_interfaces_and_placement) {
 
 BOOST_AUTO_TEST_CASE(encode_refuses_what_decode_refuses) {
     auto h = identity();
-    h.block_interfaces = 0x10;  // no fifth interface
+    h.block_interfaces = 0x20;  // no sixth interface
     BOOST_TEST((encode_error(h) == DecodeError::unknown_value));
     h = identity();
     h.storage_vms = proto::max_storage_vms + 1;

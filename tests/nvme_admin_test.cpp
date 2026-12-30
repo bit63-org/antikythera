@@ -59,6 +59,26 @@ BOOST_AUTO_TEST_CASE(wraps_the_queues_and_flips_the_phase) {
     }
 }
 
+// storage-vm-nvme Requirement 20.4: what hull compares before and after
+// a tenant held a direct drive.
+BOOST_AUTO_TEST_CASE(reads_the_firmware_slot_and_capacity) {
+    ModelNvme m;
+    m.tnvmcap = 3840ULL * 1000 * 1000 * 1000;
+    m.active_slot = 0x12;  // the next reset's slot in bits 6:4 is not this one
+    NvmeAdmin a{m, fast()};
+    BOOST_TEST_REQUIRE(a.enable().has_value());
+    const auto id = a.identify_controller();
+    BOOST_TEST_REQUIRE(id.has_value());
+    BOOST_TEST(id->model == "AK Model NVMe");
+    BOOST_TEST(id->firmware == "1.0");
+    BOOST_TEST(id->total_bytes == m.tnvmcap);
+    const auto slot = a.active_firmware_slot();
+    BOOST_TEST_REQUIRE(slot.has_value());
+    BOOST_TEST(*slot == 2U);
+    m.active_slot = 0;  // no active slot: not a drive hull can trust
+    BOOST_TEST((a.active_firmware_slot().error() == ak::hull::NvmeAdminError::bad_data));
+}
+
 BOOST_AUTO_TEST_CASE(runs_a_sanitize_and_follows_its_status) {
     ModelNvme m;
     NvmeAdmin a{m, fast()};

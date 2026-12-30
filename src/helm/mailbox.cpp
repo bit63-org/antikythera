@@ -25,11 +25,16 @@ static_assert(std::to_underlying(DeviceType::blk_fn) == std::to_underlying(Funct
 static_assert(std::to_underlying(DeviceType::gpu_whole) ==
               std::to_underlying(FunctionType::gpu_whole));
 static_assert(std::to_underlying(DeviceType::gpu_vf) == std::to_underlying(FunctionType::gpu_vf));
+static_assert(std::to_underlying(DeviceType::nvme_drive) ==
+              std::to_underlying(FunctionType::nvme_drive));
+static_assert(direct_drive_event_len == 84);
 static_assert(host_power_body_len == proto::host_power_size);
 static_assert(helm_group_body_len == proto::helm_group_size);
 static_assert(helm_group_body_len <= max_body);
 
-constexpr std::size_t create_vm_body_len = 16;
+constexpr std::size_t create_vm_body_len = 16;  // with no drives
+constexpr std::size_t device_ref_len = 4;
+static_assert(create_vm_body_len + device_ref_len * max_vm_direct_drives <= max_body);
 constexpr std::size_t destroy_vm_body_len = 9;
 constexpr std::uint16_t max_vcpus = 1024;
 
@@ -90,6 +95,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::drive_sanitized:
         case Type::service_vm_state:
         case Type::provisioned:
+        case Type::direct_drive:
             return true;
     }
     return false;
@@ -125,6 +131,7 @@ auto read_device(wire::Reader& r) noexcept -> std::optional<DeviceRef> {
         case DeviceType::blk_fn:
         case DeviceType::gpu_whole:
         case DeviceType::gpu_vf:
+        case DeviceType::nvme_drive:
             d.type = static_cast<DeviceType>(type);
             return d;
     }
@@ -228,7 +235,10 @@ auto decode_attach_device(const Message& msg) noexcept -> std::expected<AttachDe
     const auto mac = *r->bytes(out.mac.size());
     std::ranges::copy(mac, out.mac.begin());
     const std::uint16_t rsvd = *r->le16();
-    if (out.vm_id == 0 || !dev || dev->type == DeviceType::blk_fn || rsvd != 0) {
+    // A direct drive comes only with CREATE_VM (storage-vm-nvme Requirement
+    // 20.2), and a storage function only with ATTACH_VOLUME.
+    if (out.vm_id == 0 || !dev || dev->type == DeviceType::blk_fn ||
+        dev->type == DeviceType::nvme_drive || rsvd != 0) {
         return invalid();
     }
     out.device = *dev;
@@ -253,7 +263,8 @@ auto decode_detach_device(const Message& msg) noexcept -> std::expected<DetachDe
     const std::uint8_t policy = *r->u8();
     const std::uint8_t rsvd = *r->u8();
     if (out.vm_id == 0 || !dev || dev->type == DeviceType::blk_fn ||
-        !valid_timeout(out.timeout_s) || !valid_policy(policy) || rsvd != reserved_byte) {
+        dev->type == DeviceType::nvme_drive || !valid_timeout(out.timeout_s) ||
+        !valid_policy(policy) || rsvd != reserved_byte) {
         return invalid();
     }
     out.device = *dev;
@@ -679,7 +690,10 @@ auto decode_drive_sanitized(const Message& msg) noexcept
     out.service = *r->u8();
     const std::uint8_t result = *r->u8();
     out.action = *r->u8();
-    if (*r->u8() != 0) {
+    out.slot = *r->u8();
+    // A service VM's drive has no slot (storage-vm-nvme Requirement 20.3
+    // gave the reserved byte to direct drives).
+    if (out.service != sanitized_direct_drive && out.slot != 0) {
         return invalid();
     }
     const auto serial = *r->bytes(drive_serial_size);
@@ -687,12 +701,45 @@ auto decode_drive_sanitized(const Message& msg) noexcept
     const bool printable = std::ranges::all_of(
         serial, [](std::byte b) { return b >= std::byte{0x20} && b <= std::byte{0x7E}; });
     const bool action = out.action == 0 || (out.action >= 2 && out.action <= 4);
-    if (!proto::known(static_cast<proto::ServiceKind>(out.service)) ||
+    if ((out.service != sanitized_direct_drive &&
+         !proto::known(static_cast<proto::ServiceKind>(out.service))) ||
         result > std::to_underlying(SanitizeResult::unreachable) || !action || !printable ||
         (result == std::to_underlying(SanitizeResult::ok) && out.action == 0)) {
         return invalid();
     }
     out.result = static_cast<SanitizeResult>(result);
+    return out;
+}
+
+auto printable_text(std::span<const std::byte> field) noexcept -> bool {
+    return std::ranges::all_of(
+        field, [](std::byte b) { return b >= std::byte{0x20} && b <= std::byte{0x7E}; });
+}
+
+auto decode_direct_drive(const Message& msg) noexcept
+    -> std::expected<DirectDriveEvent, BodyError> {
+    auto r = check_shape(msg, Type::direct_drive, direct_drive_event_len);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    DirectDriveEvent out;
+    out.slot = *r->u8();
+    const std::uint8_t state = *r->u8();
+    out.function = *r->le16();
+    const std::uint32_t rsvd = *r->le32();
+    out.size_bytes = *r->le64();
+    const auto serial = *r->bytes(drive_serial_size);
+    const auto firmware = *r->bytes(drive_firmware_size);
+    const auto model = *r->bytes(drive_model_size);
+    std::ranges::copy(serial, out.serial.begin());
+    std::ranges::copy(firmware, out.firmware.begin());
+    std::ranges::copy(model, out.model.begin());
+    if (state < std::to_underlying(DirectDriveState::ready) ||
+        state > std::to_underlying(DirectDriveState::held) || rsvd != 0 ||
+        !printable_text(serial) || !printable_text(firmware) || !printable_text(model)) {
+        return invalid();
+    }
+    out.state = static_cast<DirectDriveState>(state);
     return out;
 }
 
@@ -880,22 +927,36 @@ auto decode_create_vm(const Message& msg) noexcept -> std::expected<CreateVm, Bo
     if (msg.header.type != Type::create_vm) {
         return std::unexpected(BodyError::wrong_type);
     }
-    if (msg.header.body_len != create_vm_body_len) {
+    if (msg.header.body_len < create_vm_body_len ||
+        (msg.header.body_len - create_vm_body_len) % device_ref_len != 0) {
         return std::unexpected(BodyError::wrong_length);
     }
-    // body: vm_id u64 | vcpus u16 | memory_mib u32 | boot_mode u8 | rsvd u8
+    // body: vm_id u64 | vcpus u16 | memory_mib u32 | boot_mode u8 |
+    // drive_count u8 | drives [drive_count] x device
     wire::Reader r{msg.body_bytes()};
     CreateVm out;
     out.vm_id = *r.le64();
     out.vcpus = *r.le16();
     out.memory_mib = *r.le32();
     const std::uint8_t boot = *r.u8();
-    const std::uint8_t rsvd = *r.u8();
+    const std::uint8_t drives = *r.u8();
+    if (msg.header.body_len != create_vm_body_len + device_ref_len * std::size_t{drives}) {
+        return std::unexpected(BodyError::wrong_length);
+    }
     if (out.vm_id == 0 || out.vcpus == 0 || out.vcpus > max_vcpus || out.memory_mib == 0 ||
-        boot != std::to_underlying(BootMode::volume) || rsvd != 0) {
+        boot != std::to_underlying(BootMode::volume) || drives > max_vm_direct_drives) {
         return std::unexpected(BodyError::invalid_field);
     }
     out.boot_mode = BootMode::volume;
+    out.drives.reserve(drives);
+    for (std::uint8_t i = 0; i < drives; ++i) {
+        const auto dev = read_device(r);
+        if (!dev || dev->type != DeviceType::nvme_drive ||
+            std::ranges::find(out.drives, *dev) != out.drives.end()) {
+            return std::unexpected(BodyError::invalid_field);
+        }
+        out.drives.push_back(*dev);
+    }
     return out;
 }
 
@@ -992,6 +1053,8 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
             return to_body(decode_boot_released(msg));
         case Type::provisioned:
             return to_body(decode_provisioned(msg));
+        case Type::direct_drive:
+            return to_body(decode_direct_drive(msg));
     }
     // decode() admits only known types, but a hand-built Message may not.
     return std::unexpected(BodyError::wrong_type);
@@ -1031,6 +1094,7 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const DriveSanitized&) { return Type::drive_sanitized; },
                           [](const ServiceVmStateEvent&) { return Type::service_vm_state; },
                           [](const Provisioned&) { return Type::provisioned; },
+                          [](const DirectDriveEvent&) { return Type::direct_drive; },
                       },
                       body);
 }
@@ -1046,7 +1110,10 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                        w.le16(b.vcpus);
                        w.le32(b.memory_mib);
                        w.u8(std::to_underlying(b.boot_mode));
-                       w.u8(reserved_byte);
+                       w.u8(static_cast<std::uint8_t>(b.drives.size()));
+                       for (const auto& d : b.drives) {
+                           write_device(w, d);
+                       }
                    },
                    [&](const DestroyVm& b) {
                        w.le64(b.vm_id);
@@ -1192,8 +1259,18 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                        w.u8(b.service);
                        w.u8(std::to_underlying(b.result));
                        w.u8(b.action);
-                       w.u8(0);
+                       w.u8(b.slot);
                        w.bytes(b.serial);
+                   },
+                   [&](const DirectDriveEvent& b) {
+                       w.u8(b.slot);
+                       w.u8(std::to_underlying(b.state));
+                       w.le16(b.function);
+                       w.le32(0);
+                       w.le64(b.size_bytes);
+                       w.bytes(b.serial);
+                       w.bytes(b.firmware);
+                       w.bytes(b.model);
                    },
                    [&](const ServiceVmStateEvent& b) {
                        w.u8(b.service);

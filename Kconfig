@@ -57,4 +57,28 @@ config AK_HOST_STORAGE_VM
 	  Volume keys in use then live in host memory, in the storage VM,
 	  not on the card. Say n unless the fleet wants that.
 
+config AK_DIRECT_DRIVES
+	bool "Direct-attached drives (instance store)"
+	default n
+	help
+	  Build hull's direct drives: whole host NVMe drives passed by VFIO
+	  straight into one tenant VM, with no storage oar in the path, as
+	  EC2's instance store (.kiro/specs/storage-vm-nvme/ Requirement
+	  20). The direct-drive allow-list lines, the nvme_drive device
+	  that only CREATE_VM hands out, and the release path that
+	  sanitizes each drive and checks its firmware before it goes back
+	  to the pool.
+
+	  Independent of AK_CARDLESS_HOSTS and AK_HOST_STORAGE_VM, and works
+	  on card and cardless hosts alike.
+
+	  Off, none of that is compiled or linked. hull-init refuses
+	  direct-drive lines, and hull answers a CREATE_VM that names a
+	  drive as unsupported. The wire codecs stay in every build.
+
+	  A direct drive has no encryption under the tenant's keys, no
+	  snapshots and no moves, and the tenant reaches the drive's own
+	  controller and firmware. Say n unless the fleet offers instance
+	  store.
+
 endmenu # Host profiles

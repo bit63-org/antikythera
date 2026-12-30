@@ -32,6 +32,23 @@ auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
     if (_vms.contains(cmd.vm_id)) {
         return mb::Status::conflict;
     }
+    // Direct drives (storage-vm-nvme Requirement 20.2): each a ready
+    // nvme_drive of the inventory, held by no VM.
+    std::vector<const InventoryEntry*> drives;
+    if (!cmd.drives.empty() && _drives == nullptr) {
+        return mb::Status::unsupported;
+    }
+    for (const auto& ref : cmd.drives) {
+        const auto* entry = _inventory->find(ref);
+        if (entry == nullptr || ref.type != mb::DeviceType::nvme_drive ||
+            entry->kind != FunctionKind::pci) {
+            return mb::Status::unknown_device;
+        }
+        if (holder_of(ref) != nullptr || !_drives->ready(*entry)) {
+            return mb::Status::conflict;
+        }
+        drives.push_back(entry);
+    }
     auto allocation = _allocator->allocate(cmd.vm_id, cmd.vcpus, cmd.memory_mib);
     if (!allocation) {
         return allocation.error() == AllocError::already_allocated
@@ -68,10 +85,39 @@ auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
         _failure = "create: vm.create " + describe(r.error());
         return mb::Status::internal_error;
     }
+    // Cold-plugged: the VM has not booted, so the VMM only records them.
+    // A drive the VM never ran with needs no sanitize, so a failure here
+    // leaves every drive ready.
+    std::vector<mb::DeviceRef> plugged;
+    for (const auto* entry : drives) {
+        const auto id = device_id(entry->ref);
+        const bool granted = (*vmm)->grant_group(entry->iommu_group);
+        auto added = granted ? (*vmm)->api().add_device(id, pci_device_path("/sys", entry->bdf))
+                             : std::expected<void, VmmApiFailure>{};
+        if (!granted || !added) {
+            if (granted) {
+                ++_stats.api_failures;
+            }
+            for (const auto* e : drives) {
+                (void)(*vmm)->revoke_group(e->iommu_group);
+            }
+            _failure = "create: drive " + id +
+                       (granted ? ": add-device " + describe(added.error())
+                                : std::string{": granting it to the VM's UID failed"});
+            vmm->reset();
+            remove_tenant_memory(zones);
+            (void)_allocator->release(cmd.vm_id);
+            return mb::Status::internal_error;
+        }
+        plugged.push_back(entry->ref);
+    }
+    for (const auto* entry : drives) {
+        _drives->taken(*entry, cmd.vm_id);
+    }
     _vms.emplace(cmd.vm_id, Vm{.vmm = std::move(*vmm),
                                .allocation = std::move(*allocation),
                                .state = mb::VmRunState::created,
-                               .devices = {},
+                               .devices = std::move(plugged),
                                .pending = {},
                                .replugs = {},
                                .zones = std::move(zones),
@@ -129,6 +175,17 @@ auto VmSupervisor::release_function(std::uint64_t vm_id, Vm& vm, const mb::Devic
             (void)vm.vmm->revoke_socket(socket_of(*entry));
         }
     }
+    if (entry != nullptr && ref.type == mb::DeviceType::nvme_drive && _drives != nullptr) {
+        // A direct drive's DEVICE_RELEASED waits for its sanitize and
+        // firmware check (storage-vm-nvme Requirement 20.3).
+        const bool reset = _resetter->reset(*entry);
+        if (!reset) {
+            ++_stats.reset_failures;
+        }
+        _drives->released(*entry, vm_id, reset);
+        std::erase(vm.devices, ref);
+        return;
+    }
     bool ok = false;
     if (entry != nullptr && entry->kind == FunctionKind::storage_vm) {
         // The relay's controller is the function: closing it ends the
@@ -163,6 +220,27 @@ auto VmSupervisor::kill_vm(std::map<std::uint64_t, Vm>::iterator it) -> void {
     queue_event(mb::VmExited{.vm_id = it->first, .exit_status = code, .reason = reason});
     release_vm(it->first, vm);
     _vms.erase(it);
+}
+
+auto VmSupervisor::poll_drives() -> bool {
+    if (_drives == nullptr) {
+        return false;
+    }
+    const bool any = _drives->poll();
+    for (auto& e : _drives->take_events()) {
+        queue_event(std::move(e));
+    }
+    return any;
+}
+
+auto VmSupervisor::resend_drive_states() -> void {
+    if (_drives == nullptr) {
+        return;
+    }
+    _drives->resend_states();
+    for (auto& e : _drives->take_events()) {
+        queue_event(std::move(e));
+    }
 }
 
 auto VmSupervisor::storage_serving(const Vm& vm) const -> bool {
@@ -204,6 +282,11 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
     const auto* entry = _inventory->find(ref);
     if (entry == nullptr) {
         return mb::Status::unknown_device;
+    }
+    // A direct drive comes only with CREATE_VM (storage-vm-nvme
+    // Requirement 20.2); the mailbox refuses the type, and so does this.
+    if (ref.type == mb::DeviceType::nvme_drive) {
+        return mb::Status::unsupported;
     }
     if (entry->kind == FunctionKind::storage_vm && _storage == nullptr) {
         return mb::Status::unsupported;
@@ -295,6 +378,11 @@ auto VmSupervisor::detach(std::uint64_t vm_id, const mb::DeviceRef& ref, std::ui
     const auto it = _vms.find(vm_id);
     if (it == _vms.end()) {
         return mb::Status::unknown_vm;
+    }
+    // A direct drive leaves only with its VM (storage-vm-nvme Requirement
+    // 20.2).
+    if (ref.type == mb::DeviceType::nvme_drive) {
+        return mb::Status::unsupported;
     }
     auto& vm = it->second;
     if (std::ranges::find(vm.devices, ref) == vm.devices.end()) {

@@ -31,4 +31,10 @@ inline constexpr bool host_storage_vm_built = AK_HOST_STORAGE_VM != 0;
 // storage-vm lines and the host_storage card placement.
 inline constexpr std::string_view host_storage_vm_off = "built without AK_HOST_STORAGE_VM";
 
+inline constexpr bool direct_drives_built = AK_DIRECT_DRIVES != 0;
+
+// The same for direct-attached drives (cardless-host-option Requirement
+// 6.2): direct-drive lines.
+inline constexpr std::string_view direct_drives_off = "built without AK_DIRECT_DRIVES";
+
 }  // namespace ak

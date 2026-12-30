@@ -181,6 +181,9 @@ auto KvmHost::join_mailbox(std::unique_ptr<helm::VsockLink> link) -> void {
     if (_service != nullptr) {
         _service->resend_states();
     }
+    // Every direct drive's state (storage-vm-nvme Requirement 20.4), sent
+    // with the tenants' events.
+    _tenants->resend_drive_states();
 }
 
 auto KvmHost::accept_mailbox() -> void {
@@ -346,6 +349,7 @@ auto KvmHost::step() -> void {
     _tenants->poll_exits();
     _tenants->poll_detaches();
     _tenants->poll_replugs();
+    (void)_tenants->poll_drives();
     // Storage functions whose controllers came up since their attach.
     if (const auto n = _tenants->poll_storage(); n > 0) {
         note(std::to_string(n) + " storage function attach(es) or boot(s) finished");

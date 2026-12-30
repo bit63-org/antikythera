@@ -46,13 +46,15 @@ enum class FunctionType : std::uint8_t {
     blk_fn = 2,
     gpu_whole = 3,
     gpu_vf = 4,
+    // A direct-attached drive (.kiro/specs/storage-vm-nvme/ Requirement
+    // 20): hull's, not a role's. hull sanitizes it before DEVICE_RELEASED,
+    // so its cleaning is done when that arrives.
+    nvme_drive = 5,
 };
 
 inline constexpr std::array all_function_types{
-    FunctionType::nic_vf,
-    FunctionType::blk_fn,
-    FunctionType::gpu_whole,
-    FunctionType::gpu_vf,
+    FunctionType::nic_vf, FunctionType::blk_fn,     FunctionType::gpu_whole,
+    FunctionType::gpu_vf, FunctionType::nvme_drive,
 };
 
 [[nodiscard]] constexpr auto is_gpu(FunctionType t) noexcept -> bool {
@@ -98,6 +100,7 @@ enum class CleaningAction : std::uint8_t {
     drop_volume_key,  // oar-blk: drop the key from memory
     scrub_gpu,        // scrubber VM clears VRAM, then reset
     scrub_gpu_vf,     // manager VM's PF driver clears the VF
+    none_sanitized,   // direct drive: hull sanitized it before DEVICE_RELEASED
 };
 
 [[nodiscard]] auto cleaning_action(FunctionType t) noexcept -> CleaningAction;
@@ -116,10 +119,16 @@ using TypeMask = std::uint8_t;
 
 inline constexpr TypeMask any_type =
     type_bit(FunctionType::nic_vf) | type_bit(FunctionType::blk_fn) |
-    type_bit(FunctionType::gpu_whole) | type_bit(FunctionType::gpu_vf);
+    type_bit(FunctionType::gpu_whole) | type_bit(FunctionType::gpu_vf) |
+    type_bit(FunctionType::nvme_drive);
 inline constexpr TypeMask gpu_types =
     type_bit(FunctionType::gpu_whole) | type_bit(FunctionType::gpu_vf);
 inline constexpr TypeMask non_gpu_types = any_type & static_cast<TypeMask>(~gpu_types);
+// A faulted direct drive failed hull's sanitize or firmware check: no
+// slot power cycle makes it clean, so it stays faulted until it is
+// replaced.
+inline constexpr TypeMask power_cycled_types =
+    any_type & static_cast<TypeMask>(~type_bit(FunctionType::nvme_drive));
 
 struct Transition {
     FunctionState from;
@@ -142,7 +151,7 @@ inline constexpr std::array transition_table{
     Transition{FunctionState::cleaning, PoolEvent::scrub_done, gpu_types, FunctionState::free},
     Transition{FunctionState::cleaning, PoolEvent::clean_failed, any_type, FunctionState::faulted},
     Transition{FunctionState::cleaning, PoolEvent::timed_out, any_type, FunctionState::faulted},
-    Transition{FunctionState::faulted, PoolEvent::power_cycle_done, any_type,
+    Transition{FunctionState::faulted, PoolEvent::power_cycle_done, power_cycled_types,
                FunctionState::cleaning},
 };
 

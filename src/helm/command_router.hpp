@@ -558,6 +558,10 @@ struct RouterConfig {
     // put the service VMs and the socket split in hardware_identity.
     // Empty: only reported.
     std::function<void(const mailbox::ServiceVmStateEvent&)> on_service_vm{};
+    // hull's DIRECT_DRIVE (storage-vm-nvme Requirement 20.4), after the
+    // router put the drive in its pool, so the daemon can set
+    // hardware_identity's direct_drive bit. Empty: pool and capacity only.
+    std::function<void(const mailbox::DirectDriveEvent&)> on_direct_drive{};
     // hull's PROVISIONED on `kvm` (hull-host-agent task 13): audited, then
     // given here, where helm checks it against the frame it sent and
     // renews its attestation (helm/kvm_provisioning.hpp). Empty: audited
@@ -747,6 +751,7 @@ private:
 
     struct Undo {
         std::optional<FunctionId> reserved;  // assigned in the pool, maybe prepared
+        std::vector<FunctionId> drives;      // CREATE_VM's direct drives, assigned
         std::optional<VmId> created_vm_key;
         std::optional<VolumeId> created_volume_key;
         std::optional<StoredVolume> stored_volume;  // created on the storage role
@@ -949,6 +954,11 @@ private:
 
     auto on_response(const mailbox::Message& msg) -> void;
     auto on_event(const mailbox::Body& body) -> void;
+    // hull's DIRECT_DRIVE: the drive joins the pool on its first, is freed
+    // when hull says ready, and faulted when hull holds it; then the
+    // slot's capacity report.
+    auto on_direct_drive(const mailbox::DirectDriveEvent& e) -> void;
+    auto report_direct_capacity(std::uint8_t slot) -> void;
 
     // Pool moves that report themselves.
     auto pool_event(FunctionId id, PoolEvent event) -> bool;
@@ -991,6 +1001,9 @@ private:
     };
     std::map<VolumeId, Attachment> _attached;
     std::set<std::uint8_t> _storage_vm_slots;  // hull named a storage VM's loss here
+    // hull's direct drives (storage-vm-nvme Requirement 20), as its last
+    // DIRECT_DRIVE for each said.
+    std::map<FunctionId, mailbox::DirectDriveEvent> _direct_drives;
     std::map<VolumeId, NetworkVolume> _network;
     std::map<VolumeId, Conversion> _converting;        // by local volume
     std::map<std::uint32_t, std::uint64_t> _networks;  // vni -> applied map version

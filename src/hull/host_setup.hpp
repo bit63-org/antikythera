@@ -66,6 +66,15 @@
 //   storage-vm, storage-vm-drive, storage-vm-net
 //       the storage VMs (hull/storage_vm_config.hpp;
 //       CONFIG_AK_HOST_STORAGE_VM), under profile kvm or bluefield2;
+//   direct-drive <n> port <bdf> id <vendor>:<device>
+//       a slot of direct-attached drives (.kiro/specs/storage-vm-nvme/
+//       Requirement 20; CONFIG_AK_DIRECT_DRIVES): every function with
+//       that ID below the port is a whole NVMe drive, numbered in the
+//       slot as a slot line's are, of type nvme_drive. Only CREATE_VM
+//       hands one to a VM, and hull sanitizes it before it goes back to
+//       the pool (hull/direct_drives.hpp). The port, and every drive
+//       found below it, may be no storage VM's, service VM's or kvm
+//       profile function; any profile may have them;
 //
 // `#` starts a comment; blank lines are ignored; anything else is an
 // error. The parser is strict and fuzzed (fuzz/fuzz_host_config.cpp).
@@ -197,6 +206,12 @@ struct SetupFailure {
 [[nodiscard]] auto discover(const HostConfig& config, const std::filesystem::path& sysfs,
                             const std::string& mailbox_bdf = {})
     -> std::expected<HostDiscovery, SetupFailure>;
+
+// Whether every direct drive discover() found is a function of its own:
+// none of the storage VMs', service VMs' or kvm profile's functions, nor
+// the mailbox (storage-vm-nvme Requirement 20.1).
+[[nodiscard]] auto check_direct_drives(const HostConfig& cfg, const HostDiscovery& found)
+    -> std::expected<void, std::string>;
 
 // --- The mailbox table (.kiro/specs/host-model-profiles/ Requirement 4.3,
 // task 3) ---------------------------------------------------------------------

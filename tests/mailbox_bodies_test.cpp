@@ -41,6 +41,8 @@ constexpr std::uint32_t sample_memory_mib = 4096;
 constexpr mb::DeviceRef nic{.slot = 2, .type = mb::DeviceType::nic_vf, .function = 0x0102};
 constexpr mb::DeviceRef blk{.slot = 4, .type = mb::DeviceType::blk_fn, .function = 1};
 constexpr mb::DeviceRef gpu{.slot = 6, .type = mb::DeviceType::gpu_vf, .function = 9};
+constexpr mb::DeviceRef drive{.slot = 9, .type = mb::DeviceType::nvme_drive, .function = 0};
+constexpr mb::DeviceRef drive2{.slot = 9, .type = mb::DeviceType::nvme_drive, .function = 1};
 
 // Body offsets used to corrupt one field at a time.
 constexpr std::size_t after_vm_id = 8;
@@ -52,7 +54,7 @@ constexpr std::size_t rsvd_in_tail = 7;
 
 constexpr std::byte zero{0};
 constexpr std::byte nonzero{1};
-constexpr std::byte bad_device_type{5};
+constexpr std::byte bad_device_type{6};
 constexpr std::byte wait_policy{3};  // DETACH_VOLUME only
 constexpr std::byte bad_policy{4};
 constexpr std::uint8_t too_long_timeout = 0x59;  // low byte of 601 (0x0259)
@@ -153,6 +155,24 @@ auto provisioned() -> mb::Provisioned {
     return p;
 }
 
+auto direct_sanitized() -> mb::DriveSanitized {
+    return {.service = mb::sanitized_direct_drive,
+            .slot = drive.slot,
+            .result = mb::SanitizeResult::ok,
+            .action = 4,
+            .serial = mb::drive_serial_field("S1")};
+}
+
+auto direct_drive_event() -> mb::DirectDriveEvent {
+    return {.slot = drive.slot,
+            .state = mb::DirectDriveState::in_use,
+            .function = 1,
+            .size_bytes = 3'840'755'982'336,
+            .serial = mb::drive_text_field<mb::drive_serial_size>("S1"),
+            .firmware = mb::drive_text_field<mb::drive_firmware_size>("1.2.3"),
+            .model = mb::drive_text_field<mb::drive_model_size>("Model\x01 X")};
+}
+
 auto every_body() -> std::vector<mb::Body> {
     mb::Response with_payload;
     with_payload.in_reply_to = sample_seq;
@@ -221,6 +241,14 @@ auto every_body() -> std::vector<mb::Body> {
         mb::ScrubDone{.device = gpu, .result = mb::ScrubResult::ok},
         mb::BootReleased{.boot_epoch = 0x0102030405060708},
         provisioned(),
+        // storage-vm-nvme Requirement 20: direct drives.
+        mb::CreateVm{.vm_id = vm_a,
+                     .vcpus = sample_vcpus,
+                     .memory_mib = sample_memory_mib,
+                     .drives = {drive, drive2}},
+        mb::DeviceReleased{.vm_id = vm_a, .device = drive, .reset = mb::ResetResult::ok},
+        direct_sanitized(),
+        direct_drive_event(),
     };
 }
 
@@ -637,4 +665,68 @@ BOOST_AUTO_TEST_CASE(vm_census_body_and_pages, *boost::unit_test::timeout(unit_t
                 .key_id = mb::no_key_id};
     std::ranges::copy(rb, r.body.begin());
     BOOST_TEST(mb::decode_body(r).has_value());
+}
+
+// storage-vm-nvme Requirement 20.2: only CREATE_VM names a direct drive,
+// each once, at most max_vm_direct_drives; ATTACH and DETACH refuse it.
+BOOST_AUTO_TEST_CASE(direct_drives_come_only_with_create_vm,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto rejects = [](const mb::Body& body) {
+        BOOST_TEST(
+            (decode_error(mb::type_of(body), mb::encode_body(body)) == BodyError::invalid_field));
+    };
+    rejects(mb::AttachDevice{.vm_id = vm_a, .device = drive});
+    rejects(mb::DetachDevice{.vm_id = vm_a, .device = drive, .timeout_s = timeout_s});
+    rejects(mb::AttachVolume{.volume_id = volume, .vm_id = vm_a, .device = drive});
+    rejects(mb::ScrubDone{.device = drive});
+    const mb::CreateVm base{.vm_id = vm_a, .vcpus = sample_vcpus, .memory_mib = sample_memory_mib};
+    auto twice = base;
+    twice.drives = {drive, drive};
+    rejects(twice);
+    auto nic_drive = base;
+    nic_drive.drives = {nic};
+    rejects(nic_drive);
+    auto many = base;
+    for (std::uint16_t f = 0; f <= mb::max_vm_direct_drives; ++f) {
+        many.drives.push_back({.slot = drive.slot, .type = drive.type, .function = f});
+    }
+    rejects(many);
+    many.drives.pop_back();
+    BOOST_TEST(mb::decode_body(message(many)).has_value());
+
+    // The old 16-byte body (count 0) still decodes, and the count must
+    // match the length.
+    const auto old = mb::encode_body(base);
+    BOOST_TEST(old.size() == 16U);
+    BOOST_TEST(
+        (std::get<mb::CreateVm>(*mb::decode_body(message(mb::Type::create_vm, old))) == base));
+    auto one = base;
+    one.drives = {drive};
+    auto bytes = mb::encode_body(one);
+    BOOST_TEST(bytes.size() == 20U);
+    bytes[15] = std::byte{2};  // says two, carries one
+    BOOST_TEST((decode_error(mb::Type::create_vm, bytes) == BodyError::wrong_length));
+    bytes.resize(18);
+    BOOST_TEST((decode_error(mb::Type::create_vm, bytes) == BodyError::wrong_length));
+}
+
+BOOST_AUTO_TEST_CASE(direct_drive_events, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    // A service VM's DRIVE_SANITIZED has no slot; a direct drive's has.
+    auto service = direct_sanitized();
+    service.service = 1;  // khold
+    expect_invalid(service, 3, nonzero);
+    service.slot = 0;
+    BOOST_TEST(mb::decode_body(message(service)).has_value());
+    // DIRECT_DRIVE: a known state, a zero reserved word, printable text.
+    const auto e = direct_drive_event();
+    BOOST_TEST(mb::encode_body(e).size() == mb::direct_drive_event_len);
+    BOOST_TEST(!mb::is_command(mb::Type::direct_drive));
+    expect_invalid(e, 1, zero);
+    expect_invalid(e, 1, std::byte{5});
+    expect_invalid(e, 4, nonzero);
+    expect_invalid(e, 16, zero);                                     // serial
+    expect_invalid(e, 16 + mb::drive_serial_size, std::byte{0x7F});  // firmware
+    expect_invalid(e, mb::direct_drive_event_len - 1, zero);         // model
+    // A non-printable in the text is '?' in the field.
+    BOOST_TEST((e.model[5] == std::byte{'?'}));
 }

@@ -174,6 +174,28 @@ BOOST_AUTO_TEST_CASE(a_storage_host_reports_its_service_vms_but_not_as_hardware)
     BOOST_TEST(card.current().service_vms == 0U);
 }
 
+// storage-vm-nvme Requirement 20.4: a host with direct drives says so in
+// block_interfaces, which is the image's, not the hardware's.
+BOOST_AUTO_TEST_CASE(a_host_with_direct_drives_offers_them) {
+    auto h = helm_identity();
+    h.profile = proto::Profile::kvm;
+    helm::HardwareIdentityTracker t{server, h, nullptr};
+    BOOST_TEST(t.current().block_interfaces == 0U);
+    BOOST_TEST(t.poll(true).has_value());  // the baseline, with none
+    t.set_direct_drive(9, 0);
+    t.set_direct_drive(9, 1);
+    t.set_direct_drive(9, 0);
+    const auto update = t.poll(true);
+    BOOST_REQUIRE(update.has_value());
+    BOOST_TEST(update->report.block_interfaces ==
+               (proto::block_interface_bit(proto::GuestBlockInterface::virtio_blk) |
+                proto::block_interface_bit(proto::GuestBlockInterface::direct_drive)));
+    BOOST_TEST(!update->changed);
+    BOOST_TEST(proto::encode_report({.server_id = server, .report_seq = 1, .body = update->report})
+                   .has_value());
+    BOOST_TEST(!t.poll(true).has_value());
+}
+
 BOOST_AUTO_TEST_CASE(a_report_is_sent_first_and_then_only_on_change) {
     helm::HardwareIdentityTracker t{server, helm_identity(), nullptr};
     t.set_slot(1, oar::Role::blk, board("BLK-1"));

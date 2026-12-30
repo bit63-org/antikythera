@@ -13,6 +13,7 @@
 #include <charconv>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <system_error>
 
@@ -92,6 +93,9 @@ auto device_type(std::string_view s) -> std::optional<mb::DeviceType> {
     }
     if (s == "gpu_vf") {
         return mb::DeviceType::gpu_vf;
+    }
+    if (s == "nvme_drive") {
+        return mb::DeviceType::nvme_drive;
     }
     return std::nullopt;
 }
@@ -224,6 +228,8 @@ auto to_string(mb::DeviceType t) noexcept -> const char* {
             return "gpu_whole";
         case mb::DeviceType::gpu_vf:
             return "gpu_vf";
+        case mb::DeviceType::nvme_drive:
+            return "nvme_drive";
     }
     return "unknown";
 }
@@ -274,6 +280,76 @@ auto check_bluefield2_storage_vms(const HostConfig& cfg, std::vector<StorageVmRu
 
 }  // namespace
 
+namespace {
+
+// One slot or direct-drive line. A slot may span several ports, one line
+// each, when every line names the same kind of function.
+auto add_slot_rule(HostConfig& cfg, unsigned slot, std::string_view port, mb::DeviceType type,
+                   PciId id) -> std::expected<void, std::string> {
+    for (const auto& s : cfg.slots) {
+        if (s.slot == slot && (s.type != type || s.id != id)) {
+            return std::unexpected("a slot's lines name different functions");
+        }
+        if (s.port == port) {
+            return std::unexpected("port listed twice");
+        }
+    }
+    cfg.slots.push_back(SlotRule{.slot = static_cast<std::uint8_t>(slot),
+                                 .port = std::string{port},
+                                 .type = type,
+                                 .id = id});
+    return {};
+}
+
+// A direct drive is no other part's function (storage-vm-nvme Requirement
+// 20.1): its port names none of the storage VMs' or service VMs'
+// functions nor the kvm profile's own. The functions found below the
+// port are checked against them again once discovered
+// (check_direct_drives).
+auto direct_drive_functions(const HostConfig& cfg) -> std::set<std::string> {
+    std::set<std::string> taken;
+    const auto add_vms = [&](const std::vector<StorageVmRule>& vms) {
+        for (const auto& v : vms) {
+            taken.insert(v.drives.begin(), v.drives.end());
+            if (v.net.kind == StorageNetKind::pci) {
+                taken.insert(v.net.bdf);
+            }
+        }
+    };
+    add_vms(cfg.storage_vms);
+    if (cfg.kvm) {
+        add_vms(cfg.kvm->storage_vms);
+        taken.insert(cfg.kvm->helm_disk);
+        if (cfg.kvm->control_port.kind == ControlPortKind::pci) {
+            taken.insert(cfg.kvm->control_port.bdf);
+        }
+        for (const auto& b : cfg.kvm->boards) {
+            if (!b.uplink_bdf.empty()) {
+                taken.insert(b.uplink_bdf);
+            }
+        }
+        const auto& s = cfg.kvm->service_vms;
+        taken.insert(s.drives.begin(), s.drives.end());
+        taken.insert(s.ports.begin(), s.ports.end());
+        taken.insert(s.vf_parents.begin(), s.vf_parents.end());
+    }
+    return taken;
+}
+
+}  // namespace
+
+auto check_direct_drives(const HostConfig& cfg, const HostDiscovery& found)
+    -> std::expected<void, std::string> {
+    const auto taken = direct_drive_functions(cfg);
+    for (const auto& f : found.functions) {
+        if (f.ref.type == mb::DeviceType::nvme_drive &&
+            (taken.contains(f.bdf) || f.bdf == found.mailbox_bdf)) {
+            return std::unexpected("direct drive " + f.bdf + " is also another part's function");
+        }
+    }
+    return {};
+}
+
 auto parse_host_config(std::string_view text) -> std::expected<HostConfig, ParseFailure> {
     HostConfig cfg;
 #if AK_CARDLESS_HOSTS
@@ -322,24 +398,43 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
                 if (!type) {
                     return bad(n, "unknown function type");
                 }
+                if (*type == mb::DeviceType::nvme_drive) {
+                    return bad(n, "a direct drive takes a direct-drive line");
+                }
                 if (!id) {
                     return bad(n, "bad PCI ID");
                 }
-                for (const auto& s : cfg.slots) {
-                    // A slot may span several ports, one line each, when
-                    // every line names the same kind of function.
-                    if (s.slot == *slot && (s.type != *type || s.id != *id)) {
-                        return bad(n, "a slot's lines name different functions");
-                    }
-                    if (s.port == w[3]) {
-                        return bad(n, "port listed twice");
-                    }
+                if (auto a = add_slot_rule(cfg, *slot, w[3], *type, *id); !a) {
+                    return bad(n, std::move(a.error()));
                 }
-                cfg.slots.push_back(SlotRule{.slot = static_cast<std::uint8_t>(*slot),
-                                             .port = std::string{w[3]},
-                                             .type = *type,
-                                             .id = *id});
                 return {};
+            }
+            if (w[0] == "direct-drive") {
+#if AK_DIRECT_DRIVES
+                // storage-vm-nvme Requirement 20.1: a slot line whose
+                // functions are whole NVMe drives for CREATE_VM alone.
+                if (w.size() != 6 || w[2] != "port" || w[4] != "id") {
+                    return bad(n, "direct-drive <n> port <bdf> id <vendor>:<device>");
+                }
+                const auto slot = decimal<unsigned>(w[1], 0xFE);
+                const auto id = parse_pci_id(w[5]);
+                if (!slot) {
+                    return bad(n, "bad slot number");
+                }
+                if (!valid_bdf(w[3])) {
+                    return bad(n, "bad port address");
+                }
+                if (!id) {
+                    return bad(n, "bad PCI ID");
+                }
+                if (auto a = add_slot_rule(cfg, *slot, w[3], mb::DeviceType::nvme_drive, *id); !a) {
+                    return bad(n, std::move(a.error()));
+                }
+                return {};
+#else
+                // cardless-host-option Requirement 6.2.
+                return bad(n, "direct-drive: " + std::string{direct_drives_off});
+#endif
             }
             if (w[0] == "sriov") {
                 if (w.size() != 7 || w[1] != "port" || w[3] != "pf" || w[5] != "vfs") {
@@ -476,6 +571,16 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
     }
     if (!have_server_id) {
         return std::unexpected(ParseFailure{.line = 0, .reason = "no server-id line"});
+    }
+    // storage-vm-nvme Requirement 20.1: a direct drive's port is no other
+    // part's function.
+    if (const auto taken = direct_drive_functions(cfg); !taken.empty()) {
+        for (const auto& s : cfg.slots) {
+            if (s.type == mb::DeviceType::nvme_drive && taken.contains(s.port)) {
+                return std::unexpected(ParseFailure{
+                    .line = 0, .reason = "a direct-drive port is also another part's function"});
+            }
+        }
     }
     // A PF is never handed out (Requirement 5.3), so no slot below the same
     // port may claim functions with its ID.

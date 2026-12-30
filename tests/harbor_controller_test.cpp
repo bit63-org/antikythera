@@ -168,6 +168,20 @@ BOOST_AUTO_TEST_CASE(boot_images_verify_under_both_keys) {
                    .has_value());
     BOOST_TEST(
         !v.verify(proto::boot_image_signed_bytes(*frame), decoded->signature, 1).has_value());
+    BOOST_TEST(!decoded->profile_sha256.has_value());
+
+    // With a model profile (boot-image's PROFILE): boot_image v2, the
+    // profile's digest under the assignment's signature.
+    b.profile_sha256 = proto::ImageDigest{};
+    b.profile_sha256->fill(std::byte{0x3c});
+    auto v2 = s.boot_image(b);
+    BOOST_REQUIRE(v2.has_value());
+    BOOST_TEST(v2->size() == proto::boot_image_profile_size);
+    auto with_profile = proto::decode_boot_image(*v2);
+    BOOST_REQUIRE(with_profile.has_value());
+    BOOST_TEST((with_profile->profile_sha256 == b.profile_sha256));
+    BOOST_TEST(
+        v.verify(proto::boot_image_signed_bytes(*v2), with_profile->signature, 2).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(loads_a_pem_key_and_refuses_other_kinds) {
@@ -756,8 +770,15 @@ BOOST_AUTO_TEST_CASE(boot_images_parse) {
     BOOST_TEST(parse_error("boot-image 0 1 f").find("non-zero") != std::string::npos);
     BOOST_TEST(parse_error("boot-image 1 0 f").find("non-zero") != std::string::npos);
     BOOST_TEST((b.kind == proto::HostImageKind::hull));
+    BOOST_TEST(b.profile.empty());
+    auto p = action("boot-image 4 1 /tmp/hull.efi /tmp/model.akmp");
+    BOOST_TEST(std::get<harbor::SendBootImage>(p).profile == "/tmp/model.akmp");
+    BOOST_TEST(parse_error("boot-image 4 1 a b c").find("[PROFILE]") != std::string::npos);
     auto c = action("card-image 2 5 /tmp/card.img");
     BOOST_TEST((std::get<harbor::SendBootImage>(c).kind == proto::HostImageKind::card));
+    // A card image names no model profile (boot_image v2 is hull's only).
+    BOOST_TEST(parse_error("card-image 2 5 /tmp/card.img /tmp/p").find("FILE") !=
+               std::string::npos);
     BOOST_TEST(std::get<harbor::SendBootImage>(c).path == "/tmp/card.img");
     BOOST_TEST(parse_error("card-image 0 1 f").find("card-image: assignment") != std::string::npos);
 }

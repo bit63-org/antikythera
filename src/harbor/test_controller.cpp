@@ -2136,9 +2136,11 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
     if (verb == "boot-image" || verb == "card-image") {
         const auto kind =
             verb == "boot-image" ? proto::HostImageKind::hull : proto::HostImageKind::card;
-        if (args.size() != 3) {
+        const bool hull = kind == proto::HostImageKind::hull;
+        if (args.size() != 3 && (!hull || args.size() != 4)) {
             return std::unexpected(std::string{verb} +
-                                   ": want ASSIGNMENT_VERSION IMAGE_VERSION FILE");
+                                   (hull ? ": want ASSIGNMENT_VERSION IMAGE_VERSION FILE [PROFILE]"
+                                         : ": want ASSIGNMENT_VERSION IMAGE_VERSION FILE"));
         }
         auto assignment = number<std::uint64_t>(args[0], "assignment version");
         auto image = number<std::uint64_t>(args[1], "image version");
@@ -2151,10 +2153,12 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
             return std::unexpected(image ? std::string{verb} + ": image version must be non-zero"
                                          : image.error());
         }
-        return std::optional<Action>{SendBootImage{.assignment_version = *assignment,
-                                                   .image_version = *image,
-                                                   .path = std::string{args[2]},
-                                                   .kind = kind}};
+        return std::optional<Action>{
+            SendBootImage{.assignment_version = *assignment,
+                          .image_version = *image,
+                          .path = std::string{args[2]},
+                          .kind = kind,
+                          .profile = args.size() == 4 ? std::string{args[3]} : std::string{}}};
     }
     if (verb == "power-policy") {
         if (args.size() != 2 && args.size() != 3) {
@@ -2953,6 +2957,12 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                                              .digest = {},
                                              .signature = {}},
                                    .signature = {}};
+                if (!a.profile.empty()) {
+                    b.profile_sha256 = sha256_of_file(a.profile);
+                    if (!b.profile_sha256) {
+                        return std::unexpected("boot-image: cannot read " + a.profile);
+                    }
+                }
                 unsigned len = 0;
                 static_cast<void>(
                     EVP_Digest(image.data(), image.size(),

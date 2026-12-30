@@ -86,10 +86,14 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
   - HTTP Boot writers refuse a profile (`no_profile_carrier`) until
     task 7. kvm hosts get their frame from the helm guest (AK #366,
     behind the cardless option), so the helm disk slot is unchanged.
-- [ ] 6. kvm hosts: the helm guest's per-model `helm.conf` lines move
+- [x] 6. kvm hosts: the helm guest's per-model `helm.conf` lines move
   to the profile's helm section, which hull passes each guest as an
   initrd file; the guest image builds without them.
   _Requirements: 4.4_
+  - The section is `slot` lines only and only for a `profile kvm`
+    model; see the design's "As built (task 6)". Unit-tested end to end
+    (profile tools, initrd, helm merge); harbor's kvm case still boots
+    a baked image, so no harbor case boots a kvm profile yet.
 - [x] 7. HTTP Boot: PROVISION_CHUNK (STANDING_CHUNK rules) carrying the
   partition content after the provision answer; hull-init fetches,
   measures and checks it; HTTP-booted hosts can then have service VMs.

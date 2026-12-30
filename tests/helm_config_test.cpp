@@ -404,6 +404,44 @@ BOOST_AUTO_TEST_CASE(kvm_profile_refuses_what_drives_a_host) {
     BOOST_TEST(contains(error_of(base + "slot 2 vsock:1025 0x08 0x11 8 10\n"),
                         "a vsock slot without profile kvm"));
 }
+
+// host-model-profiles task 6: a helm guest's model lines, from the model
+// profile's helm section, join the image's generic helm.conf.
+BOOST_AUTO_TEST_CASE(a_helm_guest_takes_its_slots_from_the_model_section) {
+    const std::string image = kvm_base + "mailbox-vsock 1024\n";
+    const std::string model = "# harbor-kvm\nslot 1 vsock:1057 8 20 10 30\n\n";
+    const auto c = helm::parse_helm_config(image, model);
+    BOOST_REQUIRE_MESSAGE(c.has_value(), c.error());
+    BOOST_TEST(c->slots.size() == 1U);
+    BOOST_TEST((c->slots.at(1).vsock_port == std::optional<std::uint32_t>{1057}));
+    BOOST_TEST(c->server_id == server_id);
+    BOOST_TEST(helm::check_helm_model_section(model).has_value());
+    BOOST_TEST(helm::check_helm_model_section("").has_value());
+
+    // Only slot lines are the model's: the fleet's and the host's stay in
+    // the image.
+    for (const auto* line :
+         {"server-id 8\n", "controller 10.9.9.9:7443\n", "key /tmp/k.pem\n", "profile kvm\n"}) {
+        const auto bad = helm::check_helm_model_section(line);
+        BOOST_REQUIRE(!bad.has_value());
+        BOOST_TEST(bad.error().starts_with("line 1: "));
+        BOOST_TEST(contains(bad.error(), "not a model line"));
+        const auto merged = helm::parse_helm_config(image, line);
+        BOOST_REQUIRE(!merged.has_value());
+        BOOST_TEST(contains(merged.error(), "not a model line"));
+    }
+    // A malformed slot, and one the image already has, are the model's.
+    const auto malformed = helm::check_helm_model_section("slot 1 vsock:1057 8\n");
+    BOOST_REQUIRE(!malformed.has_value());
+    BOOST_TEST(malformed.error().starts_with("line 1: "));
+    const auto twice = helm::parse_helm_config(image + "slot 1 vsock:1025 0x08 0x10 8 9\n",
+                                               "slot 1 vsock:1057 8 20 10 30\n");
+    BOOST_REQUIRE(!twice.has_value());
+    BOOST_TEST(contains(twice.error(), "model section line 1: duplicate slot 1"));
+    // The merged file is still checked whole: a vsock port the image's
+    // mailbox already uses.
+    BOOST_TEST(!helm::parse_helm_config(image, "slot 2 vsock:1024 8 20 10 30\n").has_value());
+}
 #endif  // AK_CARDLESS_HOSTS
 
 // server-provisioning Requirement 2: helm enrolls itself.

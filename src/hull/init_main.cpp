@@ -370,7 +370,8 @@ auto measure_content(std::span<const std::byte> content, const Options& opt) -> 
 // fetched over (task 7: an HTTP-booted host).
 struct AllowList {
     HostConfig config;
-    fs::path file;  // the hull.conf the agent reads on kvm
+    fs::path file;          // the hull.conf the agent reads on kvm
+    fs::path helm_model{};  // the profile's helm section, for the helm guests (kvm)
     std::optional<ak::proto::Provisioning> provisioning;
     std::vector<std::byte> frame;
     std::optional<FoundMailbox> mailbox{};
@@ -392,6 +393,7 @@ auto load_allow_list(const Options& opt) -> AllowList {
         }
         return {.config = std::move(*config),
                 .file = opt.config,
+                .helm_model = {},
                 .provisioning = {},
                 .frame = {},
                 .mailbox = {},
@@ -471,18 +473,31 @@ auto load_allow_list(const Options& opt) -> AllowList {
             (mailbox ? "mailbox` (the frame came over the mailbox)"
                      : "partition` (the frame came from the ak-provisioning partition)"));
     }
+    // The helm guests' model lines (task 6): only a kvm host has helm
+    // guests to give them to.
+    if (!profile.helm.empty() && !config->kvm) {
+        die("model profile " + profile.model +
+            ": a helm section is only for a profile kvm model's helm guests");
+    }
     fs::create_directories(opt.run_dir, ec);
-    const auto file = opt.run_dir / "hull.conf";
-    {
-        std::ofstream out{file, std::ios::trunc};
-        out << profile.hull;
+    const auto write = [](const fs::path& path, const std::string& text) {
+        std::ofstream out{path, std::ios::trunc};
+        out << text;
         out.flush();
         if (!out) {
-            die("cannot write " + file.string());
+            die("cannot write " + path.string());
         }
+    };
+    const auto file = opt.run_dir / "hull.conf";
+    write(file, profile.hull);
+    fs::path helm_model;
+    if (!profile.helm.empty()) {
+        helm_model = opt.run_dir / "helm-model.conf";
+        write(helm_model, profile.helm);
     }
     return {.config = std::move(*config),
             .file = file,
+            .helm_model = std::move(helm_model),
             .provisioning = std::move(p),
             .frame = std::move(frame),
             .mailbox = std::move(mailbox),
@@ -914,6 +929,9 @@ auto main(int argc, char** argv) -> int {
     if (config->kvm) {
         // The agent reads the kvm lines itself, from the same file.
         args.insert(args.end(), {"--hull-conf", allow_list.file.string()});
+        if (!allow_list.helm_model.empty()) {
+            args.insert(args.end(), {"--helm-model", allow_list.helm_model.string()});
+        }
     } else {
         args.insert(args.end(),
                     {"--mailbox", found->mailbox_bdf, "--mailbox-transport", transport});

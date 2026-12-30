@@ -378,6 +378,29 @@ struct HelmConfig {
 [[nodiscard]] auto parse_helm_config(std::string_view text)
     -> std::expected<HelmConfig, std::string>;
 
+// A kvm host's helm guest: the image's generic helm.conf, then the
+// model's lines from the model profile's helm section, which hull hands
+// every guest as /etc/ak/helm.conf.d/model.conf (host-model-profiles
+// task 6). A model line is a `slot` line: the guest's sidebands to the
+// model's boards and service VMs. The fleet's and the host's directives
+// (server-id, controller, keys, certificates) stay in the image, so a
+// profile can neither move a guest to another controller nor take its
+// keys. Errors in the model's lines say "model section line N: ...".
+[[nodiscard]] auto parse_helm_config(std::string_view text, std::string_view model)
+    -> std::expected<HelmConfig, std::string>;
+
+// The model section's own check, as ak-model-profile and ak-image-sign
+// run it before a profile is signed: only slot lines, each well formed,
+// no slot twice. Whether a slot also appears in the image's helm.conf
+// is only known when the guest merges the two. Errors say "line N: ...",
+// N counted in the section.
+[[nodiscard]] auto check_helm_model_section(std::string_view model)
+    -> std::expected<void, std::string>;
+
+// Where a helm guest finds the model section hull gives it, relative to
+// its --config file's directory.
+inline constexpr std::string_view helm_model_section_path = "helm.conf.d/model.conf";
+
 // The card tool command that gives emulated virtio-net PF `pf` the
 // mailbox MAC (mailbox-virtnet).
 [[nodiscard]] auto mailbox_mac_command(std::uint32_t pf) -> std::vector<std::string>;

@@ -203,6 +203,26 @@ service VM its frame, so the guest image is one image. hull has already
 checked the section (it is part of the profile the frame names), so the
 guest gets nothing hull's own measurement does not cover.
 
+### As built (task 6)
+
+- The helm section is `slot` lines only (`helm::check_helm_model_section`,
+  run by `ak-model-profile` and `ak-image-sign`): a model's sidebands to
+  its boards and service VMs. The fleet's and the host's directives
+  (server-id, controller, keys, certificates) stay in the image's
+  `helm.conf`, so a profile cannot point a guest at another controller.
+  A helm section is refused unless the hull section is `profile kvm`.
+- hull-init writes the section to `<run-dir>/helm-model.conf` and passes
+  it to the agent (`--helm-model`), which makes `<run-dir>/helm-guest-
+  initrd` (`etc/ak/helm.conf.d/model.conf`, 0444) and gives it every
+  helm guest as Cloud Hypervisor's initramfs beside the image's kernel.
+  The kernel unpacks it over the image's built-in root.
+- ak-helm reads `<config dir>/helm.conf.d/model.conf` when it exists and
+  parses it after `helm.conf` (`parse_helm_config(text, model)`); a slot
+  in both is refused, and the merged file is checked whole.
+- Only the partition path carries a profile on kvm. A host that takes
+  its frame from the helm guest (hull task 13c) has no profile: hull.conf
+  is read before that frame, as before.
+
 ## Card
 
 `ak-card-init` reads `/etc/ak-card/init.conf` from the card image, with

@@ -191,6 +191,7 @@ struct Options {
     bool vmm_stderr{false};
     std::optional<std::uint32_t> cell_id;
     fs::path hull_conf;     // kvm
+    fs::path helm_model;    // kvm: the model profile's helm section (hull-init's copy)
     fs::path storage_conf;  // bluefield2 with storage VMs
     BoardLaunchConfig boards;
     fs::path storage_relay{"/usr/sbin/ak-storage-relay"};  // kvm with storage VMs
@@ -271,6 +272,8 @@ auto parse_args(int argc, char** argv) -> Options {
             o.sysfs = value();
         } else if (a == "--hull-conf") {
             o.hull_conf = value();
+        } else if (a == "--helm-model") {
+            o.helm_model = value();
         } else if (a == "--storage-conf") {
             o.storage_conf = value();
         } else if (a == "--board-dir") {
@@ -316,6 +319,9 @@ auto parse_args(int argc, char** argv) -> Options {
     }
     if (!o.provisioning_frame.empty() && o.hull_conf.empty()) {
         die("--provisioning-frame goes with --hull-conf");
+    }
+    if (!o.helm_model.empty() && o.hull_conf.empty()) {
+        die("--helm-model goes with --hull-conf");
     }
     if (!o.storage_conf.empty() && (!o.hull_conf.empty() || (!o.ethernet && !o.packet))) {
         die("--storage-conf goes with --mailbox-transport ethernet or packet (kvm's storage VMs "
@@ -710,10 +716,31 @@ auto take_helm_frame(const Options& opt, const KvmConfig& kvm, std::span<const s
     tenant_launch.cgroup_parent_fd = cgroup_parent;
     tenant_launch.stderr_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
     tenant_launch.stdout_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
-    // The helm group: the image as each guest's kernel.
-    const BootPayload helm_payload{
+    // The helm group: the image as each guest's kernel, and with a model
+    // profile its helm section as an initrd (host-model-profiles task 6),
+    // which the guest's kernel unpacks over the image's own root, so the
+    // guest finds it at /etc/ak/helm.conf.d/model.conf beside the image's
+    // generic helm.conf. hull-init checked it with the profile.
+    BootPayload helm_payload{
         .firmware = {}, .kernel = kvm.helm.image, .cmdline = {}, .initramfs = {}};
     VmmLaunchConfig helm_launch = tenant_launch;
+    if (!opt.helm_model.empty()) {
+        const auto text = slurp(opt.helm_model);
+        const auto bytes = std::as_bytes(std::span{text});
+        const auto initrd = opt.run_dir / "helm-guest-initrd";
+        const auto archive = helm_guest_initrd(bytes);
+        std::ofstream out{initrd, std::ios::binary | std::ios::trunc};
+        out.write(reinterpret_cast<const char*>(archive.data()),
+                  static_cast<std::streamsize>(archive.size()));
+        out.close();
+        if (!out || ::chmod(initrd.c_str(), 0644) != 0) {
+            die("cannot write " + initrd.string());
+        }
+        helm_payload.initramfs = initrd;
+        helm_launch.extra_paths.push_back({.path = initrd, .access = PathAccess::read_only});
+        say("helm guests: the model profile's helm section as their initrd (" +
+            std::to_string(text.size()) + " bytes)");
+    }
     helm_launch.mems = "0";
     helm_launch.payload = helm_payload;
     // --vmm-stderr (a debug image): each helm guest's serial console too

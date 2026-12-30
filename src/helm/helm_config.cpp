@@ -799,19 +799,57 @@ private:
 
 }  // namespace
 
-auto parse_helm_config(std::string_view text) -> std::expected<HelmConfig, std::string> {
-    Parser parser;
+namespace {
+
+// Each line of `text` through `parser`, an error prefixed with `where`.
+auto feed(Parser& parser, std::string_view text, std::string_view where, bool model)
+    -> std::expected<void, std::string> {
     std::size_t number = 0;
     while (!text.empty()) {
         ++number;
         const auto nl = text.find('\n');
         const auto line = text.substr(0, nl);
         text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
+        if (model) {
+            const auto w = split(line);
+            if (!w.empty() && w[0] != "slot") {
+                return std::unexpected(std::string{where} + "line " + std::to_string(number) +
+                                       ": '" + std::string{w[0]} +
+                                       "' is not a model line (only slot)");
+            }
+        }
         if (auto ok = parser.line(number, line); !ok) {
-            return std::unexpected(ok.error());
+            return std::unexpected(std::string{where} + ok.error());
         }
     }
+    return {};
+}
+
+}  // namespace
+
+auto parse_helm_config(std::string_view text) -> std::expected<HelmConfig, std::string> {
+    Parser parser;
+    if (auto ok = feed(parser, text, {}, false); !ok) {
+        return std::unexpected(ok.error());
+    }
     return parser.finish();
+}
+
+auto parse_helm_config(std::string_view text, std::string_view model)
+    -> std::expected<HelmConfig, std::string> {
+    Parser parser;
+    if (auto ok = feed(parser, text, {}, false); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (auto ok = feed(parser, model, "model section ", true); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return parser.finish();
+}
+
+auto check_helm_model_section(std::string_view model) -> std::expected<void, std::string> {
+    Parser parser;
+    return feed(parser, model, {}, true);
 }
 
 auto mailbox_mac_command(std::uint32_t pf) -> std::vector<std::string> {

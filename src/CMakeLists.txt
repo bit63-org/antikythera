@@ -197,6 +197,7 @@ add_library(ak_helm
   helm/boot_function.cpp
   helm/card_checks.cpp
   helm/card_placement.cpp
+  helm/service_vm_layout_keeper.cpp
   helm/card_slots.cpp
   helm/card_status.cpp
   helm/efi_vars.cpp
@@ -269,6 +270,7 @@ if(AK_CARDLESS_HOSTS)
   add_library(ak_helm_kvm
     helm/helm_disk.cpp
     helm/helm_disk_boot.cpp
+    helm/kvm_provisioning.cpp
     helm/vsock_link.cpp
     helm/vsock_binding.cpp)
   add_library(ak::helm_kvm ALIAS ak_helm_kvm)

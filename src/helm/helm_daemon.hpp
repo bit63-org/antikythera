@@ -220,6 +220,7 @@
 #include "helm/audit_log.hpp"
 #include "helm/card_checks.hpp"
 #include "helm/card_placement.hpp"
+#include "helm/service_vm_layout_keeper.hpp"
 #include "helm/card_slots.hpp"
 #include "helm/card_status.hpp"
 #include "helm/command_router.hpp"
@@ -523,6 +524,13 @@ struct DaemonConfig {
     // the newest and sets this card's part for its next boot. Null: they
     // are refused and counted. Not owned.
     CardPlacementKeeper* card_placement{nullptr};
+    // service_vm_layout records (hull-host-agent task 13b) go to
+    // service_layouts, which keeps the newest for the next host boot's
+    // frame. Null: they are refused and counted. Not owned.
+    ServiceVmLayoutKeeper* service_layouts{nullptr};
+    // Called on every pass of the loop, on its thread (kvm: the
+    // KvmProvisioner's step). Empty: nothing.
+    std::function<void()> on_loop{};
     const HostFirmwarePolicy* firmware_policy{nullptr};
     bool firmware_apply_open{false};
     // Empty: steady_clock::now.
@@ -636,6 +644,8 @@ struct DaemonStats {
     std::uint64_t card_watchdog_failures{0};   // pets the watchdog refused
     std::uint64_t card_placements{0};          // kept for the next card boot
     std::uint64_t card_placements_refused{0};  // stale, unverified, another card's
+    std::uint64_t service_layouts{0};          // kept for the next host boot's frame
+    std::uint64_t service_layouts_refused{0};  // stale, unverified, or no keeper
     // kvm's helm disk (task 5b).
     std::uint64_t helm_disk_images{0};          // a pair written, re-armed, or already running
     std::uint64_t helm_disk_images_refused{0};  // refused by a keeper or the updater
@@ -834,6 +844,8 @@ public:
         -> void override;
     auto on_card_placement(const proto::CardPlacement& placement, std::span<const std::byte> frame)
         -> void override;
+    auto on_service_vm_layout(const proto::ServiceVmLayout& layout,
+                              std::span<const std::byte> frame) -> void override;
     auto on_host_firmware_apply(const proto::HostFirmwareApply& order,
                                 std::span<const std::byte> frame) -> void override;
     auto on_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
@@ -992,6 +1004,10 @@ private:
         proto::CardPlacement placement;
         std::vector<std::byte> frame;
     };
+    struct ServiceLayoutFrame {
+        proto::ServiceVmLayout layout;
+        std::vector<std::byte> frame;
+    };
     // How one slot's media sanitize stands.
     enum class SanitizeStep : std::uint8_t {
         pending,
@@ -1005,14 +1021,13 @@ private:
         std::optional<Clock::time_point> media_deadline;
         Clock::time_point next_media{};
     };
-    using Item =
-        std::variant<proto::Envelope, MapFrame, mailbox::Slot, ConfigFrame, OpFrame,
-                     proto::LeaseGrant, KeyFrame, proto::RoleCertificate, PeersFrame, ImageKeyFrame,
-                     VpcFrame, PolicyFrame, MembersFrame, MetadataFrame, LayoutFrame,
-                     proto::SelfTest, PowerPolicyFrame, StandingSetFrame, BootImageFrame,
-                     HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
-                     RevocationsFrame, SecurityFrame, CellKeyFrame, EdgeFrame, proto::FrameNotice,
-                     StreamFrame, EdgeGroupFrame, FirmwareApplyFrame, CardPlacementFrame>;
+    using Item = std::variant<
+        proto::Envelope, MapFrame, mailbox::Slot, ConfigFrame, OpFrame, proto::LeaseGrant, KeyFrame,
+        proto::RoleCertificate, PeersFrame, ImageKeyFrame, VpcFrame, PolicyFrame, MembersFrame,
+        MetadataFrame, LayoutFrame, proto::SelfTest, PowerPolicyFrame, StandingSetFrame,
+        BootImageFrame, HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
+        RevocationsFrame, SecurityFrame, CellKeyFrame, EdgeFrame, proto::FrameNotice, StreamFrame,
+        EdgeGroupFrame, FirmwareApplyFrame, CardPlacementFrame, ServiceLayoutFrame>;
     // Where a NIC with a kept record is plugged: its network role's slot
     // and function.
     struct MetadataHome {

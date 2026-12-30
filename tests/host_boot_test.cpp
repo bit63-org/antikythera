@@ -34,6 +34,7 @@
 #include "helm/image_cache.hpp"
 #include "helm/model_profile.hpp"
 #include "helm/sealed_store.hpp"
+#include "helm/service_vm_layout_keeper.hpp"
 #include "helm/store_anchor.hpp"
 #include "objstore/object_store.hpp"
 #include "proto/boot_image.hpp"
@@ -515,6 +516,34 @@ BOOST_FIXTURE_TEST_CASE(with_nothing_assigned_the_lkg_boots, Fixture) {
     BOOST_TEST(layer.gets == 0);
     // Each boot takes a new epoch.
     BOOST_TEST(boot().provisioning.boot_epoch == 2U);
+}
+
+// hull-host-agent task 13d: the frame carries the newest verified
+// service_vm_layout, so an HTTP-booted card host can run service VMs.
+BOOST_FIXTURE_TEST_CASE(the_frame_carries_the_service_vm_layout, Fixture) {
+    struct AcceptAll final : helm::RecordVerifier {
+        [[nodiscard]] auto verify(std::span<const std::byte> /*message*/,
+                                  std::span<const std::byte, proto::ed25519_signature_size> /*sig*/,
+                                  std::uint16_t /*key_id*/) const -> bool override {
+            return true;
+        }
+    };
+    const AcceptAll v;
+    helm::ServiceVmLayoutKeeper layouts{server, store.get(), &v};
+    booter->set_layout(&layouts);
+    make_lkg(image(1), 5);
+    BOOST_TEST(boot().provisioning.layout.empty());  // no record: no service VMs
+
+    const proto::ServiceVmLayout l{.key_id = 1,
+                                   .server_id = server,
+                                   .generation = 1,
+                                   .layout = "service-vm khold cpus 8-10 mem 8192M\n",
+                                   .signature = {}};
+    BOOST_REQUIRE(
+        (layouts.offer(l, proto::encode_service_vm_layout(l).value()) == PolicyVerdict::kept));
+    const auto b = boot();
+    BOOST_TEST(b.provisioning.layout == l.layout);
+    BOOST_TEST(provisioning.layout == l.layout);
 }
 
 // dpu-profiles task 1: hull learns its mailbox transport from the frame.

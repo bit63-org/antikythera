@@ -102,6 +102,9 @@
 #include "helm/secure_element.hpp"
 #include "helm/helm_disk.hpp"
 #include "helm/helm_disk_boot.hpp"
+#if AK_CARDLESS_HOSTS
+#include "helm/kvm_provisioning.hpp"
+#endif
 #include "helm/sideband_binding.hpp"
 #include "helm/sideband_port.hpp"
 #include "helm/vsock_binding.hpp"
@@ -181,6 +184,32 @@ auto stopped_before(const std::stop_token& stop, std::chrono::system_clock::time
     std::unique_lock lock{m};
     return cv.wait_until(lock, stop, until, [] { return false; }) || stop.stop_requested();
 }
+
+// A renewal wanted now (hull-host-agent task 13: on kvm, hull's
+// PROVISIONED says PCR 15 is final), which cuts the renewer's wait short.
+class RenewSignal {
+public:
+    auto request() -> void {
+        {
+            const std::scoped_lock lock{_m};
+            _wanted = true;
+        }
+        _cv.notify_all();
+    }
+    // Waits until `until`, a request, or a stop; true on a stop. A request
+    // is taken by the wait it ends.
+    auto wait(const std::stop_token& stop, std::chrono::system_clock::time_point until) -> bool {
+        std::unique_lock lock{_m};
+        (void)_cv.wait_until(lock, stop, until, [this] { return _wanted; });
+        _wanted = false;
+        return stop.stop_requested();
+    }
+
+private:
+    std::mutex _m;
+    std::condition_variable_any _cv;
+    bool _wanted{false};
+};
 
 // How long one enrollment request may take.
 constexpr auto enroll_timeout = std::chrono::seconds{30};
@@ -452,6 +481,20 @@ auto run(const helm::HelmConfig& cfg) -> int {
         std::println(stderr, "{}: no controller-keys: power policies and host_power are refused",
                      log_name);
     }
+#if AK_CARDLESS_HOSTS
+    // The host's service VM lines (hull-host-agent task 13b), written into
+    // every frame helm makes for the host: the card's boot function or
+    // HTTP Boot, or on kvm the frame hull asks the helm guest for. Service
+    // VMs are built only with CONFIG_AK_CARDLESS_HOSTS, so without it
+    // the record is refused and counted.
+    helm::ServiceVmLayoutKeeper service_layouts{cfg.server_id, store ? &*store : nullptr,
+                                                verifier.get()};
+    if (const auto v = service_layouts.load();
+        v != helm::PolicyVerdict::kept && v != helm::PolicyVerdict::none) {
+        std::println(stderr, "{}: stored service VM layout: {}", log_name, helm::to_string(v));
+    }
+    daemon_config.service_layouts = &service_layouts;
+#endif
     // The hull images in the sealed store (cold-start Requirement 2):
     // verified under the image signing keys, compiled in or configured.
     std::unique_ptr<ControllerRecordVerifier> image_verifier;
@@ -824,9 +867,13 @@ auto run(const helm::HelmConfig& cfg) -> int {
     const std::vector<helm::BootStore> card_stores = boot_stores;
     // The Ethernet mailbox (mailbox-link), created with the other mailbox
     // below; the boot callback renumbers its frames for each host boot.
+    RenewSignal renew_now;                          // a renewal wanted before it is due
     std::unique_ptr<helm::FrameLink> mailbox_link;  // PacketLink, or RedialLink on kvm
     std::unique_ptr<helm::Mailbox> link_mailbox;
     std::unique_ptr<helm::EthernetMailbox> ethernet_mailbox;
+#if AK_CARDLESS_HOSTS
+    std::optional<helm::KvmProvisioner> kvm_provisioner;  // kvm: hull's frame
+#endif
     std::optional<helm::HostBooter> host_booter;
     // HTTP Boot on the host port (dpu-profiles Requirement 4): the image
     // goes to the host's UEFI from helm instead of into a boot function.
@@ -873,6 +920,9 @@ auto run(const helm::HelmConfig& cfg) -> int {
             std::move(write), std::function<helm::HostBooter::Clock::time_point()>{},
             boot_stores.empty() ? helm::ProfileFetch{} : helm::profile_fetch(boot_stores));
         daemon_config.host_booter = &*host_booter;
+#if AK_CARDLESS_HOSTS
+        host_booter->set_layout(&service_layouts);
+#endif
         // Without a mailbox hull's agent cannot be heard, so a start
         // timeout would always fire: off unless configured. With one, the
         // default (cold-start Requirement 2.4) applies.
@@ -1378,6 +1428,42 @@ auto run(const helm::HelmConfig& cfg) -> int {
         ethernet_mailbox->enable_heartbeat();
         link_mailbox->set_transport(*ethernet_mailbox);
         host = link_mailbox.get();
+        // hull asks this guest for its frame (hull-host-agent task 13):
+        // the first ask of this helm's life begins the host boot, on the
+        // daemon's loop, which owns the store. A helm that is not
+        // enrolled as its configured server has no server ID to give.
+        const bool enrolled_here = enrollment.enrolled() && enrollment.server_id() == cfg.server_id;
+        kvm_provisioner.emplace(
+            helm::KvmProvisionerConfig{.server_id = enrolled_here ? cfg.server_id : 0,
+                                       .cell_id = cfg.cell_id},
+            store ? &*store : nullptr, anchor.get(), &service_layouts, *ethernet_mailbox);
+        daemon_config.on_loop = [&kvm_provisioner, failures = std::uint64_t{0},
+                                 begun = std::uint64_t{0}]() mutable {
+            kvm_provisioner->step();
+            const auto& s = kvm_provisioner->stats();
+            if (s.boots_begun != begun) {
+                begun = s.boots_begun;
+                const auto& f = *kvm_provisioner->frame();
+                std::println(stderr, "{}: host boot {} begun for hull ({} layout byte(s))",
+                             log_name, f.boot_epoch, f.layout.size());
+            }
+            if (s.boot_failures != failures) {
+                failures = s.boot_failures;
+                const auto& e = kvm_provisioner->last_failure();
+                std::println(stderr, "{}: host boot for hull: {}; trying again on hull's next ask",
+                             log_name, e ? helm::to_string(e->error) : "unknown");
+            }
+        };
+        // PROVISIONED: PCR 15 is final, so the next quote is this boot's.
+        daemon_config.router.on_provisioned = [&kvm_provisioner,
+                                               &renew_now](const helm::mailbox::Provisioned& p) {
+            const auto verdict = kvm_provisioner->on_provisioned(p);
+            std::println(stderr, "{}: hull measured boot {} ({})", log_name, p.boot_epoch,
+                         helm::to_string(verdict));
+            if (verdict != helm::ProvisionedVerdict::mismatched) {
+                renew_now.request();
+            }
+        };
     }
 #endif  // AK_CARDLESS_HOSTS (mailbox-vsock needs profile kvm)
     if (host == &detached) {
@@ -1507,13 +1593,13 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // hour, until the certificate expires and after.
     if (attestation && enrollment.enrolled() && enrollment.server_id() == cfg.server_id) {
         renewer = std::jthread{[&cfg, &enroll_ca, &attestation, &link, &link_tls, &cert_not_after,
-                                key = *key, due = helm::renewal_due(*lifetime)](
+                                &renew_now, key = *key, due = helm::renewal_due(*lifetime)](
                                    const std::stop_token& st) mutable {
             constexpr auto min_retry = std::chrono::minutes{1};
             constexpr auto max_retry = std::chrono::hours{1};
             auto retry = std::chrono::duration_cast<std::chrono::seconds>(min_retry);
             auto next = std::chrono::system_clock::from_time_t(static_cast<std::time_t>(due));
-            while (!stopped_before(st, next)) {
+            while (!renew_now.wait(st, next)) {
                 const auto current = read_file(cfg.cert);
                 auto mtls = current ? ak::tls::Context::create({.role = ak::tls::Role::client,
                                                                 .ca_pem = *enroll_ca,

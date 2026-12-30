@@ -558,6 +558,11 @@ struct RouterConfig {
     // put the service VMs and the socket split in hardware_identity.
     // Empty: only reported.
     std::function<void(const mailbox::ServiceVmStateEvent&)> on_service_vm{};
+    // hull's PROVISIONED on `kvm` (hull-host-agent task 13): audited, then
+    // given here, where helm checks it against the frame it sent and
+    // renews its attestation (helm/kvm_provisioning.hpp). Empty: audited
+    // only.
+    std::function<void(const mailbox::Provisioned&)> on_provisioned{};
 };
 
 struct RouterStats {
@@ -582,6 +587,7 @@ struct RouterStats {
     std::uint64_t agent_restarts{0};        // HOST_FAULT agent_restarted: hull's agent came up
     std::uint64_t boot_releases{0};         // BOOT_RELEASED: hull is done with the boot function
     std::uint64_t last_boot_release{0};     // the boot epoch the newest BOOT_RELEASED named
+    std::uint64_t provisioned{0};           // PROVISIONED: hull measured its frame (kvm)
     std::uint64_t cell_keys_installed{0};   // cell key frames hull took (ok on the last chunk)
     std::uint64_t cell_keys_refused{0};     // refused, timed out or not posted: dropped
     std::uint64_t attachments_replayed{0};  // prepared and keyed again on a restarted role

@@ -73,6 +73,7 @@ enum class AuditEvent : std::uint8_t {
     conversion_failed,     // the copy did not start, failed or was lost (status = the failure)
     conversion_completed,  // the copy is durable on the target (count = bytes written)
     boot_released,         // hull is done with the boot function (count = boot epoch)
+    provisioned,           // kvm: hull measured its frame into PCR 15 (count = boot epoch)
 };
 
 [[nodiscard]] auto to_string(AuditEvent e) noexcept -> const char*;

@@ -208,6 +208,12 @@ public:
     // HELM_GROUP mailbox command's body.
     virtual auto on_helm_group(const proto::HelmGroup& /*group*/,
                                std::span<const std::byte> /*frame*/) -> void {}
+    // A service_vm_layout record for this server (hull-host-agent
+    // Requirement 12.5, task 13b), decoded but not verified; `frame` is
+    // its exact encoding, which helm verifies and keeps for the next host
+    // boot's provisioning frame.
+    virtual auto on_service_vm_layout(const proto::ServiceVmLayout& /*layout*/,
+                                      std::span<const std::byte> /*frame*/) -> void {}
     // Move one network role's tunnel key to a new epoch
     // (fleet-scale-networking Requirement 1).
     // A network role's VTEP credential, and a cell's revocation list

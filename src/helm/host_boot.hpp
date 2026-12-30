@@ -77,6 +77,7 @@
 #include "helm/image_cache.hpp"
 #include "helm/power_on.hpp"
 #include "helm/sealed_store.hpp"
+#include "helm/service_vm_layout_keeper.hpp"
 #include "helm/store_anchor.hpp"
 #include "objstore/object_store.hpp"
 #include "proto/boot_image.hpp"
@@ -314,6 +315,11 @@ public:
     // frames, which carry that epoch, are still this boot's.
     [[nodiscard]] auto resume() -> std::optional<HostBoot>;
 
+    // The keeper whose service VM lines each new frame carries
+    // (hull-host-agent task 13b); null (the default): no layout. Not
+    // owned; outlives the booter.
+    auto set_layout(const ServiceVmLayoutKeeper* layout) noexcept -> void { _layout = layout; }
+
 private:
     struct Choice {
         ImageSlot slot{ImageSlot::lkg};
@@ -336,6 +342,7 @@ private:
     BootDiskWriter _write;
     std::function<Clock::time_point()> _clock;
     ProfileFetch _fetch_profile;
+    const ServiceVmLayoutKeeper* _layout{nullptr};
 };
 
 }  // namespace ak::helm

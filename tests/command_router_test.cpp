@@ -3043,3 +3043,14 @@ BOOST_AUTO_TEST_CASE(service_vms_are_relayed_and_reported,
             proto::encode_report({.server_id = server, .report_seq = 1, .body = b}).has_value());
     }
 }
+
+// hull-host-agent task 13c: hull's PROVISIONED is audited and counted.
+BOOST_AUTO_TEST_CASE(provisioned_is_audited, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    hull_is_up(h);
+    mb::Provisioned p{.boot_epoch = 0x1'0000'0002, .sha256 = {}};
+    p.sha256.fill(std::byte{0x11});
+    h.router.on_host_slot(host_slot(p));
+    BOOST_TEST(h.router.stats().provisioned == 1U);
+    BOOST_TEST(h.audit_text().find("ev=provisioned") != std::string::npos);
+}

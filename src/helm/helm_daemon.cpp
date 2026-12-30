@@ -1278,6 +1278,9 @@ auto HelmDaemon::run_once(std::chrono::milliseconds wait) -> void {
     if (_decommission) {
         step_decommission();  // before anything else (Requirement 5.5)
     }
+    if (_config.on_loop) {
+        _config.on_loop();
+    }
     boot_if_due();
     if (_booted) {
         read_disk_boot();
@@ -1460,6 +1463,11 @@ auto HelmDaemon::on_boot_image(const proto::BootImage& assignment, std::span<con
 auto HelmDaemon::on_card_placement(const proto::CardPlacement& placement,
                                    std::span<const std::byte> frame) -> void {
     enqueue(CardPlacementFrame{.placement = placement, .frame = {frame.begin(), frame.end()}});
+}
+
+auto HelmDaemon::on_service_vm_layout(const proto::ServiceVmLayout& layout,
+                                      std::span<const std::byte> frame) -> void {
+    enqueue(ServiceLayoutFrame{.layout = layout, .frame = {frame.begin(), frame.end()}});
 }
 
 auto HelmDaemon::on_host_firmware_apply(const proto::HostFirmwareApply& order,
@@ -1844,6 +1852,15 @@ auto HelmDaemon::handle(Item& item) -> void {
         const std::scoped_lock lock{_inbox_mutex};
         ++(verdict == PolicyVerdict::kept ? _stats.card_placements
                                           : _stats.card_placements_refused);
+    } else if (const auto* service_layout = std::get_if<ServiceLayoutFrame>(&item)) {
+        // Kept for the next host boot's frame: a running hull keeps the
+        // layout it measured (Requirement 11: drain, sanitize, record,
+        // then a reboot the controller orders).
+        const bool kept = _config.service_layouts != nullptr &&
+                          _config.service_layouts->offer(
+                              service_layout->layout, service_layout->frame) == PolicyVerdict::kept;
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(kept ? _stats.service_layouts : _stats.service_layouts_refused);
     } else if (const auto* apply = std::get_if<FirmwareApplyFrame>(&item)) {
         const auto status = apply_host_firmware(apply->order, apply->frame);
         const std::scoped_lock lock{_inbox_mutex};

@@ -117,9 +117,15 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
     arguments are per model and go with task 6 (both kvm, behind
     AK_CARDLESS_HOSTS); `--cmdline-extra` (isolated cores, hugepages)
     is still per machine.
-- [ ] 10. harbor: cases boot with test-key profiles; one case boots two
+- [x] 10. harbor: cases boot with test-key profiles; one case boots two
   models from one hull image; the HTTP Boot case with a profile.
   _Requirements: 6.2_
+  - Done (AK #382, harbor-bluefield2 passed on reliant). The runs found
+    and fixed two product bugs: hull-init freed the mailbox's VFIO
+    function before its virtio-net driver (a segfault after every
+    profile fetch over the Ethernet row), and helm's host_power cycle
+    on a card reset the host without choosing its image again, so a
+    new assignment only took effect at the next card boot.
   - BlueField-2 `hull-boot` boots a release-style image (no baked
     hull.conf) with `models/harbor-bf2`'s profile over HTTP Boot and the
     virtio-net mailbox, then the same image with `models/harbor-bf2-one`'s

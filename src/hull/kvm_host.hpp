@@ -85,6 +85,7 @@ class HelmSupervisor;
 class HullPower;
 class ServiceVmHost;
 class StorageVmHost;
+class GuestSidebands;
 class VmSupervisor;
 
 struct KvmHostConfig {
@@ -147,9 +148,13 @@ public:
     // The active guest's mailbox, once it has connected (tests, the
     // agent's log).
     [[nodiscard]] auto client() const noexcept -> const MailboxClient* { return _client.get(); }
-    // The storage VMs to step and to join to the active guest; null (the
-    // default) on a host without them. Outlives the host.
-    auto set_storage_vms(StorageVmHost* storage) -> void { _storage = storage; }
+    // The storage VMs to step and their sidebands, to join to the active
+    // guest; null (the default) on a host without them. Both outlive the
+    // host. Used only in a build with CONFIG_AK_HOST_STORAGE_VM.
+    auto set_storage_vms(StorageVmHost* storage, GuestSidebands* sidebands) -> void {
+        _storage = storage;
+        _storage_sidebands = sidebands;
+    }
     // The service VMs (hull-host-agent task 12), stepped after the storage
     // VMs; null (the default) on a host without them.
     auto set_service_vms(ServiceVmHost* service) -> void { _service = service; }
@@ -190,6 +195,7 @@ private:
     CellKeyReceiver* _cell_keys;
     HelmDiskBootHandler* _disk_boot{nullptr};
     StorageVmHost* _storage{nullptr};
+    GuestSidebands* _storage_sidebands{nullptr};
     ServiceVmHost* _service{nullptr};
 
     std::uint32_t _epoch{0};

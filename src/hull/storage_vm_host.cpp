@@ -15,7 +15,6 @@
 #include <utility>
 #include <variant>
 
-#include "helm/mctp.hpp"
 #include "hull/storage_relay_host.hpp"
 
 namespace ak::hull {
@@ -45,54 +44,6 @@ auto claim_vsock_socket(const fs::path& socket) -> bool {
 StorageVmHost::StorageVmHost(StorageVmHostConfig config, StorageVmSupervisor& vms,
                              StorageAttach& attach)
     : _config{std::move(config)}, _vms{&vms}, _attach{&attach} {}
-
-auto StorageVmHost::on_promoted(const fs::path& helm_vsock) -> void {
-    drop_guest();
-    for (const auto n : _config.numbers) {
-        Sideband s{.number = n, .listener = nullptr, .relays = {}};
-        const auto path = hybrid_vsock_port_path(helm_vsock, storage_vm_sideband_vsock_port(n));
-        auto listener = helm::VsockListener::listen(path.string());
-        // The agent makes the socket as root; the helm guest's VMM runs as
-        // its own UID. The VM's run directory is what keeps others out.
-        if (!listener || ::chmod(path.c_str(), 0666) != 0) {
-            ++_stats.listen_failures;
-        } else {
-            s.listener = std::move(*listener);
-        }
-        _sidebands.push_back(std::move(s));
-    }
-}
-
-auto StorageVmHost::drop_guest() -> void {
-    _sidebands.clear();
-}
-
-auto StorageVmHost::accept(Sideband& s) -> void {
-    if (!s.listener) {
-        return;
-    }
-    while (auto link = s.listener->accept()) {
-        const auto up = _up.find(s.number);
-        if (up == _up.end()) {
-            ++_stats.sideband_failures;  // closed: helm dials again
-            continue;
-        }
-        auto stream = hybrid_vsock_connect(up->second, proto::storage_vm_sideband_port,
-                                           _config.connect_timeout);
-        if (!stream) {
-            ++_stats.sideband_failures;
-            continue;
-        }
-        auto peer = helm::VsockLink::adopt(stream->release());
-        if (!peer) {
-            ++_stats.sideband_failures;
-            continue;
-        }
-        ++_stats.sideband_connections;
-        s.relays.push_back(std::make_unique<SidebandRelay>(std::move(*link), std::move(*peer),
-                                                           helm::mctp::max_packet_size));
-    }
-}
 
 auto StorageVmHost::listen_heartbeat(std::uint8_t number, const fs::path& vsock) -> void {
     auto listener = hybrid_vsock_listen(vsock, proto::storage_vm_heartbeat_port);
@@ -187,6 +138,9 @@ auto StorageVmHost::step() -> void {
             }
             _up[up->number] = up->vsock_socket;
             listen_heartbeat(up->number, up->vsock_socket);
+            if (_sidebands != nullptr) {
+                _sidebands->storage_vm_up(up->number, up->vsock_socket);
+            }
             say("storage VM " + std::to_string(up->number) + (up->restarted ? " up again" : " up"));
         } else {
             const auto& lost = std::get<StorageVmLost>(e);
@@ -200,10 +154,8 @@ auto StorageVmHost::step() -> void {
                 .slot = lost.slot,
                 .detail = (std::uint64_t{static_cast<std::uint8_t>(lost.reason)} << 32U) |
                           static_cast<std::uint32_t>(lost.wait_status)});
-            for (auto& s : _sidebands) {
-                if (s.number == number) {
-                    s.relays.clear();  // nothing of the old storage VM's stays joined
-                }
+            if (_sidebands != nullptr) {
+                _sidebands->storage_vm_down(number);  // nothing of the old VM's stays joined
             }
         }
         _attach->on_event(e);
@@ -217,9 +169,8 @@ auto StorageVmHost::step() -> void {
             say("storage VM " + std::to_string(number) + " recovered");
         }
     }
-    for (auto& s : _sidebands) {
-        accept(s);
-        std::erase_if(s.relays, [](const std::unique_ptr<SidebandRelay>& r) { return !r->pump(); });
+    if (_sidebands != nullptr) {
+        _sidebands->step();
     }
 }
 
@@ -231,14 +182,9 @@ auto StorageVmHost::fds() const -> std::vector<int> {
         fds.push_back(h.listener.get());
         fds.push_back(h.connection.get());
     }
-    for (const auto& s : _sidebands) {
-        if (s.listener) {
-            fds.push_back(s.listener->fd());
-        }
-        for (const auto& r : s.relays) {
-            fds.push_back(r->guest_fd());
-            fds.push_back(r->board_fd());
-        }
+    if (_sidebands != nullptr) {
+        const auto ends = _sidebands->fds();
+        fds.insert(fds.end(), ends.begin(), ends.end());
     }
     std::erase(fds, -1);
     return fds;
@@ -268,14 +214,6 @@ auto StorageVmHost::vsock(std::uint8_t number) const -> std::optional<fs::path> 
         return std::nullopt;
     }
     return it->second;
-}
-
-auto StorageVmHost::relays() const noexcept -> std::size_t {
-    std::size_t n = 0;
-    for (const auto& s : _sidebands) {
-        n += s.relays.size();
-    }
-    return n;
 }
 
 }  // namespace ak::hull

@@ -72,6 +72,7 @@
 #include "hull/host_image.hpp"
 #include "hull/kvm_config.hpp"
 #include "hull/mailbox_client.hpp"
+#include "hull/passthrough_function.hpp"
 #include "hull/signature_verifier.hpp"
 #include "hull/tpm_proxy.hpp"
 #include "hull/vmm_launcher.hpp"
@@ -93,15 +94,8 @@ inline constexpr std::uint32_t helm_sideband_vsock_port = 1025;
 inline constexpr std::uint32_t helm_guest_cid = 3;
 
 // A function the active guest is given: the control port or the helm
-// disk. A PCI function (bdf, iommu_group), or, when `socket` is set,
-// oar-net's vfio-user control function (task 9).
-struct HelmFunction {
-    std::string device_id;  // the VMM's name for it, e.g. "ak-helm-disk"
-    std::string bdf;
-    std::uint32_t iommu_group{0};
-    std::filesystem::path socket{};
-    friend auto operator==(const HelmFunction&, const HelmFunction&) -> bool = default;
-};
+// disk, a HelmFunction (hull/passthrough_function.hpp): a PCI function,
+// or oar-net's vfio-user control function (task 9).
 
 inline constexpr std::string_view helm_disk_device = "ak-helm-disk";
 inline constexpr std::string_view helm_control_device = "ak-helm-control";

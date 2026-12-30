@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "helm/vsock_link.hpp"
+#include "hull/guest_sidebands.hpp"
 #include "hull/storage_attach.hpp"
 #include "hull/storage_relay_host.hpp"
 #include "hull/storage_vm_host.hpp"
@@ -222,6 +223,8 @@ struct Harness {
                                   .log = [this](const std::string& line) { logs.push_back(line); }},
                                  vms,
                                  attach};
+    ak::hull::GuestSidebands sidebands{numbers, 2s};
+    Harness() { host.set_sidebands(&sidebands); }
 
     [[nodiscard]] auto sideband_path() const -> std::string {
         return ak::hull::hybrid_vsock_port_path(helm_vsock,
@@ -278,24 +281,24 @@ BOOST_AUTO_TEST_CASE(helm_reaches_a_storage_vms_sideband,
     BOOST_TEST((st.st_mode & 0777U) == 0600U);
     BOOST_TEST(st.st_uid == ::geteuid());
 
-    h.host.on_promoted(h.helm_vsock);
+    h.sidebands.on_promoted(h.helm_vsock);
     BOOST_TEST_REQUIRE(::stat(h.sideband_path().c_str(), &st) == 0);
     BOOST_TEST((st.st_mode & 0777U) == 0666U);  // the helm guest's VMM connects as its own UID
 
     auto link = ak::helm::VsockLink::connect_unix(h.sideband_path());
     BOOST_TEST_REQUIRE(link.has_value());
-    BOOST_TEST_REQUIRE(h.step_until([&] { return h.host.relays() == 1; }));
+    BOOST_TEST_REQUIRE(h.step_until([&] { return h.sidebands.relays() == 1; }));
     BOOST_TEST((h.storage_vm.lines() == std::vector<std::string>{"CONNECT 2050"}));
 
     const std::array<std::byte, 3> packet{std::byte{1}, std::byte{2}, std::byte{3}};
     const auto echoed = round_trip(h, **link, packet);
     BOOST_TEST_REQUIRE(echoed.has_value());
     BOOST_TEST((*echoed == std::vector<std::byte>(packet.begin(), packet.end())));
-    BOOST_TEST(h.host.stats().sideband_connections == 1U);
+    BOOST_TEST(h.sidebands.stats().sideband_connections == 1U);
 
     // The storage VM drops its end: the relay goes, and helm's link closes.
     h.storage_vm.hang_up();
-    BOOST_TEST(h.step_until([&] { return h.host.relays() == 0; }));
+    BOOST_TEST(h.step_until([&] { return h.sidebands.relays() == 0; }));
     std::array<std::byte, 16> buf{};
     BOOST_TEST(h.step_until([&] {
         static_cast<void>((*link)->receive(buf));
@@ -307,10 +310,10 @@ BOOST_AUTO_TEST_CASE(a_connection_while_the_storage_vm_is_down_is_closed,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     Harness h;
     h.vm_launcher.boots = false;
-    h.host.on_promoted(h.helm_vsock);
+    h.sidebands.on_promoted(h.helm_vsock);
     auto link = ak::helm::VsockLink::connect_unix(h.sideband_path());
     BOOST_TEST_REQUIRE(link.has_value());
-    BOOST_TEST_REQUIRE(h.step_until([&] { return h.host.stats().sideband_failures == 1; }));
+    BOOST_TEST_REQUIRE(h.step_until([&] { return h.sidebands.stats().sideband_failures == 1; }));
     std::array<std::byte, 16> buf{};
     BOOST_TEST(h.step_until([&] {
         static_cast<void>((*link)->receive(buf));
@@ -323,19 +326,19 @@ BOOST_AUTO_TEST_CASE(a_connection_while_the_storage_vm_is_down_is_closed,
     BOOST_TEST_REQUIRE(h.step_until([&] { return h.host.vsock(2).has_value(); }));
     auto again = ak::helm::VsockLink::connect_unix(h.sideband_path());
     BOOST_TEST_REQUIRE(again.has_value());
-    BOOST_TEST(h.step_until([&] { return h.host.relays() == 1; }));
+    BOOST_TEST(h.step_until([&] { return h.sidebands.relays() == 1; }));
 }
 
 BOOST_AUTO_TEST_CASE(a_standby_reaches_nothing, *boost::unit_test::timeout(unit_timeout_seconds)) {
     Harness h;
     BOOST_TEST_REQUIRE(h.step_until([&] { return h.host.vsock(2).has_value(); }));
-    h.host.on_promoted(h.helm_vsock);
+    h.sidebands.on_promoted(h.helm_vsock);
     auto link = ak::helm::VsockLink::connect_unix(h.sideband_path());
     BOOST_TEST_REQUIRE(link.has_value());
-    BOOST_TEST_REQUIRE(h.step_until([&] { return h.host.relays() == 1; }));
+    BOOST_TEST_REQUIRE(h.step_until([&] { return h.sidebands.relays() == 1; }));
     // The active guest is fenced: its relays and listener go.
-    h.host.drop_guest();
-    BOOST_TEST(h.host.relays() == 0U);
+    h.sidebands.drop_guest();
+    BOOST_TEST(h.sidebands.relays() == 0U);
     BOOST_TEST(!fs::exists(h.sideband_path()));
     BOOST_TEST(!ak::helm::VsockLink::connect_unix(h.sideband_path()).has_value());
 }
@@ -344,19 +347,19 @@ BOOST_AUTO_TEST_CASE(a_storage_vm_exit_ends_its_relays_until_it_is_back,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     Harness h;
     BOOST_TEST_REQUIRE(h.step_until([&] { return h.host.vsock(2).has_value(); }));
-    h.host.on_promoted(h.helm_vsock);
+    h.sidebands.on_promoted(h.helm_vsock);
     auto link = ak::helm::VsockLink::connect_unix(h.sideband_path());
     BOOST_TEST_REQUIRE(link.has_value());
-    BOOST_TEST_REQUIRE(h.step_until([&] { return h.host.relays() == 1; }));
+    BOOST_TEST_REQUIRE(h.step_until([&] { return h.sidebands.relays() == 1; }));
 
     h.vm_launcher.live->exit();
-    BOOST_TEST_REQUIRE(h.step_until([&] { return h.host.relays() == 0; }));
+    BOOST_TEST_REQUIRE(h.step_until([&] { return h.sidebands.relays() == 0; }));
     // Restarted after the supervisor's retry; helm's next dial gets through.
     BOOST_TEST_REQUIRE(h.step_until([&] { return h.vm_launcher.launches == 2; }));
     BOOST_TEST_REQUIRE(h.step_until([&] { return h.host.vsock(2).has_value(); }));
     auto again = ak::helm::VsockLink::connect_unix(h.sideband_path());
     BOOST_TEST_REQUIRE(again.has_value());
-    BOOST_TEST(h.step_until([&] { return h.host.relays() == 1; }));
+    BOOST_TEST(h.step_until([&] { return h.sidebands.relays() == 1; }));
 }
 
 // Task 11: beats on "<vsock>_2051" keep the storage VM up; its going down

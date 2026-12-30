@@ -33,7 +33,8 @@
 #                 and the controller command key. Prints the CMake
 #                 arguments the build tree needs: hull-agent and hull-init
 #                 only verify with keys compiled in, and a kvm host needs
-#                 AK_CARDLESS_HOSTS
+#                 AK_CARDLESS_HOSTS (and AK_HOST_STORAGE_VM for
+#                 --storage-vm)
 #   build --bin-dir DIR --linux SRC [-j N] [--seat-cpus LIST]
 #                 [--seat-memory MIB] [--mem SIZE] [--cpus N]
 #                 [--storage-vm [--storage-vm-cpus LIST]
@@ -203,9 +204,10 @@ cmd_keys() {
             openssl genpkey -algorithm ed25519 -out "${keys}/${k}.pem" 2>/dev/null
         chmod 0600 "${keys}/${k}.pem"
     done
-    # A kvm host is cardless code (.kiro/specs/cardless-host-option/):
-    # -DAK_CARDLESS_HOSTS=ON needs no kconfiglib on the runner.
-    printf -- '-DAK_CARDLESS_HOSTS=ON -DAK_HELM_IMAGE_KEYS=1:%s -DAK_HULL_CONTROLLER_KEYS=1:%s\n' \
+    # A kvm host is cardless code and a storage VM host storage VM code
+    # (.kiro/specs/cardless-host-option/): -DAK_...=ON needs no kconfiglib
+    # on the runner.
+    printf -- '-DAK_CARDLESS_HOSTS=ON -DAK_HOST_STORAGE_VM=ON -DAK_HELM_IMAGE_KEYS=1:%s -DAK_HULL_CONTROLLER_KEYS=1:%s\n' \
         "$(ed25519_hex "${keys}/image.pem")" "$(ed25519_hex "${keys}/controller.pem")"
 }
 
@@ -333,6 +335,11 @@ cmd_build() {
     grep -qx '#define AK_CARDLESS_HOSTS 1' "${autoconf}" 2>/dev/null ||
         die "${bin_dir} was not built with AK_CARDLESS_HOSTS (see 'harbor/kvm.sh keys')"
     echo "kvm: build tree ${bin_dir}/..: AK_CARDLESS_HOSTS=y"
+    if ((storage_vm)); then
+        grep -qx '#define AK_HOST_STORAGE_VM 1' "${autoconf}" 2>/dev/null ||
+            die "${bin_dir} was not built with AK_HOST_STORAGE_VM (see 'harbor/kvm.sh keys')"
+        echo "kvm: build tree ${bin_dir}/..: AK_HOST_STORAGE_VM=y"
+    fi
     for b in "${bins[@]}"; do
         [[ -f "${bin_dir}/${b}" ]] || die "${bin_dir}/${b} not built"
     done

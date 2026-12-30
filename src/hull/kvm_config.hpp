@@ -39,38 +39,10 @@
 //       functions it serves (1 to 64; NICs for oar-net, disks for
 //       oar-blk), and any arguments of the role's own that hull passes
 //       after the sideband and function sockets;
-//   storage-vm <n> cpus <list> [memory <MiB>] slot <n> functions <n>
-//              [image <absolute path>] [interrupts relay|direct]
-//              [blank-drives leave|format]
-//       storage VM n (1 to 8; .kiro/specs/storage-vm-nvme/ task 5,
-//       Requirements 1.1, 1.4, 8.1, 8.2, 9.3): oar-blk in a VM of its own
-//       in place of the oar-blk board, which a host then may not have.
-//       Its vCPUs are pinned one to one to `cpus` (at least three: control,
-//       SPDK reactor, backend worker; the reactor is vCPU 1 and should be
-//       alone on its core), its memory (default 4096 MiB) is locked 1 GiB
-//       pages, the backplane slot helm names its emulated NVMe
-//       controllers by (0 to 111: its sideband addresses are a board's
-//       in that slot, proto/storage_vm_boot.hpp), and how many it may
-//       serve at once (1 to 64); `image` is the storage VM image the boot
-//       loader delivered (default /.extra/sysext/storage-vm.raw, where
-//       systemd-stub puts the slot's extra file, its descriptor beside it
-//       with ".akhi.raw" appended); `interrupts relay` keeps tenants'
-//       completion interrupts on the relay (phase 1; default direct, the
-//       notify device); `blank-drives format` has the storage VM make a
-//       volume store on a drive it finds without one (harbor and the
-//       bench; by default only the controller assigns drives);
-//   storage-vm-drive <n> pci <bdf>
-//       a whole NVMe drive passed through to storage VM n (one line per
-//       drive; each alone in its IOMMU group, checked at boot);
-//   storage-vm-net <n> pci <bdf> | storage-vm-net <n> oar-net vlan <1-4094>
-//                  [address <ADDR/LEN> [gateway <ADDR>]] ...
-//       storage VM n's one network function for khold and hold: a NIC
-//       port or VF passed through, or a VLAN on oar-net's uplink (the
-//       default shape: an infrastructure NIC helm programs); at most one
-//       IPv4 and one IPv6 `address`, each `gateway` after the address of
-//       its family (task 10: hull hands them to the storage VM on its
-//       command line; without an IPv6 address the storage VM's kernel
-//       autoconfigures one from router advertisements);
+//   storage-vm, storage-vm-drive, storage-vm-net
+//       storage VMs (hull/storage_vm_config.hpp), oar-blk's placement in
+//       place of board oar-blk; on kvm they need CONFIG_AK_HOST_STORAGE_VM
+//       too, and a storage VM's network may be a VLAN on oar-net's uplink;
 //   tpm-proxy <absolute device path> nv-range 0x<first>-0x<last>
 //       the host TPM helm keeps its keys in through hull's filtering proxy
 //       (task 6), and the NV indices helm may use. Without it helm's keys
@@ -118,6 +90,7 @@
 #include "proto/storage_vm_boot.hpp"
 #include "hull/device_inventory.hpp"
 #include "hull/resource_allocator.hpp"
+#include "hull/storage_vm_config.hpp"
 #include "proto/report.hpp"
 #include "proto/service_vm.hpp"
 
@@ -199,48 +172,6 @@ struct BoardRule {
     friend auto operator==(const BoardRule&, const BoardRule&) -> bool = default;
 };
 
-inline constexpr std::uint8_t max_storage_vms = 8;
-inline constexpr std::size_t min_storage_vm_cpus = 3;
-inline constexpr std::uint32_t default_storage_vm_memory_mib = 4096;
-inline constexpr std::string_view default_storage_vm_image = "/.extra/sysext/storage-vm.raw";
-
-enum class StorageNetKind : std::uint8_t {
-    pci,           // a NIC port or VF passed through whole
-    oar_net_vlan,  // a VLAN on oar-net's uplink
-};
-
-struct StorageNetRule {
-    StorageNetKind kind{StorageNetKind::oar_net_vlan};
-    std::string bdf;                        // pci
-    std::uint16_t vlan{0};                  // oar_net_vlan
-    std::vector<proto::StorageVmIp> ips{};  // at most one per family
-    friend auto operator==(const StorageNetRule&, const StorageNetRule&) -> bool = default;
-};
-
-struct StorageVmRule {
-    std::uint8_t number{0};     // 1 to max_storage_vms
-    std::vector<CpuId> cpus{};  // vCPU i runs on cpus[i]
-    std::uint32_t memory_mib{default_storage_vm_memory_mib};
-    std::uint8_t slot{0};
-    std::uint16_t functions{0};
-    std::filesystem::path image{default_storage_vm_image};
-    std::vector<std::string> drives{};  // PCI addresses, in hull.conf order
-    StorageNetRule net{};
-    // `interrupts relay`: tenants' completions stay on the relay's notify
-    // frames (phase 1) instead of the notify device (phase 2, the
-    // default); harbor's latency comparison runs both.
-    bool direct_interrupts{true};
-    // `blank-drives format` (harbor and the bench): the storage VM makes a
-    // volume store on a drive it finds without one (ak.format_blank)
-    // instead of leaving it for the controller to assign.
-    bool format_blank_drives{false};
-    // Set by finish() for the storage VM that serves the host's storage
-    // target (BoardRule::storage_target_port): ak.target=1 on its
-    // command line.
-    bool target{false};
-    friend auto operator==(const StorageVmRule&, const StorageVmRule&) -> bool = default;
-};
-
 struct TpmProxyRule {
     std::filesystem::path device;
     std::uint32_t nv_first{0};
@@ -287,9 +218,8 @@ inline constexpr std::uint32_t tpm_nv_index_last = 0x01FF'FFFF;
 // (.kiro/specs/cardless-host-option/ Requirement 2.3), so this list is
 // kept in every build; kvm_config_test checks the parser takes each one.
 inline constexpr std::string_view kvm_keywords[] = {
-    "profile",        "helm-guest",     "helm-control-port", "helm-disk",      "board",
-    "tpm-proxy",      "storage-vm",     "storage-vm-drive",  "storage-vm-net", "service-vm-drive",
-    "service-vm-net", "service-vm-tpm", "service-vm-image",
+    "profile",   "helm-guest",       "helm-control-port", "helm-disk",      "board",
+    "tpm-proxy", "service-vm-drive", "service-vm-net",    "service-vm-tpm", "service-vm-image",
 };
 [[nodiscard]] constexpr auto is_kvm_keyword(std::string_view w) -> bool {
     for (const auto k : kvm_keywords) {
@@ -302,7 +232,8 @@ inline constexpr std::string_view kvm_keywords[] = {
 
 // Collects the kvm lines of one hull.conf, then checks them together.
 // parse_host_config() hands it every line whose keyword it does not know
-// itself.
+// itself, but for the storage VMs' (StorageVmLines), whose result it
+// hands to finish().
 class KvmConfigParser {
 public:
     // std::nullopt when `words[0]` is not a kvm keyword; otherwise whether
@@ -310,8 +241,13 @@ public:
     [[nodiscard]] auto line(std::span<const std::string_view> words)
         -> std::optional<std::expected<void, std::string>>;
     // The configuration, std::nullopt for a file with no kvm lines, or why
-    // the lines do not fit together.
-    [[nodiscard]] auto finish() const -> std::expected<std::optional<KvmConfig>, std::string>;
+    // the lines do not fit together, with the file's storage VMs (empty
+    // in a build without CONFIG_AK_HOST_STORAGE_VM, which refuses their
+    // lines).
+    [[nodiscard]] auto finish(std::vector<StorageVmRule> storage_vms = {}) const
+        -> std::expected<std::optional<KvmConfig>, std::string>;
+    // Whether the file has profile kvm.
+    [[nodiscard]] auto profile() const noexcept -> bool { return _profile; }
 
 private:
     auto helm_guest(std::span<const std::string_view> w) -> std::expected<void, std::string>;
@@ -319,11 +255,8 @@ private:
     auto helm_disk(std::span<const std::string_view> w) -> std::expected<void, std::string>;
     auto board(std::span<const std::string_view> w) -> std::expected<void, std::string>;
     auto tpm_proxy(std::span<const std::string_view> w) -> std::expected<void, std::string>;
-    auto storage_vm(std::span<const std::string_view> w) -> std::expected<void, std::string>;
-    auto storage_vm_drive(std::span<const std::string_view> w) -> std::expected<void, std::string>;
-    auto storage_vm_net(std::span<const std::string_view> w) -> std::expected<void, std::string>;
     auto service_vm_line(std::span<const std::string_view> w) -> std::expected<void, std::string>;
-    [[nodiscard]] auto attach_storage_lines(KvmConfig& cfg) const
+    [[nodiscard]] static auto check_storage_vms(const KvmConfig& cfg)
         -> std::expected<void, std::string>;
 
     bool _profile{false};
@@ -333,11 +266,6 @@ private:
     std::optional<std::string> _helm_disk;
     std::vector<BoardRule> _boards;
     std::optional<TpmProxyRule> _tpm;
-    std::vector<StorageVmRule> _storage_vms;
-    // Drive and network lines, checked against their storage-vm line in
-    // finish() so the lines may come in any order.
-    std::vector<std::pair<std::uint8_t, std::string>> _drives;
-    std::vector<std::pair<std::uint8_t, StorageNetRule>> _nets;
     ServiceVmAllowList _service_vms;
 };
 

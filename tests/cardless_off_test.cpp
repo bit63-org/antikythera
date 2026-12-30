@@ -6,7 +6,8 @@
 // hull.conf keyword of profile kvm, and helm.conf's profile kvm, through
 // the real parsers. With the option on, the same file checks that the
 // list of kvm keywords hull refuses is the list its parser reads, so the
-// two cannot drift.
+// two cannot drift. CONFIG_AK_HOST_STORAGE_VM is checked the same way
+// for the storage-vm lines (Requirement 5.4).
 
 #define BOOST_TEST_MODULE cardless_off_test
 #include <boost/test/unit_test.hpp>
@@ -18,6 +19,7 @@
 #include "helm/helm_config.hpp"
 #include "hull/host_setup.hpp"
 #include "hull/kvm_config.hpp"
+#include "hull/storage_vm_config.hpp"
 #include "test_support.hpp"
 
 namespace {
@@ -89,6 +91,42 @@ BOOST_AUTO_TEST_CASE(the_refused_keywords_are_the_parsers) {
 
 BOOST_AUTO_TEST_CASE(helm_reads_profile_kvm) {
     BOOST_TEST(ak::helm::parse_helm_config(helm_kvm).has_value());
+}
+
+#endif
+
+BOOST_AUTO_TEST_CASE(the_build_says_whether_it_has_storage_vms) {
+    BOOST_TEST(ak::host_storage_vm_built == (AK_HOST_STORAGE_VM != 0));
+}
+
+#if !AK_HOST_STORAGE_VM
+
+BOOST_AUTO_TEST_CASE(hull_refuses_every_storage_vm_line_by_name) {
+    for (const auto keyword : ak::hull::storage_vm_keywords) {
+        BOOST_TEST_CONTEXT(keyword) {
+            const auto text = std::string{hull_head} + std::string{keyword} + " 1\n";
+            const auto c = ak::hull::parse_host_config(text);
+            BOOST_TEST_REQUIRE(!c.has_value());
+            BOOST_TEST(c.error().line == 3U);
+            BOOST_TEST(contains(c.error().reason, ak::host_storage_vm_off));
+            BOOST_TEST(contains(c.error().reason, keyword));
+        }
+    }
+}
+
+#else
+
+BOOST_AUTO_TEST_CASE(the_refused_storage_keywords_are_the_parsers) {
+    for (const auto keyword : ak::hull::storage_vm_keywords) {
+        BOOST_TEST_CONTEXT(keyword) {
+            ak::hull::StorageVmLines p;
+            const std::string_view words[] = {keyword};
+            BOOST_TEST(p.line(words).has_value());
+        }
+    }
+    ak::hull::StorageVmLines p;
+    const std::string_view mailbox[] = {"mailbox"};
+    BOOST_TEST(!p.line(mailbox).has_value());
 }
 
 #endif

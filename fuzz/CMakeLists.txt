@@ -117,14 +117,19 @@ ak_add_fuzzer(fuzz_igmp          fuzz_igmp.cpp          ak::oar_net)
 ak_add_fuzzer(fuzz_dhcp4         fuzz_dhcp4.cpp         ak::oar_net)
 ak_add_fuzzer(fuzz_dhcp6         fuzz_dhcp6.cpp         ak::oar_net)
 
-# Parsers of code built only with CONFIG_AK_CARDLESS_HOSTS
-# (.kiro/specs/cardless-host-option/): the vsock stream framing, the
-# storage VM relay and the TPM proxy.
+# Parsers of code built only with CONFIG_AK_CARDLESS_HOSTS or
+# CONFIG_AK_HOST_STORAGE_VM (.kiro/specs/cardless-host-option/): the vsock
+# stream framing (either), the storage VM relay (the storage VM's) and
+# the TPM proxy (cardless).
+if(AK_CARDLESS_HOSTS OR AK_HOST_STORAGE_VM)
+  ak_add_fuzzer(fuzz_vsock_framing fuzz_vsock_framing.cpp ak::vsock)
+endif()
+if(AK_HOST_STORAGE_VM)
+  ak_add_fuzzer(fuzz_relay_control fuzz_relay_control.cpp ak::hull_storage_vm)
+  ak_add_fuzzer(fuzz_relay_notify fuzz_relay_notify.cpp ak::hull_storage_vm)
+  ak_add_fuzzer(fuzz_relay_session fuzz_relay_session.cpp ak::hull_storage_vm)
+  ak_add_fuzzer(fuzz_window_table fuzz_window_table.cpp ak::hull_storage_vm)
+endif()
 if(AK_CARDLESS_HOSTS)
-  ak_add_fuzzer(fuzz_vsock_framing fuzz_vsock_framing.cpp ak::helm_kvm)
-  ak_add_fuzzer(fuzz_relay_control fuzz_relay_control.cpp ak::hull_kvm)
-  ak_add_fuzzer(fuzz_relay_notify fuzz_relay_notify.cpp ak::hull_kvm)
-  ak_add_fuzzer(fuzz_relay_session fuzz_relay_session.cpp ak::hull_kvm)
-  ak_add_fuzzer(fuzz_window_table fuzz_window_table.cpp ak::hull_kvm)
   ak_add_fuzzer(fuzz_tpm_proxy fuzz_tpm_proxy.cpp ak::hull_kvm)
 endif()

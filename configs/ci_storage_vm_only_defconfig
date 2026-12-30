@@ -1,0 +1,8 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Only the storage VM (.kiro/specs/cardless-host-option/ Requirement 5):
+# a BlueField-2 fleet whose hosts run oar-blk in a storage VM, with helm
+# and oar-net on the card and none of the other cardless code. CI builds
+# and tests it, so neither option comes to depend on the other.
+CONFIG_AK_HOST_STORAGE_VM=y

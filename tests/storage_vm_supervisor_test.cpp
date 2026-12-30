@@ -230,9 +230,18 @@ BOOST_AUTO_TEST_CASE(plans_check_every_pci_function_is_alone,
          .functions = 4,
          .drives = {},
          .net = {.kind = ak::hull::StorageNetKind::oar_net_vlan, .bdf = {}, .vlan = 40}});
-    const auto plans = ak::hull::storage_vm_plans(config, sysfs, "/run/hull/boards");
+#if !AK_CARDLESS_HOSTS
+    // oar-net's VLAN function is a kvm host's: a storage-only build refuses
+    // it by name, then plans the bluefield2 kind alone.
+    const auto no_vlan = ak::hull::storage_vm_plans(config.storage_vms, sysfs, "/run/hull/boards");
+    BOOST_TEST_REQUIRE(!no_vlan.has_value());
+    BOOST_TEST(no_vlan.error().find("built without AK_CARDLESS_HOSTS") != std::string::npos,
+               no_vlan.error());
+    config.storage_vms.pop_back();
+#endif
+    const auto plans = ak::hull::storage_vm_plans(config.storage_vms, sysfs, "/run/hull/boards");
     BOOST_TEST_REQUIRE(plans.has_value(), plans.error());
-    BOOST_TEST_REQUIRE(plans->size() == 2U);
+    BOOST_TEST_REQUIRE(plans->size() == (AK_CARDLESS_HOSTS ? 2U : 1U));
     const auto& one = (*plans)[0].functions;
     BOOST_TEST_REQUIRE(one.size() == 2U);
     BOOST_TEST(
@@ -240,14 +249,16 @@ BOOST_AUTO_TEST_CASE(plans_check_every_pci_function_is_alone,
          HelmFunction{.device_id = "ak-sv1-drive-0", .bdf = "0000:05:00.0", .iommu_group = 40}));
     BOOST_TEST((one[1] ==
                 HelmFunction{.device_id = "ak-sv1-net", .bdf = "0000:06:00.0", .iommu_group = 41}));
+#if AK_CARDLESS_HOSTS
     // oar-net's VLAN function is its socket.
     const auto& two = (*plans)[1].functions;
     BOOST_TEST_REQUIRE(two.size() == 1U);
     BOOST_TEST(two[0].device_id == "ak-sv2-net");
     BOOST_TEST(two[0].socket == fs::path{"/run/hull/boards/oar-net/storage-2.sock"});
+#endif
     // A drive that shares its group is refused, by name.
     config.storage_vms[0].drives.emplace_back("0000:07:00.0");
-    const auto bad = ak::hull::storage_vm_plans(config, sysfs, "/run/hull/boards");
+    const auto bad = ak::hull::storage_vm_plans(config.storage_vms, sysfs, "/run/hull/boards");
     BOOST_TEST_REQUIRE(!bad.has_value());
     BOOST_TEST(bad.error().starts_with("ak-sv1-drive-1 0000:07:00.0"), bad.error());
     fs::remove_all(sysfs);

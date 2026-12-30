@@ -910,6 +910,8 @@ BOOST_AUTO_TEST_CASE(a_stopped_group_stays_down, *boost::unit_test::timeout(unit
 BOOST_AUTO_TEST_SUITE_END()
 
 // .kiro/specs/storage-vm-nvme/ task 5: the storage VM lines.
+// storage-vm lines: a cardless-only build refuses them (cardless_off_test).
+#if AK_HOST_STORAGE_VM
 BOOST_AUTO_TEST_SUITE(storage_vm_config)
 
 namespace {
@@ -1135,10 +1137,10 @@ board oar-net cpus 3-5 memory 4096 uplink pci 0000:19:00.0 driver vfio slot 8 fu
 storage-vm 1 cpus 6-8 slot 9 functions 2
 storage-vm-net 1 oar-net vlan 20
 )") == "a storage VM's VLAN is helm's control VLAN");
-    // Without kvm, as the other kvm lines.
+    // Without kvm or bluefield2, a host has no storage VMs.
     BOOST_TEST(refusal("mailbox 1af4:1041\nserver-id cmdline\nstorage-vm 1 cpus 6-8 slot 9 "
-                       "functions 2\n")
-                   .starts_with("helm-guest, helm-control-port"));
+                       "functions 2\nstorage-vm-net 1 pci 0000:00:06.0\n") ==
+               "storage-vm lines need profile kvm or profile bluefield2");
 }
 
 BOOST_AUTO_TEST_CASE(storage_vm_inventory_lines_are_strict,
@@ -1153,3 +1155,4 @@ BOOST_AUTO_TEST_CASE(storage_vm_inventory_lines_are_strict,
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+#endif  // AK_HOST_STORAGE_VM

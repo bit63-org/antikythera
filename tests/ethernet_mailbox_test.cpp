@@ -589,4 +589,58 @@ BOOST_AUTO_TEST_CASE(hull_init_gets_a_frame_and_profile_in_chunks) {
     BOOST_TEST(helm.stats().provision_refused == 1U);
 }
 
+// hull-host-agent task 13b/13c: on `kvm` the agent asks for the frame on
+// the mailbox itself. The first ask with no content is what makes helm
+// begin a host boot; an unenrolled helm says so rather than "not yet".
+BOOST_AUTO_TEST_CASE(the_agent_asks_on_the_mailbox_and_helm_notes_it) {
+    BOOST_TEST(!helm.take_provision_asked());
+    hull.send_provision_request(0, 5);
+    settle();
+    BOOST_TEST(helm.take_provision_asked());
+    BOOST_TEST(!helm.take_provision_asked());  // cleared by the call
+    auto answers = hull.take_provision_answers();
+    BOOST_REQUIRE(answers.size() == 1U);
+    BOOST_TEST(answers[0].doorbell == 5U);
+    BOOST_TEST((answers[0].status == mf::ProvisionStatus::not_yet));
+    BOOST_TEST(answers[0].provisioning.empty());
+    BOOST_TEST(hull.take_provision_answers().empty());
+
+    // Unprovisioned: said so, and no host boot is asked for.
+    helm.set_unprovisioned(true);
+    hull.send_provision_request(0, 6);
+    settle();
+    BOOST_TEST(!helm.take_provision_asked());
+    BOOST_TEST(helm.stats().provision_unprovisioned == 1U);
+    answers = hull.take_provision_answers();
+    BOOST_REQUIRE(answers.size() == 1U);
+    BOOST_TEST((answers[0].status == mf::ProvisionStatus::unprovisioned));
+
+    // Once there is content it is answered in chunks, unprovisioned or not.
+    std::vector<std::byte> content(100, std::byte{0x41});
+    helm.set_provisioning(content);
+    hull.send_provision_request(1, 7);
+    settle();
+    answers = hull.take_provision_answers();
+    BOOST_REQUIRE(answers.size() == 1U);
+    BOOST_TEST((answers[0].status == mf::ProvisionStatus::chunk));
+    BOOST_TEST(answers[0].chunk == 1U);
+    BOOST_TEST(answers[0].chunks == 2U);
+    BOOST_TEST(answers[0].provisioning.size() == 36U);
+    BOOST_TEST(!helm.take_provision_asked());
+}
+
+// Answers wait for the agent whatever the transport's epoch, but only
+// so many: the oldest go first.
+BOOST_AUTO_TEST_CASE(provision_answers_are_kept_up_to_a_limit) {
+    for (std::uint32_t i = 0; i < EthernetTransport::max_provision_answers + 3; ++i) {
+        hull_wire.inbox.push_back(
+            mf::encode({.kind = mf::FrameKind::provision, .doorbell = i, .provisioning = {}}));
+    }
+    (void)client.service();
+    const auto answers = hull.take_provision_answers();
+    BOOST_REQUIRE(answers.size() == EthernetTransport::max_provision_answers);
+    BOOST_TEST(answers.front().doorbell == 3U);
+    BOOST_TEST(hull.stats().provision_answers == EthernetTransport::max_provision_answers + 3U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -55,6 +55,16 @@
 // A mixed layout runs tenants only when the socket split passes (task 12d,
 // hull/socket_split.hpp): tenants on the other node(s), else dedicated.
 //
+// With --provision-from-helm (hull.conf's `server-id mailbox` on kvm,
+// hull-host-agent task 13c) there is no --server-id: the agent starts the
+// helm group alone and asks the active guest for this boot's frame over
+// its mailbox (HelmFrameFetch, hull/kvm_host.hpp), running with server ID
+// 0 meanwhile. It extends PCR 15 with the frame's SHA-256 through --tpm
+// (default /dev/tpmrm0) before it decodes it, binds the layout's VFs to
+// vfio-pci as hull-init does for a frame it read, and only then plans
+// everything else from the frame: server ID, epoch, floor, cell and
+// service VMs.
+//
 // --cell-id (kythira fleet-cells Requirement 5; hull-init passes the one in
 // helm's provisioning file) also trusts the keys the compiled-in root keys
 // certify for that cell, which helm sends with CELL_KEY_CHUNK. Without it
@@ -102,6 +112,7 @@
 #include "hull/jail.hpp"
 #include "hull/mailbox_client.hpp"
 #include "hull/mailbox_transport.hpp"
+#include "hull/measured_boot.hpp"
 #include "hull/resource_allocator.hpp"
 #include "hull/sequence_tracker.hpp"
 #include "hull/standing_starts.hpp"
@@ -159,6 +170,8 @@ struct Options {
     BoardLaunchConfig boards;
     fs::path storage_relay{"/usr/sbin/ak-storage-relay"};  // kvm with storage VMs
     fs::path provisioning_frame;        // kvm with a service layout (hull-init's copy)
+    bool provision_from_helm{false};    // kvm with server-id mailbox (task 13c)
+    fs::path tpm{"/dev/tpmrm0"};        // where --provision-from-helm measures the frame
     fs::path cmdline{"/proc/cmdline"};  // the measured kernel command line (task 12d)
 };
 
@@ -243,6 +256,10 @@ auto parse_args(int argc, char** argv) -> Options {
             o.storage_relay = value();
         } else if (a == "--provisioning-frame") {
             o.provisioning_frame = value();
+        } else if (a == "--provision-from-helm") {
+            o.provision_from_helm = true;
+        } else if (a == "--tpm") {
+            o.tpm = value();
         } else if (a == "--vmm-stderr") {
             o.vmm_stderr = true;
         } else if (a == cell_id_option) {
@@ -253,8 +270,18 @@ auto parse_args(int argc, char** argv) -> Options {
             die("unknown argument " + std::string{a});
         }
     }
-    if (o.inventory.empty() || o.server_id == mb::no_server_id) {
-        die("--inventory and --server-id are required");
+    if (o.inventory.empty()) {
+        die("--inventory is required");
+    }
+    // From helm, the frame gives the server ID and the rest (task 13c).
+    if (o.provision_from_helm) {
+        if (o.hull_conf.empty() || o.server_id != mb::no_server_id || o.boot_epoch != 0 ||
+            o.sequence_floor != 0 || o.cell_id || !o.provisioning_frame.empty()) {
+            die("--provision-from-helm goes with --hull-conf, and without --server-id, "
+                "--boot-epoch, --sequence-floor, --cell-id and --provisioning-frame");
+        }
+    } else if (o.server_id == mb::no_server_id) {
+        die("--server-id is required");
     }
     // A kvm host's mailbox is a guest's vsock: hull.conf instead.
     if (o.hull_conf.empty() == !valid_bdf(o.mailbox)) {
@@ -323,17 +350,16 @@ struct ServicePlan {
 };
 
 auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& topology,
-                   const std::vector<CpuId>& cpus) -> ServicePlan {
+                   const std::vector<CpuId>& cpus, std::span<const std::byte> measured)
+    -> ServicePlan {
     ServicePlan out;
-    if (opt.provisioning_frame.empty()) {
+    if (measured.empty()) {
         return out;
     }
-    const auto text = slurp(opt.provisioning_frame);
-    const auto bytes = std::as_bytes(std::span{text});
-    out.frame.assign(bytes.begin(), bytes.end());
+    out.frame.assign(measured.begin(), measured.end());
     const auto frame = ak::proto::decode_provisioning(out.frame);
     if (!frame) {
-        die(opt.provisioning_frame.string() + ": " + ak::proto::to_string(frame.error()));
+        die("provisioning frame: " + std::string{ak::proto::to_string(frame.error())});
     }
     const auto layout = parse_service_layout(frame->layout);
     if (!layout) {
@@ -391,9 +417,116 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
     return out;
 }
 
+// Who this boot is: from hull-init's arguments, or from helm's frame.
+struct Identity {
+    mb::ServerId server_id{mb::no_server_id};
+    std::uint64_t boot_epoch{0};
+    std::uint64_t sequence_floor{0};
+    std::optional<std::uint32_t> cell_id;
+    std::optional<mb::Provisioned> provisioned;  // from helm: what each helm is told
+};
+
+// The first phase of a host provisioned from helm (task 13c): the helm
+// group alone, until the active guest has given this boot's content.
+auto fetch_from_helm(HelmSupervisor& helm, const SignatureVerifier& verifier) -> FetchedFrame {
+    HelmFrameFetch fetch{{.resend = std::chrono::milliseconds{250},
+                          .unprovisioned_retry = std::chrono::seconds{5},
+                          .log = say},
+                         helm,
+                         verifier};
+    say("server-id mailbox: starting the helm group to ask it for this boot's frame");
+    while (!fetch.done()) {
+        fetch.step();
+        if (fetch.done()) {
+            break;
+        }
+        std::vector<pollfd> fds;
+        for (const int fd : fetch.fds()) {
+            fds.push_back({.fd = fd, .events = POLLIN, .revents = 0});
+        }
+        const int r = ::poll(fds.data(), fds.size(), static_cast<int>(fetch.timeout().count()));
+        if (r < 0 && errno != EINTR) {
+            die(std::string{"poll: "} + std::strerror(errno));
+        }
+    }
+    return fetch.take();
+}
+
+// helm's content, measured before a byte of it is read: PCR 15 is
+// extended with the frame's SHA-256 (as hull-init does for the partition,
+// the mailbox and a frame in a file), then the frame is decoded, then the
+// VFs its layout names go to vfio-pci, as hull-init binds them for a
+// frame it read. A model profile cannot come this way: hull.conf was read
+// before the agent started (host-model-profiles task 6 is left).
+auto take_helm_frame(const Options& opt, const KvmConfig& kvm, std::span<const std::byte> content)
+    -> Identity {
+    const auto digest = sha256(content);
+    if (!digest) {
+        die("helm's provisioning frame: cannot hash it");
+    }
+    std::expected<ak::proto::Provisioning, std::string> p = std::unexpected(std::string{});
+    std::error_code tpm_error;
+    if (fs::exists(opt.tpm, tpm_error)) {
+        auto m = measure_provisioning(content, opt.tpm);
+        if (!m) {
+            die("helm's provisioning frame: " + m.error().step + ": " + m.error().detail +
+                (m.error().sys_errno != 0 ? std::string{": "} + std::strerror(m.error().sys_errno)
+                                          : std::string{}));
+        }
+        p = *m;
+        const auto pcr = read_pcr_sha256(opt.sysfs, provisioning_pcr);
+        say("provisioning sha256 " + ak::proto::digest_hex(*digest) + ", PCR " +
+            std::to_string(provisioning_pcr) + " sha256 " + (pcr ? *pcr : "unreadable"));
+    } else {
+        // No TPM (a test host, as hull-init's frame-in-a-file case): the
+        // frame is decoded unmeasured, which still fails closed.
+        auto d = ak::proto::decode_provisioning(content);
+        if (!d) {
+            die("helm's provisioning frame: " + std::string{ak::proto::to_string(d.error())});
+        }
+        p = *d;
+        say("no TPM at " + opt.tpm.string() + ": helm's provisioning frame is not measured");
+    }
+    if (p->profile_sha256) {
+        die("helm's provisioning frame names a model profile; on kvm hull.conf was read before "
+            "the frame, so a profile cannot come from helm yet");
+    }
+    if (!p->layout.empty()) {
+        if (kvm.service_vms.empty()) {
+            die("helm's provisioning frame has service-vm lines, but hull.conf has no service-vm "
+                "allow-list");
+        }
+        const auto layout = parse_service_layout(p->layout);
+        if (!layout) {
+            die("service layout line " + std::to_string(layout.error().line) + ": " +
+                layout.error().reason);
+        }
+        for (const auto& vm : layout->vms) {
+            if (vm.net.kind != ServiceNetKind::vf) {
+                continue;
+            }
+            const auto vf = vf_function(vm.net.bdf, vm.net.vf_index, opt.sysfs);
+            if (!vf) {
+                die(vf.error());
+            }
+            if (auto b = bind_to_vfio(*vf, opt.sysfs); !b || !bound_to_vfio(*vf, opt.sysfs)) {
+                die("bind " + *vf + ": vfio-pci did not take it");
+            }
+        }
+    }
+    say("from helm: server " + std::to_string(p->server_id) + ", boot epoch " +
+        std::to_string(p->boot_epoch) + ", sequence floor " + std::to_string(p->sequence_floor));
+    return {.server_id = p->server_id,
+            .boot_epoch = p->boot_epoch,
+            .sequence_floor = p->sequence_floor,
+            .cell_id = p->cell_id,
+            .provisioned = mb::Provisioned{.boot_epoch = p->boot_epoch, .sha256 = *digest}};
+}
+
 // The kvm host (helm-kvm-guests task 5b): the helm group, the boards and
 // the tenants, with the mailbox following the active guest. Never returns.
-[[noreturn]] auto run_kvm(const Options& opt, SignatureVerifier& verifier) -> void {
+[[noreturn]] auto run_kvm(const Options& opt, std::span<const ControllerKey> controller_keys,
+                          SignatureVerifier& given_verifier) -> void {
     const auto config = parse_host_config(slurp(opt.hull_conf));
     if (!config) {
         die(opt.hull_conf.string() + ":" + std::to_string(config.error().line) + ": " +
@@ -436,9 +569,76 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
     if (!topology || !isolated || !pages) {
         die("cannot read the CPU topology, isolated CPUs or 1 GiB pages from sysfs");
     }
+    const int cgroup_parent = vm_cgroup_parent(opt.cgroup);
+    std::error_code ec;
+    fs::create_directories(opt.run_dir, ec);
+    fs::create_directories(opt.boards.dir, ec);
+
+    UidPool uids{opt.uid_base, opt.uid_count};
+    VmmLaunchConfig tenant_launch;
+    tenant_launch.cloud_hypervisor = opt.cloud_hypervisor;
+    tenant_launch.payload = opt.payload;
+    tenant_launch.run_dir = opt.run_dir;
+    tenant_launch.cgroup_parent_fd = cgroup_parent;
+    tenant_launch.stderr_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
+    tenant_launch.stdout_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
+    // The helm group: the image as each guest's kernel.
+    const BootPayload helm_payload{
+        .firmware = {}, .kernel = kvm.helm.image, .cmdline = {}, .initramfs = {}};
+    VmmLaunchConfig helm_launch = tenant_launch;
+    helm_launch.mems = "0";
+    helm_launch.payload = helm_payload;
+    // --vmm-stderr (a debug image): each helm guest's serial console too
+    // (tenant_launch's stdout), so the host's console shows the guest
+    // boot and helm's own lines.
+    JailedVmmLauncher helm_vmms{helm_launch, uids};
+    JailedHelmGuestLauncher guests{helm_vmms, helm_payload, opt.run_dir, helm_tpm(kvm),
+                                   opt.vmm_stderr};
+    auto functions = helm_functions(kvm, opt.sysfs, opt.boards.dir);
+    if (!functions) {
+        die(functions.error());
+    }
+    HelmSupervisor helm{{.seats = kvm_seats(kvm),
+                         .functions = std::move(*functions),
+                         .measured_image = image->digest},
+                        guests};
+
+    // The frame: hull-init's copy of the one it measured, or, provisioned
+    // from helm (task 13c), the active helm guest's, asked for before
+    // anything that needs the server ID, the epoch or the layout.
+    Identity id{.server_id = opt.server_id,
+                .boot_epoch = opt.boot_epoch,
+                .sequence_floor = opt.sequence_floor,
+                .cell_id = opt.cell_id,
+                .provisioned = std::nullopt};
+    std::vector<std::byte> measured;
+    std::optional<FetchedFrame> fetched;
+    if (!opt.provisioning_frame.empty()) {
+        const auto text = slurp(opt.provisioning_frame);
+        const auto bytes = std::as_bytes(std::span{text});
+        measured.assign(bytes.begin(), bytes.end());
+    }
+    if (opt.provision_from_helm) {
+        fetched = fetch_from_helm(helm, given_verifier);
+        measured = fetched->content;
+        id = take_helm_frame(opt, kvm, measured);
+    }
+    // A cell in helm's frame: its certified keys verify too, as with
+    // hull-init's --cell-id.
+    std::optional<SignatureVerifier> cell_verifier;
+    if (fetched && id.cell_id) {
+        auto v = make_controller_verifier(controller_keys, id.cell_id);
+        if (!v) {
+            die(std::string{"controller keys: "} + to_string(v.error()));
+        }
+        cell_verifier.emplace(std::move(*v));
+    }
+    SignatureVerifier& verifier = cell_verifier ? *cell_verifier : given_verifier;
+
     // The service VMs (hull-host-agent task 12): the frame's layout,
     // planned against the allow-list and the serials read here.
-    const auto service = plan_services(opt, kvm, *topology, kvm_tenant_cpus(*isolated, kvm));
+    const auto service =
+        plan_services(opt, kvm, *topology, kvm_tenant_cpus(*isolated, kvm), measured);
     const auto reserved_pages =
         kvm_helm_hugepages(kvm) + kvm_storage_vm_hugepages(kvm) + service.hugepages;
     if (*pages < reserved_pages) {
@@ -470,19 +670,6 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
     });
     const DeviceInventory inventory{*entries};
 
-    const int cgroup_parent = vm_cgroup_parent(opt.cgroup);
-    std::error_code ec;
-    fs::create_directories(opt.run_dir, ec);
-    fs::create_directories(opt.boards.dir, ec);
-
-    UidPool uids{opt.uid_base, opt.uid_count};
-    VmmLaunchConfig tenant_launch;
-    tenant_launch.cloud_hypervisor = opt.cloud_hypervisor;
-    tenant_launch.payload = opt.payload;
-    tenant_launch.run_dir = opt.run_dir;
-    tenant_launch.cgroup_parent_fd = cgroup_parent;
-    tenant_launch.stderr_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
-    tenant_launch.stdout_fd = opt.vmm_stderr ? STDERR_FILENO : -1;
     if (service.split) {
         tenant_launch.mems = format_node_list(service.split->tenant_nodes);
     }
@@ -497,26 +684,6 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
     if (opt.vmm_stderr) {
         tenants.set_vm_extras({.serial_tty = true});
     }
-
-    // The helm group: the image as each guest's kernel.
-    const BootPayload helm_payload{
-        .firmware = {}, .kernel = kvm.helm.image, .cmdline = {}, .initramfs = {}};
-    VmmLaunchConfig helm_launch = tenant_launch;
-    helm_launch.payload = helm_payload;
-    // --vmm-stderr (a debug image): each helm guest's serial console too
-    // (tenant_launch's stdout), so the host's console shows the guest
-    // boot and helm's own lines.
-    JailedVmmLauncher helm_vmms{helm_launch, uids};
-    JailedHelmGuestLauncher guests{helm_vmms, helm_payload, opt.run_dir, helm_tpm(kvm),
-                                   opt.vmm_stderr};
-    auto functions = helm_functions(kvm, opt.sysfs, opt.boards.dir);
-    if (!functions) {
-        die(functions.error());
-    }
-    HelmSupervisor helm{{.seats = kvm_seats(kvm),
-                         .functions = std::move(*functions),
-                         .measured_image = image->digest},
-                        guests};
 
     // The software boards.
     auto rules = kvm.boards;
@@ -550,7 +717,7 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
         if (const auto img = load_storage_vm_image(rule.image, *image_verifier); !img) {
             die(rule.image.string() + ": " + to_string(img.error()));
         }
-        storage_payloads[rule.number] = storage_vm_payload(rule, opt.server_id);
+        storage_payloads[rule.number] = storage_vm_payload(rule, id.server_id);
         storage_launch.extra_paths.push_back({.path = rule.image, .access = PathAccess::read_only});
     }
     JailedVmmLauncher storage_vmms{storage_launch, uids};
@@ -649,20 +816,22 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
         service_host.set_commands(&service_commands);
     }
 
-    SequenceTracker sequence{opt.sequence_floor};
+    SequenceTracker sequence{id.sequence_floor};
     SupervisorPowerTargets targets{&tenants, &boards, &helm};
     SystemPowerSwitch power_switch;
     HullPower power{{}, targets, power_switch};
     std::optional<CellKeyReceiver> cell_keys;
-    if (opt.cell_id) {
+    if (id.cell_id) {
         cell_keys.emplace(verifier);
     }
-    KvmHost host{{.server_id = opt.server_id,
+    KvmHost host{{.server_id = id.server_id,
                   .board_sidebands = std::move(sidebands),
                   .log =
                       [](const std::string& line) {
                           std::fprintf(stderr, "hull-agent: %s\n", line.c_str());
-                      }},
+                      },
+                  .boot_epoch = fetched ? std::optional{id.boot_epoch} : std::nullopt,
+                  .provisioned = fetched ? id.provisioned : std::nullopt},
                  helm,
                  tenants,
                  handler,
@@ -688,6 +857,11 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
     if (service_count > 0) {
         host.set_service_vms(&service_host);
     }
+    // The guest that gave the frame keeps its connection (task 13c).
+    if (fetched) {
+        host.adopt(fetched->promotion_epoch, fetched->vsock, std::move(fetched->listener),
+                   std::move(fetched->link));
+    }
 
     if (auto d = drop_capabilities_except(kvm_agent_capabilities()); !d) {
         die(std::string{"dropping capabilities: "} + std::strerror(d.error()));
@@ -695,7 +869,7 @@ auto plan_services(const Options& opt, const KvmConfig& kvm, const CpuTopology& 
     std::printf(
         "hull-agent: kvm, server %llu, helm guest image version %llu, %u seat(s), %zu board(s), "
         "%zu storage VM(s), %zu service VM(s)%s, %zu guest core(s), %u page(s)\n",
-        static_cast<unsigned long long>(opt.server_id),
+        static_cast<unsigned long long>(id.server_id),
         static_cast<unsigned long long>(image->image_version), unsigned{kvm.helm.max()},
         kvm.boards.size(), kvm.storage_vms.size(), service_count,
         service.dedicated ? " (dedicated)" : (service.split ? " (mixed)" : ""),
@@ -739,7 +913,7 @@ auto main(int argc, char** argv) -> int {
 
     if (!opt.hull_conf.empty()) {
 #if AK_CARDLESS_HOSTS
-        run_kvm(opt, *verifier);
+        run_kvm(opt, *keys, *verifier);
 #else
         // A kvm host (.kiro/specs/cardless-host-option/ Requirement 2.3).
         die("--hull-conf (profile kvm): " + std::string{ak::cardless_hosts_off});

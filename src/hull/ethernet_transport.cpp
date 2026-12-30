@@ -4,7 +4,9 @@
 #include "hull/ethernet_transport.hpp"
 
 #include <array>
+#include <iterator>
 #include <utility>
+#include <vector>
 
 namespace ak::hull {
 
@@ -67,7 +69,28 @@ auto EthernetTransport::send(HullSlot which, const helm::mailbox::Slot& slot) ->
     send_frame({.kind = kind, .epoch = _epoch, .doorbell = number, .slot = slot});
 }
 
+auto EthernetTransport::send_provision_request(std::uint16_t chunk, std::uint32_t number) -> void {
+    send_frame({.kind = mf::FrameKind::provision_request, .doorbell = number, .chunk = chunk});
+}
+
+auto EthernetTransport::take_provision_answers() -> std::vector<mf::Frame> {
+    std::vector<mf::Frame> out{std::make_move_iterator(_provision_answers.begin()),
+                               std::make_move_iterator(_provision_answers.end())};
+    _provision_answers.clear();
+    return out;
+}
+
 auto EthernetTransport::handle(const mf::Frame& f) -> void {
+    // Before the epoch (mailbox_frame.hpp): epoch 0 on the wire, whatever
+    // this transport's epoch is.
+    if (f.kind == mf::FrameKind::provision) {
+        if (_provision_answers.size() == max_provision_answers) {
+            _provision_answers.pop_front();
+        }
+        _provision_answers.push_back(f);
+        ++_stats.provision_answers;
+        return;
+    }
     if (f.epoch != _epoch) {
         ++_stats.wrong_epoch;
         return;
@@ -114,7 +137,7 @@ auto EthernetTransport::handle(const mf::Frame& f) -> void {
         case mf::FrameKind::event:
         case mf::FrameKind::hello:
         case mf::FrameKind::provision_request:
-        case mf::FrameKind::provision:  // hull-init's, before the agent
+        case mf::FrameKind::provision:  // taken above
             break;
     }
     ++_stats.unexpected;

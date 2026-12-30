@@ -539,11 +539,10 @@ auto main(int argc, char** argv) -> int {
         if (!keys || keys->empty()) {
             die("profile kvm: no helm image keys compiled in (AK_HELM_IMAGE_KEYS)");
         }
-        if (config->server_id_source == ServerIdSource::mailbox) {
-            // The mailbox is a helm guest's vsock, which only the agent
-            // opens: asking helm for the frame there is not built yet.
-            die("profile kvm: server-id mailbox is not supported yet");
-        }
+        // server-id mailbox (hull-host-agent task 13c): the mailbox is a
+        // helm guest's vsock, which only the agent opens, after it has
+        // started the helm group. So the agent asks helm for the frame and
+        // measures it; hull-init passes --provision-from-helm.
         if (opt.mount) {
             mount_efivars(opt.sysfs);
         }
@@ -676,7 +675,12 @@ auto main(int argc, char** argv) -> int {
     std::optional<ak::proto::Provisioning> provisioning;
     std::vector<std::byte> frame_bytes;  // the measured frame, when there is one
     std::string boot_function;           // the released boot function, if read from one
-    if (config->server_id_source == ServerIdSource::cmdline) {
+    // kvm with server-id mailbox: the agent gets the frame from helm.
+    const bool from_helm = config->kvm && config->server_id_source == ServerIdSource::mailbox &&
+                           !allow_list.provisioning;
+    if (from_helm) {
+        // Nothing read yet: the agent asks the active helm guest.
+    } else if (config->server_id_source == ServerIdSource::cmdline) {
         if (const auto id = server_id_from_cmdline(slurp(opt.cmdline))) {
             provisioning = ak::proto::Provisioning{.server_id = *id};
         }
@@ -764,7 +768,11 @@ auto main(int argc, char** argv) -> int {
             provisioning = provisioning_from_file(bytes);
         }
     }
-    if (!provisioning) {
+    if (from_helm) {
+        // The agent learns all of this from helm's frame; nothing is
+        // decided here, so nothing here can disagree with it.
+        provisioning = ak::proto::Provisioning{};
+    } else if (!provisioning) {
         die("no valid server ID");
     }
     // A baked hull.conf and a profile would be two allow-lists: a build
@@ -800,13 +808,20 @@ auto main(int argc, char** argv) -> int {
             die("cannot write " + inventory.string());
         }
     }
-    std::printf(
-        "hull-init: mailbox %s (%s), %zu function(s), server %llu, boot epoch %llu, "
-        "sequence floor %llu\n",
-        found->mailbox_bdf.c_str(), transport, found->functions.size(),
-        static_cast<unsigned long long>(server_id),
-        static_cast<unsigned long long>(provisioning->boot_epoch),
-        static_cast<unsigned long long>(provisioning->sequence_floor));
+    if (from_helm) {
+        std::printf(
+            "hull-init: mailbox %s (%s), %zu function(s), server ID, boot epoch and sequence "
+            "floor from helm (the agent asks it)\n",
+            found->mailbox_bdf.c_str(), transport, found->functions.size());
+    } else {
+        std::printf(
+            "hull-init: mailbox %s (%s), %zu function(s), server %llu, boot epoch %llu, "
+            "sequence floor %llu\n",
+            found->mailbox_bdf.c_str(), transport, found->functions.size(),
+            static_cast<unsigned long long>(server_id),
+            static_cast<unsigned long long>(provisioning->boot_epoch),
+            static_cast<unsigned long long>(provisioning->sequence_floor));
+    }
     std::fflush(stdout);
 
     // A service layout (hull-host-agent task 12): the agent plans and starts
@@ -866,10 +881,15 @@ auto main(int argc, char** argv) -> int {
         args.insert(args.end(),
                     {"--mailbox", found->mailbox_bdf, "--mailbox-transport", transport});
     }
-    args.insert(args.end(),
-                {"--inventory", inventory.string(), "--server-id", std::to_string(server_id),
-                 "--boot-epoch", std::to_string(provisioning->boot_epoch), "--sequence-floor",
-                 std::to_string(provisioning->sequence_floor)});
+    if (from_helm) {
+        args.insert(args.end(), {"--inventory", inventory.string(), "--provision-from-helm",
+                                 "--tpm", opt.tpm.string()});
+    } else {
+        args.insert(args.end(),
+                    {"--inventory", inventory.string(), "--server-id", std::to_string(server_id),
+                     "--boot-epoch", std::to_string(provisioning->boot_epoch), "--sequence-floor",
+                     std::to_string(provisioning->sequence_floor)});
+    }
     if (!mailbox_interface.empty()) {
         args.insert(args.end(), {"--mailbox-interface", mailbox_interface});
     }

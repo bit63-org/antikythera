@@ -241,8 +241,11 @@ auto parse_args(int argc, char** argv) -> Options {
 // function (closed again before the agent opens it).
 auto ask_helm_for_provisioning(const std::string& bdf, const std::string& interface,
                                const Options& opt) -> std::vector<std::byte> {
-    std::unique_ptr<ak::helm::FrameLink> link;
+    // The function before the link: a VirtioNetDriver resets its function
+    // when it goes, so the function must outlive it (locals go in reverse
+    // order of declaration).
     std::unique_ptr<VfioPciFunction> function;
+    std::unique_ptr<ak::helm::FrameLink> link;
     if (!interface.empty()) {
         auto opened = ak::helm::PacketLink::open(interface);
         if (!opened) {

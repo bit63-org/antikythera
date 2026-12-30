@@ -1254,7 +1254,22 @@ host_wait() {
         log "card console (helm's mailbox and boot lines):"
         console_since card | tr -d '\r' | grep -aE 'mailbox|provision|boot function|http-boot' |
             tail -n 30 >&2 || true
+        log "controller log (last lines):"
+        tail -n 20 "${run}/controller.log" >&2 || true
         die "host: no '$1' on the console"
+    fi
+}
+
+# The same for a wait on the card's console.
+card_wait() {
+    if ! (wait_console card "$@"); then
+        log "card console (helm's last lines):"
+        console_since card | tr -d '\r' | grep -a 'ak-helm' | tail -n 40 >&2 || true
+        log "BMC log (last lines):"
+        tail -n 10 "${run}/bmc.log" >&2 || true
+        log "controller log (last lines):"
+        tail -n 20 "${run}/controller.log" >&2 || true
+        die "card: no '$1' on the console"
     fi
 }
 
@@ -1268,7 +1283,7 @@ host_wait() {
 # hull-agent serves the mailbox.
 hull_model_booted() {
     local digest="$1" profile_digest="$2" model="$3" functions="$4"
-    wait_console card "boot function: hull ${digest:0:16} \(1\)" 900
+    card_wait "boot function: hull ${digest:0:16} \(1\)" 900
     grep -q "GET /images/v1/images/${digest}/data" "${run}/boot-layer.log" ||
         die "helm did not fetch the image from the boot layer"
     grep -q "GET /images/v1/profiles/${profile_digest}" "${run}/boot-layer.log" ||
@@ -1356,14 +1371,16 @@ cmd_hull_boot() {
     # load.go appears and under load once load.on does, then ends.
     # Before the load test (the controller ends with it): the second
     # model, the same image assigned with the other profile once
-    # model2.go appears, and a host power cycle to boot it.
+    # model2.go appears, and a host power cycle to boot it. The guests
+    # are destroyed by then; force, so that helm does not refuse the
+    # cycle for a VM it has not yet seen exit.
     {
         printf 'boot-image 1 1 %s %s\n' "${hull_dir}/hull.efi" "${profile}"
         [[ "${guests}" == yes ]] && guests_script
         [[ "${migrate}" == yes ]] && migrate_script
         printf 'wait-file %s\n' "${run}/model2.go"
         printf 'boot-image 2 1 %s %s\n' "${hull_dir}/hull.efi" "${second}"
-        printf 'host-power cycle\nexpect ok\n'
+        printf 'host-power cycle force\nexpect ok\n'
         if [[ "${load}" == yes ]]; then
             printf 'wait-file %s\n' "${run}/load.go"
             for i in $(seq 1 10); do printf 'vm-status 1\nexpect unknown_vm\nsleep 500\n'; done

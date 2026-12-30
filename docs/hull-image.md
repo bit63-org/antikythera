@@ -58,6 +58,40 @@ The same inputs give the same initramfs and the same unsigned UKI, so
 the same PCR 11; only the signature differs between two builds, because
 sbsign's PKCS#7 carries a signing time.
 
+## The hull-storage variant
+
+A BlueField-2 server whose oar-blk runs in storage VMs on the host
+(`card_placement` kind `host_storage`, [storage-vm-nvme Requirement
+19](../.kiro/specs/storage-vm-nvme/requirements.md)) boots hull over
+UEFI HTTP Boot from the card. HTTP Boot fetches one file, and hull has
+no network stack to fetch a second, so the storage VM image goes inside
+hull's UKI:
+
+```bash
+hull/build-storage-vm.sh ... --out sv/   # then sign the descriptor (ak-image-sign)
+hull/build-image.sh --bin-dir build/src \
+    --kernel harbor/.run/kernel/hull-packet/arch/x86/boot/bzImage \
+    --guest-firmware hypervisor-fw --cloud-hypervisor "$CH_AK_DIR/cloud-hypervisor" \
+    --storage-vm sv/storage-vm.raw --storage-vm-descriptor sv/storage-vm.raw.akhi.raw \
+    --key db.key --cert db.crt --out out-storage/
+```
+
+The image and its signed descriptor land in the initramfs at
+`/.extra/sysext/storage-vm.raw` and `storage-vm.raw.akhi.raw`, the path
+`storage-vm` lines use by default (on a `kvm` host systemd-stub puts
+them there from the ESP instead). They are measured into PCR 11 with the
+rest of the UKI, hull-init matches the image against its descriptor at
+boot, and hull-agent checks the descriptor's signature before a storage
+VM boots. The output is `hull-storage.efi`, and its os-release carries
+`VARIANT_ID=storage`. The build needs the patched Cloud Hypervisor and
+`ak-storage-relay`, as any image with storage VMs does. The tree needs
+`AK_HOST_STORAGE_VM`, or hull-init refuses the `storage-vm` lines.
+
+It is released and updated as a hull image (kind `hull`), on a second
+release line beside plain `hull.efi`, so a storage VM update is a hull
+update and a host reboot. There is no installer: the card serves the
+image over HTTP Boot, as it serves plain hull on a BlueField-2.
+
 ## Releases
 
 A fleet's released hull images are not built by hand with this script.

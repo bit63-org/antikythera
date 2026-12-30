@@ -16,15 +16,15 @@ Build after antikythera #363 and #353 merge (design "Sequencing").
   clang-tidy and fuzz; the `build (default config)` leg; harbor-kvm,
   storage-vm-cloud-hypervisor, vfio-user and hull-image on the
   defconfig; `harbor/kvm.sh` passes it. _Requirements: 4_
-- [ ] 4. kythira option `ANTIKYTHERA_CARDLESS_HOSTS` (default n,
+- [x] 4. kythira option `ANTIKYTHERA_CARDLESS_HOSTS` (default n,
   depends on METAL) in "Service Modules": gate metal's hosted trusts,
   service VM support and images, EC2's `host_power` relay to hull, and
   khold's service VM image; enrollment refusal with tests.
-  _Requirements: 3_
-- [ ] 5. kythira CI: on in `ci_full_defconfig`; new
+  _Requirements: 3_ (bit63-org/kythira#1424)
+- [x] 5. kythira CI: on in `ci_full_defconfig`; new
   `ci_no_cardless_defconfig` with a module-off configure and the
   refusal test; `scripts/check-build-config.py` and the defconfig
-  usage allow-list updated. _Requirements: 4_
+  usage allow-list updated. _Requirements: 4_ (bit63-org/kythira#1424)
 - [ ] 6. `AK_HOST_STORAGE_VM` (antikythera) and
   `ANTIKYTHERA_HOST_STORAGE_VM` (kythira), default n: move the storage
   VM area under it, split its helm-side ends, the combination checks in

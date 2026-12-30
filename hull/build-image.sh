@@ -159,6 +159,14 @@ if [[ -f "${bin_dir}/../CMakeCache.txt" ]]; then
         *) baked=OFF ;;
     esac
 fi
+# Whether this tree's hull can run storage VMs at all: only with
+# AK_CARDLESS_HOSTS (cardless-host-option), which kconfig writes into
+# the tree's generated/ak/autoconf.hpp; a tree from before that option
+# always could.
+storage_vms=yes
+if grep -Eqs '^#define AK_CARDLESS_HOSTS 0$' "${bin_dir}/../generated/ak/autoconf.hpp"; then
+    storage_vms=no
+fi
 if [[ "${release}" -eq 1 ]]; then
     for opt in "hull-conf:${hull_conf}" "provisioning:${provisioning}" \
         "guest-kernel:${guest_kernel}"; do
@@ -214,8 +222,11 @@ install_bin "${bin_dir}/hull-agent" /usr/bin/hull-agent
 # Storage VMs (storage-vm-nvme task 5): hull-agent starts one relay per
 # storage VM from its default --storage-relay path.
 # Without a baked hull.conf, a model's profile may name storage VMs, so
-# the relay is always there.
-if [[ -z "${hull_conf}" ]] || grep -Eq '^[[:space:]]*storage-vm[[:space:]]' "${hull_conf}"; then
+# the relay is always there, unless the tree's hull cannot run any.
+has_storage_vms=no
+[[ -n "${hull_conf}" ]] && grep -Eq '^[[:space:]]*storage-vm[[:space:]]' "${hull_conf}" &&
+    has_storage_vms=yes
+if [[ "${has_storage_vms}" == yes || (-z "${hull_conf}" && "${storage_vms}" == yes) ]]; then
     [[ -f "${bin_dir}/ak-storage-relay" ]] ||
         die "${hull_conf:-a profile image} may have storage VMs: ${bin_dir}/ak-storage-relay not built"
     install_bin "${bin_dir}/ak-storage-relay" /usr/sbin/ak-storage-relay
@@ -225,7 +236,7 @@ fi
 # patches (hull/cloud-hypervisor/build.sh), which a hull.conf with storage
 # VMs needs: their memory windows and notify device are the patches'.
 ch_sum="$(sha256sum "${cloud_hypervisor}" | cut -d' ' -f1)"
-if grep -Eq '^[[:space:]]*storage-vm[[:space:]]' "${hull_conf}"; then
+if [[ "${has_storage_vms}" == yes ]]; then
     [[ "${ch_sum}" == "${CH_AK_BIN_SHA256}" ]] ||
         die "${hull_conf} has storage VMs: ${cloud_hypervisor} (SHA-256 ${ch_sum}) is not the patched Cloud Hypervisor ${CH_PIN_VERSION} (${CH_AK_BIN_SHA256}; hull/cloud-hypervisor/build.sh)"
 else

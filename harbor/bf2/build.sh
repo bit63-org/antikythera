@@ -310,8 +310,14 @@ if [[ -n "${hull_bin}" ]]; then
         [[ -n "$(cache_value "${v}")" ]] && hull_cmake+=("-D${v}=$(cache_value "${v}")")
     done
     cmake -S "${REPO_DIR}" -B "${out}/hull-build" "${hull_cmake[@]}" >/dev/null
+    # A profile image carries the storage VM relay when the tree builds
+    # one (hull/build-image.sh): only a tree with AK_CARDLESS_HOSTS, or
+    # one from before that option.
+    relay=()
+    cmake --build "${out}/hull-build" --target help | grep -qw ak-storage-relay &&
+        relay=(ak-storage-relay)
     cmake --build "${out}/hull-build" --parallel "${jobs}" --target hull-init hull-agent \
-        ak-harbor-tenant ak-model-profile ak-image-sign >/dev/null
+        ak-harbor-tenant ak-model-profile ak-image-sign "${relay[@]+"${relay[@]}"}" >/dev/null
     hull_bin="${out}/hull-build/src"
     "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --variant hull --arch x86_64 \
         --out "${out}/kernel-hull" --build -j "${jobs}"

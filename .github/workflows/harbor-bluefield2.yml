@@ -9,7 +9,9 @@
 # stops both VMs. Then the faults of task 11, and hull-boot: a test
 # controller assigns a signed hull image, the card's helm fetches it from
 # a boot layer and serves it, and the host HTTP-boots it under Secure Boot
-# with PCR 11 and PCR 15 checked. On x86_64, role-faults: helm crashes,
+# with PCR 11 and PCR 15 checked, taking its allow-list from the signed
+# model profile helm sends with the frame; then the same image boots a
+# second model from that model's profile. On x86_64, role-faults: helm crashes,
 # the data role (oar-net, which init runs) is killed and runs out of
 # memory, through harbor's fault agent in the card image; and hull-boot
 # runs two tenants on hull, one guest NIC function each, which ping each
@@ -39,6 +41,11 @@ on:
       - "src/helm/host_boot*"
       - "src/harbor/**"
       - "src/hull/init_main.cpp"
+      - "src/hull/model_profile*"
+      - "src/hull/virtio_net_driver*"
+      - "src/helm/model_profile*"
+      - "src/helm/mailbox_frame*"
+      - "models/**"
       - ".github/workflows/harbor-bluefield2.yml"
       - "src/helm/power_sequencer*"
       - "src/helm/helm_config*"
@@ -177,12 +184,14 @@ jobs:
             --controller build/src/ak-test-controller
 
       # Prepared afresh: a blank eMMC, and a host with Secure Boot, a TPM
-      # and the packet mailbox hull's image is built for. On x86_64 the
-      # card is on QEMU's user network, for the fault agent the load test
-      # drives, and the host runs tenants (nested KVM) on the card's oar-net,
-      # which the arm64 build has none of, then on the data card's after the
-      # move to the split placement, and on the card's again after the move
-      # back.
+      # and the virtio-net mailbox with the reserved MAC that hull's
+      # mailbox table finds. The one hull image boots two models, each
+      # from its own signed profile (host-model-profiles task 10). On
+      # x86_64 the card is on QEMU's user network, for the fault agent
+      # the load test drives, and the host runs tenants (nested KVM) on
+      # the card's oar-net, which the arm64 build has none of, then on
+      # the data card's after the move to the split placement, and on the
+      # card's again after the move back.
       - name: Hull boot
         run: |
           extra=() load=()
@@ -192,7 +201,7 @@ jobs:
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" prepare --arch "${{ matrix.arch }}" \
             --image-dir "$RUNNER_TEMP/bf2/image" --installer "$RUNNER_TEMP/bf2/installer/installer.efi" \
             --cert "$RUNNER_TEMP/bf2/db.crt" --pki "$RUNNER_TEMP/bf2/pki" \
-            --host-cert "$RUNNER_TEMP/bf2/db.crt" --host-tpm --host-mailbox e1000e "${extra[@]}"
+            --host-cert "$RUNNER_TEMP/bf2/db.crt" --host-tpm "${extra[@]}"
           harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" hull-boot --hull-dir "$RUNNER_TEMP/bf2/hull" \
             --pki "$RUNNER_TEMP/bf2/pki" --controller build/src/ak-test-controller "${load[@]}"
 

@@ -28,8 +28,10 @@
 #         first in boot order (helm's UEFI HTTP Boot), the mailbox function
 #         on a root port of its own so hull can bind it to vfio-pci, and the
 #         guest NIC functions. Prepared for hull (prepare --host-cert,
-#         --host-tpm, --host-mailbox e1000e): Secure Boot, a TPM 2.0 from
-#         swtpm, and the mailbox as an e1000e under hull's kernel driver
+#         --host-tpm): Secure Boot and a TPM 2.0 from swtpm. The mailbox
+#         is a virtio-net function with the reserved MAC hull's mailbox
+#         table looks for, or with --host-mailbox e1000e an e1000e under
+#         a hull-packet kernel's driver (the AF_PACKET fallback)
 #
 # Each function is a NIC pair over a unix socket in the run directory: the
 # card's end listens, the host's end connects and reconnects, so either VM
@@ -235,7 +237,7 @@ stop_tpm() {
 }
 
 host_args() {
-    local accel="tcg" i=0 name boot reconnect machine="q35,kernel-irqchip=split" model nic_opts addr
+    local accel="tcg" i=0 name boot reconnect machine="q35,kernel-irqchip=split" model nic_opts addr mac
     [[ "${BF2_HOST_ACCEL}" == kvm ]] && accel="kvm"
     reconnect="$(reconnect_opt)"
     printf '%s\n' "${BF2_HOST_QEMU}"
@@ -276,8 +278,15 @@ host_args() {
         # The mailbox as a NIC hull's hull-packet kernel drives (its
         # stand-in for the ConnectX port); no option ROM, so the host's
         # firmware never tries to boot from it.
+        # Otherwise it is a virtio-net function with the reserved MAC
+        # 02:41:4b:4d:42:01, which hull's mailbox table finds it by and
+        # hull drives with its own VFIO driver (host-model-profiles task
+        # 3): a BlueField-2 with virtio-net emulation.
+        mac="$(mac "${i}" 1)"
         if [[ "${name}" == mailbox && "${BF2_HOST_MAILBOX:-virtio}" == e1000e ]]; then
             model="e1000e" nic_opts=",romfile="
+        elif [[ "${name}" == mailbox ]]; then
+            mac="02:41:4b:4d:42:01" nic_opts+=",romfile="
         fi
         # A root port each: every function is alone in its IOMMU group, and
         # the mailbox can go to vfio-pci without the others. The guest
@@ -292,7 +301,7 @@ host_args() {
         fi
         printf '%s\n' -device "pcie-root-port,id=hf${i},chassis=$((64 + i)),slot=$((64 + i))${addr}" \
             -netdev "stream,id=${name},server=off,${reconnect},addr.type=unix,addr.path=${run}/${name}.sock" \
-            -device "${model},netdev=${name},id=${name},bus=hf${i}${nic_opts},mac=$(mac "${i}" 1)${boot}"
+            -device "${model},netdev=${name},id=${name},bus=hf${i}${nic_opts},mac=${mac}${boot}"
         i=$((i + 1))
     done < <(functions)
 }

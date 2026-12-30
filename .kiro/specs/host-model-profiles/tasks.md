@@ -120,3 +120,10 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
 - [ ] 10. harbor: cases boot with test-key profiles; one case boots two
   models from one hull image; the HTTP Boot case with a profile.
   _Requirements: 6.2_
+  - BlueField-2 `hull-boot` boots a release-style image (no baked
+    hull.conf) with `models/harbor-bf2`'s profile over HTTP Boot and the
+    virtio-net mailbox, then the same image with `models/harbor-bf2-one`'s
+    after a `host_power cycle` (design "harbor (task 10)").
+    ak-test-controller `boot-image ... FILE [PROFILE]`.
+  - The kvm cases stay baked until hull task 13 gives a kvm host a way
+    to receive a profile.

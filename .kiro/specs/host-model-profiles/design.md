@@ -303,6 +303,32 @@ whose ports are fixed needs none.
 - harbor: every existing case moves to profiles (test key), plus one
   case that boots two different models from one hull image.
 
+### harbor (task 10)
+
+- BlueField-2 `hull-boot` is the HTTP Boot case with a profile. Its
+  image is built like a release (AK_BAKED_HOST_CONFIG=OFF, no
+  `--hull-conf`) on the strict `hull` kernel, with harbor's Ed25519
+  key compiled in as image key. `models/harbor-bf2` and
+  `models/harbor-bf2-one` are built and signed with that key by
+  `harbor/bf2/build.sh`; ak-test-controller's `boot-image` takes the
+  profile file and sends `boot_image` v2; the boot layer serves it under
+  `v1/profiles/<sha256>`.
+- The host's mailbox becomes a virtio-net function with the reserved
+  MAC, so hull finds it by the table's Ethernet row and drives it with
+  its own VFIO driver, as a BlueField-2 with virtio-net emulation. The
+  e1000e stand-in for the AF_PACKET fallback stays in `vm.sh` for manual
+  runs, but no CI case boots it any more: QEMU cannot present a
+  15b3:a2d6 function, which is what the table's packet row matches.
+- Two models, one image: after its first boot, the controller assigns
+  the same image (same image version) with harbor-bf2-one's profile
+  and sends `host_power cycle`; the host must come back with the same
+  PCR 11, the other model and one guest NIC function.
+- The kvm cases stay on a baked `hull.conf` (Requirement 6.2's
+  fallback). A kvm host has no card to write an ak-provisioning
+  partition and no helm before hull to send one, so its profile can
+  only come from the helm guest over the vsock mailbox, which is hull
+  task 13's carrier. They move to profiles with that task.
+
 ## Open questions
 
 1. Is the helm guest's `helm.conf` truly per model, or partly per

@@ -399,7 +399,7 @@ harbor/bluefield2.sh faults                # task 11's faults that need no contr
 
 ```bash
 harbor/bf2/build.sh ... --hull build/src   # also the host's signed hull image
-harbor/bluefield2.sh prepare ... --host-cert /tmp/bf2/db.crt --host-tpm --host-mailbox e1000e
+harbor/bluefield2.sh prepare ... --host-cert /tmp/bf2/db.crt --host-tpm
 harbor/bluefield2.sh hull-boot --hull-dir /tmp/bf2/hull --pki /tmp/bf2/pki \
     --controller build/src/ak-test-controller
 ```
@@ -440,17 +440,25 @@ serving the host again:
 
 `hull-boot` is the host's whole boot from the card (dpu-profiles
 Requirement 4, with helm as the provisioning carrier). ak-test-controller
-assigns `hull.efi` with a signed `boot_image` record;
+assigns `hull.efi` with a signed `boot_image` record that names the
+model profile of `models/harbor-bf2` (boot_image v2);
 `harbor/bf2/boot_layer.py`, a read-only path-style object store at
 10.0.2.102:80 on the card's user network, holds the image under
-`v1/images/<sha256>/data`; helm fetches it into its sealed store and
-serves it to the host's UEFI HTTP Boot. The host runs OVMF with Secure
-Boot (the image's signer enrolled), a swtpm TPM, and an e1000e as the
-mailbox, which hull's hull-packet kernel drives. The scenario checks
-that PCR 11 is what `hull/build-image.sh` predicted, that hull-init's
-PCR 15 is exactly one extend of the provisioning frame it asked helm for,
-and that hull-init then starts the agent with server 7 and helm's boot
-epoch.
+`v1/images/<sha256>/data` and the profiles under `v1/profiles/<sha256>`;
+helm fetches both into its sealed store and serves the image to the
+host's UEFI HTTP Boot. The image is the one-for-every-model kind
+(`.kiro/specs/host-model-profiles/`): no hull.conf baked in, so hull-init
+asks helm for the frame and the profile over the mailbox, a virtio-net
+function with the reserved MAC `02:41:4b:4d:42:01` that hull finds by
+its mailbox table and drives with its own VFIO driver. The host runs
+OVMF with Secure Boot (the image's signer enrolled) and a swtpm TPM. The
+scenario checks that PCR 11 is what `hull/build-image.sh` predicted, that
+hull-init's PCR 15 is exactly one extend of the provisioning frame it
+asked helm for, that hull-init took model `harbor-bf2`'s allow-list from
+the profile the frame names, and that it then starts the agent with
+server 7 and helm's boot epoch. Last, the controller assigns the same
+image with `models/harbor-bf2-one`'s profile and power-cycles the host,
+which must boot that model (the same PCR 11, one guest NIC function).
 
 `role-faults` (x86_64, `--oob-bridge none`) needs a card image built
 from a tree with `ak-oar-net` (`AK_VFIO_USER=ON`): bf2/build.sh then adds

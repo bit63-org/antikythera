@@ -71,6 +71,7 @@ struct SidebandKeyPair {
 struct SidebandStats {
     std::uint64_t frames_in{0};
     std::uint64_t bad_frames{0};     // did not decode
+    std::uint64_t not_sideband{0};   // another magic (the mailbox's, on the host port)
     std::uint64_t other_slot{0};     // decoded, for another slot
     std::uint64_t wrong_role{0};     // a hello from our own role
     std::uint64_t peers_refused{0};  // hellos whose key accept_peer refused

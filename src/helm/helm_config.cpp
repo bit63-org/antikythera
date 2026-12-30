@@ -29,6 +29,9 @@ constexpr int hex_base = 16;
 constexpr int dec_base = 10;
 constexpr std::size_t slot_fixed_words = 7;  // slot N SOCKET ADDR PEER EID PEER_EID
 constexpr std::string_view vsock_prefix = "vsock:";
+constexpr std::string_view host_storage_prefix = "host-storage-vm:";
+// hull's limit on storage VMs per host (hull/storage_vm_config.hpp).
+constexpr std::uint8_t max_host_storage_vm = 8;
 // VMADDR_PORT_ANY (0xFFFFFFFF) is never a port to connect to.
 constexpr std::uint32_t max_vsock_port = 0xFFFF'FFFEU;
 
@@ -312,6 +315,9 @@ public:
         if (auto boards = check_init_boards(); !boards) {
             return std::unexpected(boards.error());
         }
+        if (auto storage = check_host_storage(); !storage) {
+            return std::unexpected(storage.error());
+        }
         if (_config.controller_name.empty()) {
             _config.controller_name = _config.controller_host;
         }
@@ -402,10 +408,41 @@ private:
     // (bluefield2-control-card design "Budgets"): only a card has one.
     [[nodiscard]] auto check_init_boards() const -> std::expected<void, std::string> {
         for (const auto& [n, entry] : _config.slots) {
-            if (!entry.vsock_port && entry.process.argv.empty() &&
+            if (!entry.vsock_port && !entry.host_storage_vm && entry.process.argv.empty() &&
                 _config.profile != proto::Profile::bluefield2) {
                 return std::unexpected("slot " + std::to_string(n) +
                                        " has no ARGV: only profile bluefield2's init runs boards");
+            }
+        }
+        return {};
+    }
+
+    // The host_storage placement's slots (storage-vm-nvme Requirement 19):
+    // each a storage VM hull runs on the host, whose sideband crosses the
+    // host port, so they need the Ethernet mailbox's link and the card's
+    // UEFI variables (where the placement this boot runs is read).
+    [[nodiscard]] auto check_host_storage() const -> std::expected<void, std::string> {
+        std::set<std::uint8_t> vms;
+        for (const auto& [n, entry] : _config.slots) {
+            if (!entry.host_storage_vm) {
+                continue;
+            }
+            if (!host_storage_vm_built) {
+                // cardless-host-option Requirement 5.4.
+                return std::unexpected("slot " + std::to_string(n) +
+                                       " host-storage-vm: " + std::string{host_storage_vm_off});
+            }
+            if (_config.profile != proto::Profile::bluefield2) {
+                return std::unexpected("slot " + std::to_string(n) +
+                                       " host-storage-vm without profile bluefield2");
+            }
+            if (!_config.mailbox_link || !_config.card_efivars) {
+                return std::unexpected("slot " + std::to_string(n) +
+                                       " host-storage-vm without mailbox-link and card-efivars");
+            }
+            if (!vms.insert(*entry.host_storage_vm).second) {
+                return std::unexpected("slot " + std::to_string(n) + " reuses host-storage-vm " +
+                                       std::to_string(*entry.host_storage_vm));
             }
         }
         return {};
@@ -692,11 +729,15 @@ private:
         // socket path with no ARGV is a board the card's init runs
         // (bluefield2 only, checked once the profile is known).
         const bool vsock = w.size() >= 3 && w[2].starts_with(vsock_prefix);
+        const bool host_storage = w.size() >= 3 && w[2].starts_with(host_storage_prefix);
         if (w.size() < slot_fixed_words) {
             return fail("slot needs N SOCKET ADDR PEER_ADDR EID PEER_EID [ARGV...]");
         }
         if (vsock && w.size() != slot_fixed_words) {
             return fail("a vsock slot takes no ARGV (hull runs the board)");
+        }
+        if (host_storage && w.size() != slot_fixed_words) {
+            return fail("a host-storage-vm slot takes no ARGV (hull runs the storage VM)");
         }
         const auto n = parse_uint<SlotNumber>(w[1], std::numeric_limits<SlotNumber>::max());
         if (!n) {
@@ -717,7 +758,14 @@ private:
             return fail("slot EIDs must be distinct, assignable (8-254)");
         }
         std::optional<std::uint32_t> port;
-        if (vsock) {
+        std::optional<std::uint8_t> storage_vm;
+        if (host_storage) {
+            storage_vm = parse_uint<std::uint8_t>(w[2].substr(host_storage_prefix.size()),
+                                                  max_host_storage_vm);
+            if (!storage_vm || *storage_vm == 0) {
+                return fail("bad host-storage-vm number '" + std::string{w[2]} + "' (1-8)");
+            }
+        } else if (vsock) {
             port = parse_uint<std::uint32_t>(w[2].substr(vsock_prefix.size()), max_vsock_port);
             if (!port || *port == 0) {
                 return fail("bad sideband vsock port '" + std::string{w[2]} + "'");
@@ -727,14 +775,16 @@ private:
         } else if (w.size() > slot_fixed_words && !w[slot_fixed_words].starts_with('/')) {
             return fail("slot ARGV[0] must be an absolute path");
         }
-        SlotEntry entry{.address = {.local_addr = *addr,
-                                    .peer_addr = *peer_addr,
-                                    .local_eid = *eid,
-                                    .peer_eid = *peer_eid},
-                        .process = {.argv = {},
-                                    .ready_path = vsock ? std::filesystem::path{}
-                                                        : std::filesystem::path{w[2]}},
-                        .vsock_port = port};
+        SlotEntry entry{
+            .address = {.local_addr = *addr,
+                        .peer_addr = *peer_addr,
+                        .local_eid = *eid,
+                        .peer_eid = *peer_eid},
+            .process = {.argv = {},
+                        .ready_path = vsock || host_storage ? std::filesystem::path{}
+                                                            : std::filesystem::path{w[2]}},
+            .vsock_port = port,
+            .host_storage_vm = storage_vm};
         for (std::size_t i = slot_fixed_words; i < w.size(); ++i) {
             entry.process.argv.emplace_back(w[i]);
         }

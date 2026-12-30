@@ -5,7 +5,9 @@
 
 // CardPlacement: how a server with two BlueField cards splits its roles
 // between them (.kiro/specs/bluefield2-control-card/ Requirement 7.6,
-// design "Combined and split placement"). Link record type 26, controller
+// design "Combined and split placement"), or whether a one-card server's
+// storage runs in VMs on its host (host_storage, .kiro/specs/
+// storage-vm-nvme/ Requirement 19). Link record type 26, controller
 // -> helm. helm keeps the newest version in its sealed store and applies
 // it at the next card boot, never while the host runs (a card's roles
 // move only with a host power cycle; design "Migration between
@@ -22,7 +24,8 @@
 //   0x20  control_serial     [32] the card that runs helm (text, non-empty)
 //   0x40  data_serial        [32] the data card (text); non-empty exactly
 //                                 when placement is split, and not the
-//                                 control card's
+//                                 control card's (combined and
+//                                 host_storage have no data card)
 //   0x60  signature          [64] Ed25519 over bytes [0x00, 0x60)
 //
 // Both serials are as the cards report them in hardware_identity. helm
@@ -59,6 +62,11 @@ inline constexpr std::size_t card_placement_size =
 enum class CardPlacementKind : std::uint8_t {
     combined = 1,  // one card runs helm and every data role
     split = 2,     // the control card runs helm; the data card runs oar-net and oar-blk
+    // One card runs helm and oar-net; oar-blk runs only in storage VMs
+    // hull starts on the host, so volume keys in use are in host memory.
+    // Decoded in every build; helm applies it only with
+    // AK_HOST_STORAGE_VM.
+    host_storage = 3,
 };
 
 struct CardPlacement {
@@ -88,7 +96,8 @@ inline auto set_card_placement_signature(
 namespace detail {
 
 [[nodiscard]] constexpr auto known(CardPlacementKind k) noexcept -> bool {
-    return k == CardPlacementKind::combined || k == CardPlacementKind::split;
+    return k == CardPlacementKind::combined || k == CardPlacementKind::split ||
+           k == CardPlacementKind::host_storage;
 }
 
 [[nodiscard]] inline auto check_card_placement(const CardPlacement& p) noexcept

@@ -503,6 +503,24 @@ BOOST_AUTO_TEST_CASE(placement24_reproduces_and_verifies) {
         });
 }
 
+BOOST_AUTO_TEST_CASE(placement120_reproduces_and_verifies) {
+    const proto::CardPlacement fields{.key_id = vec::placement24_key_id,
+                                      .server_id = vec::placement24_server_id,
+                                      .placement_version = vec::placement120_version,
+                                      .placement = proto::CardPlacementKind::host_storage,
+                                      .control_serial = proto::identity_text("MT2133X00001"),
+                                      .data_serial = {},
+                                      .signature = {}};
+    check_signed_vector(
+        vec::placement120, vec::placement120_signature, fields, TestSigner{vec::key1_secret},
+        [](const proto::CardPlacement& p) { return proto::encode_card_placement(p); },
+        [](std::span<const std::byte> b) { return proto::decode_card_placement(b); },
+        [](std::span<const std::byte> b) { return proto::card_placement_signed_bytes(b); },
+        [](std::span<std::byte> b, const auto& sig) {
+            proto::set_card_placement_signature(b, sig);
+        });
+}
+
 BOOST_AUTO_TEST_CASE(host_image21_reproduces_and_verifies) {
     proto::HostImage fields{.key_id = vec::host_image21_key_id,
                             .image_version = vec::host_image21_version,

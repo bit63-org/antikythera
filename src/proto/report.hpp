@@ -267,9 +267,10 @@
 //       non-empty) | nic_firmware [32] | atf [32] | uefi [32] (text, empty
 //       while unread) | emulation [32] (the virtio-net emulation version,
 //       text; non-empty exactly when flags bit 3 is set)
-//     With cards, exactly one is the control card (use combined or
-//     control); a combined card is the only card; the others are data
-//     cards (bluefield2-control-card Requirement 7.6).
+//     With cards, exactly one is the control card (use combined,
+//     control or host_storage); a combined or host_storage card is the
+//     only card; the others are data cards (bluefield2-control-card
+//     Requirement 7.6, storage-vm-nvme Requirement 19.7).
 //   decommission_progress  -- kind 26, after each step of a decommission
 //     step u8 (DecommissionStep) | result u8 (SanitizeResult; non-zero
 //     exactly when step is media) | slot u8 (media only, else 0) | rsvd [5]
@@ -772,6 +773,11 @@ enum class CardUse : std::uint8_t {
     combined = 1,  // the only card: helm and the data roles
     control = 2,   // the split placement's control card: helm and the host port
     data = 3,      // a data card: oar-net and oar-blk only
+    // The only card, with helm and oar-net; oar-blk runs in storage VMs
+    // on the host (CardPlacementKind::host_storage, storage-vm-nvme
+    // Requirement 19.7): the controller sees that volume keys in use
+    // live in host memory.
+    host_storage = 4,
 };
 
 // The eMMC slot a card image is in (Requirement 4.4).
@@ -2266,7 +2272,7 @@ namespace detail {
     return b == SoftwareBoard::oar_net || b == SoftwareBoard::oar_blk;
 }
 [[nodiscard]] constexpr auto known(CardUse u) noexcept -> bool {
-    return u >= CardUse::combined && u <= CardUse::data;
+    return u >= CardUse::combined && u <= CardUse::host_storage;
 }
 [[nodiscard]] constexpr auto known(CardSlot s) noexcept -> bool {
     return s == CardSlot::a || s == CardSlot::b;
@@ -2350,9 +2356,10 @@ namespace detail {
         }
         control += c.use == CardUse::data ? 0 : 1;
     }
-    // One card runs helm; a combined card is alone.
-    const bool combined = std::ranges::any_of(
-        h.cards, [](const IdentityCard& c) { return c.use == CardUse::combined; });
+    // One card runs helm; a combined or host_storage card is alone.
+    const bool combined = std::ranges::any_of(h.cards, [](const IdentityCard& c) {
+        return c.use == CardUse::combined || c.use == CardUse::host_storage;
+    });
     if (control != 1 || (combined && h.cards.size() != 1)) {
         return std::unexpected(DecodeError::bad_card);
     }

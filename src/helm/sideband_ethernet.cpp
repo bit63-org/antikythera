@@ -266,6 +266,10 @@ auto EthernetSidebandBinding::read_one() -> std::optional<std::optional<std::vec
         ++_stats.oversized;
         return std::optional<std::vector<std::byte>>{};
     }
+    if (!sf::has_magic(std::span{buf}.first(*got))) {
+        ++_stats.not_sideband;  // the mailbox's, on the host port
+        return std::optional<std::vector<std::byte>>{};
+    }
     auto frame = sf::decode(std::span{buf}.first(*got));
     if (!frame) {
         ++_stats.bad_frames;

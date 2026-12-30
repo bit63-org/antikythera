@@ -54,12 +54,13 @@ namespace ak::helm {
 
 struct EthernetMailboxStats {
     std::uint64_t frames_in{0};
-    std::uint64_t bad_frames{0};    // did not decode
-    std::uint64_t wrong_epoch{0};   // another boot's
-    std::uint64_t unexpected{0};    // a kind helm does not receive
-    std::uint64_t duplicates{0};    // a response or event already handed on
-    std::uint64_t out_of_order{0};  // beyond a gap; hull resends
-    std::uint64_t resends{0};       // command frames sent again
+    std::uint64_t bad_frames{0};       // did not decode
+    std::uint64_t sideband_frames{0};  // host_storage sideband frames, left to their sockets
+    std::uint64_t wrong_epoch{0};      // another boot's
+    std::uint64_t unexpected{0};       // a kind helm does not receive
+    std::uint64_t duplicates{0};       // a response or event already handed on
+    std::uint64_t out_of_order{0};     // beyond a gap; hull resends
+    std::uint64_t resends{0};          // command frames sent again
     std::uint64_t hellos{0};
     std::uint64_t heartbeats{0};               // sent
     std::uint64_t provision_requests{0};       // answered, with or without a frame

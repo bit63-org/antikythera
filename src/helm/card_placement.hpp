@@ -16,6 +16,11 @@
 //   control   helm only: the data roles run on the data card
 //   data      the data roles only, no helm: they enroll with the control
 //             card's helm over the card sideband
+//   host-storage
+//             helm and oar-net, no oar-blk: storage runs in VMs hull
+//             starts on the host, whose oar-blk reaches helm over the host
+//             port (.kiro/specs/storage-vm-nvme/ Requirement 19; a build
+//             without AK_HOST_STORAGE_VM refuses the record)
 //
 // A card without the variable runs combined, so a new card works alone
 // (Requirement 7.2). CardPlacementKeeper is helm's half: it verifies a
@@ -50,6 +55,7 @@ enum class CardRunAs : std::uint8_t {
     combined,
     control,
     data,
+    host_storage,
 };
 
 [[nodiscard]] auto to_string(CardRunAs r) noexcept -> std::string_view;
@@ -60,8 +66,9 @@ enum class CardRunAs : std::uint8_t {
 [[nodiscard]] auto write_run_as(EfiVariables& vars, CardRunAs r) -> bool;
 
 // This card's part in a placement: control or data when it is named so in
-// a split record, combined when it is the control card of a combined one;
-// nullopt when the record does not name it.
+// a split record, host_storage or combined when it is the control card of
+// a host_storage or combined one; nullopt when the record does not name
+// it.
 [[nodiscard]] auto run_as_for(const proto::CardPlacement& p, const proto::IdentityText& own_serial)
     -> std::optional<CardRunAs>;
 

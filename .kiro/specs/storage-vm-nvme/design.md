@@ -750,29 +750,70 @@ one tenant by VFIO, fast and plain, and nothing else goes with it.
 | Guest sees | the same NVMe on every server | that drive's model and firmware |
 | Tenant reaches | its own volumes | the drive's controller and firmware |
 
-- **Allow-list.** `direct-drive pci <port> nvme <vendor>:<device>`
-  lines in `hull.conf` (inside the signed UKI) name the drives. hull-init
-  binds them to `vfio-pci` with the other slots and checks each IOMMU
-  group. A function named by a `storage-vm-drive` or service VM line
-  cannot also be a direct drive.
+- **Allow-list.** `direct-drive <slot> port <bdf> id <vendor>:<device>`
+  lines in `hull.conf` (inside the signed UKI) name the drives: a slot
+  line whose functions are whole drives, numbered across its ports like
+  any slot's, so a drive is a `DeviceRef` (slot, `nvme_drive`,
+  function). A `slot` line cannot name type `nvme_drive`. hull-init
+  binds the drives to `vfio-pci` with the other slots and checks each
+  IOMMU group. A port or function that is a storage VM's, a service
+  VM's, the kvm profile's helm disk or control port, or a board's uplink
+  cannot also be a direct drive: checked when `hull.conf` is parsed and
+  again on the functions discovery found.
 - **Device.** `DeviceType::nvme_drive = 5` in the device pool, taken only
-  by `CREATE_VM`. The VM gets the drive's VFIO group as Cloud
-  Hypervisor's `--device`, exactly like a NIC VF. `ATTACH_DEVICE` and
-  `DETACH_DEVICE` refuse the type, so a drive never changes hands while a
-  VM runs.
-- **Release.** On `DESTROY_VM`, the VMM is gone and the group is back
-  with root. hull then runs `hull/nvme_admin`'s sanitize (crypto erase,
-  else block erase) and waits for Sanitize Status. It reports
-  `DRIVE_SANITIZED` and only then sends `DEVICE_RELEASED`. A failed
-  sanitize keeps the drive out of the pool and raises a host fault. The
-  tenant held the drive's admin queue, so hull also checks that the
-  firmware slot and revision match what it read at boot before it
-  returns the drive. A mismatch keeps the drive out and reports it.
-- **Reporting.** Capacity lists the direct drives (model, size, health)
-  as for storage VM drives. `hardware_identity`'s `block_interfaces`
-  gets bit 4 (`GuestBlockInterface::direct_drive = 5`). The bit comes
-  from `hull.conf`, which PCR 11 covers, so a host cannot claim less
-  than its image allows.
+  by `CREATE_VM`, whose old reserved last byte now counts the drives
+  (at most 16); their 4-byte device refs follow, so the body is
+  16 + 4n bytes. The VM gets each drive's VFIO group as Cloud
+  Hypervisor's `--device` (id `ak-s<slot>-nvme-f<fn>`), cold-plugged
+  before boot. `ATTACH_DEVICE` and `DETACH_DEVICE` refuse the type, so a
+  drive never changes hands while a VM runs.
+- **State.** hull keeps each drive in one of four states and sends each
+  change as a `DIRECT_DRIVE` event (`0x0208`, 84 bytes: slot u8, state
+  u8 (1 ready, 2 in_use, 3 sanitizing, 4 held), function u16, rsvd [4],
+  size u64 (TNVMCAP), serial [20], firmware [8], model [40], space
+  padded printable text). It sends every drive's state again at each
+  mailbox connection and every 60 s, so a restarted helm learns them.
+  helm puts each drive in its pool and takes only a ready one for
+  `CREATE_VM`.
+- **Boot.** hull never wipes a drive at boot. It reads each drive's
+  identity and its Sanitize Status log: a drive whose Global Data Erased
+  bit says nothing was written since its last sanitize (or since
+  manufacture) is ready; any other is held. A drive with data may be a
+  tenant's from before a crash, but it may as well be a storage VM's or
+  khold's drive, or the host's boot disk, named in a `direct-drive` line
+  by mistake, and only an operator can tell. So the only drives hull ever
+  sanitizes are ones it handed out empty.
+- **Sanitize.** On `DESTROY_VM` (or the VM's exit), the VMM is gone and
+  the group is back with root. hull resets the function, then runs
+  `hull/nvme_admin`'s sanitize (the service VM plan: crypto erase, else
+  block erase, else overwrite) and waits for Sanitize Status. It reports
+  `DRIVE_SANITIZED` with service 0 and the drive's slot in the byte that
+  was reserved, then the drive's state, and only then `DEVICE_RELEASED`.
+  Report kind 44 carries the same: service 0 means a direct drive and
+  its slot byte follows the action.
+- **Firmware.** The tenant held the drive's admin queue, so after the
+  sanitize hull reads Identify Controller's firmware revision and the
+  firmware slot log's active slot again and compares them with boot's.
+- **Held drives.** A drive whose identity cannot be read, that held data
+  at boot, whose sanitize failed, whose firmware changed or whose reset
+  failed is held for the rest of the boot: `DIRECT_DRIVE` held, a
+  `device_lost` host fault (detail: function in bits 0-15, reason 1
+  unreadable, 2 sanitize failed, 3 firmware changed, 4 reset failed, 5
+  data present at boot in bits 16-23), and after a VM `DEVICE_RELEASED`
+  failed, so helm faults it. A power cycle does not bring it back. A
+  drive held for data stays held at every boot until an operator has
+  checked it and sanitized it; a command for that is not built yet.
+- **Not another part's.** A drive's port or function cannot be a storage
+  VM's, a khold or S3 service VM's (`service-vm-drive`), the helm disk,
+  the helm control port or a board uplink: refused when `hull.conf` is
+  parsed and again on what discovery found.
+- **Reporting.** helm reports each slot of direct drives in capacity:
+  one row per drive (size, failed when held, allocated when in use).
+  `hardware_identity`'s `block_interfaces` gets bit 0x10
+  (`GuestBlockInterface::direct_drive = 5`) with virtio-blk's bit, once
+  hull names any drive. The drives come from `hull.conf`, which PCR 11
+  covers. The bit is the image's, not the hardware's, so the identity
+  baseline does not compare it.
 - **Not in this mode:** encryption under the tenant's or helm's keys,
   khold or hold behind the drive, snapshots and live moves. A tenant that
   needs any of those uses a volume.

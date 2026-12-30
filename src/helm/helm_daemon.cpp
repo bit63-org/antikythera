@@ -807,6 +807,14 @@ auto HelmDaemon::card_host_power(const proto::HostPower& order) -> proto::Comman
             _start_deadline.reset();
             _router.host_reset();
             _fallback_used = false;
+            // A reboot is a new boot, as without a card: the image chosen
+            // again (an assignment kept since the last boot takes effect
+            // here), a fresh epoch and frame. If nothing can be prepared
+            // the host is not reset, and keeps running what it has.
+            if (_booted && _sequencer.host_released() && _config.host_booter != nullptr &&
+                !fill_boot_function(std::nullopt)) {
+                return proto::CommandStatus::internal_error;
+            }
             if (!bmc->restart()) {
                 return proto::CommandStatus::internal_error;
             }

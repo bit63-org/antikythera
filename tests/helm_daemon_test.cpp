@@ -5248,6 +5248,75 @@ BOOST_AUTO_TEST_CASE(host_power_on_a_card_goes_through_the_bmc) {
     BOOST_TEST(log.back() == "force-off");
 }
 
+// host-model-profiles task 10: a cycle on a card is a new boot, as
+// without one. An assignment kept since the host booted (a new image or
+// a new profile) is what the boot function serves after the BMC resets
+// the host; nothing to prepare leaves the host running, unreset.
+BOOST_AUTO_TEST_CASE(a_card_cycle_boots_the_assignment_kept_since) {
+    struct Bmc final : helm::HostPower {
+        int restarts{0};
+        auto state() -> std::expected<helm::HostPowerState, helm::PowerError> override {
+            return helm::HostPowerState::on;
+        }
+        auto power_on() -> std::expected<void, helm::PowerError> override { return {}; }
+        auto power_off() -> std::expected<void, helm::PowerError> override { return {}; }
+        auto restart() -> std::expected<void, helm::PowerError> override {
+            ++restarts;
+            return {};
+        }
+        auto shutdown() -> std::expected<void, helm::PowerError> override { return {}; }
+    } bmc;
+    BootRig b;
+    const auto first = BootRig::uki(0xA1);
+    const auto second = BootRig::uki(0xC3);
+    b.make_lkg(first);
+    const auto gate = card_gate(proto::CardMode::dpu, true, proto::HostRestriction::restricted);
+    auto adjust = [&](helm::DaemonConfig& c) {
+        b.adjust()(c);
+        c.card_gate = &gate;
+        c.controller_keys = &b.verifier;
+        c.card_power = &bmc;
+    };
+    Rig r{link_timeout, nullptr, false,   false,          nullptr, nullptr,
+          {},           nullptr, nullptr, b.images.get(), adjust};
+    BOOST_REQUIRE(r.daemon.boot().host_released);
+    BOOST_TEST(b.writes == 1);
+    BOOST_TEST((b.written == first));
+    const auto epoch = r.daemon.host_boot()->provisioning.boot_epoch;
+
+    const auto cycle = [&](std::uint64_t seq) {
+        proto::HostPower p{.key_id = 1,
+                           .server_id = server,
+                           .seq = seq,
+                           .action = proto::HostPowerAction::cycle,
+                           .force = false,
+                           .signature = {}};
+        p.signature.fill(std::byte{1});
+        r.daemon.on_host_power(p, *proto::encode_host_power(p));
+        r.daemon.run_once(0ms);
+        return r.last<proto::CommandOutcome>().status;
+    };
+    // The second image staged and assigned while the host runs: kept for
+    // the next boot, the host not reset for it.
+    b.stage(second);
+    proto::BootImage assigned{.key_id = 1,
+                              .server_id = server,
+                              .assignment_version = 1,
+                              .image = BootRig::descriptor(second),
+                              .signature = {}};
+    assigned.signature.fill(std::byte{1});
+    r.daemon.on_boot_image(assigned, *proto::encode_boot_image(assigned));
+    r.daemon.run_once(0ms);
+    BOOST_TEST(b.writes == 1);
+    BOOST_TEST(bmc.restarts == 0);
+
+    BOOST_TEST((cycle(1) == proto::CommandStatus::ok));
+    BOOST_TEST(bmc.restarts == 1);
+    BOOST_TEST(b.writes == 2);
+    BOOST_TEST((b.written == second));
+    BOOST_TEST(r.daemon.host_boot()->provisioning.boot_epoch > epoch);
+}
+
 // helm-kvm-guests task 11 (Requirement 9.1-9.4): on kvm helm cannot power
 // its own host. `on` names the redfish driver, `hold` only marks the host,
 // and `cycle` and `off` go to hull as HOST_POWER carrying the controller's

@@ -3,6 +3,9 @@
 
 #include "helm/ethernet_mailbox.hpp"
 
+#include "helm/sideband_frame.hpp"
+
+#include <algorithm>
 #include <array>
 #include <utility>
 
@@ -179,6 +182,13 @@ auto EthernetMailbox::pump() -> void {
                 return;
             }
             ++_stats.frames_in;
+            // host_storage: the storage VMs' sideband frames share the
+            // link (and may be longer than a mailbox frame); their own
+            // sockets take them.
+            if (sideband_frame::has_magic(std::span{buffer}.first(std::min(*n, buffer.size())))) {
+                ++_stats.sideband_frames;
+                continue;
+            }
             if (*n > buffer.size()) {
                 ++_stats.bad_frames;
                 continue;

@@ -60,6 +60,22 @@ inline constexpr std::size_t min_payload = 46;
 inline constexpr std::size_t hello_frame_size = header_size + hello_body_size + tag_size;
 inline constexpr std::size_t max_frame_size = header_size + mctp::max_packet_size + tag_size;
 
+// True when `payload` starts with the sideband's magic. On the host_storage
+// placement (storage-vm-nvme Requirement 19) sideband frames share the host
+// port with the Ethernet mailbox's, same ethertype: each end tells them
+// apart by this before decoding either.
+[[nodiscard]] constexpr auto has_magic(std::span<const std::byte> payload) noexcept -> bool {
+    return payload.size() >= 4 && (std::to_integer<std::uint32_t>(payload[0]) |
+                                   (std::to_integer<std::uint32_t>(payload[1]) << 8U) |
+                                   (std::to_integer<std::uint32_t>(payload[2]) << 16U) |
+                                   (std::to_integer<std::uint32_t>(payload[3]) << 24U)) == magic;
+}
+// The slot byte of a frame that has_magic (0x05), or 0 when it is too short.
+[[nodiscard]] constexpr auto frame_slot(std::span<const std::byte> payload) noexcept
+    -> std::uint8_t {
+    return payload.size() > 5 ? std::to_integer<std::uint8_t>(payload[5]) : 0;
+}
+
 using PublicKey = std::array<std::byte, key_size>;
 using Nonce = std::array<std::byte, nonce_size>;
 using Tag = std::array<std::byte, tag_size>;

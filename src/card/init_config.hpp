@@ -107,7 +107,10 @@ struct Program {
     friend auto operator==(const Program&, const Program&) -> bool = default;
 };
 
-inline constexpr std::array<std::string_view, 3> card_parts = {"combined", "control", "data"};
+// host-storage: the card's storage runs in host VMs (storage-vm-nvme
+// Requirement 19), so its roles line never names oar-blk.
+inline constexpr std::array<std::string_view, 4> card_parts = {"combined", "control", "data",
+                                                               "host-storage"};
 
 struct RoleSet {
     std::string part;                // one of card_parts

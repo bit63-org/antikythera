@@ -3,6 +3,8 @@
 
 #include "helm/card_placement.hpp"
 
+#include "common/build_options.hpp"
+
 #include <optional>
 #include <string>
 #include <vector>
@@ -17,12 +19,15 @@ auto to_string(CardRunAs r) noexcept -> std::string_view {
             return "control";
         case CardRunAs::data:
             return "data";
+        case CardRunAs::host_storage:
+            return "host-storage";
     }
     return "unknown";
 }
 
 auto parse_run_as(std::string_view word) noexcept -> std::optional<CardRunAs> {
-    for (const auto r : {CardRunAs::combined, CardRunAs::control, CardRunAs::data}) {
+    for (const auto r :
+         {CardRunAs::combined, CardRunAs::control, CardRunAs::data, CardRunAs::host_storage}) {
         if (word == to_string(r)) {
             return r;
         }
@@ -50,8 +55,15 @@ auto write_run_as(EfiVariables& vars, CardRunAs r) -> bool {
 auto run_as_for(const proto::CardPlacement& p, const proto::IdentityText& own_serial)
     -> std::optional<CardRunAs> {
     if (p.control_serial == own_serial) {
-        return p.placement == proto::CardPlacementKind::split ? CardRunAs::control
-                                                              : CardRunAs::combined;
+        switch (p.placement) {
+            case proto::CardPlacementKind::split:
+                return CardRunAs::control;
+            case proto::CardPlacementKind::host_storage:
+                return CardRunAs::host_storage;
+            case proto::CardPlacementKind::combined:
+                break;
+        }
+        return CardRunAs::combined;
     }
     if (p.placement == proto::CardPlacementKind::split && p.data_serial == own_serial) {
         return CardRunAs::data;
@@ -109,6 +121,11 @@ auto CardPlacementKeeper::offer(const proto::CardPlacement& p, std::span<const s
     if (_verifier == nullptr || frame.size() != proto::card_placement_size ||
         !_verifier->verify(proto::card_placement_signed_bytes(frame), p.signature, p.key_id)) {
         return PolicyVerdict::bad_signature;
+    }
+    // Storage in host VMs needs the storage VM code (cardless-host-option
+    // Requirement 5.4): without it oar-blk stays on the card.
+    if (p.placement == proto::CardPlacementKind::host_storage && !host_storage_vm_built) {
+        return PolicyVerdict::unsupported;
     }
     const auto part = run_as_for(p, _own_serial);
     if (!part) {

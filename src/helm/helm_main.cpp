@@ -389,9 +389,13 @@ auto run(const helm::HelmConfig& cfg) -> int {
     // would run here run on the data card instead, and their sidebands
     // come over the direct cable. The part is the one this boot runs as.
     std::optional<helm::SidebandKeyPair> split_key;
-    if (cfg.split_sideband) {
+    std::optional<helm::CardRunAs> run_as;
+    if (cfg.card_efivars) {
         helm::EfivarfsVariables part_vars{*cfg.card_efivars};
-        if (helm::read_run_as(part_vars) == helm::CardRunAs::control) {
+        run_as = helm::read_run_as(part_vars);
+    }
+    if (cfg.split_sideband) {
+        if (run_as == helm::CardRunAs::control) {
             auto k = helm::load_sideband_key(*cfg.sideband_key);
             if (!k) {
                 std::println(stderr, "{}: sideband-key: {}", log_name, k.error());
@@ -403,8 +407,26 @@ auto run(const helm::HelmConfig& cfg) -> int {
         }
     }
     const auto on_data_card = [&split_key](const helm::SlotEntry& entry) {
-        return split_key && entry.process.argv.empty() && !entry.vsock_port;
+        return split_key && entry.process.argv.empty() && !entry.vsock_port &&
+               !entry.host_storage_vm;
     };
+    // The host_storage placement (storage-vm-nvme Requirement 19): oar-blk
+    // runs in storage VMs on the host, and each host-storage-vm slot's
+    // sideband crosses the host port to one. helm's key is fresh at every
+    // start, and each storage VM's at every VM boot: the VM's key is in host
+    // memory, which the host can read, so pinning it would protect nothing
+    // the host could not reach anyway (Requirement 19.7). The session keeps
+    // the frames from anything on the port that is neither end.
+    std::optional<helm::SidebandKeyPair> host_storage_key;
+    if (run_as == helm::CardRunAs::host_storage) {
+        host_storage_key = helm::make_sideband_key();
+        if (!host_storage_key) {
+            std::println(stderr, "{}: host storage sideband key: X25519 failed", log_name);
+            return exit_failed;
+        }
+        std::println(stderr, "{}: host_storage placement: storage VM sidebands on {}", log_name,
+                     cfg.mailbox_link.value_or("-"));
+    }
 
     std::map<helm::SlotNumber, helm::ProcessSpec> boards;
     for (const auto& [slot, entry] : cfg.slots) {
@@ -827,7 +849,11 @@ auto run(const helm::HelmConfig& cfg) -> int {
             store ? &*store : nullptr);
         identity->load();
         if (card_gate) {
-            if (auto card = card_gate->identity(cfg.card_use)) {
+            // The controller sees where volume keys live (Requirement 19.7).
+            const auto use = run_as == helm::CardRunAs::host_storage
+                                 ? ak::proto::CardUse::host_storage
+                                 : cfg.card_use;
+            if (auto card = card_gate->identity(use)) {
                 identity->set_cards({*card});
             }
         }
@@ -1477,9 +1503,27 @@ auto run(const helm::HelmConfig& cfg) -> int {
         *audit,
         *host,
         *active_backplane,
-        [&cfg, &split_key, &on_data_card, &store, &memory_pins](helm::SlotNumber slot)
+        [&cfg, &split_key, &host_storage_key, &on_data_card, &store,
+         &memory_pins](helm::SlotNumber slot)
             -> std::expected<std::unique_ptr<helm::Binding>, helm::BindingError> {
             const auto& entry = cfg.slots.at(slot);
+            if (entry.host_storage_vm) {
+                if (!host_storage_key) {
+                    return std::unexpected(helm::BindingError::io);  // not this placement
+                }
+                auto e = helm::EthernetSideband::open(
+                    *cfg.mailbox_link, helm::sideband_frame::Role::control, *entry.host_storage_vm,
+                    *host_storage_key, [](const helm::sideband_frame::PublicKey&) { return true; });
+                if (!e) {
+                    return std::unexpected(helm::BindingError::io);
+                }
+                if (!(*e)->wait_open(split_open_wait)) {
+                    return std::unexpected(helm::BindingError::timed_out);  // tried again
+                }
+                std::println(stderr, "{}: slot {}: sideband open on {} to host storage VM {}",
+                             log_name, slot, *cfg.mailbox_link, *entry.host_storage_vm);
+                return std::unique_ptr<helm::Binding>{std::move(*e)};
+            }
             if (on_data_card(entry)) {
                 // The data role's key is pinned when its first session
                 // opens (its enrollment) and only that key is taken after,

@@ -437,6 +437,20 @@ inline constexpr std::string_view placement24_signature =
     "2492610e61891d8735993d59a9897debf7cbb2a0ce60dafe512e0a028e6f15711620694175e3c74ec9fa8c1e"
     "62f7d3acd5a87066622d3d48faaf8d8e1d0ac40c";
 
+// Vector 120: a CardPlacement as vector 24, placement_version 3,
+// host_storage (.kiro/specs/storage-vm-nvme/ Requirement 19): control card
+// "MT2133X00001", no data card, signed with key 1 (key_id 1). Numbers
+// from 120 are storage-vm-nvme's.
+inline constexpr std::uint64_t placement120_version = 3;
+inline constexpr std::string_view placement120 =
+    "414b4350010001000700000000000000030000000000000003000000000000004d5432313333583030303031"
+    "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000f5da13d34b918bbf6c7764d534541b58f9a36699902c7bf3e00297c5d7bf878903c9eec1"
+    "2e56fb002fadd441f2e77a27283b271bf99161cf1b090460e3d99904";
+inline constexpr std::string_view placement120_signature =
+    "f5da13d34b918bbf6c7764d534541b58f9a36699902c7bf3e00297c5d7bf878903c9eec12e56fb002fadd441"
+    "f2e77a27283b271bf99161cf1b090460e3d99904";
+
 // Vector 25: an unsigned card_status report (format v2, kind 40) from
 // server 7, report_seq 5: running slot B, fallback A, eMMC life 2 / 1,
 // pre-EOL normal, up one day; carries 16 guest NICs and 32 volumes,

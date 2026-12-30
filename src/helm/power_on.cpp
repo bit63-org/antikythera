@@ -40,6 +40,8 @@ auto to_string(PolicyVerdict v) noexcept -> const char* {
             return "image kind is not this keeper's";
         case PolicyVerdict::wrong_card:
             return "names neither role of this card";
+        case PolicyVerdict::unsupported:
+            return "placement needs AK_HOST_STORAGE_VM";
     }
     return "unknown";
 }

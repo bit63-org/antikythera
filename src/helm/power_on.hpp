@@ -75,6 +75,8 @@ enum class PolicyVerdict : std::uint8_t {
     store_failed,   // could not be written (or read); the policy held is unchanged
     wrong_kind,     // a boot_image for the other keeper (hull or card image)
     wrong_card,     // a card_placement that names neither of this card's roles
+    unsupported,    // a card_placement this build cannot run (host_storage without
+                    // AK_HOST_STORAGE_VM)
 };
 
 [[nodiscard]] auto to_string(PolicyVerdict v) noexcept -> const char*;

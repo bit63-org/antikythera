@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "common/build_options.hpp"
 #include "helm/card_placement.hpp"
 #include "helm/flash.hpp"
 #include "helm/sealed_store.hpp"
@@ -108,6 +109,32 @@ BOOST_AUTO_TEST_CASE(each_card_takes_its_part_for_the_next_boot) {
     BOOST_TEST(control_efi.word() == "combined");
     BOOST_TEST((data.offer(back, frame(back)) == PolicyVerdict::wrong_card));
     BOOST_TEST(data_efi.word() == "data");
+}
+
+// storage-vm-nvme Requirement 19: the host_storage placement runs helm and
+// oar-net on the card and oar-blk in host VMs; a build without
+// AK_HOST_STORAGE_VM keeps oar-blk on the card and refuses the record.
+BOOST_AUTO_TEST_CASE(host_storage_needs_the_storage_vm_build) {
+    const Verifier v;
+    Efi efi;
+    helm::CardPlacementKeeper k{server, proto::identity_text("MT0001"), nullptr, &v, &efi};
+    const auto hs = record(1, proto::CardPlacementKind::host_storage, "MT0001", "");
+    if (ak::host_storage_vm_built) {
+        BOOST_TEST((k.offer(hs, frame(hs)) == PolicyVerdict::kept));
+        BOOST_TEST(efi.word() == "host-storage");
+        BOOST_TEST((k.next_boot() == CardRunAs::host_storage));
+        BOOST_TEST((helm::read_run_as(efi) == CardRunAs::host_storage));
+        // Another card is not named by it.
+        helm::CardPlacementKeeper other{server, proto::identity_text("MT0002"), nullptr, &v, &efi};
+        BOOST_TEST((other.offer(hs, frame(hs)) == PolicyVerdict::wrong_card));
+    } else {
+        BOOST_TEST((k.offer(hs, frame(hs)) == PolicyVerdict::unsupported));
+        BOOST_TEST(!efi.vars.contains(std::string{helm::placement_variable}));
+        BOOST_TEST(!k.current().has_value());
+    }
+    BOOST_TEST((helm::parse_run_as("host-storage") == CardRunAs::host_storage));
+    BOOST_TEST(std::string{helm::to_string(PolicyVerdict::unsupported)}.find(
+                   "AK_HOST_STORAGE_VM") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(only_newer_verified_records_for_this_server) {

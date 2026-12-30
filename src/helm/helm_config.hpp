@@ -245,6 +245,16 @@
 //                               vsock port hull joins to that board
 //                               (1025 + its place in hull.conf), and there
 //                               is no ARGV: hull runs the board
+//                               On profile bluefield2 SOCKET may be
+//                               host-storage-vm:N, storage VM N of the
+//                               host's hull.conf (1-8), with no ARGV: in
+//                               the host_storage placement (storage-vm-nvme
+//                               Requirement 19) its oar-blk runs in that VM
+//                               and its sideband frames cross the host
+//                               port (mailbox-link). Needs mailbox-link,
+//                               card-efivars and a build with
+//                               AK_HOST_STORAGE_VM. In any other placement
+//                               the slot stays down
 //   host ARGV...                the host process released after the slots
 //                               (harbor: the L1 QEMU); not with a BMC
 //   command-timeout-ms N        CommandRouter timeouts and sequencer timings,
@@ -285,6 +295,10 @@ struct SlotEntry {
     // kvm: the sideband is this vsock port on the host, and hull runs the
     // board (process.argv is empty).
     std::optional<std::uint32_t> vsock_port;
+    // bluefield2's host_storage placement: the storage VM of this number in
+    // the host's hull.conf, whose sideband crosses the host port (process
+    // is empty). Used only while the card runs as host-storage.
+    std::optional<std::uint8_t> host_storage_vm;
 };
 
 struct HelmConfig {

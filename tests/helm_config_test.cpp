@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 
+#include "common/build_options.hpp"
 #include "helm/helm_config.hpp"
 #include "helm/profile.hpp"
 #include "test_support.hpp"
@@ -591,6 +592,43 @@ BOOST_AUTO_TEST_CASE(split_sideband_parses) {
                         "sideband-key must be an absolute path"));
     BOOST_TEST(contains(error_of(base + "split-sideband p1\nsideband-key /k\n"),
                         "split-sideband with profile harbor"));
+}
+
+// storage-vm-nvme task 19a: a host_storage slot names a storage VM in the
+// host's hull.conf, whose sideband crosses the host port.
+BOOST_AUTO_TEST_CASE(host_storage_slots_parse) {
+    const std::string bf2 =
+        "profile bluefield2\nstore /s\nstore-anchor /a\nmailbox-link pf0hpf\n"
+        "http-boot pf0hpf\nhttp-boot-mac 02:00:5e:10:00:0a\ncard-facts /etc/ak/card.facts\n"
+        "card-restriction /etc/ak/card.restriction\n"
+        "bmc-redfish 10.0.0.2:443\n"
+        "bmc-pin sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    const std::string efi = "card-efivars /sys/firmware/efi/efivars\n";
+    const std::string slot = "slot 4 host-storage-vm:1 0x08 0x14 8 20\n";
+    if (!ak::host_storage_vm_built) {
+        BOOST_TEST(contains(error_of(base + bf2 + efi + slot), ak::host_storage_vm_off));
+        return;
+    }
+    auto c = helm::parse_helm_config(base + bf2 + efi + slot +
+                                     "slot 5 host-storage-vm:2 0x08 0x16 8 22\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST(*c->slots.at(4).host_storage_vm == 1U);
+    BOOST_TEST(*c->slots.at(5).host_storage_vm == 2U);
+    BOOST_TEST(c->slots.at(4).process.argv.empty());
+    BOOST_TEST(c->slots.at(4).process.ready_path.empty());
+    BOOST_TEST(!c->slots.at(4).vsock_port.has_value());
+    BOOST_TEST(contains(error_of(base + bf2 + efi + "slot 4 host-storage-vm:0 0x08 0x14 8 20\n"),
+                        "bad host-storage-vm number"));
+    BOOST_TEST(contains(error_of(base + bf2 + efi + "slot 4 host-storage-vm:9 0x08 0x14 8 20\n"),
+                        "bad host-storage-vm number"));
+    BOOST_TEST(contains(
+        error_of(base + bf2 + efi + "slot 4 host-storage-vm:1 0x08 0x14 8 20 /usr/bin/x\n"),
+        "takes no ARGV"));
+    BOOST_TEST(
+        contains(error_of(base + bf2 + efi + slot + "slot 5 host-storage-vm:1 0x08 0x16 8 22\n"),
+                 "reuses host-storage-vm 1"));
+    BOOST_TEST(contains(error_of(base + bf2 + slot), "without mailbox-link and card-efivars"));
+    BOOST_TEST(contains(error_of(base + slot), "host-storage-vm without profile bluefield2"));
 }
 
 // host-model-profiles task 3: helm gives the emulated mailbox function

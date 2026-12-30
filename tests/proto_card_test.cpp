@@ -229,7 +229,9 @@ BOOST_AUTO_TEST_SUITE_END()
 BOOST_AUTO_TEST_SUITE(card_placement, *boost::unit_test::timeout(unit_timeout_seconds))
 
 BOOST_AUTO_TEST_CASE(round_trips_both_placements) {
-    for (auto p : {split(), combined()}) {
+    auto host_storage = combined();
+    host_storage.placement = proto::CardPlacementKind::host_storage;
+    for (auto p : {split(), combined(), host_storage}) {
         p.signature.fill(std::byte{0x5A});
         const auto b = encoded(p);
         BOOST_TEST(b.size() == proto::card_placement_size);
@@ -268,7 +270,7 @@ BOOST_AUTO_TEST_CASE(encode_refuses_what_decode_refuses) {
     p.placement_version = 0;
     BOOST_TEST((proto::encode_card_placement(p).error() == DecodeError::bad_generation));
     p = split();
-    p.placement = static_cast<proto::CardPlacementKind>(3);
+    p.placement = static_cast<proto::CardPlacementKind>(4);
     BOOST_TEST((proto::encode_card_placement(p).error() == DecodeError::unknown_value));
     p = split();
     p.control_serial = {};
@@ -286,6 +288,8 @@ BOOST_AUTO_TEST_CASE(encode_refuses_what_decode_refuses) {
     BOOST_TEST((proto::encode_card_placement(p).error() == DecodeError::bad_card));
     p = combined();
     p.data_serial = identity_text("MT2133X00002");
+    BOOST_TEST((proto::encode_card_placement(p).error() == DecodeError::bad_card));
+    p.placement = proto::CardPlacementKind::host_storage;
     BOOST_TEST((proto::encode_card_placement(p).error() == DecodeError::bad_card));
 }
 
@@ -475,6 +479,10 @@ BOOST_AUTO_TEST_CASE(round_trips) {
     stock.cards[0].restriction = proto::HostRestriction::unrestricted;
     stock.cards[0].atf = {};
     BOOST_TEST((std::get<proto::HardwareIdentity>(round_trip(stock)) == stock));
+    // host_storage: the only card, its storage in host VMs.
+    auto hs = identity();
+    hs.cards[0].use = proto::CardUse::host_storage;
+    BOOST_TEST((std::get<proto::HardwareIdentity>(round_trip(hs)) == hs));
     auto bf3 = identity();
     bf3.profile = proto::Profile::bluefield3;
     BOOST_TEST((std::get<proto::HardwareIdentity>(round_trip(bf3)) == bf3));
@@ -485,7 +493,7 @@ BOOST_AUTO_TEST_CASE(refuses_broken_cards) {
     h.profile = proto::Profile::backplane;  // a card on a server with none
     BOOST_TEST((report_error(h) == DecodeError::unknown_value));
     h = identity();
-    h.cards[0].use = static_cast<proto::CardUse>(4);
+    h.cards[0].use = static_cast<proto::CardUse>(5);
     BOOST_TEST((report_error(h) == DecodeError::unknown_value));
     h = identity();
     h.cards[0].mode = static_cast<proto::CardMode>(0);
@@ -534,6 +542,8 @@ BOOST_AUTO_TEST_CASE(refuses_broken_placements) {
     h.cards = {card(proto::CardUse::control, "A"), card(proto::CardUse::control, "B")};
     BOOST_TEST((report_error(h) == DecodeError::bad_card));
     h.cards = {card(proto::CardUse::combined, "A"), card(proto::CardUse::data, "B")};
+    BOOST_TEST((report_error(h) == DecodeError::bad_card));
+    h.cards = {card(proto::CardUse::host_storage, "A"), card(proto::CardUse::data, "B")};
     BOOST_TEST((report_error(h) == DecodeError::bad_card));
     h.cards = {card(proto::CardUse::data, "A")};
     BOOST_TEST((report_error(h) == DecodeError::bad_card));

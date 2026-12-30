@@ -143,14 +143,18 @@
 //                        from the file when the line runs; with a frame
 //                        store attached the frame is put there first
 //                        (fleet-scale-networking task 12)
-//   boot-image ASSIGNMENT_VERSION IMAGE_VERSION FILE
+//   boot-image ASSIGNMENT_VERSION IMAGE_VERSION FILE [PROFILE]
 //                        assigns FILE, a hull UKI, as this server's boot
 //                        image (link record 25): its descriptor (kind hull,
 //                        the file's size and SHA-256) is signed with the
 //                        signing key as the image key, and the assignment
 //                        with it as the controller key. The image itself
 //                        is for the boot layer to serve, under
-//                        v1/images/<sha256>/data (cold-start Requirement 2)
+//                        v1/images/<sha256>/data (cold-start Requirement 2).
+//                        With PROFILE, a signed AKMP model profile, the
+//                        assignment names its SHA-256 (boot_image v2), which
+//                        the boot layer serves under v1/profiles/<sha256>
+//                        (host-model-profiles Requirement 5)
 //   card-image ASSIGNMENT_VERSION IMAGE_VERSION FILE
 //                        the same with kind card: FILE is a card image (an
 //                        AKCI container, ak-card-pack) for the card's
@@ -375,6 +379,7 @@ struct SendBootImage {
     std::uint64_t image_version{0};
     std::string path;  // the image, read when the action runs
     proto::HostImageKind kind{proto::HostImageKind::hull};
+    std::string profile;  // the model profile, if any, hashed when the action runs
 };
 struct SendPowerPolicy {
     std::uint64_t policy_version{0};

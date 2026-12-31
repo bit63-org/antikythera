@@ -6,11 +6,19 @@
 // slot, the ControllerLink over mTLS, the software secure element and the
 // audit log, all driven by HelmDaemon's event loop.
 //
-//   ak-helm --config FILE      run (configuration: src/helm/helm_config.hpp)
-//   ak-helm --check FILE       parse the configuration and exit
+//   ak-helm --config FILE [--host HOST]  run (configuration:
+//                                        src/helm/helm_config.hpp)
+//   ak-helm --check FILE [--host HOST]   parse the configuration and exit
+//
+// --host names the host section (server-provisioning Requirement 2.6): a
+// card's own BMC and identity lines, kept on its state partition outside
+// the signed image (/var/lib/ak/host.conf). A missing HOST is no host
+// section, so a card nobody gave one starts as the image alone says.
 //
 // With `enroll`, helm first enrolls with kythira metal (helm/
-// enrollment_flow.hpp) and renews its certificate while it runs.
+// enrollment_flow.hpp) and renews its certificate while it runs. Without
+// `server-id` it learns its ID there, keeps it in the sealed enrollment
+// record, and starts again under it (server-provisioning Requirement 2.5).
 //
 // Order: the slots boot and attach first (the host is released once they
 // are up), then the ControllerLink starts, so the controller's first
@@ -127,7 +135,8 @@ constexpr int exit_failed = 1;
 constexpr int exit_usage = 2;
 constexpr std::string_view log_name = "ak-helm";
 
-constexpr std::string_view usage = "usage: ak-helm --config FILE | --check FILE\n";
+constexpr std::string_view usage =
+    "usage: ak-helm --config FILE [--host HOST] | --check FILE [--host HOST]\n";
 
 auto read_file(const std::filesystem::path& path) -> std::optional<std::string> {
     std::ifstream in{path, std::ios::binary};
@@ -1893,7 +1902,8 @@ auto main(int argc, char** argv) -> int {
     (void)::pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
 
     const std::vector<std::string_view> args(argv + 1, argv + argc);
-    if (args.size() != 2 || (args[0] != "--config" && args[0] != "--check")) {
+    if ((args.size() != 2 && (args.size() != 4 || args[2] != "--host")) ||
+        (args[0] != "--config" && args[0] != "--check")) {
         std::print(stderr, "{}", usage);
         return exit_usage;
     }
@@ -1917,10 +1927,28 @@ auto main(int argc, char** argv) -> int {
             return exit_usage;
         }
     }
-    auto cfg = model ? helm::parse_helm_config(*text, *model) : helm::parse_helm_config(*text);
+    // A card's host section (server-provisioning Requirement 2.6).
+    std::optional<std::string> host;
+    std::string host_note;
+    if (args.size() == 4) {
+        const std::filesystem::path host_path{args[3]};
+        if (std::filesystem::exists(host_path, ec)) {
+            host = read_file(host_path);
+            if (!host) {
+                std::println(stderr, "{}: cannot read {}", log_name, host_path.string());
+                return exit_usage;
+            }
+            host_note = " with " + host_path.string();
+        } else {
+            std::println(stderr, "{}: no host section at {}", log_name, host_path.string());
+            host_note = " (no host section at " + host_path.string() + ")";
+        }
+    }
+    auto cfg = helm::parse_helm_config(*text, model, host);
     if (!cfg) {
-        std::println(stderr, "{}: {}{}: {}", log_name, args[1],
-                     model ? " with " + model_path.string() : std::string{}, cfg.error());
+        std::println(stderr, "{}: {}{}{}: {}", log_name, args[1],
+                     model ? " with " + model_path.string() : std::string{}, host_note,
+                     cfg.error());
         return exit_usage;
     }
     if (model && cfg->profile != ak::proto::Profile::kvm) {

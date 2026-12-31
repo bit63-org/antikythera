@@ -807,8 +807,23 @@ private:
 
 namespace {
 
+// The directives a host section may hold (server-provisioning Requirement
+// 2.6): the values that differ from host to host and that no controller
+// record carries yet. None of them is a trust anchor helm checks the
+// controller or its images with, and none moves helm to another
+// controller.
+constexpr std::array<std::string_view, 7> host_directives = {
+    "bmc-redfish",   "bmc-ipmi",     "bmc-pin",       "bmc-system",
+    "http-boot-mac", "board-serial", "board-firmware"};
+
+enum class Section : std::uint8_t {
+    image,
+    model,  // slot lines only
+    host,   // host_directives only
+};
+
 // Each line of `text` through `parser`, an error prefixed with `where`.
-auto feed(Parser& parser, std::string_view text, std::string_view where, bool model)
+auto feed(Parser& parser, std::string_view text, std::string_view where, Section section)
     -> std::expected<void, std::string> {
     std::size_t number = 0;
     while (!text.empty()) {
@@ -816,13 +831,17 @@ auto feed(Parser& parser, std::string_view text, std::string_view where, bool mo
         const auto nl = text.find('\n');
         const auto line = text.substr(0, nl);
         text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
-        if (model) {
-            const auto w = split(line);
-            if (!w.empty() && w[0] != "slot") {
-                return std::unexpected(std::string{where} + "line " + std::to_string(number) +
-                                       ": '" + std::string{w[0]} +
-                                       "' is not a model line (only slot)");
-            }
+        const auto w = split(line);
+        if (section == Section::model && !w.empty() && w[0] != "slot") {
+            return std::unexpected(std::string{where} + "line " + std::to_string(number) + ": '" +
+                                   std::string{w[0]} + "' is not a model line (only slot)");
+        }
+        if (section == Section::host && !w.empty() &&
+            std::ranges::find(host_directives, w[0]) == host_directives.end()) {
+            return std::unexpected(std::string{where} + "line " + std::to_string(number) + ": '" +
+                                   std::string{w[0]} +
+                                   "' is not a host line (only the BMC, http-boot-mac and "
+                                   "board identity)");
         }
         if (auto ok = parser.line(number, line); !ok) {
             return std::unexpected(std::string{where} + ok.error());
@@ -834,28 +853,37 @@ auto feed(Parser& parser, std::string_view text, std::string_view where, bool mo
 }  // namespace
 
 auto parse_helm_config(std::string_view text) -> std::expected<HelmConfig, std::string> {
-    Parser parser;
-    if (auto ok = feed(parser, text, {}, false); !ok) {
-        return std::unexpected(ok.error());
-    }
-    return parser.finish();
+    return parse_helm_config(text, std::nullopt, std::nullopt);
 }
 
 auto parse_helm_config(std::string_view text, std::string_view model)
     -> std::expected<HelmConfig, std::string> {
+    return parse_helm_config(text, model, std::nullopt);
+}
+
+auto parse_helm_config(std::string_view text, std::optional<std::string_view> model,
+                       std::optional<std::string_view> host)
+    -> std::expected<HelmConfig, std::string> {
     Parser parser;
-    if (auto ok = feed(parser, text, {}, false); !ok) {
+    if (auto ok = feed(parser, text, {}, Section::image); !ok) {
         return std::unexpected(ok.error());
     }
-    if (auto ok = feed(parser, model, "model section ", true); !ok) {
-        return std::unexpected(ok.error());
+    if (model) {
+        if (auto ok = feed(parser, *model, "model section ", Section::model); !ok) {
+            return std::unexpected(ok.error());
+        }
+    }
+    if (host) {
+        if (auto ok = feed(parser, *host, "host section ", Section::host); !ok) {
+            return std::unexpected(ok.error());
+        }
     }
     return parser.finish();
 }
 
 auto check_helm_model_section(std::string_view model) -> std::expected<void, std::string> {
     Parser parser;
-    return feed(parser, model, {}, true);
+    return feed(parser, model, {}, Section::model);
 }
 
 auto mailbox_mac_command(std::uint32_t pf) -> std::vector<std::string> {

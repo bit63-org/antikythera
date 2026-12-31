@@ -801,3 +801,56 @@ BOOST_AUTO_TEST_CASE(bmc_directives_parse) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+// server-provisioning Requirement 2.6: a card's host section carries the
+// values that differ from card to card (its BMC, its host port's MAC, its
+// board identity) outside the shared image, and nothing that would move
+// helm to another controller or identity.
+BOOST_AUTO_TEST_CASE(a_cards_host_section_carries_its_own_bmc_and_identity) {
+    std::string image = base;
+    image.erase(image.find("server-id 7\n"), std::string_view{"server-id 7\n"}.size());
+    image +=
+        "profile bluefield2\nstore /s\nstore-anchor /a\nmailbox-link pf0vf0\n"
+        "http-boot pf0hpf\ncard-facts /etc/ak/card.facts\n"
+        "card-restriction /etc/ak/card.restriction\n"
+        "enroll metal.example:8443\nattestation /var/lib/ak/attestation\n";
+    const std::string host =
+        "# card SN-1\n"
+        "bmc-redfish 10.0.0.2:443\n"
+        "bmc-pin sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+        "http-boot-mac 02:00:5e:10:00:0a\n"
+        "board-serial MT2042X01234\n"
+        "board-firmware 24.35.1000\n";
+    const auto c = helm::parse_helm_config(image, std::nullopt, host);
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST(c->server_id == 0U);  // learned at enrollment
+    BOOST_TEST(c->bmc_host == "10.0.0.2");
+    BOOST_TEST(c->bmc_pin.has_value());
+    BOOST_TEST(c->http_boot_mac.has_value());
+    BOOST_TEST(c->board_serial == "MT2042X01234");
+
+    // Without its host section the card does not start, and says why.
+    BOOST_TEST(contains(error_of(image), "http-boot and http-boot-mac go together"));
+    BOOST_TEST(contains(error_of(image + "http-boot-mac 02:00:5e:10:00:0a\n"),
+                        "profile bluefield2 without bmc-redfish or bmc-ipmi"));
+
+    const auto host_error = [&](std::string_view extra) {
+        const auto r = helm::parse_helm_config(image, std::nullopt, host + std::string{extra});
+        return r ? std::string{} : r.error();
+    };
+    // Nothing that names the controller, a trust anchor or the server.
+    for (const std::string_view line :
+         {"server-id 8\n", "controller 10.9.9.9:7443\n", "ca /var/lib/ak/ca.pem\n",
+          "controller-keys 1:00\n", "image-keys 1:00\n", "bmc-ca /var/lib/ak/bmc.pem\n",
+          "enroll evil.example:1\n", "slot 2 /run/x.sock 0x08 0x10 8 9 /bin/x\n"}) {
+        BOOST_TEST(contains(host_error(line), "host section line 7: '"), host_error(line));
+        BOOST_TEST(contains(host_error(line), "is not a host line"), host_error(line));
+    }
+    // A host value the image already gives is given twice.
+    const auto both = helm::parse_helm_config(image + "board-serial X\n", std::nullopt, host);
+    BOOST_REQUIRE(!both.has_value());
+    BOOST_TEST(contains(both.error(), "host section line 5: duplicate board-serial"), both.error());
+    // Its lines are checked as the image's are.
+    BOOST_TEST(contains(host_error("bmc-system nope\n"), "host section line 7:"),
+               host_error("bmc-system nope\n"));
+}

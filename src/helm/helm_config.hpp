@@ -396,6 +396,25 @@ struct HelmConfig {
 [[nodiscard]] auto parse_helm_config(std::string_view text, std::string_view model)
     -> std::expected<HelmConfig, std::string>;
 
+// A card's helm with its host section too (server-provisioning
+// Requirement 2.6): the image's helm.conf, the model's lines when there
+// is a model section, then the host's own lines from the file ak-helm's
+// --host names, on the card's state partition (/var/lib/ak/host.conf),
+// outside the signed image. A host line is one of bmc-redfish, bmc-ipmi,
+// bmc-pin, bmc-system, http-boot-mac, board-serial and board-firmware:
+// values that differ from card to card and that kythira metal holds no
+// record of yet. A trust anchor (ca, controller-keys, image-keys,
+// bmc-ca), the controller, the enrollment endpoint and the server ID
+// stay the image's or are learned at enrollment, so a host section can
+// neither move helm to another controller nor give it another identity;
+// the BMC pin it may carry only names which BMC certificate this card
+// trusts for its own host. A directive in both the image and the host
+// section is refused, as any directive given twice. Errors in its lines
+// say "host section line N: ...".
+[[nodiscard]] auto parse_helm_config(std::string_view text, std::optional<std::string_view> model,
+                                     std::optional<std::string_view> host)
+    -> std::expected<HelmConfig, std::string>;
+
 // The model section's own check, as ak-model-profile and ak-image-sign
 // run it before a profile is signed: only slot lines, each well formed,
 // no slot twice. Whether a slot also appears in the image's helm.conf

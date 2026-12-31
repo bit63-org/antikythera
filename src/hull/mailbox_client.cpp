@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <utility>
 #include <variant>
 
 #include "common/wire.hpp"
@@ -83,10 +84,11 @@ auto status_for(AuthFailure f) -> mb::Status {
     return mb::Status::internal_error;
 }
 
+// Every event type, by the protocol's range (0x02xx, helm/mailbox.hpp)
+// rather than a list: a list here fell behind DRIVE_SANITIZED,
+// SERVICE_VM_STATE and DIRECT_DRIVE, and send_event dropped them unsent.
 auto is_event(mb::Type t) -> bool {
-    return t == mb::Type::vm_exited || t == mb::Type::device_released ||
-           t == mb::Type::host_fault || t == mb::Type::scrub_done || t == mb::Type::boot_released ||
-           t == mb::Type::provisioned;
+    return std::to_underlying(t) >= std::to_underlying(mb::Type::vm_exited);
 }
 
 }  // namespace

@@ -23,7 +23,10 @@ _spec.loader.exec_module(cc)
 
 # Selected by other options, with no prompt of their own: a fragment cannot
 # set them, so only the resolved-.config check can see them.
-HIDDEN = {"CONFIG_IRQ_BYPASS_MANAGER"}
+# Options no fragment can set: selected by Kconfig from ones that are
+# (ACPI_NUMA from X86_64_ACPI_NUMA); check-config.py checks them in the
+# resolved config.
+HIDDEN = {"CONFIG_IRQ_BYPASS_MANAGER", "CONFIG_ACPI_NUMA"}
 
 
 def full_config(**overrides):

@@ -74,6 +74,9 @@ REQUIRED_ARCH = {
         "CONFIG_AMD_IOMMU",
         "CONFIG_SERIAL_8250_CONSOLE",
         "CONFIG_EFI_STUB",
+        # host-model-profiles task 12: NUMA nodes from the SRAT, so 1 GiB
+        # pages are reserved per socket.
+        "CONFIG_ACPI_NUMA",
     ],
 }
 

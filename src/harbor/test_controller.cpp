@@ -1552,6 +1552,7 @@ constexpr std::array kind_names{
     std::pair{"card_status", proto::ReportKind::card_status},
     std::pair{"host_firmware_policy", proto::ReportKind::host_firmware_policy},
     std::pair{"helm_group_status", proto::ReportKind::helm_group_status},
+    std::pair{"drive_sanitized", proto::ReportKind::drive_sanitized},
 };
 
 template<typename T, std::size_t N>
@@ -1592,6 +1593,12 @@ public:
     auto detach_policy() -> mb::DetachPolicy { return take(policy(next())); }
     auto direction() -> mb::ConvertDirection { return take(convert_direction(next())); }
     auto volume_interface() -> std::uint8_t { return take(interface_of(next())); }
+    // The literal word `want`, as in create-vm's "drive SLOT FN".
+    auto keyword(std::string_view want) -> void {
+        if (const auto got = next(); got != want && _error.empty()) {
+            _error = "want '" + std::string{want} + "', not '" + std::string{got} + "'";
+        }
+    }
 
     [[nodiscard]] auto error() const -> const std::string& { return _error; }
 
@@ -1618,6 +1625,7 @@ struct Verb {
     std::size_t args;
     auto (*parse)(Args&) -> mb::Body;
     std::size_t optional_args{0};  // trailing arguments that may be left out
+    std::size_t repeat_args{0};    // a group of this many may follow, any number of times
 };
 
 auto device_ref(Args& p, mb::DeviceType type) -> mb::DeviceRef {
@@ -1630,14 +1638,22 @@ constexpr std::array verbs{
     Verb{"list-vms", 0, [](Args&) -> mb::Body { return mb::ListVms{}; }},
     Verb{"vm-status", 1,
          [](Args& p) -> mb::Body { return mb::VmStatus{.vm_id = p.num<std::uint64_t>("VM id")}; }},
+    // Each "drive SLOT FN" a direct drive the VM gets at creation
+    // (storage-vm-nvme Requirement 20.2).
     Verb{"create-vm", 3,
          [](Args& p) -> mb::Body {
              const auto vm = p.num<std::uint64_t>("VM id");
              const auto vcpus = p.num<std::uint16_t>("vcpu count");
              const auto mem = p.num<std::uint32_t>("memory size");
-             return mb::CreateVm{
+             mb::CreateVm out{
                  .vm_id = vm, .vcpus = vcpus, .memory_mib = mem, .boot_mode = mb::BootMode::volume};
-         }},
+             while (p.more()) {
+                 p.keyword("drive");
+                 out.drives.push_back(device_ref(p, mb::DeviceType::nvme_drive));
+             }
+             return out;
+         },
+         0, 3},
     Verb{"destroy-vm", 1,
          [](Args& p) -> mb::Body {
              const auto vm = p.num<std::uint64_t>("VM id");
@@ -1758,7 +1774,9 @@ auto command(std::string_view verb, std::span<const std::string_view> args)
     if (v == verbs.end()) {
         return std::optional<mb::Body>{};
     }
-    if (args.size() != v->args && args.size() != v->args + v->optional_args) {
+    const bool repeated = v->repeat_args != 0 && args.size() > v->args &&
+                          (args.size() - v->args) % v->repeat_args == 0;
+    if (args.size() != v->args && args.size() != v->args + v->optional_args && !repeated) {
         return std::unexpected(std::string{verb} + ": wrong number of arguments");
     }
     if (verb == "destroy-vm" && args.size() == 2 && args[1] != "persist") {
@@ -2415,6 +2433,11 @@ auto to_string(const proto::Report& report) -> std::string {
             } else if constexpr (std::is_same_v<T, proto::Capacity>) {
                 os << " slot=" << int{b.slot} << " link_mbps=" << b.link_mbps
                    << " drives=" << b.drives.size();
+                for (const auto& d : b.drives) {
+                    os << " [drive=" << int{d.drive} << " state=" << static_cast<int>(d.state)
+                       << " capacity=" << d.capacity_bytes << " allocated=" << d.allocated_bytes
+                       << "]";
+                }
             } else if constexpr (std::is_same_v<T, proto::GroupFault>) {
                 os << " volume=" << b.volume_id << " group=" << b.group_id
                    << " fault=" << static_cast<int>(b.kind) << " suspect=" << b.suspect;
@@ -2441,7 +2464,8 @@ auto to_string(const proto::Report& report) -> std::string {
                    << " firmware=" << proto::identity_text_view(b.firmware)
                    << " profile=" << static_cast<int>(b.profile) << " flags=" << int{b.flags}
                    << " cpus=" << b.cpu_count << " memory=" << b.memory_bytes
-                   << " slots=" << b.slots.size() << " drives=" << b.drives.size();
+                   << " slots=" << b.slots.size() << " drives=" << b.drives.size()
+                   << " block_interfaces=0x" << std::hex << int{b.block_interfaces} << std::dec;
                 if (b.key_custody) {
                     os << " key_custody=" << static_cast<int>(*b.key_custody)
                        << " guest_flags=" << int{b.guest_flags};
@@ -2529,8 +2553,12 @@ auto to_string(const proto::Report& report) -> std::string {
                    << " cpus=" << int{b.cpus} << " memory_mib=" << b.memory_mib
                    << " network=" << std::string_view{b.network.begin(), end};
             } else if constexpr (std::is_same_v<T, proto::DriveSanitizedReport>) {
-                os << " service=" << proto::to_string(b.service)
-                   << " result=" << static_cast<int>(b.result) << " action=" << int{b.action}
+                if (b.direct) {
+                    os << " direct slot=" << int{b.slot};
+                } else {
+                    os << " service=" << proto::to_string(b.service);
+                }
+                os << " result=" << static_cast<int>(b.result) << " action=" << int{b.action}
                    << " serial=" << proto::identity_text_view(b.serial);
             } else {
                 static_assert(std::is_same_v<T, proto::SnapshotProgress>);

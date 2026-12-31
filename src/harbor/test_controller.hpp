@@ -24,7 +24,9 @@
 // Script language (blank lines and text after '#' are ignored; numbers
 // are decimal or 0x-prefixed hex):
 //
-//   create-vm VM VCPUS MEMORY_MIB
+//   create-vm VM VCPUS MEMORY_MIB [drive SLOT FN ...]
+//                        each drive a direct drive (nvme_drive) the VM gets
+//                        at creation (storage-vm-nvme Requirement 20.2)
 //   destroy-vm VM [persist]
 //   list-vms
 //   vm-status VM

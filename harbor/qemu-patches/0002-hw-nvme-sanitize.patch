@@ -1,0 +1,392 @@
+hw/nvme: add the Sanitize command and the Sanitize Status log
+
+QEMU's nvme device has neither, so hull (antikythera's host agent) can
+use none of its direct-drive code on it: hull reads a drive's Sanitize
+Status log at boot and holds any drive whose Global Data Erased bit is
+clear, and sanitizes a drive (crypto erase, else block erase) after each
+tenant. Without the log every emulated drive is held. Seen on QEMU 10.2.4
+and master (2026-12-31). harbor's direct drive case (harbor/kvm.sh
+drives, storage-vm-nvme task 20d) needs both.
+
+- SANICAP reports crypto and block erase. Either one writes zeroes over
+  every attached namespace in the background (the command completes once
+  it has started, as on a drive) and the log shows progress, then
+  "completed" with Global Data Erased, or "failed".
+- I/O commands get Sanitize In Progress while one runs.
+- A write, write zeroes, deallocate, copy or zone append clears Global
+  Data Erased.
+- The `sanitized` property (default off) sets Global Data Erased at
+  start: on for a drive that is new or was sanitized before.
+- Identify Controller's TNVMCAP is the attached namespaces' size.
+
+diff --git a/hw/nvme/ctrl.c b/hw/nvme/ctrl.c
+index 8463fd3..0c60ea9 100644
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -284,6 +284,7 @@ static const uint32_t nvme_cse_acs_default[256] = {
+     [NVME_ADM_CMD_DIRECTIVE_SEND]   = NVME_CMD_EFF_CSUPP,
+     [NVME_ADM_CMD_SECURITY_SEND]    = NVME_CMD_EFF_CSUPP,
+     [NVME_ADM_CMD_SECURITY_RECV]    = NVME_CMD_EFF_CSUPP,
++    [NVME_ADM_CMD_SANITIZE]         = NVME_CMD_EFF_CSUPP | NVME_CMD_EFF_LBCC,
+ };
+ 
+ static const uint32_t nvme_cse_iocs_nvm_default[256] = {
+@@ -4689,6 +4690,11 @@ static uint16_t nvme_io_cmd(NvmeCtrl *n, NvmeRequest *req)
+      * (NVM and Zoned), so always do an NVM Flush.
+      */
+ 
++    /* Sanitize in progress: the media takes no command until it is done. */
++    if (n->sanitize.active) {
++        return NVME_SANITIZE_IN_PROGRESS | NVME_DNR;
++    }
++
+     if (req->cmd.opcode == NVME_CMD_FLUSH) {
+         return nvme_flush(n, req);
+     }
+@@ -4712,6 +4718,20 @@ static uint16_t nvme_io_cmd(NvmeCtrl *n, NvmeRequest *req)
+ 
+     req->ns = ns;
+ 
++    /*
++     * Global Data Erased: cleared once user data may have been written
++     * since the last sanitize.
++     */
++    switch (req->cmd.opcode) {
++    case NVME_CMD_WRITE:
++    case NVME_CMD_WRITE_ZEROES:
++    case NVME_CMD_DSM:
++    case NVME_CMD_COPY:
++    case NVME_CMD_ZONE_APPEND:
++        n->sanitize.sstat &= ~NVME_SSTAT_GDE;
++        break;
++    }
++
+     switch (ns->csi) {
+     case NVME_CSI_NVM:
+         return nvme_io_cmd_nvm(n, req);
+@@ -5438,6 +5458,32 @@ static uint16_t nvme_fdp_events(NvmeCtrl *n, uint32_t endgrpid,
+     return nvme_c2h(n, (uint8_t *)elog + off, trans_len, req);
+ }
+ 
++static uint16_t nvme_sanitize_log(NvmeCtrl *n, uint32_t buf_len,
++                                  uint64_t off, NvmeRequest *req)
++{
++    NvmeSanitizeLog log = {
++        .sprog = cpu_to_le16(n->sanitize.sprog),
++        .sstat = cpu_to_le16(n->sanitize.sstat),
++        .scdw10 = cpu_to_le32(n->sanitize.scdw10),
++        /* no estimates */
++        .eto = cpu_to_le32(UINT32_MAX),
++        .etbe = cpu_to_le32(UINT32_MAX),
++        .etce = cpu_to_le32(UINT32_MAX),
++        .etond = cpu_to_le32(UINT32_MAX),
++        .etbend = cpu_to_le32(UINT32_MAX),
++        .etcend = cpu_to_le32(UINT32_MAX),
++    };
++    uint32_t trans_len;
++
++    if (off >= sizeof(log)) {
++        return NVME_INVALID_FIELD | NVME_DNR;
++    }
++
++    trans_len = MIN(sizeof(log) - off, buf_len);
++
++    return nvme_c2h(n, (uint8_t *)&log + off, trans_len, req);
++}
++
+ static uint16_t nvme_get_log(NvmeCtrl *n, NvmeRequest *req)
+ {
+     NvmeCmd *cmd = &req->cmd;
+@@ -5498,6 +5544,8 @@ static uint16_t nvme_get_log(NvmeCtrl *n, NvmeRequest *req)
+         return nvme_fdp_stats(n, lspi, len, off, req);
+     case NVME_LOG_FDP_EVENTS:
+         return nvme_fdp_events(n, lspi, len, off, req);
++    case NVME_LOG_SANITIZE:
++        return nvme_sanitize_log(n, len, off, req);
+     default:
+         trace_pci_nvme_err_invalid_log_page(nvme_cid(req), lid);
+         return NVME_INVALID_FIELD | NVME_DNR;
+@@ -5655,8 +5703,19 @@ static uint16_t nvme_rpt_empty_id_struct(NvmeCtrl *n, NvmeRequest *req)
+ 
+ static uint16_t nvme_identify_ctrl(NvmeCtrl *n, NvmeRequest *req)
+ {
++    uint64_t tnvmcap = 0;
++    int i;
++
+     trace_pci_nvme_identify_ctrl();
+ 
++    /* Total NVM Capacity: the attached namespaces' */
++    for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
++        if (nvme_ns(n, i)) {
++            tnvmcap += nvme_ns(n, i)->size;
++        }
++    }
++    stq_le_p(n->id_ctrl.tnvmcap, tnvmcap);
++
+     return nvme_c2h(n, (uint8_t *)&n->id_ctrl, sizeof(n->id_ctrl), req);
+ }
+ 
+@@ -7573,6 +7632,101 @@ static uint16_t nvme_directive_receive(NvmeCtrl *n, NvmeRequest *req)
+     }
+ }
+ 
++static void nvme_sanitize_done(NvmeCtrl *n, bool ok)
++{
++    n->sanitize.active = false;
++    n->sanitize.aiocb = NULL;
++    n->sanitize.sprog = UINT16_MAX;
++    n->sanitize.sstat = ok ? NVME_SSTAT_COMPLETED | NVME_SSTAT_GDE
++                           : NVME_SSTAT_FAILED;
++}
++
++/*
++ * Block and crypto erase alike write zeroes over every attached namespace,
++ * one chunk at a time, in the background: the command completes once the
++ * erase has started and the Sanitize Status log reports its progress.
++ */
++static void nvme_sanitize_cb(void *opaque, int ret)
++{
++    NvmeCtrl *n = opaque;
++    NvmeNamespace *ns = NULL;
++    int64_t bytes;
++
++    n->sanitize.aiocb = NULL;
++    if (ret < 0) {
++        nvme_sanitize_done(n, false);
++        return;
++    }
++
++    for (;;) {
++        if (n->sanitize.nsid) {
++            ns = nvme_ns(n, n->sanitize.nsid);
++            if (ns && n->sanitize.offset < ns->size) {
++                break;
++            }
++        }
++        if (++n->sanitize.nsid > NVME_MAX_NAMESPACES) {
++            nvme_sanitize_done(n, true);
++            return;
++        }
++        n->sanitize.offset = 0;
++    }
++
++    if (n->sanitize.total) {
++        n->sanitize.sprog = n->sanitize.done * UINT16_MAX / n->sanitize.total;
++    }
++
++    bytes = MIN(BDRV_REQUEST_MAX_BYTES, ns->size - n->sanitize.offset);
++    n->sanitize.aiocb = blk_aio_pwrite_zeroes(ns->blkconf.blk,
++                                              n->sanitize.offset, bytes,
++                                              BDRV_REQ_MAY_UNMAP,
++                                              nvme_sanitize_cb, n);
++    n->sanitize.offset += bytes;
++    n->sanitize.done += bytes;
++}
++
++static uint16_t nvme_sanitize(NvmeCtrl *n, NvmeRequest *req)
++{
++    uint32_t dw10 = le32_to_cpu(req->cmd.cdw10);
++    uint8_t sanact = dw10 & 0x7;
++    NvmeNamespace *ns;
++    int i;
++
++    if (n->sanitize.active) {
++        return NVME_SANITIZE_IN_PROGRESS | NVME_DNR;
++    }
++
++    switch (sanact) {
++    case NVME_SANACT_EXIT_FAILURE:
++        return NVME_SUCCESS;
++    case NVME_SANACT_BLOCK_ERASE:
++    case NVME_SANACT_CRYPTO_ERASE:
++        break;
++    default:
++        return NVME_INVALID_FIELD | NVME_DNR;
++    }
++
++    n->sanitize.total = 0;
++    for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
++        ns = nvme_ns(n, i);
++        if (ns) {
++            n->sanitize.total += ns->size;
++        }
++    }
++
++    n->sanitize.active = true;
++    n->sanitize.scdw10 = dw10;
++    n->sanitize.sprog = 0;
++    n->sanitize.sstat = (n->sanitize.sstat & NVME_SSTAT_GDE) |
++                        NVME_SSTAT_IN_PROGRESS;
++    n->sanitize.nsid = 0;
++    n->sanitize.offset = 0;
++    n->sanitize.done = 0;
++    nvme_sanitize_cb(n, 0);
++
++    return NVME_SUCCESS;
++}
++
+ static uint16_t nvme_admin_cmd(NvmeCtrl *n, NvmeRequest *req)
+ {
+     trace_pci_nvme_admin_cmd(nvme_cid(req), nvme_sqid(req), req->cmd.opcode,
+@@ -7629,6 +7783,8 @@ static uint16_t nvme_admin_cmd(NvmeCtrl *n, NvmeRequest *req)
+         return nvme_security_send(n, req);
+     case NVME_ADM_CMD_SECURITY_RECV:
+         return nvme_security_receive(n, req);
++    case NVME_ADM_CMD_SANITIZE:
++        return nvme_sanitize(n, req);
+     default:
+         g_assert_not_reached();
+     }
+@@ -9159,6 +9315,13 @@ static void nvme_init_ctrl(NvmeCtrl *n, PCIDevice *pci_dev)
+     id->aerl = n->params.aerl;
+     id->frmw = (NVME_NUM_FW_SLOTS << 1) | NVME_FRMW_SLOT1_RO;
+     id->lpa = NVME_LPA_NS_SMART | NVME_LPA_CSE | NVME_LPA_EXTENDED;
++    id->sanicap = cpu_to_le32(NVME_SANICAP_CES | NVME_SANICAP_BES);
++
++    /*
++     * The drive is new, or was sanitized before it came here
++     * (sanitized=on), or it may hold data (the default).
++     */
++    n->sanitize.sstat = n->params.sanitized ? NVME_SSTAT_GDE : NVME_SSTAT_NEVER;
+ 
+     /* recommended default value (~70 C) */
+     id->wctemp = cpu_to_le16(NVME_TEMPERATURE_WARNING);
+@@ -9325,6 +9488,10 @@ static void nvme_exit(PCIDevice *pci_dev)
+ 
+     nvme_ctrl_reset(n, NVME_RESET_FUNCTION);
+ 
++    if (n->sanitize.aiocb) {
++        blk_aio_cancel(n->sanitize.aiocb);
++    }
++
+     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+         ns = nvme_ns(n, i);
+         if (ns) {
+@@ -9411,6 +9578,7 @@ static const Property nvme_props[] = {
+     DEFINE_PROP_UINT16("atomic.awun", NvmeCtrl, params.atomic_awun, 0),
+     DEFINE_PROP_UINT16("atomic.awupf", NvmeCtrl, params.atomic_awupf, 0),
+     DEFINE_PROP_BOOL("ocp", NvmeCtrl, params.ocp, false),
++    DEFINE_PROP_BOOL("sanitized", NvmeCtrl, params.sanitized, false),
+ };
+ 
+ static void nvme_get_smart_warning(Object *obj, Visitor *v, const char *name,
+diff --git a/hw/nvme/nvme.h b/hw/nvme/nvme.h
+index d66f7dc..4f520b1 100644
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -476,6 +476,7 @@ static inline const char *nvme_adm_opc_str(uint8_t opc)
+     case NVME_ADM_CMD_FORMAT_NVM:       return "NVME_ADM_CMD_FORMAT_NVM";
+     case NVME_ADM_CMD_SECURITY_SEND:    return "NVME_ADM_CMD_SECURITY_SEND";
+     case NVME_ADM_CMD_SECURITY_RECV:    return "NVME_ADM_CMD_SECURITY_RECV";
++    case NVME_ADM_CMD_SANITIZE:         return "NVME_ADM_CMD_SANITIZE";
+     default:                            return "NVME_ADM_CMD_UNKNOWN";
+     }
+ }
+@@ -564,6 +565,7 @@ typedef struct NvmeParams {
+     uint32_t  sriov_max_vi_per_vf;
+     bool     msix_exclusive_bar;
+     bool     ocp;
++    bool     sanitized;
+ 
+     struct {
+         bool mem;
+@@ -666,6 +668,22 @@ typedef struct NvmeCtrl {
+ 
+     /* Socket mapping to SPDM over NVMe Security In/Out commands */
+     int spdm_socket;
++
++    /*
++     * Sanitize: the Sanitize Status log and the erase running in the
++     * background (one at a time, across controller resets).
++     */
++    struct {
++        uint16_t    sprog;
++        uint16_t    sstat;
++        uint32_t    scdw10;
++        bool        active;
++        uint32_t    nsid;
++        int64_t     offset;
++        int64_t     done;
++        int64_t     total;
++        BlockAIOCB  *aiocb;
++    } sanitize;
+ } NvmeCtrl;
+ 
+ typedef enum NvmeResetType {
+diff --git a/include/block/nvme.h b/include/block/nvme.h
+index 8640dfa..46d9b9c 100644
+--- a/include/block/nvme.h
++++ b/include/block/nvme.h
+@@ -622,6 +622,7 @@ enum NvmeAdminCommands {
+     NVME_ADM_CMD_FORMAT_NVM     = 0x80,
+     NVME_ADM_CMD_SECURITY_SEND  = 0x81,
+     NVME_ADM_CMD_SECURITY_RECV  = 0x82,
++    NVME_ADM_CMD_SANITIZE       = 0x84,
+ };
+ 
+ enum NvmeIoCommands {
+@@ -906,6 +907,8 @@ enum NvmeStatusCodes {
+     NVME_SGL_DESCR_TYPE_INVALID = 0x0011,
+     NVME_INVALID_USE_OF_CMB     = 0x0012,
+     NVME_INVALID_PRP_OFFSET     = 0x0013,
++    NVME_SANITIZE_FAILED        = 0x001c,
++    NVME_SANITIZE_IN_PROGRESS   = 0x001d,
+     NVME_COMMAND_INTERRUPTED    = 0x0021,
+     NVME_FDP_DISABLED           = 0x0029,
+     NVME_INVALID_PHID_LIST      = 0x002a,
+@@ -1089,10 +1092,47 @@ enum NvmeLogIdentifier {
+     NVME_LOG_FDP_RUH_USAGE              = 0x21,
+     NVME_LOG_FDP_STATS                  = 0x22,
+     NVME_LOG_FDP_EVENTS                 = 0x23,
++    NVME_LOG_SANITIZE                   = 0x81,
+     NVME_LOG_VENDOR_START               = 0xc0,
+     NVME_LOG_VENDOR_END                 = 0xff,
+ };
+ 
++/* Sanitize Status log page (NVMe 2.0 5.16.1.25) */
++typedef struct QEMU_PACKED NvmeSanitizeLog {
++    uint16_t    sprog;
++    uint16_t    sstat;
++    uint32_t    scdw10;
++    uint32_t    eto;
++    uint32_t    etbe;
++    uint32_t    etce;
++    uint32_t    etond;
++    uint32_t    etbend;
++    uint32_t    etcend;
++    uint8_t     rsvd32[480];
++} NvmeSanitizeLog;
++
++enum NvmeSanitizeAction {
++    NVME_SANACT_EXIT_FAILURE    = 0x1,
++    NVME_SANACT_BLOCK_ERASE     = 0x2,
++    NVME_SANACT_OVERWRITE       = 0x3,
++    NVME_SANACT_CRYPTO_ERASE    = 0x4,
++};
++
++enum NvmeSanitizeStatus {
++    NVME_SSTAT_NEVER            = 0x0,
++    NVME_SSTAT_COMPLETED        = 0x1,
++    NVME_SSTAT_IN_PROGRESS      = 0x2,
++    NVME_SSTAT_FAILED           = 0x3,
++    NVME_SSTAT_STATUS_MASK      = 0x7,
++    NVME_SSTAT_GDE              = 1 << 8,
++};
++
++enum NvmeIdCtrlSanicap {
++    NVME_SANICAP_CES            = 1 << 0,
++    NVME_SANICAP_BES            = 1 << 1,
++    NVME_SANICAP_OWS            = 1 << 2,
++};
++
+ enum NvmeOcpLogIdentifier {
+     NVME_OCP_EXTENDED_SMART_INFO = 0xc0,
+ };
+@@ -1960,6 +2000,7 @@ static inline void _nvme_check_size(void)
+     QEMU_BUILD_BUG_ON(sizeof(NvmeErrorLog) != 64);
+     QEMU_BUILD_BUG_ON(sizeof(NvmeFwSlotInfoLog) != 512);
+     QEMU_BUILD_BUG_ON(sizeof(NvmeSmartLog) != 512);
++    QEMU_BUILD_BUG_ON(sizeof(NvmeSanitizeLog) != 512);
+     QEMU_BUILD_BUG_ON(sizeof(NvmeSmartLogExtended) != 512);
+     QEMU_BUILD_BUG_ON(sizeof(NvmeEffectsLog) != 4096);
+     QEMU_BUILD_BUG_ON(sizeof(NvmeIdCtrl) != 4096);

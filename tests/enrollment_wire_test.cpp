@@ -156,3 +156,84 @@ BOOST_AUTO_TEST_CASE(bad_replies_are_refused) {
     BOOST_TEST(!enroll::decode_issued(R"({"certificate":"x","chain":""})").has_value());
     BOOST_TEST(!enroll::decode_refusal(R"({"error":"x","message":3})").has_value());
 }
+
+// hull-host-agent task 13e: harbor's stand-in endpoint reads what helm
+// sends and answers what helm reads.
+BOOST_AUTO_TEST_CASE(the_endpoint_side_round_trips) {
+    const auto begin = enroll::decode_begin(enroll::encode_begin(7, bytes("ek"), bytes("ak")));
+    BOOST_REQUIRE(begin.has_value());
+    BOOST_TEST(begin->host_id == 7U);
+    BOOST_TEST((begin->ek_public == bytes("ek")));
+    BOOST_TEST((begin->ak_public == bytes("ak")));
+    BOOST_TEST(*enroll::decode_renew_begin(enroll::encode_renew_begin(42)) == 42U);
+
+    enroll::Evidence e;
+    e.credential = bytes("c");
+    e.quote_attest = bytes("qa");
+    e.quote_signature = bytes("qs");
+    e.pcrs[11] = tpm2::Digest{std::byte{11}};
+    e.pcrs[0] = tpm2::Digest{};
+    e.key_public = bytes("k");
+    e.certify_attest = bytes("ca");
+    e.certify_signature = bytes("cs");
+    e.csr_pem = "-----BEGIN CERTIFICATE REQUEST-----\nAB\"\\\x01\n";
+    for (const bool renewal : {false, true}) {
+        if (renewal) {
+            e.credential.clear();
+        }
+        const auto f = enroll::decode_finish(enroll::encode_finish(9, e));
+        BOOST_REQUIRE(f.has_value());
+        BOOST_TEST(f->host_id == 9U);
+        const auto& d = f->evidence;
+        BOOST_TEST((d.credential == e.credential));
+        BOOST_TEST((d.quote_attest == e.quote_attest));
+        BOOST_TEST((d.quote_signature == e.quote_signature));
+        BOOST_TEST((d.pcrs == e.pcrs));
+        BOOST_TEST((d.key_public == e.key_public));
+        BOOST_TEST((d.certify_attest == e.certify_attest));
+        BOOST_TEST((d.certify_signature == e.certify_signature));
+        BOOST_TEST(d.csr_pem == e.csr_pem);
+    }
+    // A PCR name that is not a plain index, or a digest of the wrong size.
+    const std::string zero = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const auto finish_with = [](const std::string& pcrs) {
+        return std::string{R"({"host_id":1,"quote":{"attest":"","signature":""},"pcrs":{)"} + pcrs +
+               R"(},"key":{"public":"","certify_attest":"","certify_signature":""},)" +
+               R"("csr":""})";
+    };
+    BOOST_TEST(enroll::decode_finish(finish_with(R"("11":")" + zero + "\"")).has_value());
+    for (const std::string& bad :
+         {R"("011":")" + zero + "\"", R"("24":")" + zero + "\"", R"("x":")" + zero + "\"",
+          R"("":")" + zero + "\"", std::string{R"("1":"AAAA")"}, std::string{R"("1":3)"}}) {
+        BOOST_TEST(!enroll::decode_finish(finish_with(bad)).has_value(), bad);
+    }
+    BOOST_TEST(!enroll::decode_begin(R"({"host_id":7,"ek_public":"ZWs="})").has_value());
+    BOOST_TEST(!enroll::decode_finish(R"({"host_id":1})").has_value());
+
+    enroll::Challenge c{.id_object = bytes("id"),
+                        .encrypted_secret = bytes("es"),
+                        .nonce = bytes("n"),
+                        .selection = (1U << 0U) | (1U << 11U) | (1U << 15U),
+                        .expires_in = 600};
+    for (const bool renewal : {false, true}) {
+        if (renewal) {
+            c.id_object.clear();
+            c.encrypted_secret.clear();
+        }
+        const auto back = enroll::decode_challenge(enroll::encode_challenge(c));
+        BOOST_REQUIRE(back.has_value());
+        BOOST_TEST((back->id_object == c.id_object));
+        BOOST_TEST((back->encrypted_secret == c.encrypted_secret));
+        BOOST_TEST((back->nonce == c.nonce));
+        BOOST_TEST(back->selection == c.selection);
+        BOOST_TEST(back->expires_in == c.expires_in);
+    }
+    const enroll::Issued i{.certificate = "-----BEGIN\n\"x\"\n", .chain = "", .not_after = "t"};
+    const auto issued = enroll::decode_issued(enroll::encode_issued(i));
+    BOOST_REQUIRE(issued.has_value());
+    BOOST_TEST(issued->certificate == i.certificate);
+    BOOST_TEST(issued->not_after == i.not_after);
+    const auto refusal = enroll::decode_refusal(enroll::encode_refusal({"not_yet", "wait"}));
+    BOOST_REQUIRE(refusal.has_value());
+    BOOST_TEST(refusal->error == "not_yet");
+}

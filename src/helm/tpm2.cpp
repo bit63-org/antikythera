@@ -266,6 +266,45 @@ auto name_of(const EccPublic& key) -> std::array<std::byte, name_size> {
     return out;
 }
 
+auto parse_tpm2b_public(std::span<const std::byte> bytes) -> std::expected<EccPublic, Tpm2Error> {
+    wire::Reader outer{bytes};
+    const auto area = read_tpm2b(outer);
+    if (!area || outer.remaining() != 0) {
+        return std::unexpected(Tpm2Error::malformed);
+    }
+    // type, nameAlg, objectAttributes: then the rest is fixed by them.
+    wire::Reader r{*area};
+    const auto type = r.be16();
+    const auto name_alg = r.be16();
+    const auto attributes = r.be32();
+    if (!type || !name_alg || !attributes) {
+        return std::unexpected(Tpm2Error::malformed);
+    }
+    if (*type != alg::ecc || *name_alg != alg::sha256) {
+        return std::unexpected(Tpm2Error::unsupported);
+    }
+    // The point is the last two TPM2B fields: find it from the end.
+    if (area->size() < 4 + (2 * (2 + coordinate_size))) {
+        return std::unexpected(Tpm2Error::malformed);
+    }
+    const auto tail = area->last(2 * (2 + coordinate_size));
+    wire::Reader point{tail};
+    const auto x = read_tpm2b(point);
+    const auto y = x ? read_tpm2b(point) : x;
+    if (!x || !y || x->size() != coordinate_size || y->size() != coordinate_size) {
+        return std::unexpected(Tpm2Error::unsupported);
+    }
+    EccPublic out{.attributes = *attributes};
+    std::ranges::copy(*x, out.x.begin());
+    std::ranges::copy(*y, out.y.begin());
+    // Everything between is what marshal_public() writes for these
+    // attributes, byte for byte.
+    if (!std::ranges::equal(tpm2b_public(out), bytes)) {
+        return std::unexpected(Tpm2Error::unsupported);
+    }
+    return out;
+}
+
 auto public_point(EVP_PKEY* key) -> std::expected<EccPublic, Tpm2Error> {
     std::array<unsigned char, 1 + (2 * coordinate_size)> point{};
     std::size_t n = 0;

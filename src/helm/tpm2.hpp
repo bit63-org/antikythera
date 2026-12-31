@@ -119,6 +119,12 @@ struct EccPublic {
 [[nodiscard]] auto marshal_public(const EccPublic& key) -> Bytes;
 [[nodiscard]] auto tpm2b_public(const EccPublic& key) -> Bytes;
 [[nodiscard]] auto name_of(const EccPublic& key) -> std::array<std::byte, name_size>;
+// The inverse of tpm2b_public(), for the endpoint's side (harbor's stand-in
+// for kythira metal, task 13e): strict, so only what tpm2b_public() would
+// write for some key parses; anything else is malformed, or unsupported
+// when it is a valid area of a kind helm does not use.
+[[nodiscard]] auto parse_tpm2b_public(std::span<const std::byte> bytes)
+    -> std::expected<EccPublic, Tpm2Error>;
 
 // The public point of a P-256 key.
 [[nodiscard]] auto public_point(EVP_PKEY* key) -> std::expected<EccPublic, Tpm2Error>;

@@ -219,6 +219,42 @@ BOOST_AUTO_TEST_CASE(credentials_round_trip_and_tampering_is_refused) {
     BOOST_TEST(!tpm2::make_credential(*ek, tpm2::Bytes(10), secret).has_value());
 }
 
+// hull-host-agent task 13e: harbor's stand-in endpoint reads helm's EK and
+// AK back from the TPM2B_PUBLIC helm sends, names and all.
+BOOST_AUTO_TEST_CASE(public_areas_parse_back) {
+    auto made = helm::SoftwareAttestation::ephemeral();
+    BOOST_REQUIRE(made.has_value());
+    auto& se = **made;
+    const auto ak = se.create_attestation_key();
+    BOOST_REQUIRE(ak.has_value());
+    const auto ek = se.endorsement_key();
+    BOOST_REQUIRE(ek.has_value());
+    for (const auto& key : {*ek, *ak}) {
+        const auto wire = tpm2::tpm2b_public(key);
+        const auto back = tpm2::parse_tpm2b_public(wire);
+        BOOST_REQUIRE(back.has_value());
+        BOOST_TEST(back->attributes == key.attributes);
+        BOOST_TEST((tpm2::name_of(*back) == tpm2::name_of(key)));
+        // Every truncation, an extra byte and a changed size word fail.
+        for (std::size_t n = 0; n < wire.size(); ++n) {
+            BOOST_TEST(!tpm2::parse_tpm2b_public(std::span{wire}.first(n)).has_value());
+        }
+        auto longer = wire;
+        longer.push_back(std::byte{0});
+        BOOST_TEST(!tpm2::parse_tpm2b_public(longer).has_value());
+        auto other = wire;
+        other[5] ^= std::byte{0x01};  // nameAlg's low byte
+        BOOST_TEST(!tpm2::parse_tpm2b_public(other).has_value());
+    }
+    // The credential made from the parsed keys activates.
+    const auto parsed_ek = tpm2::parse_tpm2b_public(tpm2::tpm2b_public(*ek));
+    const auto parsed_ak = tpm2::parse_tpm2b_public(tpm2::tpm2b_public(*ak));
+    const tpm2::Bytes secret(32, std::byte{5});
+    const auto cred = tpm2::make_credential(*parsed_ek, tpm2::name_of(*parsed_ak), secret);
+    BOOST_REQUIRE(cred.has_value());
+    BOOST_TEST(*se.activate_credential(cred->id_object, cred->encrypted_secret) == secret);
+}
+
 BOOST_AUTO_TEST_CASE(a_quote_covers_the_selected_pcrs_and_the_nonce) {
     auto made = helm::SoftwareAttestation::ephemeral();
     BOOST_REQUIRE(made.has_value());

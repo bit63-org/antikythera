@@ -106,4 +106,26 @@ struct Refusal {
 [[nodiscard]] auto decode_issued(std::string_view body) -> std::expected<Issued, WireError>;
 [[nodiscard]] auto decode_refusal(std::string_view body) -> std::expected<Refusal, WireError>;
 
+// The endpoint's side, for harbor's stand-in for kythira metal
+// (ak-harbor-enroll, hull-host-agent task 13e): the requests helm sends,
+// decoded as strictly as the replies, and the replies encoded as kythira
+// writes them, so each decoder above reads back what its encoder wrote.
+struct BeginRequest {
+    std::uint64_t host_id{0};
+    tpm2::Bytes ek_public;  // TPM2B_PUBLIC
+    tpm2::Bytes ak_public;
+};
+struct FinishRequest {
+    std::uint64_t host_id{0};
+    Evidence evidence;
+};
+
+[[nodiscard]] auto decode_begin(std::string_view body) -> std::expected<BeginRequest, WireError>;
+[[nodiscard]] auto decode_renew_begin(std::string_view body)
+    -> std::expected<std::uint64_t, WireError>;
+[[nodiscard]] auto decode_finish(std::string_view body) -> std::expected<FinishRequest, WireError>;
+[[nodiscard]] auto encode_challenge(const Challenge& c) -> std::string;
+[[nodiscard]] auto encode_issued(const Issued& i) -> std::string;
+[[nodiscard]] auto encode_refusal(const Refusal& r) -> std::string;
+
 }  // namespace ak::helm::enroll

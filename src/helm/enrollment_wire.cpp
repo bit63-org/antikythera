@@ -397,6 +397,18 @@ auto get_u64(const Object& o, std::string_view key) -> std::expected<std::uint64
     return *n->whole;
 }
 
+auto get_object(const Object& o, std::string_view key) -> std::expected<const Object*, WireError> {
+    const auto* v = find(o, key);
+    if (v == nullptr) {
+        return std::unexpected(WireError::missing_field);
+    }
+    const auto* inner = std::get_if<Object>(&v->v);
+    if (inner == nullptr) {
+        return std::unexpected(WireError::wrong_type);
+    }
+    return inner;
+}
+
 // ---- encoding -----------------------------------------------------------------
 
 auto quoted(std::string_view s) -> std::string {
@@ -622,6 +634,138 @@ auto decode_refusal(std::string_view body) -> std::expected<Refusal, WireError> 
         return std::unexpected(message.error());
     }
     return Refusal{.error = std::move(*error), .message = std::move(*message)};
+}
+
+auto decode_begin(std::string_view body) -> std::expected<BeginRequest, WireError> {
+    auto o = parse(body);
+    if (!o) {
+        return std::unexpected(o.error());
+    }
+    auto host = get_u64(*o, "host_id");
+    if (!host) {
+        return std::unexpected(host.error());
+    }
+    auto ek = get_bytes(*o, "ek_public");
+    auto ak = ek ? get_bytes(*o, "ak_public") : ek;
+    if (!ak) {
+        return std::unexpected(ak.error());
+    }
+    return BeginRequest{.host_id = *host, .ek_public = std::move(*ek), .ak_public = std::move(*ak)};
+}
+
+auto decode_renew_begin(std::string_view body) -> std::expected<std::uint64_t, WireError> {
+    auto o = parse(body);
+    if (!o) {
+        return std::unexpected(o.error());
+    }
+    return get_u64(*o, "host_id");
+}
+
+auto decode_finish(std::string_view body) -> std::expected<FinishRequest, WireError> {
+    auto o = parse(body);
+    if (!o) {
+        return std::unexpected(o.error());
+    }
+    FinishRequest out;
+    auto host = get_u64(*o, "host_id");
+    if (!host) {
+        return std::unexpected(host.error());
+    }
+    out.host_id = *host;
+    auto& e = out.evidence;
+    // A renewal carries no credential.
+    if (find(*o, "credential") != nullptr) {
+        auto c = get_bytes(*o, "credential");
+        if (!c) {
+            return std::unexpected(c.error());
+        }
+        e.credential = std::move(*c);
+    }
+    auto quote = get_object(*o, "quote");
+    if (!quote) {
+        return std::unexpected(quote.error());
+    }
+    auto attest = get_bytes(**quote, "attest");
+    auto signature = attest ? get_bytes(**quote, "signature") : attest;
+    if (!signature) {
+        return std::unexpected(signature.error());
+    }
+    e.quote_attest = std::move(*attest);
+    e.quote_signature = std::move(*signature);
+    auto pcrs = get_object(*o, "pcrs");
+    if (!pcrs) {
+        return std::unexpected(pcrs.error());
+    }
+    for (const auto& [name, value] : **pcrs) {
+        // "N", N a PCR index written as encode_finish() writes it.
+        unsigned pcr = 0;
+        const auto* end = name.data() + name.size();
+        const auto [at, ec] = std::from_chars(name.data(), end, pcr);
+        if (ec != std::errc{} || at != end || name.empty() || pcr >= tpm2::pcr_count ||
+            (name.size() > 1 && name.front() == '0')) {
+            return std::unexpected(WireError::wrong_type);
+        }
+        const auto* text = std::get_if<std::string>(&value.v);
+        if (text == nullptr) {
+            return std::unexpected(WireError::wrong_type);
+        }
+        auto bytes = base64_decode(*text);
+        if (!bytes) {
+            return std::unexpected(bytes.error());
+        }
+        if (bytes->size() != tpm2::digest_size) {
+            return std::unexpected(WireError::wrong_type);
+        }
+        tpm2::Digest d{};
+        std::ranges::copy(*bytes, d.begin());
+        e.pcrs.emplace(pcr, d);
+    }
+    auto key = get_object(*o, "key");
+    if (!key) {
+        return std::unexpected(key.error());
+    }
+    auto pub = get_bytes(**key, "public");
+    auto cattest = pub ? get_bytes(**key, "certify_attest") : pub;
+    auto csig = cattest ? get_bytes(**key, "certify_signature") : cattest;
+    if (!csig) {
+        return std::unexpected(csig.error());
+    }
+    e.key_public = std::move(*pub);
+    e.certify_attest = std::move(*cattest);
+    e.certify_signature = std::move(*csig);
+    auto csr = get_string(*o, "csr");
+    if (!csr) {
+        return std::unexpected(csr.error());
+    }
+    e.csr_pem = std::move(*csr);
+    return out;
+}
+
+auto encode_challenge(const Challenge& c) -> std::string {
+    std::string out = "{";
+    if (!c.id_object.empty()) {
+        out += R"("id_object":)" + b64(c.id_object) + R"(,"encrypted_secret":)" +
+               b64(c.encrypted_secret) + ",";
+    }
+    out += R"("nonce":)" + b64(c.nonce) + R"(,"pcrs":[)";
+    bool first = true;
+    for (unsigned p = 0; p < tpm2::pcr_count; ++p) {
+        if ((c.selection & (1U << p)) != 0) {
+            out += (first ? "" : ",") + std::to_string(p);
+            first = false;
+        }
+    }
+    out += R"(],"expires_in":)" + std::to_string(c.expires_in) + "}";
+    return out;
+}
+
+auto encode_issued(const Issued& i) -> std::string {
+    return R"({"certificate":)" + quoted(i.certificate) + R"(,"chain":)" + quoted(i.chain) +
+           R"(,"not_after":)" + quoted(i.not_after) + "}";
+}
+
+auto encode_refusal(const Refusal& r) -> std::string {
+    return R"({"error":)" + quoted(r.error) + R"(,"message":)" + quoted(r.message) + "}";
 }
 
 }  // namespace ak::helm::enroll

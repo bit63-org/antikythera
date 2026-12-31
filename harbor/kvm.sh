@@ -69,11 +69,16 @@
 #       packed with ak-image-pack --kind service-vm --service and signed
 #       with the image key, and goes in both slots. hull.conf gets the
 #       allow-list (both drives and NICs, a TPM range for the S3 VM) and
-#       reads its server from a version 3 provisioning frame baked into
-#       the image (harbor/akpv_frame.py: server 7 with the two service-vm
-#       lines), which hull-init measures into PCR 15: a kvm host has no
-#       boot function to carry helm's. Needs ak-khold and
-#       ak-test-controller in --bin-dir, g++-14 and libboost-json-dev
+#       `server-id mailbox`: hull-agent asks the active helm guest for
+#       this boot's frame (hull-host-agent Requirement 12, task 13e). So
+#       the helm guest is a production one: not enrolled, a sealed store
+#       and its keys on the helm disk, enrolling with harbor's stand-in
+#       for kythira metal (harbor/enroll_endpoint.py with ak-harbor-enroll)
+#       and taking its layout from the test controller; it also carries
+#       harbor's fault agent (ak-harbor-card-agent), which crashes helm
+#       for the restart check. Needs ak-khold, ak-test-controller,
+#       ak-harbor-enroll and ak-harbor-card-agent in --bin-dir, g++-14 and
+#       libboost-json-dev
 #   install       boot the installer against a blank helm disk: it writes
 #                 both slots and the ak-helm-a/b entries and powers off;
 #                 then the VM's firmware gets its Secure Boot keys
@@ -108,20 +113,36 @@
 #                 and DIR/latency-summary.md compares the two (each figure
 #                 the median over the tenant's rounds)
 #
-# The service VM case (smoke after build --service-vms): ak-test-controller
-# on L0's 127.0.0.1:7443 answers helm's certificate request with this
-# run's storage CA, and on L1's console hull-init reads and measures the
-# frame and hull-agent starts both VMs from their slot images. The khold
-# VM's init takes the host from hull's frame, formats its drive and
-# starts ak-khold, whose certificate comes from the controller through
-# helm over the vsock sideband; then the node serves TLS on its hold port
-# with it, checked from L0 against the storage CA, and its heartbeat
-# reaches hull. The S3 VM's init reads the same frame and quotes hull's
-# PCRs through hull's TPM proxy (its PCR 15 must be the one hull-init
-# left), then tries to enroll with kythira metal, which needs metal's
-# helm driver (metal-host-lifecycle task 16) to take an antikythera host's
-# PCR 15 and cannot succeed yet: it never beats, so hull fences it and
-# starts it again, which the case checks too.
+# The service VM case (smoke after build --service-vms; hull-host-agent
+# Requirement 12.6, task 13e), two boots of one install:
+#
+#   boot 1  helm is not enrolled: hull is told "unprovisioned" and runs
+#           with server ID 0 while the enrollment endpoint (L0's
+#           127.0.0.1:7444) refuses helm. Then the endpoint admits it:
+#           helm enrolls, and hull takes the frame helm writes (epoch E)
+#           with no reboot, extending PCR 15 with its SHA-256, which helm
+#           confirms (hull measured boot E, matched). Only then does the
+#           test controller (L0's 127.0.0.1:7443) send the host's signed
+#           service_vm_layout, which helm keeps for the next boot. Then
+#           helm crashes (the fault agent) and ak-card-init restarts it in
+#           place: the new helm finds the epoch in hull's hello and
+#           begins no boot.
+#   boot 2  L1 loses power and boots again: helm, enrolled now, writes
+#           epoch E + 1 (the restart spent none) with the stored layout,
+#           and hull starts both service VMs from it. The controller
+#           answers helm's certificate request with this run's storage CA.
+#           The khold VM's init takes the host from hull's frame, formats
+#           its drive and starts ak-khold, whose certificate comes from the
+#           controller through helm over the vsock sideband; then the node
+#           serves TLS on its hold port with it, checked from L0 against
+#           the storage CA, and its heartbeat reaches hull. The S3 VM's
+#           init reads the same frame and quotes hull's PCRs through
+#           hull's TPM proxy (its PCR 15 must be the one hull-agent left),
+#           then tries to enroll with kythira metal, which needs metal's
+#           helm driver (metal-host-lifecycle task 16) to take an
+#           antikythera host's PCR 15 and cannot succeed yet: it never
+#           beats, so hull fences it and starts it again, which the case
+#           checks too.
 #
 # Needs /dev/kvm on L0 with nested virtualization (harbor/check-host.sh):
 # without it L1 runs on TCG, which boots hull but cannot run its guests.
@@ -143,6 +164,11 @@ control_mac="52:54:00:4b:00:03"
 # port forwarded to L0.
 svc_controller_port=7443
 khold_hold_port=17460
+# Task 13e: harbor's stand-in for kythira metal's enrollment endpoint
+# (helm reaches it as 10.0.2.2:7444), and the helm guest's fault agent's
+# port forwarded to L0.
+enroll_port=7444
+agent_port=17600
 # The installer `install` boots (latency picks each mode's).
 installer="installer"
 # The controller helm.conf names (10.0.2.2:7443 is L0's loopback on QEMU's
@@ -282,13 +308,13 @@ ENV
 
     # The host's layout as kythira's registry renders it: one VM a CPU and
     # a 1 GiB page each, its drive by the serial l1_args gives it, its NIC
-    # a whole port.
+    # a whole port. The test controller sends it to helm as a signed
+    # service_vm_layout record (task 13e), and helm writes it into the
+    # frame of the host's next boot.
     cat >"${run}/layout" <<LAYOUT
 service-vm khold cpus 2 mem 1024M drives akkholddrive0 net port 0000:00:08.0
 service-vm s3_storage cpus 3 mem 1024M drives aks3drive0 net port 0000:00:0a.0
 LAYOUT
-    python3 -I "${REPO_DIR}/harbor/akpv_frame.py" --server-id 7 --boot-epoch 1 \
-        --layout "${run}/layout" --out "${run}/provisioning"
 }
 
 cmd_build() {
@@ -327,7 +353,7 @@ cmd_build() {
         for b in khold_node s3_gateway_node; do
             [[ -f "${kythira_nodes}/${b}" ]] || die "build: --kythira-nodes has no ${b}"
         done
-        bins+=(ak-khold ak-test-controller)
+        bins+=(ak-khold ak-test-controller ak-harbor-enroll ak-harbor-card-agent)
     fi
     # The build tree must have the cardless code ('keys' prints the
     # argument): without it hull-init refuses this case's hull.conf.
@@ -385,9 +411,38 @@ cmd_build() {
     fi
     rm -rf "${etc}"
     mkdir -p "${etc}"
-    install -m 0644 "${pki}/ca.pem" "${pki}/server-7.pem" "${etc}/"
-    install -m 0600 "${pki}/server-7.key" "${etc}/"
-    cat >"${etc}/helm.conf" <<CONF
+    install -m 0644 "${pki}/ca.pem" "${etc}/"
+    if ((service_vms)); then
+        # Task 13e: a helm that enrolls (with harbor/enroll_endpoint.py,
+        # trusted by the run's CA as `controller`) and keeps its
+        # certificate, keys, store anchor and sealed store on the helm
+        # disk (ak-card-init mounts ak-helm-state at /var/lib/ak), so it
+        # stays enrolled, and keeps the boot epoch and the layout, across
+        # a restart and a power cut. The controller key verifies the
+        # layout record.
+        cat >"${etc}/helm.conf" <<CONF
+server-id 7
+profile kvm
+controller 10.0.2.2:${svc_controller_port}
+controller-name controller
+ca /etc/ak/ca.pem
+cert /var/lib/ak/server-7.pem
+key /var/lib/ak/server-7.key
+audit-log /run/helm-audit.log
+master-key /var/lib/ak/master.key
+store /dev/disk/by-partlabel/ak-helm-store
+store-size 4294967296
+store-anchor /var/lib/ak/store.anchor
+attestation /var/lib/ak/attestation
+enroll 10.0.2.2:${enroll_port}
+enroll-name controller
+controller-keys 1:$(ed25519_hex "${keys}/controller.pem")
+mailbox-vsock 1024
+CONF
+    else
+        install -m 0644 "${pki}/server-7.pem" "${etc}/"
+        install -m 0600 "${pki}/server-7.key" "${etc}/"
+        cat >"${etc}/helm.conf" <<CONF
 server-id 7
 profile kvm
 controller 10.0.2.2:7443
@@ -399,6 +454,7 @@ audit-log /run/helm-audit.log
 master-key ephemeral
 mailbox-vsock 1024
 CONF
+    fi
     # The khold service VM's sideband: hull joins vsock port 1056 + khold
     # (1) to the VM's 2050. Bus addresses and EIDs as the khold image's
     # service.env below says (helm's first).
@@ -410,9 +466,18 @@ CONF
     # network with L0 at 10.0.2.2.
     printf 'link %s ctl0\naddress ctl0 10.0.2.15/24 via 10.0.2.2\n' "${control_mac}" \
         >"${run}/helm-init-extra.conf"
+    # harbor's fault agent (task 13e's helm restart), on the control port:
+    # L1's QEMU forwards L0's 127.0.0.1:${agent_port} to it.
+    local agent=()
+    if ((service_vms)); then
+        printf '%s\n' "cgroup agent memory-max=64M weight=10" \
+            "service card-agent agent /usr/bin/ak-harbor-card-agent --port 7600" \
+            >>"${run}/helm-init-extra.conf"
+        agent=(--extra-bin "${bin_dir}/ak-harbor-card-agent")
+    fi
     "${REPO_DIR}/hull/build-helm-guest.sh" --bin-dir "${bin_dir}" --etc "${etc}" \
-        --linux "${linux}" --init-extra "${run}/helm-init-extra.conf" --out "${run}/helm-guest" \
-        -j "${jobs}"
+        --linux "${linux}" --init-extra "${run}/helm-init-extra.conf" \
+        "${agent[@]+"${agent[@]}"}" --out "${run}/helm-guest" -j "${jobs}"
     sign_descriptor "${run}/helm-guest/helm-guest.raw.akhi.raw" "${keys}/image.pem"
 
     # --- the storage VM image (--storage-vm) --------------------------------
@@ -446,11 +511,8 @@ CONF
     fi
     # The helm disk and the control port at fixed addresses on L1's root
     # bus (cmd_up), each alone in its IOMMU group.
-    local server_id_line="server-id cmdline" image_frame=() isolate=""
-    if ((service_vms)); then
-        server_id_line="server-id file /etc/hull/provisioning"
-        image_frame=(--provisioning "${run}/provisioning")
-    fi
+    local server_id_line="server-id cmdline" isolate=""
+    ((service_vms)) && server_id_line="server-id mailbox"
     cat >"${run}/hull.conf" <<CONF
 ${server_id_line}
 profile kvm
@@ -516,15 +578,15 @@ service-vm-tpm nv-range 0x01c20000-0x01c200ff
 CONF
         pages=$((pages + 2))
         # The layout's CPUs (2 for khold, 3 for S3) must be isolated:
-        # hull gives a service VM only isolated CPUs no seat holds.
+        # hull gives a service VM only isolated CPUs no seat holds. No
+        # hull.server_id: the server comes from helm's frame.
         isolate=" isolcpus=2-3"
-        cmdline_extra="hugepages=${pages} hull.server_id=7${isolate}"
+        cmdline_extra="hugepages=${pages}${isolate}"
     fi
     "${REPO_DIR}/hull/build-image.sh" --bin-dir "${bin_dir}" \
         --kernel "${run}/kernel-hull/arch/x86/boot/bzImage" --hull-conf "${run}/hull.conf" \
         "${guest_payload[@]}" --key "${db}.key" --cert "${db}.crt" \
-        --cmdline-extra "${cmdline_extra}" --vmm-stderr \
-        "${image_frame[@]+"${image_frame[@]}"}" --out "${run}/hull-image"
+        --cmdline-extra "${cmdline_extra}" --vmm-stderr --out "${run}/hull-image"
     # latency's two images: the storage VM formats its blank drive, and
     # tenants' completions take the relay (phase 1) or the notify device
     # (phase 2, hull's default).
@@ -558,6 +620,7 @@ CONF
     if ((storage_vm || service_vms)); then
         install -m 0755 "${bin_dir}/ak-test-controller" "${run}/ak-test-controller"
     fi
+    ((service_vms)) && install -m 0755 "${bin_dir}/ak-harbor-enroll" "${run}/ak-harbor-enroll"
 
     local qemu accel="tcg" fw_code fw_vars
     qemu="$(qemu_bin)"
@@ -583,7 +646,9 @@ pid_running() { [[ -f "${run}/$1.pid" ]] && kill -0 "$(cat "${run}/$1.pid")" 2>/
 # installer as OVMF's direct kernel boot) or "boot" (the helm disk alone,
 # with the TPM).
 l1_args() {
-    local accel_args=(-accel tcg) cpu=max
+    local accel_args=(-accel tcg) cpu=max ctl_fwd=""
+    # The helm guest's fault agent (task 13e), on its control port.
+    [[ "${KVM_SERVICE_VMS:-0}" == 1 ]] && ctl_fwd=",hostfwd=tcp:127.0.0.1:${agent_port}-10.0.2.15:7600"
     if [[ "${KVM_ACCEL}" == kvm ]]; then
         accel_args=(-accel kvm)
         cpu=host
@@ -604,7 +669,7 @@ l1_args() {
         # the IOMMU maps to L1 memory. A QEMU virtio device bypasses the
         # vIOMMU unless told otherwise; the helm guest's first read of
         # its disk then never completes.
-        -netdev "user,id=ctl"
+        -netdev "user,id=ctl${ctl_fwd}"
         -device "virtio-net-pci,netdev=ctl,mac=${control_mac},bus=pcie.0,addr=0x3,disable-legacy=on,iommu_platform=on"
         -drive "file=${run}/helm-disk.img,format=raw,if=none,id=helm"
         -device "virtio-blk-pci,drive=helm,bus=pcie.0,addr=0x4,disable-legacy=on,iommu_platform=on"
@@ -637,6 +702,9 @@ l1_args() {
         -display none -no-reboot -monitor none
         -serial "file:${run}/console.log"
     )
+    # OVMF's debug port, for an L1 that stops before its kernel prints.
+    [[ "${KVM_SERVICE_VMS:-0}" == 1 ]] &&
+        a+=(-debugcon "file:${run}/ovmf.log" -global isa-debugcon.iobase=0x402)
     if [[ "$1" == install ]]; then
         a+=(-kernel "${run}/kernel-installer/arch/x86/boot/bzImage"
             -initrd "${run}/${installer}/installer.cpio.gz"
@@ -655,13 +723,33 @@ cmd_cmdline() {
     printf '\n'
 }
 
+# The L1 console with split lines mended. hull-agent writes to the
+# serial port while helm's console is relayed onto it, so a helm line can
+# arrive cut in two around a whole hull line ("ak-hel" + "hull-agent:
+# ...\n" + "m: mailbox: ..."). Where a known writer's prefix starts past
+# column 1, the text before it is the head of the next line.
+console_text() {
+    tr -d '\r' <"${run}/console.log" 2>/dev/null | awk '
+        {
+            line = carry $0
+            carry = ""
+            at = match(line, /(hull-agent|hull-init|ak-helm|ak-card-init|ak-harbor-card-agent|cloud-hypervisor): /)
+            if (at > 1) {
+                carry = substr(line, 1, at - 1)
+                line = substr(line, at)
+            }
+            print line
+        }
+        END { if (carry != "") print carry }'
+}
+
 wait_console() {
     local regex="$1" timeout="${2:-${boot_timeout_s}}" deadline
     deadline=$((SECONDS + timeout))
     # Not grep -q: it stops reading at the first match, tr dies of
     # SIGPIPE on a console past the pipe's buffer, and pipefail turns the
     # match into a miss.
-    while ! tr -d '\r' <"${run}/console.log" 2>/dev/null | grep -aE -- "${regex}" >/dev/null; do
+    while ! console_text | grep -aE -- "${regex}" >/dev/null; do
         ((SECONDS < deadline)) || die "L1: no '${regex}' on the console after ${timeout} s"
         pid_running l1 || die "L1 exited before '${regex}' (see ${run}/console.log)"
         sleep 2
@@ -731,7 +819,7 @@ cmd_up() {
 
 cmd_down() {
     local p
-    for p in l1 swtpm svc-controller controller; do
+    for p in l1 swtpm svc-controller controller enroll; do
         if pid_running "${p}"; then
             kill "$(cat "${run}/${p}.pid")" 2>/dev/null || true
         fi
@@ -751,14 +839,39 @@ smoke_exit() {
         # log can push the one that says why out of the tail.
         log "L1 console, every hull and storage relay line:"
         tr -d '\r' <"${run}/console.log" |
-            grep -aoE "(hull-init|hull-agent|ak-storage-relay|kythira-metal-image|ak-khold): .*" |
-            head -n 300 || true
+            grep -aoE "(hull-init|hull-agent|ak-storage-relay|kythira-metal-image|ak-khold|ak-helm|ak-card-init): .*" |
+            head -n 400 || true
         if [[ -f "${run}/svc-controller.log" ]]; then
             log "controller log, last 40 lines:"
             tail -n 40 "${run}/svc-controller.log" || true
         fi
+        if [[ -f "${run}/enroll.log" ]]; then
+            log "enrollment endpoint log, last 20 lines:"
+            tail -n 20 "${run}/enroll.log" || true
+        fi
         log "L1 console, last 300 lines:"
         tr -d '\r' <"${run}/console.log" | grep -av "Could not get VFIO IRQ info" | tail -n 300
+        if [[ "${KVM_SERVICE_VMS:-0}" == 1 ]]; then
+            # Why L1 itself stopped, which its console cannot say: QEMU's
+            # own errors, the TPM's, OVMF's debug port, and the boot
+            # variables boot 1 left for boot 2. The artifact has them too,
+            # but not every reader can fetch it.
+            local f
+            for f in qemu swtpm ovmf; do
+                [[ -s "${run}/${f}.log" ]] || continue
+                log "${f}.log, last 60 lines:"
+                tr -d '\r' <"${run}/${f}.log" | tail -n 60 || true
+            done
+            if [[ -f "${run}/console-boot1.log" ]]; then
+                log "boot 1's hull lines about boot entries and slots:"
+                tr -d '\r' <"${run}/console-boot1.log" |
+                    grep -aiE "hull-agent: .*(boot ?next|boot ?order|boot entr|slot|disk boot)" | tail -n 40 || true
+            fi
+            if command -v virt-fw-vars >/dev/null; then
+                log "L1's boot variables now:"
+                virt-fw-vars --input "${run}/vars.fd" --print 2>&1 | grep -aE "Boot|SecureBoot|MemoryOverwrite" || true
+            fi
+        fi
     fi
     cmd_down
 }
@@ -769,7 +882,11 @@ cmd_smoke() {
         die "smoke needs /dev/kvm with nested virtualization: L1's hull runs Cloud Hypervisor"
     trap smoke_exit EXIT
     cmd_install
-    [[ "${KVM_SERVICE_VMS:-0}" == 1 ]] && svc_controller_start
+    if [[ "${KVM_SERVICE_VMS:-0}" == 1 ]]; then
+        smoke_service_vms
+        log "kvm smoke passed"
+        return 0
+    fi
     cmd_up
     local pcr11
     pcr11="$(cat "${run}/hull-image/pcr11")"
@@ -801,7 +918,6 @@ cmd_smoke() {
         wait_console "hull-agent: storage VM 1 heartbeat"
         log "ok: its heartbeat reaches hull"
     fi
-    [[ "${KVM_SERVICE_VMS:-0}" == 1 ]] && smoke_service_vms
     log "kvm smoke passed"
 }
 
@@ -932,17 +1048,26 @@ latency_mode() {
 # --- the service VM case (hull-host-agent task 12f) --------------------------
 
 # ak-test-controller on L0's 127.0.0.1:7443, the controller helm.conf
-# names, with the run's PKI and controller key: it answers helm's first
-# certificate request (the khold VM's, through helm) from the storage CA,
-# then keeps the link up until the case is done.
+# names, with the run's PKI and controller key (task 13e's order): once
+# hull has measured boot 1's frame (svc.layout) it sends the host's signed
+# layout; it serves helm's link through helm's crash (svc.restart) and
+# L1's power cut (svc.cycle), then answers helm's first certificate
+# request (the khold VM's, through helm) from the storage CA, and keeps
+# the link up until the case is done.
 svc_controller_start() {
-    printf '%s\n' "issue-role-certificate ${run}/pki/storage-ca.pem ${run}/pki/storage-ca.key" \
+    # Each wait-file takes helm back when it reconnects with a renewed
+    # certificate (it renews on PROVISIONED), so the case waits for that
+    # renewal before each command it sends (svc_renewed).
+    printf '%s\n' "wait-file ${run}/svc.layout" "service-vm-layout 1 ${run}/layout" \
+        "wait-file ${run}/svc.restart" wait-reconnect "wait-file ${run}/svc.cycle" \
+        wait-reconnect "wait-file ${run}/svc.renewed2" \
+        "issue-role-certificate ${run}/pki/storage-ca.pem ${run}/pki/storage-ca.key" \
         "wait-file ${run}/svc.done" >"${run}/svc-controller.script"
-    rm -f "${run}/svc.done"
+    rm -f "${run}"/svc.{layout,restart,cycle,renewed2,done}
     "${run}/ak-test-controller" --listen "127.0.0.1:${svc_controller_port}" \
         --ca "${run}/pki/ca.pem" --cert "${run}/pki/controller.pem" \
         --key "${run}/pki/controller.key" --signing-key "${keys}/controller.pem" --key-id 1 \
-        --server-id 7 --client-name server-7 --timeout 1200 \
+        --server-id 7 --client-name server-7 --timeout 1800 \
         --script "${run}/svc-controller.script" >"${run}/svc-controller.log" 2>&1 &
     printf '%s\n' "$!" >"${run}/svc-controller.pid"
     local _
@@ -952,6 +1077,133 @@ svc_controller_start() {
         sleep 0.1
     done
     die "ak-test-controller did not start (see ${run}/svc-controller.log)"
+}
+
+# harbor's stand-in for kythira metal's enrollment endpoint on L0's
+# 127.0.0.1:7444 (helm.conf's enroll 10.0.2.2:7444), serving TLS as
+# `controller` of the run's CA and signing helm's certificate with it. It
+# refuses helm until svc.admit exists.
+svc_enroll_start() {
+    rm -f "${run}/svc.admit"
+    python3 -I "${REPO_DIR}/harbor/enroll_endpoint.py" --listen "127.0.0.1:${enroll_port}" \
+        --cert "${run}/pki/controller.pem" --key "${run}/pki/controller.key" \
+        --ca "${run}/pki/ca.pem" --ca-key "${run}/pki/ca.key" --tool "${run}/ak-harbor-enroll" \
+        --server-id 7 --gate "${run}/svc.admit" --work "${run}/enroll" >"${run}/enroll.log" 2>&1 &
+    printf '%s\n' "$!" >"${run}/enroll.pid"
+    local _
+    for _ in $(seq 1 100); do
+        grep -q "listening on" "${run}/enroll.log" && return 0
+        pid_running enroll || break
+        sleep 0.1
+    done
+    die "the enrollment endpoint did not start (see ${run}/enroll.log)"
+}
+
+# One command to the helm guest's fault agent; dies unless it answers ok.
+svc_agent() {
+    local reply
+    reply="$(python3 -I -c '
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
+s.sendall(sys.argv[2].encode() + b"\n")
+print(s.makefile().readline().strip())
+' "${agent_port}" "$*")" || die "agent: no answer to '$*'"
+    [[ "${reply}" == ok* ]] || die "agent: '$*': ${reply}"
+    log "agent: $*: ${reply}"
+}
+
+# The lines of this boot's console matching $1, counted.
+console_count() { console_text | grep -acE -- "$1" || true; }
+
+# hull-agent's measurement of helm's frame this boot: "FRAME_SHA256
+# PCR15", after checking that PCR 15 is exactly one extend of a reset
+# PCR with the frame's digest, which is what hull-agent did and nothing
+# else did (no frame from hull-init on a mailbox host).
+svc_measured() {
+    local line frame pcr
+    wait_console "hull-agent: provisioning sha256 [0-9a-f]{64}, PCR 15 sha256 [0-9a-f]{64}" 300
+    line="$(console_text | grep -aoE "hull-agent: provisioning sha256 .*" | head -n 1)"
+    frame="$(sed -E 's/.*provisioning sha256 ([0-9a-f]{64}).*/\1/' <<<"${line}")"
+    pcr="$(sed -E 's/.*PCR 15 sha256 ([0-9a-f]{64}).*/\1/' <<<"${line}")"
+    python3 -I -c '
+import hashlib, sys
+want = hashlib.sha256(bytes(32) + bytes.fromhex(sys.argv[1])).hexdigest()
+sys.exit(0 if want == sys.argv[2] else f"PCR 15 is {sys.argv[2]}, not one extend with the frame ({want})")
+' "${frame}" "${pcr}" || die "PCR 15 holds more than helm's frame"
+    printf '%s %s\n' "${frame}" "${pcr}"
+}
+
+# The boot epoch hull-agent took from helm's frame this boot.
+svc_epoch() {
+    wait_console "hull-agent: from helm: server 7, boot epoch [0-9]+," 300
+    console_text | grep -aoE "hull-agent: from helm: server 7, boot epoch [0-9]+," |
+        head -n 1 | sed -E 's/.*boot epoch ([0-9]+),/\1/'
+}
+
+# L1 loses power: QEMU killed, swtpm (--terminate) gone with it; the
+# disks and the TPM's state stay for the next `up`.
+svc_power_cut() {
+    local pid tpm
+    pid="$(cat "${run}/l1.pid")"
+    tpm="$(cat "${run}/swtpm.pid" 2>/dev/null || true)"
+    kill -KILL "${pid}" 2>/dev/null || true
+    # Both are this shell's children (cmd_up): wait reaps them, so a
+    # zombie never passes for a running process (kill -0 succeeds on one)
+    # and boot 2's swtpm never meets the old one still holding the TPM
+    # state's lock.
+    wait "${pid}" 2>/dev/null || true
+    rm -f "${run}/l1.pid"
+    if [[ -n "${tpm}" ]]; then
+        for _ in $(seq 1 50); do
+            kill -0 "${tpm}" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill "${tpm}" 2>/dev/null || true
+        wait "${tpm}" 2>/dev/null || true
+    fi
+    rm -f "${run}/swtpm.pid" "${run}/swtpm.sock"
+}
+
+# helm's Nth renewal, and the controller link it then reconnects while
+# the controller waits for FILE (no reconnect within a minute is taken as
+# a renewal that came before the link was up).
+svc_renewed() {
+    local n="$1" file="$2" deadline=$((SECONDS + 300))
+    while (($(grep -ac "renewed server 7's certificate" "${run}/enroll.log" || true) < n)); do
+        ((SECONDS < deadline)) || die "helm did not renew its certificate (${n}) within 300 s"
+        sleep 2
+    done
+    deadline=$((SECONDS + 60))
+    while ! grep -aqF "helm reconnected while waiting for ${file}" "${run}/svc-controller.log"; do
+        ((SECONDS < deadline)) || { log "helm renewed (${n}) before its controller link was up"; return 0; }
+        sleep 2
+    done
+}
+
+# Boot L1 after the power cut, through one firmware reset. Runs 2 and 4
+# of the case saw OVMF stop L1 before it loaded anything (no boot entry
+# tried, no kernel line; QEMU, swtpm and the boot variables all clean).
+# Most likely the first boot of hull's UKI after the installer is where
+# OVMF records its memory type information, and the next boot
+# warm-resets once to apply what changed. A real host resets and boots;
+# -no-reboot, there so a hull panic ends the test, makes QEMU exit
+# instead. So an L1 that exits before its kernel printed anything is
+# started once more; one that exits after is a failure as before.
+svc_boot_again() {
+    local pcr11="$1" deadline
+    cmd_up
+    deadline=$((SECONDS + 120))
+    while ((SECONDS < deadline)) && pid_running l1; do
+        console_text | grep -aqE "Linux version|hull-init: " && break
+        sleep 1
+    done
+    if ! pid_running l1 && ! console_text | grep -aqE "Linux version|hull-init: "; then
+        cp "${run}/console.log" "${run}/console-boot2-reset.log"
+        log "L1's firmware reset before loading hull (OVMF applying new memory type information); powering it on again"
+        svc_power_cut
+        cmd_up
+    fi
+    wait_console "hull-init: PCR 11 sha256 ${pcr11}"
 }
 
 wait_log() {
@@ -1007,14 +1259,87 @@ PY
 }
 
 smoke_service_vms() {
-    local line pcr15 tls
-    # hull-init measured the baked-in frame into PCR 15, found the layout
-    # and handed it on.
-    wait_console "hull-init: provisioning sha256 [0-9a-f]{64}, PCR 15 sha256 [0-9a-f]{64}" 10
-    line="$(tr -d '\r' <"${run}/console.log" | grep -aoE "hull-init: provisioning sha256 .*" | head -n 1)"
-    pcr15="$(sed -E 's/.*PCR 15 sha256 ([0-9a-f]{64}).*/\1/' <<<"${line}")"
-    wait_console "hull-init: 2 service VM\\(s\\)" 10
-    log "ok: hull-init measured the frame (PCR 15 ${pcr15}) and read its two service-vm lines"
+    local pcr11 l1_pid epoch1 epoch2 measured frame pcr15 layout_bytes tls renewals
+    svc_enroll_start
+    svc_controller_start
+    cmd_up
+    pcr11="$(cat "${run}/hull-image/pcr11")"
+    wait_console "hull-init: PCR 11 sha256 ${pcr11}"
+    log "ok: Secure Boot booted slot A's hull image (PCR 11 ${pcr11})"
+    wait_console "hull-init: helm guest image version .* matches its descriptor"
+    l1_pid="$(cat "${run}/l1.pid")"
+
+    # --- boot 1: an unenrolled helm, hull unprovisioned, then the frame ----
+    wait_console "hull-agent: server-id mailbox: starting the helm group" 300
+    wait_console "hull-agent: helm guest 1 active" 600
+    wait_console "ak-helm: mailbox: vsock port 1024: unprovisioned until enrolled" 600
+    wait_console "hull-agent: helm has no server ID for this host yet \\(not enrolled\\): server ID 0" 300
+    wait_log "${run}/enroll.log" "refused: enrollment_closed" 300
+    log "ok: helm enrolls, refused; hull runs with server ID 0 meanwhile"
+    # hull asks again every 5 s and helm keeps beating: a minute on, hull
+    # still has no frame and has not fenced helm.
+    sleep 60
+    [[ "$(console_count "hull-agent: kvm, server")" == 0 ]] || die "hull went on with no frame"
+    [[ "$(console_count "hull-agent: .*fenced")" == 0 ]] || die "hull fenced an enrolling helm"
+    [[ "$(console_count "service VM up")" == 0 ]] || die "a service VM started with no frame"
+    log "ok: a minute later hull still waits, unfenced, with no service VM"
+    : >"${run}/svc.admit"
+    wait_log "${run}/enroll.log" "issued a certificate for server 7" 600
+    wait_console "ak-helm: enrolled as server 7" 300
+    wait_console "ak-helm: mailbox: enrolled; hull asks the daemon's mailbox again" 300
+    log "ok: the endpoint admitted helm, which enrolled with its activated credential"
+    epoch1="$(svc_epoch)"
+    wait_console "ak-helm: host boot ${epoch1} begun for hull \\(0 layout byte\\(s\\)\\)" 60
+    measured="$(svc_measured)"
+    read -r frame pcr15 <<<"${measured}"
+    wait_console "ak-helm: hull measured boot ${epoch1} \\(matched\\)" 300
+    # PROVISIONED makes helm renew its attestation, so metal's copy of
+    # PCR 15 is this boot's; its link then reconnects.
+    svc_renewed 1 "${run}/svc.layout"
+    wait_console "hull-agent: kvm, server 7, .* 0 service VM\\(s\\)" 300
+    [[ "$(cat "${run}/l1.pid")" == "${l1_pid}" && "$(console_count "hull-init: PCR 11")" == 1 ]] ||
+        die "L1 rebooted before hull had its frame"
+    log "ok: hull took helm's frame with no reboot: server 7, epoch ${epoch1}, PCR 15 ${pcr15} (frame ${frame}), which helm confirmed"
+    wait_log "${run}/svc-controller.log" "server 7 registered" 300
+
+    # The layout, then helm crashes and ak-card-init restarts it in place:
+    # hull, which has its frame, says the epoch in its hello, so the new
+    # helm begins no boot.
+    layout_bytes="$(stat -c %s "${run}/layout")"
+    : >"${run}/svc.layout"
+    wait_log "${run}/svc-controller.log" "service_vm_layout generation 1 sent" 120
+    sleep 5
+    : >"${run}/svc.restart"
+    sleep 1
+    svc_agent kill helm segv
+    wait_console "ak-card-init: restarting helm" 120
+    wait_console "ak-helm: stored service VM layout: generation 1, ${layout_bytes} byte\\(s\\)" 300
+    wait_console "ak-helm: hull measured boot ${epoch1} \\(unverified\\)" 300
+    wait_log "${run}/svc-controller.log" "server 7 registered again" 300
+    [[ "$(console_count "ak-helm: host boot [0-9]+ begun")" == 1 ]] ||
+        die "the restarted helm began another host boot"
+    log "ok: helm restarted with the layout kept, and began no boot (hull's epoch ${epoch1})"
+
+    # --- boot 2: L1 loses power; helm writes the next epoch and the layout -
+    cp "${run}/console.log" "${run}/console-boot1.log"
+    renewals="$(grep -ac "renewed server 7's certificate" "${run}/enroll.log" || true)"
+    : >"${run}/svc.cycle"
+    sleep 1
+    svc_power_cut
+    log "L1 powered off; booting it again"
+    svc_boot_again "${pcr11}"
+    epoch2="$(svc_epoch)"
+    [[ "${epoch2}" == $((epoch1 + 1)) ]] ||
+        die "boot 2 has epoch ${epoch2}, not ${epoch1} + 1: the restart spent an epoch, or none was spent"
+    wait_console "ak-helm: host boot ${epoch2} begun for hull \\(${layout_bytes} layout byte\\(s\\)\\)" 60
+    [[ "$(console_count "unprovisioned until enrolled")" == 0 ]] || die "helm forgot its enrollment"
+    measured="$(svc_measured)"
+    read -r frame pcr15 <<<"${measured}"
+    wait_console "ak-helm: hull measured boot ${epoch2} \\(matched\\)" 300
+    svc_renewed $((renewals + 1)) "${run}/svc.renewed2"
+    : >"${run}/svc.renewed2"
+    wait_console "hull-agent: kvm, server 7, .* 2 service VM\\(s\\)" 300
+    log "ok: boot 2 took epoch ${epoch2} and helm's stored layout (PCR 15 ${pcr15})"
     wait_console "hull-agent: .*khold service VM up" 300
     wait_console "hull-agent: .*s3_storage service VM up" 300
     log "ok: hull-agent booted both VMs from the slot's signed service VM images"
@@ -1025,8 +1350,6 @@ smoke_service_vms() {
     wait_console "kythira-metal-image: storage address 10.0.3.15, 1 drives" 300
     wait_console "ak-khold: server 7 sideband vsock:2050" 300
     log "ok: the khold VM's init started ak-khold over its formatted drive"
-    wait_log "${run}/svc-controller.log" "server 7 registered" 600
-    log "ok: helm registered with the controller"
     wait_log "${run}/svc-controller.log" "kind=cert_request .*slot=1" 600
     wait_console "ak-khold: storage certificate installed" 300
     log "ok: ak-khold installed the certificate the controller signed, through helm's sideband"
@@ -1040,11 +1363,11 @@ smoke_service_vms() {
     # beats and hull starts it again.
     wait_console "kythira-metal-image: service VM s3_storage of host 7" 300
     wait_console "kythira-metal-image: PCR 15 sha256 ${pcr15}" 300
-    log "ok: the S3 VM read hull's frame and sees hull-init's PCR 15 through the TPM proxy"
+    log "ok: the S3 VM read hull's frame and sees hull-agent's PCR 15 through the TPM proxy"
     wait_console "hull-agent: .*s3_storage service VM lost" 600
     wait_console "hull-agent: .*s3_storage service VM up again" 300
     log "ok: hull fenced the S3 VM that never beat and started it again"
-    if grep -aq "khold service VM lost" "${run}/console.log"; then
+    if [[ "$(console_count "khold service VM lost")" != 0 ]]; then
         die "hull lost the khold VM, which beats"
     fi
     : >"${run}/svc.done"

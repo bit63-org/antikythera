@@ -262,6 +262,7 @@ auto StorageRole::expose(std::uint16_t fn, Function f, const AkBdevParams& param
     }
     f.bdev = params.name;
     f.ak = *ak;
+    f.shown = f.volume;
     f.where = std::move(where);
     _functions.emplace(fn, std::move(f));
     finish(Status::ok);
@@ -299,7 +300,7 @@ auto StorageRole::bring_up(std::uint16_t fn, std::move_only_function<void(Status
         return;
     }
     VolumeController::create(
-        {.volume_id = volume_id_text(f.volume),
+        {.volume_id = volume_id_text(f.shown),
          .bdev_name = f.bdev,
          .listen = f.where.listen.trid,
          .also_listen = f.where.also_listen,
@@ -334,7 +335,7 @@ auto StorageRole::bring_up_iscsi(std::uint16_t fn, Function& f) -> Status {
         }
         _portal = std::move(*p);
     }
-    auto t = IscsiTarget::create({.volume_id = volume_id_text(f.volume),
+    auto t = IscsiTarget::create({.volume_id = volume_id_text(f.shown),
                                   .bdev_name = f.bdev,
                                   .portal_tag = _portal->tag(),
                                   .tag = static_cast<int>(oar::target_index(fn)) + 1,
@@ -553,6 +554,13 @@ auto StorageRole::prepare_network(std::uint16_t fn, const oar::PrepareFunction& 
                                              .trim = att->trim},
                                   .uuid = {},
                                   .read_only = att->read_only};
+        // Every network attachment can become a mirror migration's source
+        // (kythira khold task 19a).
+        auto mirror = MirrorBackend::create(std::move(att->backend), att->trim);
+        if (!mirror) {
+            finish(Status::failed);
+            return;
+        }
         Function f{.vm = request.vm_id,
                    .volume = cfg.volume_id,
                    .bdev = {},
@@ -563,9 +571,17 @@ auto StorageRole::prepare_network(std::uint16_t fn, const oar::PrepareFunction& 
                    .hold = att->network,
                    .khold = att->khold,
                    .attachment_id = cfg.attachment_id,
-                   .generation = cfg.generation};
-        expose(fn, std::move(f), params, std::move(att->backend), std::move(where), _worker,
-               std::move(finish));
+                   .generation = cfg.generation,
+                   .mirror = mirror.get()};
+        expose(fn, std::move(f), params, std::move(mirror), std::move(where), _worker,
+               [this, fn, finish = std::move(finish)](Status st) mutable {
+                   // Attached mid-migration: the mirror starts now.
+                   if (const auto it = _functions.find(fn);
+                       st == Status::ok && it != _functions.end()) {
+                       follow_mirror(it->second);
+                   }
+                   finish(st);
+               });
     });
 }
 
@@ -746,6 +762,87 @@ auto StorageRole::follow(helm::VolumeId volume, std::uint64_t blocks,
     return fenced || f->ak->grow(blocks);
 }
 
+auto StorageRole::route_targets(helm::VolumeId volume, const std::function<bool(Function&)>& route)
+    -> bool {
+    for (auto& [fn, f] : _functions) {
+        if (f.target_volume == nullptr || f.target.volume_id != volume) {
+            continue;
+        }
+        bool routed = false;
+        if (!f.ak->engine().with_backend([&](BlockBackend&) { routed = route(f); }) || !routed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+auto StorageRole::follow_mirror(Function& f) -> void {
+    if (f.mirror == nullptr || !_config.storage_tls) {
+        return;
+    }
+    using B = proto::MirrorBackend;
+    const MirrorEnd source{f.khold != nullptr ? B::khold : B::hold, f.volume};
+    MirrorBackend* const mirror = f.mirror;
+    VolumeEngine& engine = f.ak->engine();
+    if (f.target.backend == B::none) {
+        const auto want = _network.mirror_target(source, f.attachment_id, f.generation);
+        if (!want) {
+            return;
+        }
+        auto att = _network.open_end(*want, f.attachment_id, f.generation, *_config.storage_tls,
+                                     _config.initiator, _config.khold_initiator);
+        if (!att) {
+            return;  // tried again with the next config or layout
+        }
+        // The worker owns the mirror and both its ends from here on; a
+        // target it never took is destroyed here, unused.
+        bool added = false;
+        if (!engine.with_backend(
+                [&](BlockBackend&) { added = mirror->add_target(std::move(att->backend)); }) ||
+            !added) {
+            return;
+        }
+        f.target = *want;
+        f.target_volume = att->volume;
+        f.target_hold = att->network;
+        f.target_khold = att->khold;
+        report_mirroring(f);
+        return;
+    }
+    switch (_network.mirror_outcome(source, f.target, f.attachment_id, f.generation)) {
+        case MirrorOutcome::mirroring:
+            // Said again on every config or layout followed: the
+            // controller keeps it in memory only, and a new leader, which
+            // sends every layout again, must hear it before the copy.
+            report_mirroring(f);
+            return;
+        case MirrorOutcome::cut_over:
+            static_cast<void>(engine.with_backend([mirror](BlockBackend&) { mirror->cut_over(); }));
+            f.volume = f.target.volume_id;
+            f.network = f.target_volume;
+            f.hold = f.target_hold;
+            f.khold = f.target_khold;
+            break;
+        case MirrorOutcome::stop:
+            static_cast<void>(
+                engine.with_backend([mirror](BlockBackend&) { mirror->drop_target(); }));
+            break;
+    }
+    f.target = {};
+    f.target_volume = nullptr;
+    f.target_hold = nullptr;
+    f.target_khold = nullptr;
+}
+
+auto StorageRole::report_mirroring(const Function& f) -> void {
+    _reports.queue(proto::AttachmentStatus{.attachment_id = f.attachment_id,
+                                           .volume_id = f.target.volume_id,
+                                           .generation = f.generation,
+                                           .state = proto::AttachmentState::mirroring,
+                                           .slot = 0,
+                                           .in_flight = 0});
+}
+
 auto StorageRole::replica_config(std::span<const std::byte> frame) -> oar::Status {
     return call<Status>(_run, [&](std::move_only_function<void(Status)> finish) {
         auto c = _network.check_config(frame);
@@ -760,7 +857,17 @@ auto StorageRole::replica_config(std::span<const std::byte> frame) -> oar::Statu
             finish(Status::failed);
             return;
         }
+        // So does a mirror migration's hold target.
+        if (!route_targets(rc.volume_id, [&rc](Function& f) {
+                return f.target_hold != nullptr && f.target_hold->set_route(rc).has_value();
+            })) {
+            finish(Status::failed);
+            return;
+        }
         _network.keep(std::move(*c));
+        for (auto& [fn, f] : _functions) {
+            follow_mirror(f);
+        }
         finish(Status::ok);
     });
 }
@@ -779,7 +886,17 @@ auto StorageRole::volume_layout(std::span<const std::byte> frame) -> oar::Status
             finish(Status::failed);
             return;
         }
+        // A mirror migration's khold target follows its own layouts.
+        if (!route_targets(vl.volume_id, [&vl](Function& f) {
+                return f.target_khold != nullptr && f.target_khold->set_layout(vl).has_value();
+            })) {
+            finish(Status::failed);
+            return;
+        }
         _network.keep(std::move(*l));
+        for (auto& [fn, f] : _functions) {
+            follow_mirror(f);
+        }
         finish(Status::ok);
     });
 }
@@ -803,6 +920,10 @@ auto StorageRole::set_storage_tls(const tls::Config& config) -> void {
                 static_cast<void>(f.ak->engine().with_backend(
                     [&f, &config](BlockBackend&) { f.network->set_tls(config); }));
             }
+            if (f.target_volume != nullptr) {
+                static_cast<void>(f.ak->engine().with_backend(
+                    [&f, &config](BlockBackend&) { f.target_volume->set_tls(config); }));
+            }
         }
         done();
     });
@@ -818,9 +939,16 @@ auto StorageRole::hold_reports(const oar::ReportRequest& request)
                 continue;
             }
             std::vector<FaultEvent> faults;
-            static_cast<void>(f.ak->engine().with_backend(
-                [&f, &faults](BlockBackend&) { faults = f.network->take_faults(); }));
+            std::vector<FaultEvent> target_faults;
+            static_cast<void>(f.ak->engine().with_backend([&](BlockBackend&) {
+                faults = f.network->take_faults();
+                if (f.target_volume != nullptr) {
+                    target_faults = f.target_volume->take_faults();
+                }
+            }));
             _reports.faults(f.attachment_id, f.volume, f.generation, faults);
+            // A mirror target's under its own volume.
+            _reports.faults(f.attachment_id, f.target.volume_id, f.generation, target_faults);
         }
         finish(_reports.serve(request));
     });

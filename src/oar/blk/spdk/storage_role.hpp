@@ -85,6 +85,22 @@
 // thread, and the key steps for every function wait for the worker from
 // the sideband thread, never from the app thread.
 //
+// Mirror migrations (kythira .kiro/specs/khold-block-service/ task 19a,
+// Requirement 15.3): a network attachment's AK bdev sits on a
+// MirrorBackend, as a BlkRole slot's function does, and follows a move
+// between hold and khold by the same rules (NetworkConfigs::mirror_target
+// and mirror_outcome). When a kept layout puts the volume in a mirror or
+// copy phase and the target's config or layout lists the same attachment
+// and generation, the role opens the target and starts the mirror, then
+// reports attachment_status `mirroring` for the target, again with every
+// config or layout it follows. The first khold end's layout that drops
+// its mirror flag ends it: cut-over (the target serves on and becomes the
+// function's volume, so later configs, layouts, keys and reports name it)
+// or stop (the target goes). The target follows its own configs and
+// layouts, and its faults are reported under its own volume. What the
+// guest sees stays the source's: the namespace's size and trim, and the
+// controller's serial, which names the volume first prepared.
+//
 // Threads. The handler's calls come from the sideband's thread; every
 // SPDK step runs on the SPDK app thread through `run`, which blocks the
 // caller until the step calls its `done`. The role's state is touched
@@ -108,6 +124,7 @@
 #include "helm/role_enrollment.hpp"
 #include "oar/blk/image_volumes.hpp"
 #include "oar/blk/lazy_image_backend.hpp"
+#include "oar/blk/mirror_backend.hpp"
 #include "oar/blk/network_configs.hpp"
 #include "oar/blk/spdk/ak_bdev.hpp"
 #include "oar/blk/spdk/iscsi_target.hpp"
@@ -244,6 +261,17 @@ private:
         KholdVolumeBackend* khold{nullptr};
         std::uint64_t attachment_id{0};
         std::uint32_t generation{0};
+        // A network attachment's mirror (the engine's backend, touched on
+        // the worker only) and, during a migration, its target's end and
+        // backend (kythira khold task 19a).
+        MirrorBackend* mirror{nullptr};
+        MirrorEnd target{};
+        AttachedVolume* target_volume{nullptr};
+        NetworkVolumeBackend* target_hold{nullptr};
+        KholdVolumeBackend* target_khold{nullptr};
+        // The volume the controller names (its serial): the one first
+        // prepared, which a cut-over does not change.
+        helm::VolumeId shown{0};
         // An image volume's backend (the engine's, on its own worker).
         LazyImageBackend* image{nullptr};
         // Where its controller will listen, until the first key brings it up.
@@ -298,6 +326,15 @@ private:
     // route (`route` on its backend) and grows to `blocks`.
     [[nodiscard]] auto follow(helm::VolumeId volume, std::uint64_t blocks,
                               std::move_only_function<bool(Function&)> route) -> bool;
+    // On the app thread: starts, cuts over or stops `f`'s mirror migration
+    // as the kept configs and layouts say.
+    auto follow_mirror(Function& f) -> void;
+    // On the app thread: queues `f`'s mirroring report for its target.
+    auto report_mirroring(const Function& f) -> void;
+    // On the app thread: every mirror target of `volume` follows a new
+    // route (`route` on its backend). False if one refused it.
+    [[nodiscard]] auto route_targets(helm::VolumeId volume,
+                                     const std::function<bool(Function&)>& route) -> bool;
 
     StorageRoleConfig _config;
     std::vector<std::unique_ptr<VolumeStore>> _stores;

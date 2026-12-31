@@ -18,8 +18,10 @@
 #include <fstream>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -32,8 +34,11 @@
 #include "oar/blk/spdk/ak_bdev.hpp"
 #include "oar/blk/spdk/storage_role.hpp"
 #include "oar/blk/volume_engine.hpp"
+#include "proto/report.hpp"
 #include "proto/storage_vm_layout.hpp"
+#include "proto/volume_layout.hpp"
 #include "hold_test_support.hpp"
+#include "khold_test_support.hpp"
 #include "image_test_support.hpp"
 #include "objstore/chunk_cache.hpp"
 #include "objstore/fetcher.hpp"
@@ -525,6 +530,256 @@ BOOST_AUTO_TEST_CASE(network_volume_refusals) {
                          .attachment_id = ak::test::net_attachment,
                          .generation = 2,
                          .interface = ak::proto::GuestBlockInterface::nvme}}) == Status::failed));
+}
+
+// ---- mirror migrations (kythira khold task 19a) ----------------------------
+
+namespace {
+
+constexpr std::uint64_t vol_khold = 0x302;
+constexpr std::uint64_t khold_server = 10;
+constexpr std::uint64_t khold_group = vol_khold << 6U;
+
+// The khold end of a migration with the hold volume vol_net, as the
+// controller signs it for this server: one group led by the fake node at
+// `port`, a mirror target in `phase` (none: the migration over), listing
+// the attachment or not.
+auto khold_end(std::uint64_t epoch, std::uint16_t port, ak::proto::MirrorPhase phase, bool attached)
+    -> ak::proto::VolumeLayout {
+    namespace proto = ak::proto;
+    proto::VolumeLayout l;
+    l.key_id = ak::test::controller_key;
+    l.server_id = ak::test::compute_id;
+    l.volume_id = vol_khold;
+    l.epoch = epoch;
+    l.lineage_id = 9;
+    l.capacity_blocks = net_blocks;
+    l.block_size = net_volume.block_size;
+    l.stripe_unit = 64 * 1024;
+    l.commit_rule = proto::CommitRule::all_in_sync;
+    l.qos = {.iops = 100000, .mib_per_s = 10000, .burst_iops = 100000, .burst_mib = 10000};
+    l.timings = {.member_deadline_ms = 1000, .election_min_ms = 1000, .resync_window_s = 900};
+    proto::StripeGroup group{.group_id = khold_group, .members = {}};
+    group.members.push_back({.server_id = khold_server,
+                             .endpoint = ak::test::loopback_endpoint(),
+                             .port = port,
+                             .kind = proto::MemberKind::data,
+                             .drive = 0});
+    l.groups.push_back(group);
+    if (attached) {
+        l.attachments = {{.attachment_id = ak::test::net_attachment,
+                          .server_id = ak::test::compute_id,
+                          .generation = 1,
+                          .mode = proto::AttachMode::rw}};
+    }
+    if (phase != proto::MirrorPhase::none) {
+        l.flags = proto::layout_flags::mirror_target;
+        l.mirror = {proto::MirrorBackend::hold, phase, vol_net};
+    }
+    l.signature.fill(ak::test::good_sig);
+    return l;
+}
+
+// The fake khold node with the target volume, and the layouts it is sent.
+struct KholdTarget {
+    ak::test::KholdCluster cluster;
+    std::optional<ak::test::KholdNode> node;
+
+    explicit KholdTarget(ak::test::TestCa& ca) {
+        cluster.bs = net_volume.block_size;
+        node.emplace(ca, cluster, khold_server, khold_server);
+        const std::scoped_lock lock{cluster.mutex};
+        cluster.port = {{khold_server, node->port()}};
+        cluster.leader = {{khold_group, khold_server}};
+    }
+    // The role's layout at `epoch`, which the node then serves at too.
+    auto send(sb::StorageRole& role, std::uint64_t epoch, ak::proto::MirrorPhase phase,
+              bool attached) -> Status {
+        const auto l = khold_end(epoch, node->port(), phase, attached);
+        {
+            const std::scoped_lock lock{cluster.mutex};
+            cluster.l = l;
+        }
+        const auto f = ak::proto::encode_volume_layout(l);
+        BOOST_REQUIRE(f.has_value());
+        return role.volume_layout(*f);
+    }
+    [[nodiscard]] auto holds(std::uint64_t block) -> bool {
+        const std::scoped_lock lock{cluster.mutex};
+        return cluster.blocks.contains(block);
+    }
+};
+
+// The attachment states the role reported since `ack`.
+auto attachment_reports(sb::StorageRole& role, std::uint64_t& ack)
+    -> std::vector<ak::proto::AttachmentStatus> {
+    std::vector<ak::proto::AttachmentStatus> out;
+    for (;;) {
+        auto chunk = role.hold_reports({.ack = ack, .offset = 0});
+        BOOST_REQUIRE(chunk.has_value());
+        if (chunk->total == 0U) {
+            return out;
+        }
+        const auto rep = ak::proto::decode_report(chunk->chunk);
+        BOOST_REQUIRE(rep.has_value());
+        if (const auto* st = std::get_if<ak::proto::AttachmentStatus>(&rep->body)) {
+            out.push_back(*st);
+        }
+        ack = chunk->report_seq;
+    }
+}
+
+auto pattern(std::uint8_t tag) -> std::vector<std::byte> {
+    std::vector<std::byte> b(4096);
+    for (std::size_t i = 0; i < b.size(); ++i) {
+        b[i] = static_cast<std::byte>((i * 13) + tag);
+    }
+    return b;
+}
+
+// Writes `plain` at `block` through the attachment, then reads it back.
+auto round_trip(std::uint64_t block, const std::vector<std::byte>& plain) -> bool {
+    auto buf = plain;
+    if (io(vol_net, blk::IoType::write, block, buf) != blk::IoStatus::ok) {
+        return false;
+    }
+    std::vector<std::byte> back(plain.size());
+    return io(vol_net, blk::IoType::read, block, back) == blk::IoStatus::ok && back == plain;
+}
+
+auto read_back(std::uint64_t block) -> std::vector<std::byte> {
+    std::vector<std::byte> back(4096);
+    BOOST_TEST((io(vol_net, blk::IoType::read, block, back) == blk::IoStatus::ok));
+    return back;
+}
+
+}  // namespace
+
+// A hold volume's attachment moves to khold while the guest writes:
+// mirrored writes reach both, reads stay on hold until the cut-over, and
+// then khold serves alone under the same key and the same bdev.
+BOOST_AUTO_TEST_CASE(a_mirror_migration_cuts_over_to_khold) {
+    namespace proto = ak::proto;
+    BOOST_TEST_REQUIRE(g->app->ok());
+    ak::test::TestCa ca{"storage CA"};
+    ak::test::TestHold hold{ca, net_volume};
+    KholdTarget khold{ca};
+    Role r{nullptr, ak::test::compute_tls(ca)};
+    BOOST_REQUIRE((r.role->replica_config(ak::test::frame_of(ak::test::net_config(
+                       net_volume, ak::test::compute_id, hold.port()))) == Status::ok));
+    BOOST_REQUIRE((prepare_net(r, 0) == Status::ok));
+    BOOST_REQUIRE((r.deliver(0, vol_net) == Status::ok));
+    const auto before = pattern(1);
+    BOOST_TEST(round_trip(8, before));
+    std::uint64_t ack = 0;
+    BOOST_TEST(attachment_reports(*r.role, ack).empty());
+
+    // Prepare: nothing yet. Mirror: the role opens the khold target and
+    // says so, for the target volume.
+    BOOST_TEST((khold.send(*r.role, 1, proto::MirrorPhase::prepare, true) == Status::ok));
+    BOOST_TEST(attachment_reports(*r.role, ack).empty());
+    BOOST_TEST((khold.send(*r.role, 2, proto::MirrorPhase::mirror, true) == Status::ok));
+    auto states = attachment_reports(*r.role, ack);
+    BOOST_REQUIRE(states.size() == 1U);
+    BOOST_TEST(states[0].volume_id == vol_khold);
+    BOOST_TEST(states[0].attachment_id == ak::test::net_attachment);
+    BOOST_TEST(states[0].generation == 1U);
+    BOOST_TEST((states[0].state == proto::AttachmentState::mirroring));
+
+    // A guest write now lands on both ends (khold holds ciphertext); reads
+    // come from hold, which also has what was written before the mirror.
+    const auto during = pattern(2);
+    BOOST_TEST(round_trip(16, during));
+    BOOST_TEST(khold.holds(16));
+    BOOST_TEST(!khold.holds(8));  // the copier's to move, not the mirror's
+    {
+        const std::scoped_lock lock{khold.cluster.mutex};
+        BOOST_TEST((khold.cluster.blocks[16] !=
+                    std::vector<std::byte>(during.begin(), during.begin() + 512)));
+    }
+    BOOST_TEST((read_back(8) == before));
+    // The copy phase keeps the mirror and says so again.
+    BOOST_TEST((khold.send(*r.role, 3, proto::MirrorPhase::copy, true) == Status::ok));
+    states = attachment_reports(*r.role, ack);
+    BOOST_REQUIRE(states.size() == 1U);
+    BOOST_TEST((states[0].state == proto::AttachmentState::mirroring));
+
+    // Cut-over: the target's layout keeps the attachment and drops the
+    // flag. khold alone serves, under the same key.
+    BOOST_TEST((khold.send(*r.role, 4, proto::MirrorPhase::none, true) == Status::ok));
+    BOOST_TEST(attachment_reports(*r.role, ack).empty());
+    BOOST_TEST((read_back(16) == during));
+    const auto after = pattern(3);
+    BOOST_TEST(round_trip(24, after));
+    BOOST_TEST(khold.holds(24));
+    // The function's volume is the khold one now: its key steps name it,
+    // and a later hold config no longer touches the attachment.
+    BOOST_TEST((r.role->drop_key({.fn = 0, .volume_id = vol_net}) == Status::busy));
+    BOOST_TEST((r.role->replica_config(ak::test::frame_of(ak::test::net_config(
+                    net_volume, ak::test::compute_id, hold.port(), 2))) == Status::ok));
+    BOOST_TEST((read_back(24) == after));
+    BOOST_TEST((r.role->drop_key({.fn = 0, .volume_id = vol_khold}) == Status::ok));
+    BOOST_TEST((r.clean(0) == Status::ok));
+}
+
+// A stopped migration: the target goes and hold serves alone again. A
+// target that does not list the attachment is never opened.
+BOOST_AUTO_TEST_CASE(a_stopped_mirror_migration_stays_on_hold) {
+    namespace proto = ak::proto;
+    BOOST_TEST_REQUIRE(g->app->ok());
+    ak::test::TestCa ca{"storage CA"};
+    ak::test::TestHold hold{ca, net_volume};
+    KholdTarget khold{ca};
+    Role r{nullptr, ak::test::compute_tls(ca)};
+    BOOST_REQUIRE((r.role->replica_config(ak::test::frame_of(ak::test::net_config(
+                       net_volume, ak::test::compute_id, hold.port()))) == Status::ok));
+    BOOST_REQUIRE((prepare_net(r, 0) == Status::ok));
+    BOOST_REQUIRE((r.deliver(0, vol_net) == Status::ok));
+    std::uint64_t ack = 0;
+
+    BOOST_TEST((khold.send(*r.role, 1, proto::MirrorPhase::mirror, false) == Status::ok));
+    BOOST_TEST(attachment_reports(*r.role, ack).empty());
+    BOOST_TEST(round_trip(8, pattern(1)));
+    BOOST_TEST(!khold.holds(8));
+
+    // Listed at the next epoch: now it mirrors.
+    BOOST_TEST((khold.send(*r.role, 2, proto::MirrorPhase::mirror, true) == Status::ok));
+    BOOST_TEST(attachment_reports(*r.role, ack).size() == 1U);
+    BOOST_TEST(round_trip(16, pattern(2)));
+    BOOST_TEST(khold.holds(16));
+
+    // Stop: the target's layout drops the flag and the attachment.
+    BOOST_TEST((khold.send(*r.role, 3, proto::MirrorPhase::none, false) == Status::ok));
+    BOOST_TEST(attachment_reports(*r.role, ack).empty());
+    const auto after = pattern(3);
+    BOOST_TEST(round_trip(24, after));
+    BOOST_TEST(!khold.holds(24));
+    BOOST_TEST((read_back(16) == pattern(2)));
+    BOOST_TEST((r.role->drop_key({.fn = 0, .volume_id = vol_net}) == Status::ok));
+    BOOST_TEST((r.clean(0) == Status::ok));
+}
+
+// The storage VM attached mid-migration: the mirror starts at prepare.
+BOOST_AUTO_TEST_CASE(an_attachment_prepared_mid_migration_mirrors_at_once) {
+    namespace proto = ak::proto;
+    BOOST_TEST_REQUIRE(g->app->ok());
+    ak::test::TestCa ca{"storage CA"};
+    ak::test::TestHold hold{ca, net_volume};
+    KholdTarget khold{ca};
+    Role r{nullptr, ak::test::compute_tls(ca)};
+    BOOST_REQUIRE((r.role->replica_config(ak::test::frame_of(ak::test::net_config(
+                       net_volume, ak::test::compute_id, hold.port()))) == Status::ok));
+    BOOST_TEST((khold.send(*r.role, 1, proto::MirrorPhase::mirror, true) == Status::ok));
+    std::uint64_t ack = 0;
+    BOOST_TEST(attachment_reports(*r.role, ack).empty());  // nothing attached yet
+    BOOST_REQUIRE((prepare_net(r, 0) == Status::ok));
+    const auto states = attachment_reports(*r.role, ack);
+    BOOST_REQUIRE(states.size() == 1U);
+    BOOST_TEST(states[0].volume_id == vol_khold);
+    BOOST_REQUIRE((r.deliver(0, vol_net) == Status::ok));
+    BOOST_TEST(round_trip(8, pattern(1)));
+    BOOST_TEST(khold.holds(8));
+    BOOST_TEST((r.clean(0) == Status::ok));
 }
 
 // ---- image volumes (task 10c) ----------------------------------------------

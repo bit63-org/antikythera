@@ -123,6 +123,50 @@ BOOST_AUTO_TEST_CASE(frames_cross_the_rings) {
     BOOST_TEST(tx->counters().tx_too_big == 1U);
 }
 
+// An 802.1Q frame reaches the role with its tag (storage-vm-nvme task 19f):
+// the kernel takes a VLAN tag out of the frame into the skb before packet
+// sockets see it (in software on any device, in hardware on a NIC with
+// VLAN stripping), and TPACKET_V3 hands it over beside the frame. A
+// storage or control VLAN on an AF_PACKET uplink (control_port.hpp) reads
+// the tag in the frame, so the port puts it back.
+BOOST_AUTO_TEST_CASE(a_vlan_tag_reaches_the_role) {
+    auto tx = open_lo();
+    auto rx = open_lo();
+    if (!tx || !rx) {
+        return;
+    }
+    // VLAN 30, priority 5, around the experimental EtherType.
+    std::vector<std::byte> frame(64, std::byte{0x5A});
+    std::fill_n(frame.begin(), 12, std::byte{0});
+    frame[12] = std::byte{0x81};
+    frame[13] = std::byte{0x00};
+    frame[14] = std::byte{0xA0};
+    frame[15] = std::byte{30};
+    frame[16] = std::byte{0x88};
+    frame[17] = std::byte{0xB5};
+    frame[18] = std::byte{0x19};
+    BOOST_TEST(tx->send(frame));
+    tx->flush();
+
+    std::vector<std::byte> got;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (got.empty() && std::chrono::steady_clock::now() < deadline) {
+        pollfd p{.fd = rx->poll_fd(), .events = POLLIN, .revents = 0};
+        static_cast<void>(::poll(&p, 1, 100));
+        rx->receive(64, [&](std::span<std::byte> f) {
+            const bool tagged = f.size() >= 19 && f[16] == std::byte{0x88} &&
+                                f[17] == std::byte{0xB5} && f[18] == std::byte{0x19};
+            const bool stripped = f.size() >= 15 && f[12] == std::byte{0x88} &&
+                                  f[13] == std::byte{0xB5} && f[14] == std::byte{0x19};
+            if (tagged || stripped) {
+                got.assign(f.begin(), f.end());
+            }
+        });
+    }
+    BOOST_TEST_REQUIRE(!got.empty());
+    BOOST_TEST(got == frame, "the frame arrives as sent, 802.1Q tag and all");
+}
+
 // A local socket's datagram on lo carries only the pseudo-header sum (the
 // "NIC" was to finish it); the port finishes it, so rewrites that update
 // the checksum incrementally (the edge's NAT) produce one that verifies.

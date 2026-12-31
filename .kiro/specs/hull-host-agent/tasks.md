@@ -264,8 +264,15 @@
       and measures frame + profile); only the layout itself is left.
     - BUILT 2026-12-30: `HostBooter::set_layout` puts the kept record's
       lines into the card's frame.
-  - [ ] 13e. harbor case (Requirement 12.6) replacing case 12f's baked
+  - [x] 13e. harbor case (Requirement 12.6) replacing case 12f's baked
     frame; runs need Clark's go. kythira's side is metal task 16c, which
     must send `service_vm_layout`; metal already takes PCR 15 from the
     host's latest quote, which helm's renewal keeps current.
+    - BUILT 2026-12-31 (AK #386): `harbor/kvm.sh smoke` after
+      `build --service-vms` boots the host twice (unprovisioned, late
+      frame, helm restart with no new epoch; then a power cut, the next
+      epoch and the stored layout), with `harbor/enroll_endpoint.py`
+      standing in for metal's enrollment. helm now answers
+      "unprovisioned" before it enrolls. Passed on reliant (runs 5-6).
+      kythira metal 16c is still open.
 

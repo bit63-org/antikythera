@@ -90,6 +90,11 @@ BOOST_AUTO_TEST_CASE(replies_decode) {
     BOOST_TEST(c->nonce == bytes("nonce"));
     BOOST_TEST(c->selection == ((1U << 0) | (1U << 2) | (1U << 7) | (1U << 11)));
     BOOST_TEST(c->expires_in == 600U);
+    BOOST_TEST(c->host_id == 0U);
+    const auto found =
+        enroll::decode_challenge(R"({"nonce":"bg==","pcrs":[11],"expires_in":1,"host_id":7})");
+    BOOST_REQUIRE(found.has_value());
+    BOOST_TEST(found->host_id == 7U);
 
     // A renewal's challenge, with whitespace and a field helm does not know.
     const auto r = enroll::decode_challenge(
@@ -121,6 +126,10 @@ BOOST_AUTO_TEST_CASE(bad_replies_are_refused) {
     };
     const std::string good = R"("nonce":"bg==","pcrs":[11],"expires_in":1)";
     BOOST_TEST(!challenge_error("{" + good + "}").has_value());
+    // A found server is a positive whole number.
+    BOOST_TEST((challenge_error("{" + good + R"(,"host_id":0})") == WireError::wrong_type));
+    BOOST_TEST(challenge_error("{" + good + R"(,"host_id":"7"})").has_value());
+    BOOST_TEST(challenge_error("{" + good + R"(,"host_id":-7})").has_value());
     // Not JSON, or not strict JSON.
     for (const std::string& body : std::vector<std::string>{
              std::string{}, std::string{"{"}, "{" + good + ",}", "{" + good + "} x",
@@ -227,7 +236,12 @@ BOOST_AUTO_TEST_CASE(the_endpoint_side_round_trips) {
         BOOST_TEST((back->nonce == c.nonce));
         BOOST_TEST(back->selection == c.selection);
         BOOST_TEST(back->expires_in == c.expires_in);
+        BOOST_TEST(back->host_id == 0U);
     }
+    // The server metal found helm to be (server-provisioning Requirement
+    // 2.5) travels too, and only when there is one.
+    c.host_id = 4242;
+    BOOST_TEST(enroll::decode_challenge(enroll::encode_challenge(c))->host_id == 4242U);
     const enroll::Issued i{.certificate = "-----BEGIN\n\"x\"\n", .chain = "", .not_after = "t"};
     const auto issued = enroll::decode_issued(enroll::encode_issued(i));
     BOOST_REQUIRE(issued.has_value());

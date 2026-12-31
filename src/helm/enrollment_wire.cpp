@@ -604,6 +604,16 @@ auto decode_challenge(std::string_view body) -> std::expected<Challenge, WireErr
         }
         c.selection |= 1U << *n->whole;
     }
+    if (find(*o, "host_id") != nullptr) {
+        auto id = get_u64(*o, "host_id");
+        if (!id) {
+            return std::unexpected(id.error());
+        }
+        if (*id == 0) {
+            return std::unexpected(WireError::wrong_type);
+        }
+        c.host_id = *id;
+    }
     return c;
 }
 
@@ -755,7 +765,11 @@ auto encode_challenge(const Challenge& c) -> std::string {
             first = false;
         }
     }
-    out += R"(],"expires_in":)" + std::to_string(c.expires_in) + "}";
+    out += R"(],"expires_in":)" + std::to_string(c.expires_in);
+    if (c.host_id != 0) {
+        out += R"(,"host_id":)" + std::to_string(c.host_id);
+    }
+    out += "}";
     return out;
 }
 

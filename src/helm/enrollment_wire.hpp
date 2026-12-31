@@ -70,6 +70,11 @@ struct Challenge {
     tpm2::Bytes nonce;
     std::uint32_t selection{0};   // bit N: quote PCR N
     std::uint64_t expires_in{0};  // seconds
+    // The server a begin that named none was found to be (kythira metal
+    // finds it by the EK it is registered with; server-provisioning
+    // Requirement 2.5). 0: the reply named none. A reply that names 0 is
+    // refused.
+    std::uint64_t host_id{0};
 };
 
 // What helm sends to finish.
@@ -89,6 +94,9 @@ struct Issued {
     std::string certificate;  // PEM
     std::string chain;        // PEM, issuer first
     std::string not_after;    // RFC 3339
+    // The server ID the certificate names, checked by EnrollmentClient:
+    // the one helm asked for, or the one metal found it to be.
+    std::uint64_t server_id{0};
 };
 
 // A refusal.

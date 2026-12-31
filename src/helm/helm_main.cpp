@@ -32,13 +32,16 @@
 #include <poll.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cerrno>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <expected>
@@ -341,7 +344,39 @@ auto open_bmc(const helm::HelmConfig& cfg, helm::SealedStore& store)
         std::move(**creds), std::move(*transport));
 }
 
-auto run(const helm::HelmConfig& cfg) -> int {
+// main's argv, for restart_as().
+char** helm_argv = nullptr;
+
+// Set across the restart that follows a learned enrollment: the server ID
+// learned. Only the boot that enrolled may take a host firmware apply
+// (bluefield2-control-card Requirement 3.2), and that boot goes on in the
+// restarted process.
+constexpr const char* learned_env = "AK_HELM_LEARNED_SERVER";
+
+auto learned_this_boot(std::uint64_t server_id) -> bool {
+    const char* v = std::getenv(learned_env);
+    const bool learned = v != nullptr && std::string_view{v} == std::to_string(server_id);
+    (void)::unsetenv(learned_env);
+    return learned;
+}
+
+// Runs ak-helm again with the same arguments (server-provisioning
+// Requirement 2.5): it now finds its server ID in the enrollment record.
+// The software attestation's PCRs live in this process, so the new one
+// measures its image afresh. Returns only if exec fails.
+void restart_as(std::uint64_t server_id) {
+    std::println(stderr, "{}: starting again as server {}", log_name, server_id);
+    (void)::setenv(learned_env, std::to_string(server_id).c_str(), 1);
+    (void)std::fflush(nullptr);
+    if (helm_argv != nullptr) {
+        (void)::execv("/proc/self/exe", helm_argv);
+    }
+    std::println(stderr, "{}: cannot start again: {}; exiting for init to restart", log_name,
+                 std::strerror(errno));
+    (void)::unsetenv(learned_env);
+}
+
+auto run(helm::HelmConfig cfg) -> int {
 #if !AK_HAS_LIBVFIO_USER
     if (cfg.mailbox) {
         std::println(stderr, "{}: mailbox {}: ak-helm was built without libvfio-user", log_name,
@@ -480,6 +515,21 @@ auto run(const helm::HelmConfig& cfg) -> int {
         recorder.emplace(*store, *floor);
         daemon_config.router.last_seq = *floor;
         daemon_config.router.sequence_recorder = &*recorder;
+    }
+    // A fleet's shared image names no server (server-provisioning
+    // Requirement 2.5): an enrolled helm's ID is its sealed enrollment
+    // record's, read before anything keyed by it is loaded. An unenrolled
+    // one learns it below, then starts again under it.
+    bool enrolled_before_restart = false;
+    if (cfg.server_id == 0 && store) {
+        helm::Enrollment stored{&*store};
+        if (auto ok = stored.load(); ok && stored.server_id() != 0) {
+            cfg.server_id = stored.server_id();
+            daemon_config.router.server_id = cfg.server_id;
+            std::println(stderr, "{}: server {} (from the enrollment record)", log_name,
+                         cfg.server_id);
+            enrolled_before_restart = learned_this_boot(cfg.server_id);
+        }
     }
 
     // The power-on policy (cold-start Requirement 3): the newest verified
@@ -815,7 +865,21 @@ auto run(const helm::HelmConfig& cfg) -> int {
             if (ok) {
                 if (!was_enrolled && enrollment.enrolled()) {
                     enrolled_now = true;
-                    std::println(stderr, "{}: enrolled as server {}", log_name, cfg.server_id);
+                    std::println(stderr, "{}: enrolled as server {}", log_name,
+                                 enrollment.server_id());
+                    if (cfg.server_id == 0) {
+                        // Learned (Requirement 2.5): everything keyed by the
+                        // server ID was set up without one, so start again,
+                        // which reads the ID from the record just kept.
+#if AK_CARDLESS_HOSTS
+                        if (unenrolled_runner.joinable()) {
+                            unenrolled_runner.request_stop();
+                            unenrolled_runner.join();
+                        }
+#endif
+                        restart_as(enrollment.server_id());
+                        return exit_failed;
+                    }
                 }
                 break;
             }
@@ -843,7 +907,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
         }
         enrolled_now = true;
     }
-    daemon_config.firmware_apply_open = enrolled_now;
+    daemon_config.firmware_apply_open = enrolled_now || enrolled_before_restart;
     if (enrollment.enrolled() && enrollment.server_id() != cfg.server_id) {
         std::println(stderr, "{}: enrolled as server {} but configured as {}: host held", log_name,
                      enrollment.server_id(), cfg.server_id);
@@ -1819,6 +1883,7 @@ auto run(const helm::HelmConfig& cfg) -> int {
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
+    helm_argv = argv;
     (void)std::signal(SIGPIPE, SIG_IGN);
     // Block the stop signals in every thread; the signal thread waits for them.
     sigset_t stop_signals;
@@ -1868,7 +1933,9 @@ auto main(int argc, char** argv) -> int {
                      model_path.string(), cfg->slots.size());
     }
     if (args[0] == "--check") {
-        std::println("{}: ok: server {}, {} slot(s)", args[1], cfg->server_id, cfg->slots.size());
+        const auto server = cfg->server_id != 0 ? std::to_string(cfg->server_id)
+                                                : std::string{"learned at enrollment"};
+        std::println("{}: ok: server {}, {} slot(s)", args[1], server, cfg->slots.size());
         return 0;
     }
     return run(*cfg);

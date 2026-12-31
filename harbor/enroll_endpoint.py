@@ -11,7 +11,12 @@ as it would with kythira metal (helm/enrollment_wire.hpp):
 
   POST /v1/enroll/begin   helm's EK and AK; answered with a credential
                           only that EK can activate for that AK, made by
-                          ak-harbor-enroll (the TPM half), and a nonce
+                          ak-harbor-enroll (the TPM half), and a nonce.
+                          A begin as server 0 (a helm.conf with no
+                          server-id, server-provisioning Requirement 2.5)
+                          is taken as --server-id, the one server this
+                          stand-in knows, and the challenge names it as
+                          kythira metal's does ("host_id")
   POST /v1/enroll/finish  the activated credential and a CSR; answered
                           with a certificate the run's CA signs, naming
                           urn:antikythera:server:N and DNS:server-N, which
@@ -72,6 +77,9 @@ class Endpoint:
             host = json.loads(body)["host_id"]
         except (ValueError, KeyError, TypeError):
             return self.refuse(400, "bad_request", "begin without host_id")
+        found = host == 0
+        if found:
+            host = self.args.server_id
         if host != self.args.server_id:
             return self.refuse(403, "unknown_host", f"host {host} is not server {self.args.server_id}")
         if not os.path.exists(self.args.gate):
@@ -85,8 +93,11 @@ class Endpoint:
             secret = f.read().strip()
         with self.lock:
             self.secrets[host] = secret
-        log(f"begin from server {host}: challenge sent")
-        return 200, json.loads(r.stdout)
+        challenge = json.loads(r.stdout)
+        if found:
+            challenge["host_id"] = host
+        log(f"begin from server {host}{' (found by its EK)' if found else ''}: challenge sent")
+        return 200, challenge
 
     def finish(self, body):
         try:

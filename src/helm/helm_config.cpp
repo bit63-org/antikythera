@@ -188,10 +188,16 @@ public:
 
     auto finish() -> std::expected<HelmConfig, std::string> {
         for (const auto* required :
-             {"server-id", "controller", "ca", "cert", "key", "audit-log", "master-key"}) {
+             {"controller", "ca", "cert", "key", "audit-log", "master-key"}) {
             if (!_seen.contains(required)) {
                 return std::unexpected(std::string{"missing "} + required);
             }
+        }
+        // A fleet's shared image names no server: helm learns its ID when it
+        // enrolls (server-provisioning Requirement 2.5), so server-id may be
+        // left out only with an enrollment endpoint to learn it from.
+        if (!_seen.contains("server-id") && _config.enroll_host.empty()) {
+            return std::unexpected("missing server-id (or enroll, to learn it)");
         }
         // A BlueField-2 card may have no data-plane board of its own: the
         // split placement's control card, and any card until oar-net and

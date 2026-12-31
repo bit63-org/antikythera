@@ -7,7 +7,14 @@
 // spaces or tabs, blank lines and text after '#' ignored. Numbers are
 // decimal or 0x-prefixed hex. Words cannot contain spaces (no quoting).
 //
-//   server-id N                 this server's controller-assigned ID (non-zero)
+//   server-id N                 this server's controller-assigned ID (non-zero).
+//                               Optional with enroll: a fleet's shared image
+//                               names no server, and helm learns its ID when
+//                               it enrolls, from kythira metal, which finds
+//                               the server its endorsement key is registered
+//                               to (server-provisioning Requirement 2.5).
+//                               helm keeps it in its sealed enrollment record
+//                               and takes it from there on every later start
 //   profile NAME                the board helm runs on: harbor (default),
 //                               backplane, bluefield2, bluefield3
 //                               (dpu-profiles Requirement 1) or kvm (a
@@ -264,9 +271,9 @@
 //   sideband-timeout-ms N       how long OarLink waits for each response
 //   check-interval-ms N         how often lost links are looked for
 //
-// Required: server-id, controller, ca, cert, key, audit-log, master-key and
-// at least one slot (none on profile bluefield2: a card may have no
-// data-plane board of its own). Each directive appears once, except slot
+// Required: server-id (unless enroll), controller, ca, cert, key,
+// audit-log, master-key and at least one slot (none on profile bluefield2:
+// a card may have no data-plane board of its own). Each directive appears once, except slot
 // (once per slot number). The parser checks syntax and ranges; whether
 // the files exist is found when they are opened.
 
@@ -302,7 +309,7 @@ struct SlotEntry {
 };
 
 struct HelmConfig {
-    std::uint64_t server_id{0};
+    std::uint64_t server_id{0};  // 0: learned at enrollment (enroll)
     std::string controller_host;
     std::uint16_t controller_port{0};
     std::string controller_name;

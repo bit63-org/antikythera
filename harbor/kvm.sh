@@ -419,15 +419,17 @@ cmd_build() {
         # disk (ak-card-init mounts ak-helm-state at /var/lib/ak), so it
         # stays enrolled, and keeps the boot epoch and the layout, across
         # a restart and a power cut. The controller key verifies the
-        # layout record.
+        # layout record. Like a release image's, its helm.conf names no
+        # server: helm learns server 7 from the endpoint when it enrolls,
+        # starts again under it and takes it from its sealed enrollment
+        # record from then on (server-provisioning Requirement 2.5).
         cat >"${etc}/helm.conf" <<CONF
-server-id 7
 profile kvm
 controller 10.0.2.2:${svc_controller_port}
 controller-name controller
 ca /etc/ak/ca.pem
-cert /var/lib/ak/server-7.pem
-key /var/lib/ak/server-7.key
+cert /var/lib/ak/helm.pem
+key /var/lib/ak/helm.key
 audit-log /run/helm-audit.log
 master-key /var/lib/ak/master.key
 store /dev/disk/by-partlabel/ak-helm-store
@@ -1287,10 +1289,12 @@ smoke_service_vms() {
     [[ "$(console_count "service VM up")" == 0 ]] || die "a service VM started with no frame"
     log "ok: a minute later hull still waits, unfenced, with no service VM"
     : >"${run}/svc.admit"
+    wait_log "${run}/enroll.log" "begin from server 7 \\(found by its EK\\)" 600
     wait_log "${run}/enroll.log" "issued a certificate for server 7" 600
     wait_console "ak-helm: enrolled as server 7" 300
-    wait_console "ak-helm: mailbox: enrolled; hull asks the daemon's mailbox again" 300
-    log "ok: the endpoint admitted helm, which enrolled with its activated credential"
+    wait_console "ak-helm: starting again as server 7" 60
+    wait_console "ak-helm: server 7 \\(from the enrollment record\\)" 120
+    log "ok: the endpoint admitted helm, which learned server 7, enrolled with its activated credential and started again under it"
     epoch1="$(svc_epoch)"
     wait_console "ak-helm: host boot ${epoch1} begun for hull \\(0 layout byte\\(s\\)\\)" 60
     measured="$(svc_measured)"

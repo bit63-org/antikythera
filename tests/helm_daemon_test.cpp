@@ -3396,7 +3396,8 @@ BOOST_AUTO_TEST_CASE(serves_the_harbor_test_controller) {
                                                       .server_id = server,
                                                       .key_id = 1,
                                                       .timeout = 10s,
-                                                      .on_report = {}},
+                                                      .on_report = {},
+                                                      .on_reconnect = {}},
                                                      signer());
     BOOST_REQUIRE_MESSAGE(controller.has_value(),
                           (controller ? std::string{} : controller.error()));

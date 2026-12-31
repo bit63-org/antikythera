@@ -614,6 +614,11 @@ target_link_libraries(ak_harbor_card_agent
 add_executable(ak-harbor-card-agent harbor/card_agent_main.cpp)
 target_link_libraries(ak-harbor-card-agent
   PRIVATE ak::harbor_card_agent ak::warnings ak::hardening)
+# The TPM half of harbor's stand-in for kythira metal's enrollment
+# endpoint (harbor/enroll_endpoint.py; hull-host-agent task 13e).
+add_executable(ak-harbor-enroll harbor/enroll_main.cpp)
+target_link_libraries(ak-harbor-enroll
+  PRIVATE ak::helm OpenSSL::Crypto ak::warnings ak::hardening)
 add_executable(ak-test-controller harbor/ak_test_controller.cpp)
 target_link_libraries(ak-test-controller
   PRIVATE ak::harbor_controller ak::warnings ak::hardening)

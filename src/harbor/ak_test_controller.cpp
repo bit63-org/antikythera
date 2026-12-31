@@ -183,17 +183,21 @@ auto main(int argc, char** argv) -> int {
         }
     }
 
-    ak::harbor::ControllerOptions opts{.tls = {.role = ak::tls::Role::server,
-                                               .ca_pem = *ca_pem,
-                                               .cert_pem = *cert_pem,
-                                               .key_pem = *key_pem,
-                                               .peer_name = client_name},
-                                       .server_id = *server_id,
-                                       .key_id = static_cast<ak::proto::KeyId>(*key_id),
-                                       .timeout = std::chrono::seconds{timeout_s},
-                                       .on_report = [](const ak::proto::Report& r) {
-                                           std::cout << ak::harbor::to_string(r) << std::endl;
-                                       }};
+    ak::harbor::ControllerOptions opts{
+        .tls = {.role = ak::tls::Role::server,
+                .ca_pem = *ca_pem,
+                .cert_pem = *cert_pem,
+                .key_pem = *key_pem,
+                .peer_name = client_name},
+        .server_id = *server_id,
+        .key_id = static_cast<ak::proto::KeyId>(*key_id),
+        .timeout = std::chrono::seconds{timeout_s},
+        .on_report =
+            [](const ak::proto::Report& r) { std::cout << ak::harbor::to_string(r) << std::endl; },
+        .on_reconnect =
+            [](const std::string& path) {
+                std::cerr << "helm reconnected while waiting for " << path << "\n";
+            }};
     auto controller = ak::harbor::TestController::create(std::move(opts), std::move(*signer));
     if (!controller) {
         std::cerr << controller.error() << "\n";
@@ -254,6 +258,11 @@ auto main(int argc, char** argv) -> int {
         }
         // Each expect's round trip, for harbor's load scenario (bluefield2
         // task 11: the controller link and mailbox within their timeouts).
+        // harbor's service VM case waits for it before it crashes helm
+        // (hull-host-agent task 13e).
+        if (const auto* layout = std::get_if<ak::harbor::SendServiceVmLayout>(&action)) {
+            std::cerr << "service_vm_layout generation " << layout->generation << " sent\n";
+        }
         if (std::holds_alternative<ak::harbor::WaitReconnect>(action)) {
             std::cerr << "server " << *server_id << " registered again; next command seq "
                       << controller->next_seq() << "\n";

@@ -826,6 +826,13 @@ BOOST_AUTO_TEST_CASE(lifecycle_lines_parse) {
         BOOST_TEST(parse_error(bad).find("want VERSION combined") != std::string::npos, bad);
     }
     BOOST_TEST(parse_error("card-placement 0 combined A").find("non-zero") != std::string::npos);
+    // service-vm-layout (hull-host-agent task 13e).
+    const auto layout = std::get<harbor::SendServiceVmLayout>(action("service-vm-layout 4 /x"));
+    BOOST_TEST(layout.generation == 4U);
+    BOOST_TEST(layout.path == "/x");
+    BOOST_TEST(parse_error("service-vm-layout 4").find("want GENERATION FILE") !=
+               std::string::npos);
+    BOOST_TEST(parse_error("service-vm-layout 0 /x").find("non-zero") != std::string::npos);
     BOOST_TEST(parse_error("card-placement 1 combined 0123456789012345678901234567890123")
                    .find("at most 32") != std::string::npos);
 }
@@ -940,6 +947,19 @@ struct FakeHelm final : helm::ControllerSink {
         kept = p.keep_image;
         ++policies;
     }
+    std::atomic<int> layouts{0};
+    std::string layout_lines;  // written before layouts is incremented
+    std::uint64_t layout_generation{0};
+    auto on_service_vm_layout(const proto::ServiceVmLayout& l, std::span<const std::byte> frame)
+        -> void override {
+        if (!verify.verify(proto::service_vm_layout_signed_bytes(frame), l.signature, l.key_id) ||
+            l.server_id != 7U) {
+            ++problems;
+        }
+        layout_lines = l.layout;
+        layout_generation = l.generation;
+        ++layouts;
+    }
     auto on_decommission(const proto::Decommission& d, std::span<const std::byte> frame)
         -> void override {
         if (!verify.verify(proto::host_lifecycle_signed_bytes(frame), d.signature, d.key_id) ||
@@ -971,6 +991,7 @@ BOOST_AUTO_TEST_CASE(drives_a_controller_link) {
     constexpr std::uint64_t server = 7;
 
     std::vector<std::string> printed;
+    std::vector<std::string> reconnected;
     auto controller = harbor::TestController::create(
         {.tls = {.role = tls::Role::server,
                  .ca_pem = server_ca.cert_pem(),
@@ -980,7 +1001,8 @@ BOOST_AUTO_TEST_CASE(drives_a_controller_link) {
          .server_id = server,
          .key_id = 1,
          .timeout = 10s,
-         .on_report = [&](const proto::Report& r) { printed.push_back(harbor::to_string(r)); }},
+         .on_report = [&](const proto::Report& r) { printed.push_back(harbor::to_string(r)); },
+         .on_reconnect = [&](const std::string& path) { reconnected.push_back(path); }},
         signer_for(vectors::key1_secret));
     BOOST_REQUIRE_MESSAGE(controller.has_value(),
                           (controller ? std::string{} : controller.error()));
@@ -1056,11 +1078,29 @@ BOOST_AUTO_TEST_CASE(drives_a_controller_link) {
     std::filesystem::remove(go);
     BOOST_TEST(!controller->run(action("power-policy 2 0 " + go.string())).has_value());
     BOOST_REQUIRE(controller->run(action("decommission 3")).has_value());
-    for (int i = 0; i < 500 && (fake.policies.load() == 0 || fake.decommissions.load() == 0); ++i) {
+    // service-vm-layout (hull-host-agent task 13e): the file's lines, signed.
+    const std::string lines = "service-vm khold cpus 2 mem 1024M drives d0 net port 0000:00:08.0\n";
+    {
+        std::ofstream{go} << lines;
+    }
+    auto layout = controller->run(action("service-vm-layout 2 " + go.string()));
+    BOOST_TEST_REQUIRE(layout.has_value(), (layout ? std::string{} : layout.error()));
+    {
+        std::ofstream{go} << "not a layout line\x01";
+    }
+    BOOST_TEST(!controller->run(action("service-vm-layout 3 " + go.string())).has_value());
+    std::filesystem::remove(go);
+    BOOST_TEST(!controller->run(action("service-vm-layout 3 " + go.string())).has_value());
+    for (int i = 0; i < 500 && (fake.policies.load() == 0 || fake.decommissions.load() == 0 ||
+                                fake.layouts.load() == 0);
+         ++i) {
         std::this_thread::sleep_for(10ms);
     }
     BOOST_TEST(fake.policies.load() == 1);
     BOOST_TEST(fake.decommissions.load() == 1);
+    BOOST_TEST(fake.layouts.load() == 1);
+    BOOST_TEST(fake.layout_generation == 2U);
+    BOOST_TEST(fake.layout_lines == lines);
     // sha256("go\n")
     BOOST_TEST(to_hex(fake.kept) ==
                "c2fc355f2b52e01ea670dc8b27f1c8f3a268d68b4b399a0cf91544cb975792df");
@@ -1081,6 +1121,25 @@ BOOST_AUTO_TEST_CASE(drives_a_controller_link) {
     // Registered again: the sequence goes on from the controller's own.
     BOOST_TEST(controller->next_seq() == 43U);
     BOOST_TEST(controller->boot_id() == 0xB007U);
+
+    // A drop during wait-file (helm reconnecting with a renewed
+    // certificate, task 13e) is taken back and the wait goes on.
+    std::filesystem::remove(go);
+    std::jthread dropper{[&] {
+        std::this_thread::sleep_for(200ms);
+        runner.request_stop();
+        runner.join();
+        runner = std::jthread{[&](const std::stop_token& st) { (*link)->run(st); }};
+        std::this_thread::sleep_for(1500ms);
+        std::ofstream{go} << "go\n";
+    }};
+    auto through = controller->run(action("wait-file " + go.string()));
+    BOOST_TEST_REQUIRE(through.has_value(), (through ? std::string{} : through.error()));
+    dropper.join();
+    std::filesystem::remove(go);
+    BOOST_TEST(reconnected.size() == 1U);
+    BOOST_TEST(reconnected.front() == go.string());
+    BOOST_TEST(controller->next_seq() == 43U);
 
     // A wrong expectation fails with a message naming both statuses.
     auto wrong = controller->run(action("list-vms"));
@@ -1156,8 +1215,12 @@ BOOST_AUTO_TEST_CASE(refuses_bad_options) {
                           .key_pem = cert.key,
                           .peer_name = ""};
     const auto opts = [](const tls::Config& c, std::uint64_t server, proto::KeyId key) {
-        return harbor::ControllerOptions{
-            .tls = c, .server_id = server, .key_id = key, .timeout = 1s, .on_report = {}};
+        return harbor::ControllerOptions{.tls = c,
+                                         .server_id = server,
+                                         .key_id = key,
+                                         .timeout = 1s,
+                                         .on_report = {},
+                                         .on_reconnect = {}};
     };
     BOOST_TEST(!harbor::TestController::create(opts(cfg, 0, 1), signer_for(vectors::key1_secret))
                     .has_value());

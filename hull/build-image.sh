@@ -22,7 +22,9 @@
 #
 # The command line is the fixed part of Requirement 2.4 (strict IOMMU,
 # no ATS, 1 GiB pages) plus --cmdline-extra for what depends on the
-# machine (hugepages=N, isolated guest cores, hull.server_id=). Under Secure Boot
+# machine (hugepages=N, isolated guest cores, hull.server_id=; with --release
+# none of these: the model profile's hugepages and guest-cpus lines and the
+# frame give them). Under Secure Boot
 # the stub ignores any command line the boot loader passes, so this is
 # the whole of it. Arguments after the kernel's `--` reach hull-init,
 # which passes `--firmware` on to the agent: that is how the agent learns
@@ -195,6 +197,12 @@ if [[ "${release}" -eq 1 ]]; then
     [[ "${vmm_stderr}" -eq 0 ]] || die "--release: no --vmm-stderr"
     case " ${cmdline_extra} " in
         *" hull.server_id="*) die "--release: no hull.server_id= (the server ID comes from the frame)" ;;
+    esac
+    # host-model-profiles Requirement 7: pages and guest cores are per
+    # model, so they come from the profile's hugepages and guest-cpus lines.
+    case " ${cmdline_extra} " in
+        *" hugepages="* | *" isolcpus="*)
+            die "--release: no hugepages= or isolcpus= (the model profile's hugepages and guest-cpus lines set them)" ;;
     esac
     [[ "${baked}" == OFF ]] ||
         die "--release: ${bin_dir}/.. must be configured with -DAK_BAKED_HOST_CONFIG=OFF (is ${baked})"

@@ -357,6 +357,7 @@ add_library(ak_hull
   hull/drive_notes.cpp
   hull/drive_sanitize.cpp
   hull/host_image.cpp
+  hull/host_reserve.cpp
   hull/host_setup.cpp
   hull/packet_port.cpp
   hull/provision_fetch.cpp

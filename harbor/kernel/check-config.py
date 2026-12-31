@@ -52,6 +52,8 @@ REQUIRED = [
     "CONFIG_TTY",
     "CONFIG_UNIX",
     "CONFIG_HUGETLBFS",
+    # host-model-profiles task 12: hull-init reserves 1 GiB pages at runtime.
+    "CONFIG_CONTIG_ALLOC",
     "CONFIG_BLK_DEV_INITRD",
     # Requirement 1 (hull task 10): the TPM the UKI's measurements and
     # hull-init's PCR 15 extend go to, and lockdown in confidentiality

@@ -22,6 +22,25 @@ extern "C" auto LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t siz
     const std::string_view text{reinterpret_cast<const char*>(data), size};
 
     if (const auto c = parse_host_config(text)) {
+        // host-model-profiles Requirement 7: bounded page counts, and a
+        // guest CPU list that is non-empty and strictly ascending.
+        if (c->hugepages &&
+            ((c->hugepages->kind == HugepageRule::Kind::count &&
+              (c->hugepages->value == 0 || c->hugepages->value > max_hugepage_count)) ||
+             (c->hugepages->kind == HugepageRule::Kind::keep &&
+              c->hugepages->value > max_hugepage_keep_gib))) {
+            std::abort();
+        }
+        if (c->guest_cpus) {
+            if (c->guest_cpus->empty()) {
+                std::abort();
+            }
+            for (std::size_t i = 1; i < c->guest_cpus->size(); ++i) {
+                if ((*c->guest_cpus)[i - 1] >= (*c->guest_cpus)[i]) {
+                    std::abort();
+                }
+            }
+        }
         std::set<unsigned> slots;
         for (const auto& s : c->slots) {
             if (!valid_bdf(s.port) || s.slot == 0xFF || !slots.insert(s.slot).second) {

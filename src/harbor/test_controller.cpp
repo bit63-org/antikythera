@@ -2208,10 +2208,12 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
     }
     if (verb == "card-placement") {
         constexpr std::string_view want =
-            "card-placement: want VERSION combined CONTROL | split CONTROL DATA";
+            "card-placement: want VERSION combined CONTROL | split CONTROL DATA | "
+            "host-storage CONTROL";
         const bool split = args.size() == 4 && args[1] == "split";
         const bool combined = args.size() == 3 && args[1] == "combined";
-        if (!split && !combined) {
+        const bool host_storage = args.size() == 3 && args[1] == "host-storage";
+        if (!split && !combined && !host_storage) {
             return std::unexpected(std::string{want});
         }
         auto version = number<std::uint64_t>(args[0], "card-placement version");
@@ -2226,8 +2228,9 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
         }
         return std::optional<Action>{
             SendCardPlacement{.placement_version = *version,
-                              .placement = split ? proto::CardPlacementKind::split
-                                                 : proto::CardPlacementKind::combined,
+                              .placement = split          ? proto::CardPlacementKind::split
+                                           : host_storage ? proto::CardPlacementKind::host_storage
+                                                          : proto::CardPlacementKind::combined,
                               .control_serial = std::string{args[2]},
                               .data_serial = split ? std::string{args[3]} : std::string{}}};
     }

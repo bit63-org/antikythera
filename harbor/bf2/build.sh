@@ -37,11 +37,20 @@
 #                         the signed model profiles of models/harbor-bf2
 #                         and models/harbor-bf2-one, for
 #                         `harbor/bluefield2.sh hull-boot`
+#   OUT/storage-vm/       with --storage-vm: the storage VM image
+#                         (hull/build-storage-vm.sh), its descriptor
+#                         signed with harbor's key, which hull-init and
+#                         hull-agent take as the image key
+#   OUT/hull-storage/     with --storage-vm: the hull-storage UKI (hull/
+#                         build-image.sh --storage-vm, the patched Cloud
+#                         Hypervisor) and profiles/harbor-bf2-storage/
+#                         profile, for `harbor/bluefield2.sh storage-vm`
 #
 # then prints the `harbor/bluefield2.sh prepare` arguments that use them.
 #
 # Usage: harbor/bf2/build.sh --arch x86_64|arm64 --bin-dir DIR --linux-src DIR
-#            --out DIR [--sysroot DIR] [--pack PATH] [--stub EFI_STUB] [--hull DIR] [-j N]
+#            --out DIR [--sysroot DIR] [--pack PATH] [--stub EFI_STUB] [--hull DIR]
+#            [--storage-vm] [-j N]
 #   --bin-dir  the build tree's src/ for --arch (ak-helm, ak-card-init,
 #              ak-card-install, ak-card-pack)
 #   --sysroot  --arch's libraries and mkfs.fat (default /)
@@ -55,6 +64,16 @@
 #              image, with hull-init and hull-agent rebuilt in OUT/hull-build
 #              from that tree's compiler and build type plus harbor's
 #              controller key. The host is x86_64 whatever --arch the card is
+#   --storage-vm the host_storage placement (storage-vm-nvme task 19f):
+#              --arch x86_64 and --hull, both trees built with
+#              AK_HOST_STORAGE_VM, --bin-dir's with ak-storage-vm (SPDK)
+#              and ak-image-pack, and the patched Cloud Hypervisor
+#              (hull/cloud-hypervisor/build.sh). The card image then also
+#              runs as host-storage: helm's slot 4 is storage VM 1's
+#              sideband over the host port, and oar-net bridges the
+#              storage function's representor (pf0sv0) to VLAN 30 on p1,
+#              its uplink here. Its own card image: the other cases must
+#              not see a slot that only this placement can open
 
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,6 +81,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${here}/../lib.sh"
 
 arch="" bin_dir="" linux="" out="" sysroot="/" pack="" stub="" hull_bin="" jobs="$(nproc)"
+storage_vm=no
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --arch) arch="$2"; shift 2 ;;
@@ -72,6 +92,7 @@ while [[ $# -gt 0 ]]; do
         --pack) pack="$2"; shift 2 ;;
         --stub) stub="$2"; shift 2 ;;
         --hull) hull_bin="$2"; shift 2 ;;
+        --storage-vm) storage_vm=yes; shift ;;
         -j) jobs="$2"; shift 2 ;;
         -h | --help) usage_from_header "${BASH_SOURCE[0]}"; exit 0 ;;
         *) die "unknown argument: $1" ;;
@@ -83,6 +104,22 @@ case "${arch}" in
     *) die "--arch x86_64|arm64" ;;
 esac
 [[ -d "${bin_dir}" && -d "${linux}" && -n "${out}" ]] || die "--bin-dir, --linux-src and --out are required"
+# A tree's build option, from the autoconf.hpp kconfig writes (y or n).
+tree_option() {
+    if grep -qx "#define $2 1" "$1/../generated/ak/autoconf.hpp" 2>/dev/null; then echo y; else echo n; fi
+}
+if [[ "${storage_vm}" == yes ]]; then
+    [[ "${arch}" == x86_64 && -n "${hull_bin}" ]] || die "--storage-vm needs --arch x86_64 and --hull"
+    for tree in "${bin_dir}" "${hull_bin}"; do
+        [[ "$(tree_option "${tree}" AK_HOST_STORAGE_VM)" == y ]] ||
+            die "--storage-vm: ${tree}/.. is built without AK_HOST_STORAGE_VM"
+    done
+    for b in ak-oar-net ak-storage-vm ak-image-pack ak-card-init; do
+        [[ -f "${bin_dir}/${b}" ]] || die "--storage-vm: ${bin_dir}/${b} not built"
+    done
+    [[ -x "${CH_AK_DIR}/cloud-hypervisor" ]] ||
+        die "--storage-vm: ${CH_AK_DIR}/cloud-hypervisor not found (hull/cloud-hypervisor/build.sh)"
+fi
 mkdir -p "${out}"
 out="$(cd "${out}" && pwd)"
 
@@ -161,6 +198,8 @@ link 52:54:bf:00:00:03 pf0vf1
 link 52:54:bf:00:fe:00 p1
 address oob0 10.0.2.15/24 via 10.0.2.2
 CONF
+# --storage-vm: the storage function's representor (harbor/bf2/vm.sh).
+[[ "${storage_vm}" == yes ]] && printf 'link 52:54:bf:00:fd:00 pf0sv0\n' >>"${out}/init-extra.conf"
 
 # The card's data role, when the build tree has ak-oar-net (AK_VFIO_USER):
 # init runs it in its own cgroup and restarts it, and helm's slot 1 only
@@ -181,7 +220,7 @@ CONF
 extra_bins=()
 data_slot=""
 split_conf=""
-combined_roles=(helm) control_roles=(helm) data_roles=()
+combined_roles=(helm) control_roles=(helm) data_roles=() host_storage_roles=(helm)
 if [[ -f "${bin_dir}/ak-oar-net" ]]; then
     role_args="--underlay-mtu 1500 --controller-key 1:${signing_pub} --addr 0x10 --helm-addr 0x08 --eid 9 --helm-eid 8 --guest-port pf0vf0,veth,pf0vf0 --guest-port pf0vf1,veth,pf0vf1 --guest-port-io packet"
     printf '%s\n' "service oar-net oar-net /usr/bin/ak-oar-net --identity /run/ak/identity ${role_args} --sideband /run/oar-net.sock" \
@@ -190,6 +229,18 @@ if [[ -f "${bin_dir}/ak-oar-net" ]]; then
     data_slot="slot 1 /run/oar-net.sock 0x08 0x10 8 9"
     split_conf=$'split-sideband p1\nsideband-key /var/lib/ak/sideband.key'
     combined_roles+=(oar-net) data_roles+=(oar-net-data)
+    # The host_storage placement's data role (--storage-vm): the same role
+    # with p1 as its uplink (a VTEP of its own there, as the storage VLAN
+    # needs one) and the storage function's representor as storage port 1
+    # on VLAN 30, whose storage VM serves the guest storage address.
+    if [[ "${storage_vm}" == yes ]]; then
+        printf '%s\n' "service oar-net-storage oar-net /usr/bin/ak-oar-net ${role_args/--vtep ::1/--vtep fd00:bf2::7 --uplink p1} --storage-rep 30:pf0sv0,veth,pf0sv0 --storage-target-port 1 --sideband /run/oar-net.sock" \
+            >>"${out}/init-extra.conf"
+        host_storage_roles+=(oar-net-storage)
+        # Storage VM 1's sideband: slot 4 (the model's storage-vm line),
+        # helm 0x08 / EID 8 and the storage VM 0x14 / EID 20, as kvm's.
+        data_slot+=$'\nslot 4 host-storage-vm:1 0x08 0x14 8 20'
+    fi
 else
     warn "${bin_dir}/ak-oar-net not built (AK_VFIO_USER=OFF): the card runs no data role"
 fi
@@ -198,9 +249,12 @@ if [[ -f "${bin_dir}/ak-harbor-card-agent" ]]; then
         >>"${out}/init-extra.conf"
     extra_bins+=(--extra-bin "${bin_dir}/ak-harbor-card-agent")
     combined_roles+=(card-agent) control_roles+=(card-agent) data_roles+=(card-agent)
+    host_storage_roles+=(card-agent)
 fi
 printf 'roles %s\n' "combined ${combined_roles[*]}" "control ${control_roles[*]}" \
     "data ${data_roles[*]}" >>"${out}/init-extra.conf"
+[[ "${storage_vm}" == yes ]] &&
+    printf 'roles %s\n' "host-storage ${host_storage_roles[*]}" >>"${out}/init-extra.conf"
 
 # The host port's MAC on the host side (vm.sh mac 0 1). The store is the
 # whole ak-store partition (card/gpt.hpp, 4 GiB): helm's default of 1 MiB
@@ -315,6 +369,9 @@ if [[ -n "${hull_bin}" ]]; then
     for v in CMAKE_BUILD_TYPE CMAKE_CXX_COMPILER CMAKE_C_COMPILER; do
         [[ -n "$(cache_value "${v}")" ]] && hull_cmake+=("-D${v}=$(cache_value "${v}")")
     done
+    # The storage VM code, when the --hull tree has it (--storage-vm needs
+    # it): hull's storage VM host and ak-storage-relay.
+    [[ "$(tree_option "${hull_bin}" AK_HOST_STORAGE_VM)" == y ]] && hull_cmake+=(-DAK_HOST_STORAGE_VM=ON)
     cmake -S "${REPO_DIR}" -B "${out}/hull-build" "${hull_cmake[@]}" >/dev/null
     # A profile image carries the storage VM relay when the tree builds
     # one (hull/build-image.sh): only a tree with AK_HOST_STORAGE_VM, or
@@ -339,18 +396,55 @@ if [[ -n "${hull_bin}" ]]; then
         --guest-kernel "${out}/kernel-tenant/vmlinux" --guest-initramfs "${out}/tenant.cpio" \
         --cmdline-extra "hugepages=2 isolcpus=2-3" --vmm-stderr \
         --key "${out}/db.key" --cert "${out}/db.crt" --out "${out}/hull"
-    rm -rf "${out}/hull/profiles"
-    for model in harbor-bf2 harbor-bf2-one; do
-        dir="${out}/hull/profiles/${model}"
-        "${hull_bin}/ak-model-profile" --release 1 --key-id 1 "${REPO_DIR}/models/${model}" "${dir}"
+    # models/$1's profile for release 1, signed with harbor's key, in
+    # $2/profiles/$1/profile.
+    sign_profile() {
+        local dir="$2/profiles/$1"
+        "${hull_bin}/ak-model-profile" --release 1 --key-id 1 "${REPO_DIR}/models/$1" "${dir}"
         "${hull_bin}/ak-image-sign" --signed-bytes profile "${dir}" >"${dir}/signed-bytes"
         openssl pkeyutl -sign -rawin -inkey "${pki}/controller-ed25519.pem" \
             -in "${dir}/signed-bytes" -out "${dir}/profile.sig"
         "${hull_bin}/ak-image-sign" --image-keys "1:${signing_pub}" --sig-profile "${dir}/profile.sig" \
             "${dir}" >/dev/null
         [[ -f "${dir}/profile" ]] || die "ak-image-sign wrote no ${dir}/profile"
+    }
+    rm -rf "${out}/hull/profiles"
+    for model in harbor-bf2 harbor-bf2-one; do
+        sign_profile "${model}" "${out}/hull"
     done
     hull_args=(--host-cert "${out}/db.crt" --host-tpm)
+fi
+# --- the hull-storage image (--storage-vm) ---------------------------------
+# The host of the host_storage placement (storage-vm-nvme task 19f): the
+# storage VM image (hull/build-storage-vm.sh, from --bin-dir, which has
+# SPDK) with its descriptor signed by harbor's key, which hull-init and
+# hull-agent take as the helm image key; hull-storage.efi carries both in
+# its initramfs, with the patched Cloud Hypervisor that the storage VM's
+# memory windows and notify device need. The model harbor-bf2-storage
+# names storage VM 1 on cores 3-5 with 2 GiB, so the host (6 cores,
+# bluefield2.sh storage-vm's) isolates cores 2-5 and holds five 1 GiB
+# pages: three for the storage VM, one for the tenant VM the case
+# attaches a volume to, one spare.
+if [[ "${storage_vm}" == yes ]]; then
+    "${REPO_DIR}/hull/build-storage-vm.sh" --bin-dir "${bin_dir}" --linux "${linux}" \
+        --out "${out}/storage-vm" -j "${jobs}"
+    descriptor="${out}/storage-vm/storage-vm.raw.akhi.raw"
+    [[ "$(stat -c %s "${descriptor}")" -eq 128 ]] || die "${descriptor} is not a 128-byte descriptor"
+    head -c 64 "${descriptor}" >"${out}/storage-vm/signed-bytes"
+    openssl pkeyutl -sign -rawin -inkey "${pki}/controller-ed25519.pem" \
+        -in "${out}/storage-vm/signed-bytes" -out "${out}/storage-vm/descriptor.sig"
+    [[ "$(stat -c %s "${out}/storage-vm/descriptor.sig")" -eq 64 ]] || die "openssl wrote no Ed25519 signature"
+    cat "${out}/storage-vm/signed-bytes" "${out}/storage-vm/descriptor.sig" >"${descriptor}"
+    "${REPO_DIR}/hull/build-image.sh" --bin-dir "${hull_bin}" \
+        --kernel "${out}/kernel-hull/arch/x86/boot/bzImage" \
+        --guest-kernel "${out}/kernel-tenant/vmlinux" --guest-initramfs "${out}/tenant.cpio" \
+        --cmdline-extra "hugepages=5 isolcpus=2-5" --vmm-stderr \
+        --cloud-hypervisor "${CH_AK_DIR}/cloud-hypervisor" \
+        --storage-vm "${out}/storage-vm/storage-vm.raw" --storage-vm-descriptor "${descriptor}" \
+        --key "${out}/db.key" --cert "${out}/db.crt" --out "${out}/hull-storage"
+    [[ -f "${out}/hull-storage/hull-storage.efi" ]] || die "hull/build-image.sh wrote no hull-storage.efi"
+    rm -rf "${out}/hull-storage/profiles"
+    sign_profile harbor-bf2-storage "${out}/hull-storage"
 fi
 log "built; prepare with:"
 printf '  harbor/bluefield2.sh prepare --arch %s --image-dir %s --installer %s --cert %s --pki %s%s\n' \

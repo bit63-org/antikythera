@@ -34,6 +34,9 @@
 #         --host-tpm             a TPM 2.0 in the host (swtpm)
 #         --host-mailbox virtio|e1000e   the host's mailbox function
 #                                (virtio); e1000e for hull's packet mailbox
+#         --storage-vm           storage VM 1's functions in the host: a
+#                                blank 1 GiB NVMe drive and one more card
+#                                function, its storage network (vm.sh)
 #   install       boot the card from the install media: ak-card-install
 #                 partitions the eMMC, writes both slots and the boot
 #                 entries, and powers off; then the BMC credentials file
@@ -97,6 +100,32 @@
 #                 server to the split placement and back, the same guests
 #                 running and checked in each (split's steps, Requirement
 #                 8)
+#   storage-vm --hull-dir DIR --pki DIR --controller BIN
+#                 the host_storage placement (storage-vm-nvme task 19f,
+#                 Requirement 19): helm and oar-net on the card, oar-blk
+#                 only in storage VM 1 on the host. A test controller
+#                 (BIN) sends a host-storage card_placement, which helm
+#                 keeps for the card's next boot; a host power cycle boots
+#                 the card as host-storage (helm, and oar-net with the
+#                 storage function's representor on VLAN 30 of its uplink
+#                 p1, no oar-blk), the controller assigns DIR's hull-
+#                 storage.efi (harbor/bf2/build.sh --storage-vm's
+#                 OUT/hull-storage) with models/harbor-bf2-storage's
+#                 profile, and the host boots it as hull-boot's does. hull
+#                 checks the storage VM image the UKI carries and boots
+#                 storage VM 1 under Cloud Hypervisor with the host's NVMe
+#                 drive and the card's storage function; oar-blk in it
+#                 formats the drive and serves; helm's slot 4 opens its
+#                 sideband to the storage VM over the host port (sideband
+#                 frames hull only forwards); an ARP request on VLAN 30
+#                 from p1's far end (bf2/storage_net.py) is answered by the
+#                 storage VM. Then the controller creates VM 1 and a 1 GiB
+#                 volume and attaches it as NVMe on the storage VM's
+#                 function 0: helm prepares it over that sideband, hull
+#                 boots the tenant through its relay, and the tenant times
+#                 I/O to it (ak-harbor-tenant). Needs prepare --storage-vm,
+#                 --host-cert, --host-tpm, --host-cpus 6 and a KVM host
+#                 (nested KVM for the storage VM and the tenant)
 #   role-faults   task 11's faults inside the card, through the fault
 #                 agent in harbor's card image (src/harbor/card_agent.hpp):
 #                 helm crashes, the data role (oar-net) is killed, and it
@@ -188,6 +217,7 @@ cmd_prepare() {
     local image_dir="" installer="" cert="" arch="x86_64" card_cpus=8 card_mem="16G"
     local host_cpus=4 host_mem="8G" guest_nics=2 root_ports=8 warm_reset="keep"
     local host_disk="" oob="auto" pki="" host_cert="" host_tpm="no" host_mailbox="virtio"
+    local storage_vm="no"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --image-dir) image_dir="$2"; shift 2 ;;
@@ -207,6 +237,7 @@ cmd_prepare() {
             --host-cert) host_cert="$2"; shift 2 ;;
             --host-tpm) host_tpm="yes"; shift ;;
             --host-mailbox) host_mailbox="$2"; shift 2 ;;
+            --storage-vm) storage_vm="yes"; shift ;;
             *) die "prepare: unknown argument: $1" ;;
         esac
     done
@@ -296,6 +327,10 @@ cmd_prepare() {
         cp "${host_vars}" "${run}/host-vars.fd"
     fi
     rm -rf "${run}/host-tpm"
+    # Storage VM 1's drive: blank, so oar-blk formats it (the model's
+    # blank-drives format).
+    rm -f "${run}/storage-drive.img" "${run}/storage.pcap"
+    [[ "${storage_vm}" == yes ]] && truncate -s 1G "${run}/storage-drive.img"
     install -m 0600 "${pki}/bmc.key" "${pki}/bmc.credentials" "${run}/"
     install -m 0644 "${pki}/bmc.crt" "${run}/"
     cp "${image_dir}/uki-a.efi" "${run}/uki-a.efi"
@@ -312,6 +347,7 @@ cmd_prepare() {
             "${warm_reset}" "${host_disk}" "${oob}"
         printf 'BF2_HOST_SECURE_BOOT=%q\nBF2_HOST_TPM=%q\nBF2_HOST_MAILBOX=%q\n' \
             "$([[ -n "${host_cert}" ]] && echo yes || echo no)" "${host_tpm}" "${host_mailbox}"
+        printf 'BF2_STORAGE_VM=%q\n' "${storage_vm}"
     } >"$(env_file)"
     : >"${run}/nics"
     log "bluefield2 mode prepared in ${run} (card ${arch}, ${accel}; host ${host_accel})"
@@ -1424,7 +1460,151 @@ cmd_hull_boot() {
     log "hull-boot PASS"
 }
 
+# The host_storage placement (storage-vm-nvme task 19f): see the header.
+# Where the case can fail on the host it prints hull's, the storage VM's
+# and the tenant's lines first (host_wait), as CI keeps the consoles only
+# as an artifact.
+cmd_storage_vm() {
+    local hull_dir="" pki="" controller=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --hull-dir) hull_dir="$2"; shift 2 ;;
+            --pki) pki="$2"; shift 2 ;;
+            --controller) controller="$2"; shift 2 ;;
+            *) die "storage-vm: unknown argument: $1" ;;
+        esac
+    done
+    local image="${hull_dir}/hull-storage.efi" profile="${hull_dir}/profiles/harbor-bf2-storage/profile"
+    [[ -f "${image}" && -f "${hull_dir}/pcr11" && -f "${profile}" ]] ||
+        die "--hull-dir: harbor/bf2/build.sh --storage-vm's OUT/hull-storage"
+    [[ -f "${pki}/controller-ed25519.pem" && -f "${pki}/controller.pem" ]] ||
+        die "--pki: harbor/bf2/build.sh's OUT/pki"
+    [[ -x "${controller}" ]] || die "--controller: the build tree's ak-test-controller"
+    load_env
+    [[ "${BF2_STORAGE_VM:-no}" == yes && "${BF2_HOST_SECURE_BOOT}" == yes && "${BF2_HOST_TPM}" == yes &&
+        "${BF2_HOST_MAILBOX}" == virtio ]] ||
+        die "storage-vm: prepare with --storage-vm, --host-cert and --host-tpm, and the virtio mailbox"
+    [[ "${BF2_HOST_CPUS}" -ge 6 && "${BF2_GUEST_NICS}" -ge 2 ]] ||
+        die "storage-vm: prepare with --host-cpus 6 or more (the model's cores 2-5) and 2 guest NICs"
+    [[ "${BF2_HOST_ACCEL}" == kvm ]] ||
+        die "storage-vm: the storage VM and the tenant need nested KVM in the host (a KVM harbor host)"
+    rm -f "${run}/storage.go" "${run}/storage.stop" "${run}/storage-net.log" "${run}/host.mark"
+    cmd_install
+
+    local digest profile_digest
+    digest="$(sha256sum "${image}" | cut -d' ' -f1)"
+    profile_digest="$(sha256sum "${profile}" | cut -d' ' -f1)"
+    start_boot_layer "${image}" --profile "${profile}"
+    # The placement first: helm keeps it for the card's next boot, which
+    # the host power cycle below is. Then the image, once helm is back,
+    # and VM 1 with its volume once the storage VM serves (storage.go);
+    # VM 1 goes when the tenant has timed its I/O (storage.stop).
+    {
+        printf '%s\n' "card-placement 1 host-storage ${card_serial}" wait-reconnect
+        printf 'boot-image 1 1 %s %s\n' "${image}" "${profile}"
+        printf 'wait-file %s\n' "${run}/storage.go"
+        printf '%s\nexpect ok\n' "create-vm 1 1 1024" "create-volume 0x51 1 1" \
+            "attach-volume 0x51 1 4 0 nvme"
+        printf 'wait-file %s\n' "${run}/storage.stop"
+        printf '%s\nexpect ok\n' "destroy-vm 1"
+    } >"${run}/controller.script"
+    start_controller "${controller}" "${pki}"
+    # The switch port behind the card's p1: plugged in before the card
+    # starts, and plugged back after each of its restarts.
+    python3 -I "${bf2}/storage_net.py" --socket "${run}/dac.sock" --log "${run}/storage-net.log" \
+        --vlan 30 --target 10.0.3.15 --source 10.0.3.2 >>"${run}/storage-net.stderr" 2>&1 &
+    printf '%s\n' "$!" >"${run}/storage-net.pid"
+
+    cmd_up
+    cmd_power on
+    wait_serving
+    card_wait "running as a combined card" 60
+    card_wait "ak-helm: card placement: kept, this card runs as host-storage from its next boot" 600
+    ! console_since card | grep -aq "card placement refused" || die "helm refused the host-storage placement"
+    log "combined: helm kept the host-storage placement for its next boot; nothing moved"
+
+    power_cycle
+    wait_serving
+    card_wait "running as a host-storage card" 60
+    card_wait "ak-card-init: started oar-net-storage \\(pid" 300
+    card_wait "ak-helm: host_storage placement: storage VM sidebands on pf0mb" 300
+    card_wait "ak-oar-net: storage 1 port on VLAN 30 at pf0sv0" 300
+    ! console_since card | grep -aqE "ak-card-init: started oar-(blk|net) \\(pid" ||
+        die "the host-storage card started a role of the combined placement"
+    log "host-storage: the card runs helm and oar-net with the storage function on VLAN 30, and no oar-blk"
+
+    hull_model_booted "${digest}" "${profile_digest}" harbor-bf2-storage 2
+    host_wait "hull-init: storage VM 1 image version .* matches its descriptor" 60
+    log "host: hull-storage carries storage VM 1's signed image, measured with hull"
+    host_wait "hull-agent: storage VM 1 up" 600
+    host_wait "ak-storage-vm: storage VM 1, slot 4, 2 function\\(s\\), 1 drive\\(s\\)" 600
+    host_wait "ak-storage-vm: storage network on .* 10\\.0\\.3\\.15/24" 300
+    # Guests' serial lines share the host's console with hull's log, so a
+    # line can be split by another (harbor/kvm.sh's latency): match the
+    # end of the line only.
+    host_wait "store, formatted \\(ak\\.format_blank\\)" 600
+    host_wait "1 drive\\(s\\), [0-9]+ image store\\(s\\), serving" 600
+    host_wait "hull-agent: storage VM 1 heartbeat" 300
+    log "host: storage VM 1 runs under Cloud Hypervisor, formatted the host's NVMe drive and serves"
+    card_wait "ak-helm: slot 4: sideband open on pf0mb to host storage VM 1" 600
+    log "sideband: helm's slot 4 reached storage VM 1 over the host port"
+
+    local deadline=$((SECONDS + 300))
+    while ! grep -aq "arp reply: 10.0.3.15 is at" "${run}/storage-net.log" 2>/dev/null &&
+        ((SECONDS < deadline)); do
+        sleep 2
+    done
+    if ! grep -aq "arp reply: 10.0.3.15 is at" "${run}/storage-net.log" 2>/dev/null; then
+        log "storage network log:"
+        cat "${run}/storage-net.log" >&2 2>/dev/null || true
+        die "storage network: no ARP reply from the storage VM on VLAN 30 within 300 s"
+    fi
+    log "storage network: the storage VM answered on VLAN 30 through the card's uplink ($(grep -a 'arp reply' "${run}/storage-net.log" | head -1 | sed 's/.* is at //'))"
+
+    grep -q "server 7 registered" "${run}/controller.log" ||
+        die "helm booted the host without the controller's link"
+    # helm reports the storage VM's functions once its sideband is open;
+    # without them in two minutes the commands go anyway, and
+    # create-volume says why.
+    deadline=$((SECONDS + 120))
+    while ! grep -aEq "kind=inventory .*functions=[1-9]" "${run}/controller.log" &&
+        ((SECONDS < deadline)); do
+        sleep 2
+    done
+    grep -aEq "kind=inventory .*functions=[1-9]" "${run}/controller.log" ||
+        log "no inventory with the storage VM's functions yet; attaching anyway"
+    : >"${run}/storage.go"
+    host_wait "hull-agent: storage VM 1 function 0, VM 1: attached, interrupts direct" 300
+    log "tenant: VM 1 has volume 0x51 as NVMe on storage VM 1's function 0"
+    host_wait "ak-harbor-tenant: latency nvme" 300
+    host_wait "ak-harbor-tenant: latency done" 900
+    log "tenant: $(console_since host | tr -d '\r' | grep -ao 'ak-harbor-tenant: latency round [0-9]* read .*' | tail -1)"
+    console_since host | tr -d '\r' | grep -aoE "ak-harbor-tenant: latency round [0-9]+ [a-z-]+ n=[0-9]+ errors=[1-9]" &&
+        die "tenant: I/O errors on the storage VM's volume"
+
+    : >"${run}/storage.stop"
+    local pid status=0
+    pid="$(cat "${run}/controller.pid")"
+    deadline=$((SECONDS + 120))
+    while kill -0 "${pid}" 2>/dev/null && ((SECONDS < deadline)); do
+        sleep 1
+    done
+    kill -0 "${pid}" 2>/dev/null && die "VM 1 was not destroyed within 120 s"
+    wait "${pid}" || status=$?
+    rm -f "${run}/controller.pid"
+    [[ "${status}" -eq 0 ]] ||
+        die "the controller failed, status ${status}: $(tail -n 2 "${run}/controller.log")"
+    log "tenant: VM 1 destroyed"
+
+    stop_helper "${run}/storage-net.pid"
+    stop_helper "${run}/boot-layer.pid"
+    rm -f "${run}/controller.port" "${run}/boot-layer.port" "${run}/storage.go" "${run}/storage.stop"
+    cmd_down
+    log "storage-vm PASS"
+}
+
 cmd_down() {
+    stop_helper "${run}/storage-net.pid"
     stop_helper "${run}/controller.pid"
     stop_helper "${run}/boot-layer.pid"
     if bmc_pid_running; then
@@ -1454,6 +1634,7 @@ case "${command}" in
     hull-boot) cmd_hull_boot "$@" ;;
     card-update) cmd_card_update "$@" ;;
     split) cmd_split "$@" ;;
+    storage-vm) cmd_storage_vm "$@" ;;
     role-faults) cmd_role_faults ;;
     down) cmd_down ;;
     *) die "unknown command: ${command} (--help)" ;;

@@ -491,6 +491,32 @@ as the primary. A `decommission` ends it: helm reports it and clears its
 keys, media and identity. Each power cycle drops helm's controller link,
 and `wait-reconnect` waits for helm to register again.
 
+`storage-vm` (storage-vm-nvme task 19f) is the host_storage placement:
+helm and oar-net on the card, oar-blk only in a storage VM on the host.
+It needs `bf2/build.sh --storage-vm` (trees built with
+`AK_HOST_STORAGE_VM`, ak-storage-vm with SPDK, the patched Cloud
+Hypervisor), which builds its own card image (helm's slot 4 is the
+storage VM's sideband, and the card runs as host-storage with oar-net on
+uplink p1) and `OUT/hull-storage/hull-storage.efi` with the model
+`harbor-bf2-storage`. Prepare with `--storage-vm` (the host's NVMe drive
+and storage function) and `--host-cpus 6`:
+
+```bash
+harbor/bf2/build.sh --arch x86_64 --bin-dir build/src --linux-src /tmp/linux \
+    --out /tmp/bf2 --hull build/src --storage-vm
+harbor/bluefield2.sh prepare ... --host-cert /tmp/bf2/db.crt --host-tpm --storage-vm \
+    --host-cpus 6 --host-mem 12G --card-mem 8G --oob-bridge none
+harbor/bluefield2.sh storage-vm --hull-dir /tmp/bf2/hull-storage --pki /tmp/bf2/pki \
+    --controller build/src/ak-test-controller
+```
+
+The controller's host-storage `card-placement` applies at a host power
+cycle; then the host boots hull-storage, hull boots storage VM 1, oar-blk
+in it formats the drive and serves, helm's slot 4 opens over the host
+port, `bf2/storage_net.py` on the far end of p1 gets an ARP answer from
+the storage VM on VLAN 30, and a tenant times I/O to a volume the storage
+VM serves. `.github/workflows/harbor-bluefield2-storage.yml` runs it.
+
 helm.conf carries the R640 firmware policy and `up` gives ak-bmc-sim a
 BIOS that meets it. `BF2_BMC_TIME_SCALE=0.05` shortens ak-bmc-sim's AC
 recovery delay.
@@ -597,5 +623,6 @@ drive starts as erased.
 | `oar_net_smoke.py` | drives a running `ak-oar-net` over vfio-user without QEMU (see below) |
 | `mailbox_smoke.py` | drives helm's mailbox function (`tests/mailbox_vfu_probe`) over vfio-user; runs in ctest when libvfio-user is built |
 | `bluefield2.sh`, `bf2/vm.sh`, `bf2/qmp.py`, `bf2/fwd.py`, `bf2/build.sh` | bluefield2 mode: prepare, install, power, hot-plug, smoke; the two VMs' QEMU; QMP; the image and installer build |
+| `bf2/storage_net.py` | bluefield2 storage VM case: the storage network's far end on the card's uplink |
 | `bmc_sim.py` | ak-bmc-sim, the bluefield2 mode's BMC (Redfish power, BIOS jobs, AC recovery, coupled card power) |
 | `kernel/` | hull kernel fragments (strict `hull.config`, per-arch, `l1-debug.config`), resolver and checker; see [`kernel/README.md`](kernel/README.md) |

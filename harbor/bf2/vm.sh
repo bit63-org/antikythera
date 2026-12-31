@@ -43,6 +43,13 @@
 # data p1 (run/dac.sock, the card's end listening), present on the card
 # whether or not a data card is installed.
 #
+# Prepared with --storage-vm (BF2_STORAGE_VM, storage-vm-nvme task 19f),
+# the host also has storage VM 1's two functions on its root bus, each
+# alone in its IOMMU group: a blank NVMe drive at 00:1a.0 (run/storage-
+# drive.img) and the storage network function at 00:1b.0, one more
+# host-side function of the card (run/storage.sock, the card's end
+# pf0sv0), which oar-net bridges to the storage VLAN on its uplink p1.
+#
 # Usage: harbor/bf2/vm.sh RUN_DIR card|data|host start|stop|restart|cmdline
 #   RUN_DIR  written by `harbor/bluefield2.sh prepare` (its bf2.env)
 #   start    run QEMU in the background (no-op when it is running)
@@ -88,6 +95,12 @@ on_card() { if split; then [[ "$1" != guest* ]]; else true; fi; }
 # The direct cable's MAC, the same at both ends (harbor/bf2/build.sh's
 # init.conf names it p1 on either card).
 dac_mac=52:54:bf:00:fe:00
+# The storage VM's network function (--storage-vm): its representor on the
+# card (pf0sv0 in build.sh's init.conf) and the host's end. Outside the
+# numbered functions, so the spare NICs' MACs stay as they are.
+storage_card_mac=52:54:bf:00:fd:00
+storage_host_mac=52:54:bf:01:fd:00
+storage_vm() { [[ "${BF2_STORAGE_VM:-no}" == yes ]]; }
 
 # QEMU 9.2 renamed the stream netdev's reconnect (seconds) to reconnect-ms.
 reconnect_opt() {
@@ -214,6 +227,11 @@ card_args() {
         fi
         i=$((i + 1))
     done < <(functions)
+    if [[ "${vm}" == card ]] && storage_vm; then
+        printf '%s\n' -device "pcie-root-port,id=cfsv,chassis=96,slot=96" \
+            -netdev "stream,id=storage,server=on,addr.type=unix,addr.path=${run}/storage.sock" \
+            -device "virtio-net-pci,netdev=storage,id=storage,bus=cfsv,disable-legacy=on,mac=${storage_card_mac}"
+    fi
 }
 
 # The host's TPM: swtpm on a socket in the run directory, started with
@@ -304,6 +322,18 @@ host_args() {
             -device "${model},netdev=${name},id=${name},bus=hf${i}${nic_opts},mac=${mac}${boot}"
         i=$((i + 1))
     done < <(functions)
+    if storage_vm; then
+        # Storage VM 1's drive and network function, passed through by
+        # VFIO: an emulated NVMe honours the vIOMMU on its own, the
+        # virtio-net function needs iommu_platform=on (harbor/kvm.sh's
+        # storage VM functions are the same). No option ROM on the NIC:
+        # the host's firmware must not try to boot from it.
+        printf '%s\n' -drive "file=${run}/storage-drive.img,format=raw,if=none,id=sv1d0" \
+            -device "nvme,serial=akbf2svdrive0,drive=sv1d0,bus=pcie.0,addr=0x1a" \
+            -object "filter-dump,id=dump-storage,netdev=storage,file=${run}/storage.pcap" \
+            -netdev "stream,id=storage,server=off,${reconnect},addr.type=unix,addr.path=${run}/storage.sock" \
+            -device "virtio-net-pci,netdev=storage,id=storage,bus=pcie.0,addr=0x1b,disable-legacy=on,iommu_platform=on,ats=off,romfile=,mac=${storage_host_mac}"
+    fi
 }
 
 args() {

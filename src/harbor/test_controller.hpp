@@ -173,11 +173,14 @@
 //                        reads its outcome: helm refuses all but `on` with
 //                        conflict while VMs run, unless forced (drain
 //                        first; bluefield2-control-card Requirement 8.4)
-//   card-placement VERSION combined CONTROL | split CONTROL DATA
+//   card-placement VERSION combined CONTROL | split CONTROL DATA |
+//                  host-storage CONTROL
 //                        a signed card_placement (link record 26): the
 //                        cards by serial; helm keeps it and applies it at
 //                        the card's next boot (bluefield2-control-card
-//                        Requirement 8.2, task 12). No outcome comes back
+//                        Requirement 8.2, task 12; host-storage: oar-blk
+//                        in storage VMs on the host, storage-vm-nvme
+//                        Requirement 19). No outcome comes back
 //   service-vm-layout GENERATION FILE
 //                        a signed service_vm_layout (link record 36): FILE's
 //                        `service-vm` lines, read when the line runs, at

@@ -830,8 +830,15 @@ BOOST_AUTO_TEST_CASE(lifecycle_lines_parse) {
         std::get<harbor::SendCardPlacement>(action("card-placement 3 combined HARBOR-BF2-0"));
     BOOST_TEST((back.placement == ak::proto::CardPlacementKind::combined));
     BOOST_TEST(back.data_serial.empty());
-    for (const auto* bad : {"card-placement", "card-placement 1 split A",
-                            "card-placement 1 combined A B", "card-placement 1 both A"}) {
+    // storage-vm-nvme task 19f: oar-blk in the host's storage VMs.
+    const auto host =
+        std::get<harbor::SendCardPlacement>(action("card-placement 4 host-storage HARBOR-BF2-0"));
+    BOOST_TEST((host.placement == ak::proto::CardPlacementKind::host_storage));
+    BOOST_TEST(host.control_serial == "HARBOR-BF2-0");
+    BOOST_TEST(host.data_serial.empty());
+    for (const auto* bad :
+         {"card-placement", "card-placement 1 split A", "card-placement 1 combined A B",
+          "card-placement 1 both A", "card-placement 1 host-storage A B"}) {
         BOOST_TEST(parse_error(bad).find("want VERSION combined") != std::string::npos, bad);
     }
     BOOST_TEST(parse_error("card-placement 0 combined A").find("non-zero") != std::string::npos);

@@ -1,0 +1,170 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# harbor's bluefield2 mode with the host_storage placement (storage-vm-
+# nvme task 19f, Requirement 19): `harbor/bluefield2.sh storage-vm` on a
+# harbor host. The card moves to host-storage at a host power cycle and
+# runs helm and oar-net only; the host boots hull-storage.efi from the
+# card, hull boots storage VM 1 from the image in its UKI with the host's
+# NVMe drive and the card's storage function; oar-blk in it formats the
+# drive and serves, helm reaches it over the host port, the storage
+# network answers on its VLAN through the card's uplink, and a tenant
+# times I/O to a volume the storage VM serves through hull's relay.
+#
+# Its own workflow, and its own build (AK_HOST_STORAGE_VM, SPDK, the
+# patched Cloud Hypervisor), so a change to the storage VM's parts runs
+# this case without the rest of harbor-bluefield2.yml, and the card image
+# the other bluefield2 cases boot never has the host_storage slot. x86_64
+# only (the card under KVM), on pull requests and by hand; not nightly.
+#
+# Needs a harbor host as a self-hosted runner labelled `harbor` (harbor-
+# virt-on-virt task 9), with nested KVM; skipped until the repository
+# variable AK_HARBOR_RUNNER is `true`. Not a required check.
+
+name: harbor bluefield2 storage VM
+
+on:
+  pull_request:
+    paths:
+      - "card/**"
+      - "harbor/bluefield2.sh"
+      - "harbor/bf2/**"
+      - "harbor/kernel/**"
+      - "harbor/lib.sh"
+      - "models/harbor-bf2-storage/**"
+      - "hull/build-image.sh"
+      - "hull/build-storage-vm.sh"
+      - "hull/storage-vm-*"
+      - "hull/cloud-hypervisor/**"
+      - "src/card/**"
+      - "src/harbor/**"
+      - "src/helm/card_placement*"
+      - "src/helm/ethernet_mailbox*"
+      - "src/helm/helm_config*"
+      - "src/helm/helm_main.cpp"
+      - "src/helm/sideband_*"
+      - "src/hull/agent_main.cpp"
+      - "src/hull/init_main.cpp"
+      - "src/hull/host_setup*"
+      - "src/hull/host_port_sidebands*"
+      - "src/hull/ethernet_transport*"
+      - "src/hull/storage_*"
+      - "src/oar/blk/spdk/**"
+      - "src/oar/net/oar_net_main.cpp"
+      - "src/proto/card_placement*"
+      - "src/proto/storage_vm_*"
+      - "vcpkg-overlays/libvfio-user/**"
+      - "vcpkg-overlays/spdk/**"
+      - ".github/scripts/build-libvfio-user.sh"
+      - ".github/scripts/build-spdk.sh"
+      - ".github/workflows/harbor-bluefield2-storage.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harbor-bf2-storage-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CMAKE_GENERATOR: Ninja
+
+jobs:
+  storage-vm:
+    name: bluefield2 storage VM
+    if: vars.AK_HARBOR_RUNNER == 'true'
+    runs-on: [self-hosted, harbor]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CPU budget
+        run: echo "AK_JOBS=$(.github/scripts/cpu-jobs.sh)" >> "$GITHUB_ENV"
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            linux-source-6.8.0 flex bison bc libelf-dev libssl-dev bzip2 build-essential \
+            g++-14 cmake ninja-build pkg-config openssl erofs-utils cryptsetup-bin systemd-ukify sbsigntool systemd-boot-efi \
+            dosfstools e2fsprogs mtools cpio gdisk ovmf python3-virt-firmware qemu-system-x86 \
+            swtpm swtpm-tools zstd curl ca-certificates meson libjson-c-dev libcmocka-dev git \
+            python3 libbpf-dev libaio-dev uuid-dev libnuma-dev nasm python3-pyelftools python3-tabulate \
+            python3-yaml python3-jinja2 autoconf automake libtool musl-tools rustup xz-utils patch
+          mkdir -p "$RUNNER_TEMP/linux"
+          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+            -C "$RUNNER_TEMP/linux" --strip-components=1
+          harbor/deps.sh ch
+
+      # As harbor-kvm.yml's storage VM job: the storage VM's windows and
+      # notify device need Cloud Hypervisor with hull/cloud-hypervisor/
+      # patches, pinned; build-image.sh checks the pin again.
+      - name: Cloud Hypervisor cache
+        uses: actions/cache@v4
+        with:
+          path: harbor/.prefix/cloud-hypervisor-v54.0-ak
+          key: ch-ak-${{ hashFiles('hull/cloud-hypervisor/build.sh', 'hull/cloud-hypervisor/patches/**', 'harbor/lib.sh') }}
+
+      - name: Cloud Hypervisor with the storage VM's patches
+        run: |
+          [ -x harbor/.prefix/cloud-hypervisor-v54.0-ak/cloud-hypervisor ] ||
+            hull/cloud-hypervisor/build.sh
+
+      - name: libvfio-user and SPDK (overlay ports' commits and patches)
+        run: |
+          .github/scripts/build-libvfio-user.sh "$RUNNER_TEMP/libvfio-user"
+          .github/scripts/build-spdk.sh "$RUNNER_TEMP/spdk"
+
+      # One tree for the card (helm, oar-net, ak-card-init), the storage
+      # VM (ak-storage-vm, with SPDK) and the tools; harbor/bf2/build.sh
+      # builds hull itself again with harbor's keys and the same options.
+      - name: Build
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/spdk/lib/pkgconfig
+        run: |
+          cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=Release \
+            -DAK_COMPILER_LAUNCHER=none -DAK_TESTS=OFF -DAK_VFIO_USER=ON -DAK_HOST_STORAGE_VM=ON \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user"
+          grep -q '^AK_HAS_SPDK:INTERNAL=ON' build/CMakeCache.txt
+          cmake --build build --parallel "$AK_JOBS" --target ak-helm ak-card-init ak-card-install ak-card-pack \
+            hull-init hull-agent ak-test-controller ak-oar-net ak-harbor-card-agent \
+            ak-storage-vm ak-storage-relay ak-image-pack ak-harbor-tenant
+
+      - name: Card image, installer, kernels and the hull-storage image
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/spdk/lib/pkgconfig
+        run: |
+          harbor/bf2/build.sh --arch x86_64 --bin-dir build/src --linux-src "$RUNNER_TEMP/linux" \
+            --out "$RUNNER_TEMP/bf2" --hull build/src --storage-vm -j "$AK_JOBS"
+
+      # Prepared with the host's storage VM functions, a host big enough
+      # for the model's storage VM (cores 3-5, three 1 GiB pages) and a
+      # tenant, and the card on QEMU's user network. The card runs no
+      # oar-blk here, so it gets less memory than the other cases' 16 GiB.
+      - name: Storage VM
+        run: |
+          harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" prepare --arch x86_64 \
+            --image-dir "$RUNNER_TEMP/bf2/image" --installer "$RUNNER_TEMP/bf2/installer/installer.efi" \
+            --cert "$RUNNER_TEMP/bf2/db.crt" --pki "$RUNNER_TEMP/bf2/pki" \
+            --host-cert "$RUNNER_TEMP/bf2/db.crt" --host-tpm --storage-vm \
+            --host-cpus 6 --host-mem 12G --card-mem 8G --oob-bridge none
+          harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" storage-vm \
+            --hull-dir "$RUNNER_TEMP/bf2/hull-storage" --pki "$RUNNER_TEMP/bf2/pki" \
+            --controller build/src/ak-test-controller
+
+      - name: Stop
+        if: always()
+        run: harbor/bluefield2.sh --run "$RUNNER_TEMP/bf2-run" down || true
+
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bluefield2-storage-vm-logs
+          path: |
+            ${{ runner.temp }}/bf2-run/*.log
+            ${{ runner.temp }}/bf2-run/*.cmdline
+            ${{ runner.temp }}/bf2-run/bf2.env
+            ${{ runner.temp }}/bf2-run/controller.script
+            ${{ runner.temp }}/bf2-run/storage.pcap

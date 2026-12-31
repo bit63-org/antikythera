@@ -264,6 +264,9 @@ auto KvmHost::note_launches() -> void {
 
 auto KvmHost::send_events() -> void {
     for (const auto& e : _tenants->take_events()) {
+        if (auto line = _drive_notes.note(e)) {
+            note(*line);
+        }
         if (_client) {
             (void)_client->send_event(e);
         }

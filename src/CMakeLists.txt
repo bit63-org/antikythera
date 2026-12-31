@@ -353,6 +353,7 @@ add_library(ak_hull
   hull/command_auth.cpp
   hull/cpu_topology.cpp
   hull/device_inventory.cpp
+  hull/drive_notes.cpp
   hull/drive_sanitize.cpp
   hull/host_image.cpp
   hull/host_setup.cpp

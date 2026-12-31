@@ -71,6 +71,7 @@
 
 #include "helm/mailbox.hpp"
 #include "helm/vsock_link.hpp"
+#include "hull/drive_notes.hpp"
 #include "hull/ethernet_transport.hpp"
 #include "hull/mailbox_client.hpp"
 #include "hull/sequence_tracker.hpp"
@@ -208,6 +209,8 @@ private:
     std::unique_ptr<MailboxClient> _client;
     std::vector<std::unique_ptr<SidebandRelay>> _relays;
     std::optional<Clock::time_point> _heard;  // the transport's last heartbeat
+    // The direct drives' console lines (each state change once).
+    DriveNotes _drive_notes;
     // What the log has said of the group's launches, so a seat retrying
     // every second logs each new kind of failure once.
     std::uint64_t _launches_noted{0};

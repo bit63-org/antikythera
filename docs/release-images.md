@@ -30,7 +30,19 @@ both build trees from `configs/release_defconfig` with
 | card UKIs, root | `card/uki-{a,b}.efi`, `card/root.img` | parts of `card` | always | 11 |
 | card | `assembled/card/card.img` | `card` | always | |
 | hull-storage | `assembled/hull-storage/hull-storage.efi` | `hull` | host-storage-vm | 11 |
-| kvm installer | `assembled/installer/installer.efi` | (boot layer) | cardless-hosts | 11 |
+| kvm installer, one per kvm model | `assembled/installer-<model>/installer.efi` | `installer` (boot layer) | cardless-hosts | 11 |
+
+A kvm host's installer puts ak-host-install's arguments on its UKI's
+command line, and they name the model's helm disk, so the release has
+one installer per kvm model: every `models/<name>/` whose `hull.conf`
+says `profile kvm`, with the arguments in `models/<name>/installer.args`
+(`--disk DEV`, required, and `--check-device BDF`, repeatable; nothing
+else, since the command line is measured into PCR 11). The script checks
+them before it builds anything (`release/installer_models.py`), refuses
+a kvm model without them, and keeps the checked arguments in
+`parts/installer-args/<model>.args`, so the sign stage assembles from
+the arguments the build used. The manifest names each
+`installer-<model>`.
 
 A kind whose option the profile turns off is left out, and
 `build-manifest.json`'s `left-out` says why. The manifest has, per
@@ -93,8 +105,6 @@ Recorded as host-model-profiles tasks 11-15
   command line has no `hugepages=N`, and hull-init reserves none;
 - the sign stage assembling the nested images from signed parts (task
   13, kythira image-release-pipeline task 7);
-- the kvm installer per model (task 14): its `--disk` argument names a
-  model's helm disk (`release/test-fleet/installer.args`);
 - the card's data roles (task 15): the card is cross-built with
   `AK_VFIO_USER=OFF`, so it carries helm alone.
 

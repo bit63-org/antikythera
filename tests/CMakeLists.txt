@@ -428,6 +428,12 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/hull_build_image_test.py
                    ${PROJECT_SOURCE_DIR}/hull/build-image.sh -v)
   set_tests_properties(hull_build_image_test PROPERTIES TIMEOUT 60)
+  # release/installer_models.py over models/ (host-model-profiles task
+  # 14): one kvm installer per model and what its installer.args may say.
+  add_test(NAME installer_models_test
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/installer_models_test.py
+                   ${PROJECT_SOURCE_DIR}/release/installer_models.py ${PROJECT_SOURCE_DIR}/models -v)
+  set_tests_properties(installer_models_test PROPERTIES TIMEOUT 60)
 endif()
 
 # Kernel Geneve interop (oar-net task 4): the codec against the Linux geneve

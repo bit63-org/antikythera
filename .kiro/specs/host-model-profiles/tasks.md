@@ -182,12 +182,25 @@ every kind for the test fleet only and refuses any other fleet until
   clamps them to `SOURCE_DATE_EPOCH` and rebuilds the archive and UKI
   itself until `build-installer.sh` does (a `hull/` change, so it
   waits for a PR that runs harbor anyway).
-- [ ] 14. The kvm installer per model: its UKI command line carries
+- [x] 14. The kvm installer per model: its UKI command line carries
   ak-host-install's `--disk` (and `--check-device`), which name one
-  model's helm disk. Needs: those arguments in `models/<name>/`
-  (or the profile), one installer per model per release, as the card
-  installer already is. The test fleet uses harbor's
-  (`release/test-fleet/installer.args`).
+  model's helm disk. Built: `models/<name>/installer.args` on every
+  kvm model (hull.conf `profile kvm`), checked by
+  `release/installer_models.py` (only `--disk /dev/...`, once, and
+  `--check-device BDF`; tests/installer_models_test.py), and
+  `release/build-images.sh` builds `installer-<model>` for each, with
+  `release/assemble.sh` reading the checked arguments the build kept in
+  `parts/installer-args/`. Not in the profile: the installer runs before
+  anything reads one. Left open:
+  - `--disk` is a `/dev` name, and the installer has no udev, so a
+    model whose helm disk's name depends on probe order needs
+    ak-host-install to find the disk by its PCI function (hull.conf's
+    `helm-disk`) instead (a `src/card/` change);
+  - `harbor/kvm.sh` still passes its own `--disk /dev/vda` rather than
+    reading `models/harbor-kvm/installer.args`, and harbor-kvm passes no
+    `--check-device` because harbor's installer run passes none;
+  - every kvm model in `models/` gets an installer; a fleet cannot yet
+    name the models it runs (the fleet profile has no model list).
 - [ ] 15. The card's data roles in a release: `release/build-images.sh`
   cross-builds the card with `AK_VFIO_USER=OFF`, as the arm64 CI job
   does, so the card image carries helm alone (no ak-oar-net or

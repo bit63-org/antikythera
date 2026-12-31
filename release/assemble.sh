@@ -7,9 +7,11 @@
 #
 #   hull-storage  hull plus the storage VM image and its signed descriptor
 #                 (hull/build-image.sh --storage-vm)
-#   installer     a kvm host's installer: hull.efi, the helm guest and
-#                 storage VM images with their descriptors, and any
-#                 service VM images given (hull/build-installer.sh)
+#   installer-<model>  a kvm host's installer, one per kvm model (its
+#                 command line names the model's helm disk): hull.efi,
+#                 the helm guest and storage VM images with their
+#                 descriptors, and any service VM images given
+#                 (hull/build-installer.sh)
 #   card          the AKCI container of the card's two UKIs and its root
 #                 (ak-card-pack)
 #
@@ -32,7 +34,8 @@
 #             installer's payload (kythira's build), repeatable
 #
 # Writes OUT/<name>/ for each image the build asked for
-# (parts/want-<name>), with pcr11 beside each UKI.
+# (parts/want-<name>; installer-<model> for each parts/installer-args/
+# <model>.args), with pcr11 beside each UKI.
 
 set -euo pipefail
 
@@ -100,36 +103,50 @@ if [[ -f "${parts}/want-hull-storage" ]]; then
 fi
 
 if [[ -f "${parts}/want-installer" ]]; then
-    log "installer (model args: release/test-fleet/installer.args)"
-    rm -rf "${out}/installer" "${out}/installer-hull"
-    # build-installer.sh takes hull.efi from a directory.
-    mkdir -p "${out}/installer-hull"
-    cp "$(part hull.efi "${build}/hull/hull.efi")" "${out}/installer-hull/hull.efi"
+    # One installer per kvm model: ak-host-install's arguments on its
+    # command line name the model's helm disk. build-images.sh checked
+    # each model's models/<name>/installer.args and kept them in
+    # parts/installer-args/<name>.args, so the sign stage assembles from
+    # the arguments the build used, not from its own checkout's.
+    shopt -s nullglob
+    model_args=("${parts}"/installer-args/*.args)
+    shopt -u nullglob
+    [[ ${#model_args[@]} -gt 0 ]] || die "${parts}/installer-args: no model's arguments (build-images.sh writes them)"
     sv=()
     if [[ -f "${build}/storage-vm/storage-vm.raw" ]]; then
         sv=(--storage-vm "${build}/storage-vm/storage-vm.raw" --storage-vm-descriptor
             "$(part storage-vm.raw.akhi.raw "${build}/storage-vm/storage-vm.raw.akhi.raw")")
     fi
-    read -ra installer_args < <(grep -v '^[[:space:]]*\(#\|$\)' "${here}/test-fleet/installer.args")
-    "${repo}/hull/build-installer.sh" --bin-dir "${parts}/bin" --hull-image-dir "${out}/installer-hull" \
-        --helm-guest "${build}/helm-guest/helm-guest.raw" \
-        --helm-guest-descriptor "$(part helm-guest.raw.akhi.raw "${build}/helm-guest/helm-guest.raw.akhi.raw")" \
-        "${sv[@]+"${sv[@]}"}" "${service_vms[@]+"${service_vms[@]}"}" \
-        --kernel "${parts}/installer.bzImage" --unsigned --out "${out}/installer" --initramfs-only \
-        -- "${installer_args[@]}"
-    rm -rf "${out}/installer-hull"
-    # build-installer.sh's cpio keeps each staged file's mtime, the time
-    # it was copied, so two runs differ. Until it clamps them itself
-    # (a change under hull/, which starts harbor runs), the staged root
-    # is clamped to SOURCE_DATE_EPOCH here and the archive and UKI made
-    # again the way it makes them.
-    find "${out}/installer/initramfs" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
-    (cd "${out}/installer/initramfs" && find . -print0 | LC_ALL=C sort -z |
-        cpio --null -o -H newc --quiet --reproducible) | gzip -n -6 >"${out}/installer/installer.cpio.gz"
-    ukify build --linux="${parts}/installer.bzImage" --initrd="${out}/installer/installer.cpio.gz" \
-        --stub=/usr/lib/systemd/boot/efi/linuxx64.efi.stub --efi-arch=x64 \
-        --cmdline="$(cat "${out}/installer/installer.cmdline")" --output="${out}/installer/installer.efi" >/dev/null
-    python3 -I "${repo}/hull/pcr11.py" "${out}/installer/installer.efi" >"${out}/installer/pcr11"
+    hull_efi="$(part hull.efi "${build}/hull/hull.efi")"
+    helm_desc="$(part helm-guest.raw.akhi.raw "${build}/helm-guest/helm-guest.raw.akhi.raw")"
+    for args_file in "${model_args[@]}"; do
+        model="$(basename "${args_file}" .args)"
+        dest="${out}/installer-${model}"
+        log "installer-${model}: $(paste -sd ' ' "${args_file}")"
+        rm -rf "${dest}" "${dest}-hull"
+        # build-installer.sh takes hull.efi from a directory.
+        mkdir -p "${dest}-hull"
+        cp "${hull_efi}" "${dest}-hull/hull.efi"
+        mapfile -t installer_args <"${args_file}"
+        "${repo}/hull/build-installer.sh" --bin-dir "${parts}/bin" --hull-image-dir "${dest}-hull" \
+            --helm-guest "${build}/helm-guest/helm-guest.raw" --helm-guest-descriptor "${helm_desc}" \
+            "${sv[@]+"${sv[@]}"}" "${service_vms[@]+"${service_vms[@]}"}" \
+            --kernel "${parts}/installer.bzImage" --unsigned --out "${dest}" --initramfs-only \
+            -- "${installer_args[@]}"
+        rm -rf "${dest}-hull"
+        # build-installer.sh's cpio keeps each staged file's mtime, the time
+        # it was copied, so two runs differ. Until it clamps them itself
+        # (a change under hull/, which starts harbor runs), the staged root
+        # is clamped to SOURCE_DATE_EPOCH here and the archive and UKI made
+        # again the way it makes them.
+        find "${dest}/initramfs" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+        (cd "${dest}/initramfs" && find . -print0 | LC_ALL=C sort -z |
+            cpio --null -o -H newc --quiet --reproducible) | gzip -n -6 >"${dest}/installer.cpio.gz"
+        ukify build --linux="${parts}/installer.bzImage" --initrd="${dest}/installer.cpio.gz" \
+            --stub=/usr/lib/systemd/boot/efi/linuxx64.efi.stub --efi-arch=x64 \
+            --cmdline="$(cat "${dest}/installer.cmdline")" --output="${dest}/installer.efi" >/dev/null
+        python3 -I "${repo}/hull/pcr11.py" "${dest}/installer.efi" >"${dest}/pcr11"
+    done
 fi
 
 if [[ -f "${parts}/want-card" ]]; then

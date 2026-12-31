@@ -4,7 +4,10 @@
 // Fuzzes helm's ActivateCredential (.kiro/specs/server-provisioning/
 // task 2b): the ID object and encrypted secret come from the network.
 // Arbitrary input must be refused without reading out of bounds, and a
-// genuine credential with one byte changed must never activate.
+// genuine credential with one byte changed must never activate. The same
+// input as a TPM2B_PUBLIC (harbor's stand-in endpoint reads helm's EK and
+// AK this way, hull-host-agent task 13e): what parses is exactly what
+// tpm2b_public() writes for it.
 
 #include <algorithm>
 #include <cstddef>
@@ -43,6 +46,10 @@ struct Fixture {
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     static const Fixture f;
     const std::span bytes{reinterpret_cast<const std::byte*>(data), size};
+    if (const auto pub = ak::helm::tpm2::parse_tpm2b_public(bytes);
+        pub && !std::ranges::equal(ak::helm::tpm2::tpm2b_public(*pub), bytes)) {
+        std::abort();
+    }
     if (bytes.empty()) {
         return 0;
     }

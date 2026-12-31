@@ -205,3 +205,21 @@ every kind for the test fleet only and refuses any other fleet until
   cross-builds the card with `AK_VFIO_USER=OFF`, as the arm64 CI job
   does, so the card image carries helm alone (no ak-oar-net or
   ak-oar-blk) until those build for arm64 there.
+  - [x] 15a. Built for arm64: `.github/scripts/build-libvfio-user.sh
+    --cross aarch64` cross-builds the overlay port's libvfio-user (the
+    arm64 json-c and cmocka of `arm64-multiarch.sh`); the arm64 CI job
+    and the release's card tree build with `AK_VFIO_USER=ON`, and the
+    card image carries ak-oar-net and ak-oar-blk. The release refuses a
+    card tree without them. `release/test-fleet/card-roles.conf` gives
+    the card harbor's `oar-net` (combined) and `oar-net-data` (split
+    data card) services, and `card-helm.conf` helm's slot 1. oar-blk
+    has no service: a card's storage runs in host storage VMs
+    (storage-vm-nvme Requirement 19).
+  - [ ] 15b. The role's host values from outside the image: ak-oar-net
+    takes `--server-id` and `--vtep` on its command line, so the
+    card's services name the stand-in host (server 7, VTEP `::1`) as
+    `card-helm.conf` does, and its guest ports are harbor's veth
+    representors. Needs: helm, which learns its server ID at
+    enrollment (task 11), hands the ID and the VTEP address to the
+    roles it runs (over the sideband or a file under `/run`), and the
+    model profile's card section naming the guest ports.

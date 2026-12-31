@@ -93,6 +93,16 @@ host's certificate paths and its controller. The test fleet builds them
 with the stand-in host in `release/test-fleet/` (harbor's server 7);
 `ak-helm --check` parses both before they go in.
 
+The card carries its data role: the arm64 tree is built with
+`AK_VFIO_USER=ON` against libvfio-user cross-built from the overlay
+port's commit and patches (`.github/scripts/build-libvfio-user.sh
+--cross aarch64`), so the image holds ak-oar-net and ak-oar-blk beside
+helm. `release/test-fleet/card-roles.conf` adds ak-oar-net's services
+to the card's `init.conf`, as `harbor/bf2/build.sh` does: `oar-net` on
+a combined card, `oar-net-data` on the data card of a split placement,
+with helm's slot 1 in `card-helm.conf`. oar-blk has no service: on a
+card its storage runs in the host's storage VMs.
+
 ## Open before a real fleet
 
 Recorded as host-model-profiles tasks 11-15
@@ -105,8 +115,10 @@ Recorded as host-model-profiles tasks 11-15
   command line has no `hugepages=N`, and hull-init reserves none;
 - the sign stage assembling the nested images from signed parts (task
   13, kythira image-release-pipeline task 7);
-- the card's data roles (task 15): the card is cross-built with
-  `AK_VFIO_USER=OFF`, so it carries helm alone.
+- the card's data role's host values (task 15): ak-oar-net takes its
+  server ID and VTEP address on its command line, so
+  `release/test-fleet/card-roles.conf` names the stand-in host too,
+  until oar-net takes them from outside the image as helm does.
 
 ## CI
 

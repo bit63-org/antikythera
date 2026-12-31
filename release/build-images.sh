@@ -14,7 +14,8 @@
 #   helm-guest   a kvm host's helm guest image, with AK_CARDLESS_HOSTS
 #   storage-vm   the storage VM image, with AK_HOST_STORAGE_VM
 #   card         the BlueField-2 card image (arm64 cross): its two UKIs,
-#                its dm-verity root and the AKCI container
+#                its dm-verity root and the AKCI container, with helm
+#                and the data role (ak-oar-net, ak-oar-blk)
 #   hull-storage the BlueField-2 storage host's UKI (hull plus the storage
 #                VM image), with AK_HOST_STORAGE_VM
 #   installer-<model>  a kvm host's installer UKI, with AK_CARDLESS_HOSTS,
@@ -272,14 +273,21 @@ done
 arm="${work}/arm64"
 if builds card; then
     say "arm64 tree (card)"
-    # No AK_VFIO_USER on the card yet, as the arm64 CI job: the card
-    # runs helm alone until oar-net and oar-blk build for arm64 there.
+    # The data role (ak-oar-net; ak-oar-blk beside it) links libvfio-user:
+    # the overlay port's commit and patches cross-built for arm64 into
+    # DEPS, as the arm64 CI job does.
+    if [[ ! -f "${deps}/libvfio-user-arm64/.done" ]]; then
+        rm -rf "${deps}/libvfio-user-arm64"
+        "${repo}/.github/scripts/build-libvfio-user.sh" "${deps}/libvfio-user-arm64" --cross aarch64
+        touch "${deps}/libvfio-user-arm64/.done"
+    fi
     (cd "${repo}" && cmake -S "${repo}" -B "${arm}" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="${repo}/cmake/toolchains/aarch64-linux-gnu.cmake" \
-        "${fleet_cmake[@]}" -DAK_VFIO_USER=OFF >"${work}/arm64-configure.log") ||
+        "${fleet_cmake[@]}" -DAK_VFIO_USER=ON -DCMAKE_PREFIX_PATH="${deps}/libvfio-user-arm64" \
+        >"${work}/arm64-configure.log") ||
         fail "configuring the arm64 tree failed (${work}/arm64-configure.log)"
     check_tree "${arm}"
-    cmake --build "${arm}" --parallel "${jobs}" --target ak-card-init ak-helm
+    cmake --build "${arm}" --parallel "${jobs}" --target ak-card-init ak-helm ak-oar-net ak-oar-blk
     # The aa64 stub, which the amd64 systemd-boot-efi does not ship.
     [[ -f "${deps}/arm64-tools/usr/lib/systemd/boot/efi/linuxaa64.efi.stub" ]] ||
         "${repo}/harbor/bf2/fetch-arm64-tools.sh" --out "${deps}/arm64-tools"
@@ -394,9 +402,19 @@ if builds card; then
     sed -e "s/@CONTROLLER_KEYS@/${controller_keys}/" -e "s/@IMAGE_KEYS@/${image_keys}/" \
         "${here}/test-fleet/card-helm.conf" >"${work}/card-helm.conf"
     "${bin}/ak-helm" --check "${work}/card-helm.conf" || fail "ak-helm refuses the card's helm.conf"
+    for role in ak-oar-net ak-oar-blk; do
+        [[ -f "${arm}/src/${role}" ]] || fail "the arm64 tree has no ${role}: the card would carry no data role"
+    done
+    # The data role's services (stand-in host: release/test-fleet/card-roles.conf),
+    # one --controller-key per controller key.
+    key_args=""
+    IFS=';' read -ra keys <<<"${controller_keys}"
+    for k in "${keys[@]}"; do key_args+="${key_args:+ }--controller-key ${k}"; done
+    sed -e "s/@CONTROLLER_KEY_ARGS@/${key_args}/" "${here}/test-fleet/card-roles.conf" \
+        >"${work}/card-roles.conf"
     "${repo}/card/build-image.sh" --arch arm64 --bin-dir "${arm}/src" --sysroot / \
         --pack "${bin}/ak-card-pack" --kernel "${card_kernel}" --helm-conf "${work}/card-helm.conf" \
-        --overlay "${card_etc}" --stub "${deps}/arm64-tools/usr/lib/systemd/boot/efi/linuxaa64.efi.stub" \
+        --init-extra "${work}/card-roles.conf" --overlay "${card_etc}" --stub "${deps}/arm64-tools/usr/lib/systemd/boot/efi/linuxaa64.efi.stub" \
         --out "${out}/card" --unsigned 2> >(grep -v -- "--unsigned: for harbor" >&2)
     for slot in a b; do
         python3 -I "${repo}/hull/pcr11.py" "${out}/card/uki-${slot}.efi" >"${out}/card/pcr11-${slot}"
@@ -479,7 +497,7 @@ manifest = {
     # hold, then runs release/assemble.sh over the signed parts and signs
     # what it makes. Their digests here are of the unsigned assembly.
     "assemble": sorted(i["name"] for i in images if i["assemble"]),
-    "stand-ins": "test fleet: helm guest and card helm.conf name release/test-fleet's stand-in host",
+    "stand-ins": "test fleet: helm guest and card helm.conf, and the card's data role, name release/test-fleet's stand-in host",
     "toolchain": {
         "cc": first_line("gcc-14", "--version"),
         "cc-arm64": first_line("aarch64-linux-gnu-gcc-14", "--version"),

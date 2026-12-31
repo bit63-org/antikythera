@@ -543,6 +543,49 @@ BOOST_AUTO_TEST_CASE(sends_events, *boost::unit_test::timeout(unit_timeout_secon
     BOOST_TEST(client.stats().events == 1U);
 }
 
+// Each event kind hull sends reaches helm: send_event once dropped the
+// service VMs' and direct drives' events (storage-vm-nvme task 20d found
+// it, a direct drive helm never heard of).
+BOOST_AUTO_TEST_CASE(sends_every_event_kind, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const std::vector<mb::Body> events{
+        mb::VmExited{
+            .vm_id = sample_vm, .exit_status = 0, .reason = mb::ExitReason::guest_shutdown},
+        mb::HostFault{.code = mb::FaultCode::agent_restarted, .slot = mb::no_slot, .detail = 0},
+        mb::BootReleased{.boot_epoch = 3},
+        mb::DriveSanitized{.service = mb::sanitized_direct_drive,
+                           .slot = 6,
+                           .result = mb::SanitizeResult::ok,
+                           .action = 2,
+                           .serial = mb::drive_serial_field("akdirect0")},
+        mb::ServiceVmStateEvent{.service = 1,
+                                .state = mb::ServiceVmRunState::running,
+                                .restarts = 0,
+                                .drives = 1,
+                                .split = 0,
+                                .cpus = 2,
+                                .memory_mib = 4096,
+                                .network = mb::service_vm_network_field("0000:00:05.0")},
+        mb::DirectDriveEvent{.slot = 6,
+                             .state = mb::DirectDriveState::ready,
+                             .function = 0,
+                             .size_bytes = 1ULL << 30U,
+                             .serial = mb::drive_text_field<mb::drive_serial_size>("akdirect0"),
+                             .firmware = mb::drive_text_field<mb::drive_firmware_size>("10.2.4"),
+                             .model = mb::drive_text_field<mb::drive_model_size>("QEMU NVMe Ctrl")},
+    };
+    for (const auto& e : events) {
+        BOOST_TEST(client.send_event(e));
+    }
+    BOOST_REQUIRE(to_helm.size() == events.size());
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        BOOST_TEST((to_helm[i].first == HostSlotKind::event));
+        const auto msg = mb::decode(to_helm[i].second);
+        BOOST_REQUIRE(msg.has_value());
+        BOOST_TEST((mb::decode_body(*msg).value() == events[i]));
+    }
+    BOOST_TEST(client.stats().events == events.size());
+}
+
 BOOST_AUTO_TEST_CASE(device_reset_is_not_a_command,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     BOOST_TEST(exchange(command(signer, 1, create_vm())));

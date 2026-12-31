@@ -138,6 +138,62 @@ the boot layer within 30 s and stages it; failing that, the LKG; failing
 that, the previous image. An image that just failed to start is
 skipped. A staged image with no assignment naming it is never booted.
 
+### Identity from outside the image
+
+A release builds one helm guest image and one card image per fleet
+(kythira image-release-pipeline), so nothing host-specific may be baked
+into either. helm's settings fall into three kinds:
+
+| Kind | Examples | Where it comes from |
+|---|---|---|
+| Fleet | `controller`, `controller-name`, `ca`, `enroll`, `enroll-name`, `enroll-ca`, `controller-keys`, `image-keys`, file paths | the image's `helm.conf`, from the fleet profile |
+| Server ID | `server-id` | learned at enrollment (Requirement 2.5) |
+| Card's own | `bmc-redfish` / `bmc-ipmi`, `bmc-pin`, `bmc-system`, `http-boot-mac`, `board-serial`, `board-firmware` | the host section, `/var/lib/ak/host.conf` on `ak-state` (Requirement 2.6) |
+
+In the release's helm.conf the certificate and key are fixed names on the
+state partition (`/var/lib/ak/helm.pem`, `/var/lib/ak/helm.key`), the same on every
+host, because enrollment writes them there.
+
+**The server ID at enrollment.** helm.conf may leave out `server-id`
+when it has `enroll`. helm then begins with `"host_id": 0`; the metal
+module finds the one antikythera host registered with that endorsement
+key and answers the challenge with `"host_id": N`. helm finishes as N,
+makes its CSR for `kythira-metal-host-N`, and accepts the certificate
+only if it names `urn:antikythera:server:N` and carries its TLS key, as
+for a configured ID. Credential activation proves helm holds the EK, so
+the ID cannot be claimed by a machine that is not that host. A helm
+configured with an ID that hears another back refuses before finishing.
+
+Everything in ak-helm keyed by the server ID (the router, the keepers of
+signed records, the frame it gives hull) is set up before enrollment
+runs. So a helm that learned its ID starts again (`execv` of itself, or
+init's restart if that fails), and every start of an enrolled helm with
+no configured ID reads the ID from the sealed enrollment record before
+anything else is loaded. The software attestation's PCRs live in the
+process, so the new one measures its image afresh. The one thing
+carried across the restart is that this boot enrolled (an environment
+variable naming the ID), because only that boot may take a host
+firmware apply (bluefield2-control-card Requirement 3.2).
+
+**The host section.** `ak-helm --host PATH` names a file of host lines,
+parsed after the image's helm.conf (and a kvm guest's model section)
+with the same parser, so a host line the image already gives is a
+duplicate and refused. Only the seven directives above are host lines;
+none is a trust anchor helm checks its controller or images with, so a
+host section can neither move helm to another controller nor give it
+another identity. The card image's init starts helm with `--host
+/var/lib/ak/host.conf`; a missing file is no host section, and a card
+that needs a BMC then refuses to start, naming the directive it lacks.
+A kvm host's helm guest needs no host section: its BMC is metal's to
+drive.
+
+The metal module does not hold these card values yet. How the file
+reaches `ak-state` on a real card is open, as it already is for
+`bmc-credentials`: the card has no shell and its installer image is
+shared too. The end state is that metal records them with the host and
+sends them in a signed record after enrollment, which retires the host
+section (open question 2).
+
 ### Decommission order
 
 Keys first: once the master key is gone every volume is unreadable, so
@@ -160,6 +216,12 @@ persisted before the first step and resumed at the next boot.
 
 1. Boot function as NVMe namespace or virtio-blk? virtio-blk reuses
    `oar/virtio`; NVMe is what most server firmware boots best.
+2. How a card's host section reaches its state partition, until metal
+   holds those values: an installer prompt on the card's console, or
+   metal recording the BMC address, pin and host port MAC with the host
+   and sending them as a signed record after enrollment (preferred, and
+   a kythira metal-host-lifecycle change). The same path should carry
+   `bmc-credentials`.
 
 Settled: helm boots from its own flash (antikythera
 `.kiro/specs/cold-start/`, draft #140), since helm must run before

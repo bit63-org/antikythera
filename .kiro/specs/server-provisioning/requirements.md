@@ -80,6 +80,21 @@ reach volumes.
 4. The server ID SHALL be stored in helm's persistent configuration and
    written into the boot function's provisioning file; a mismatch between
    the two at boot SHALL keep the host in reset and raise a host fault.
+5. One release image SHALL serve a whole fleet (kythira
+   image-release-pipeline), so the helm guest and card images SHALL NOT
+   carry a server ID. A helm whose configuration names none SHALL begin
+   enrollment with server ID 0, SHALL take the server the metal module
+   finds its endorsement key registered to (metal-host-lifecycle
+   Requirement 6.10) only if the issued certificate names it, and SHALL
+   keep it in its sealed enrollment record, from which every later start
+   takes it. A configured server ID SHALL still be honoured, and the
+   metal module naming another SHALL be refused.
+6. Values that differ from card to card and that the metal module holds
+   no record of yet (the host's BMC address and certificate pin, the host
+   port's MAC, the board's serial and firmware) SHALL come from a host
+   section outside the signed image, on the card's state partition. It
+   SHALL hold nothing else: no trust anchor, controller, enrollment
+   endpoint or server ID, and nothing the image already gives.
 
 ### Requirement 3: Host power through helm
 

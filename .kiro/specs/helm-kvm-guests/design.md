@@ -569,7 +569,10 @@ helm disk (dedicated drive, e.g. a Dell BOSS or an M.2 NVMe; >= 32 GB)
   standby guest without the helm disk sees. The image's helm.conf and
   certificates come from `--etc`; one image per fleet with enrollment
   by TPM or window replaces them once the enrollment client lands
-  (task 7b).
+  (task 7b). As built (server-provisioning task 8): the image's
+  helm.conf may name no `server-id`; helm learns it when it enrolls and
+  keeps it in its sealed enrollment record on the helm disk, so the
+  guest image carries only fleet values.
 - As built (task 12b, `harbor/kvm.sh`): one cardless server is an L1 VM
   with OVMF Secure Boot (the hull image's throwaway certificate as PK,
   KEK and db), swtpm, the helm disk as a virtio disk at `00:04.0` and

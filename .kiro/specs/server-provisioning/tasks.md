@@ -151,3 +151,29 @@ and 16 there). Each task is one PR unless noted.
 
 - [ ] 7. Harbor lifecycle run (Clark's go, on tikhov)
   - _Requirements: 7.3_
+
+- [x] 8. Identity from outside the image
+  - helm learns its server ID at enrollment when helm.conf names none,
+    and a card's own values come from a host section, so one release
+    image serves a fleet (design "Identity from outside the image")
+  - _Requirements: 2.5, 2.6_
+  - Built: helm.conf's `server-id` is optional with `enroll`;
+    `EnrollmentClient::enroll(0)` begins as server 0, takes the
+    challenge's `host_id` (kythira metal-host-lifecycle task 22), and
+    refuses a challenge naming no server, or another than a configured
+    one; `Issued::server_id` carries the ID the certificate was checked
+    for and `ensure_enrolled` records it. ak-helm reads an enrolled
+    helm's ID from the sealed enrollment record before anything keyed by
+    it, and restarts itself once after learning it, keeping the host
+    firmware apply open for that boot. `ak-helm --host PATH` and
+    `parse_helm_config(text, model, host)` take the host section (BMC,
+    `http-boot-mac`, board identity only; a duplicate of the image's is
+    refused), and `card/init.conf` passes `/var/lib/ak/host.conf`.
+    harbor's enroll stand-in answers a begin as server 0 the same way,
+    and harbor/kvm.sh's case 13e helm.conf names no server, so that case
+    runs the learn-and-restart path.
+  - Left: writing the host section onto a real card (design open question 2);
+    the release's helm.conf files dropping `server-id` and per-host
+    paths (host-model-profiles task 11, antikythera PR 393's
+    `release/test-fleet/`), and the fleet profile gaining the controller
+    address and enroll endpoint (kythira `releases/fleet_profile.py`)

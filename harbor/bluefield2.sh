@@ -1305,6 +1305,14 @@ card_wait() {
     if ! (wait_console card "$@"); then
         log "card console (helm's last lines):"
         console_since card | tr -d '\r' | grep -a 'ak-helm' | tail -n 40 >&2 || true
+        # The roles helm doesn't speak for: what init started and how each
+        # ended, and what the data roles said (the job log is often all a
+        # reader has, without the uploaded console).
+        log "card console (init's and the data roles' last lines):"
+        console_since card | tr -d '\r' | grep -aE 'ak-card-init|ak-oar-(net|blk)|ak-storage' |
+            tail -n 40 >&2 || true
+        log "card console (last lines):"
+        console_since card | tr -d '\r' | tail -n 30 >&2 || true
         log "BMC log (last lines):"
         tail -n 10 "${run}/bmc.log" >&2 || true
         log "controller log (last lines):"
@@ -1528,7 +1536,11 @@ cmd_storage_vm() {
     card_wait "running as a host-storage card" 60
     card_wait "ak-card-init: started oar-net-storage \\(pid" 300
     card_wait "ak-helm: host_storage placement: storage VM sidebands on pf0mb" 300
-    card_wait "ak-oar-net: storage 1 port on VLAN 30 at pf0sv0" 300
+    # Either of oar-net's storage lines: the first is printed as the
+    # representor goes promiscuous, and the kernel's line about that can
+    # land inside it on the shared console. The ARP check below is what
+    # proves the port.
+    card_wait "ak-oar-net: (storage 1 port on VLAN 30 at pf0sv0|storage target in storage VM 1)" 300
     ! console_since card | grep -aqE "ak-card-init: started oar-(blk|net) \\(pid" ||
         die "the host-storage card started a role of the combined placement"
     log "host-storage: the card runs helm and oar-net with the storage function on VLAN 30, and no oar-blk"
@@ -1537,13 +1549,13 @@ cmd_storage_vm() {
     host_wait "hull-init: storage VM 1 image version .* matches its descriptor" 60
     log "host: hull-storage carries storage VM 1's signed image, measured with hull"
     host_wait "hull-agent: storage VM 1 up" 600
-    host_wait "ak-storage-vm: storage VM 1, slot 4, 2 function\\(s\\), 1 drive\\(s\\)" 600
-    host_wait "ak-storage-vm: storage network on .* 10\\.0\\.3\\.15/24" 300
-    # Guests' serial lines share the host's console with hull's log, so a
-    # line can be split by another (harbor/kvm.sh's latency): match the
-    # end of the line only.
-    host_wait "store, formatted \\(ak\\.format_blank\\)" 600
-    host_wait "1 drive\\(s\\), [0-9]+ image store\\(s\\), serving" 600
+    # Guests' serial lines share the host's console with hull's log, and
+    # hull's heartbeat often lands inside a storage VM line (harbor/
+    # kvm.sh's drive lines, AK #387): match a short tail of each only.
+    host_wait "2 function\\(s\\), 1 drive\\(s\\)" 600
+    host_wait "10\\.0\\.3\\.15/24" 300
+    host_wait "\\(ak\\.format_blank\\)" 600
+    host_wait "image store\\(s\\), serving" 600
     host_wait "hull-agent: storage VM 1 heartbeat" 300
     log "host: storage VM 1 runs under Cloud Hypervisor, formatted the host's NVMe drive and serves"
     card_wait "ak-helm: slot 4: sideband open on pf0mb to host storage VM 1" 600

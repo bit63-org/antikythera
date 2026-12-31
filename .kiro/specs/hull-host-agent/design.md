@@ -633,12 +633,73 @@ except the codecs and the layout keeper, which a card host uses too.
 - **Service VM PCI functions come from the frame.** The agent checks each
   layout VF against hull.conf's service-VM allow-list and binds it to
   vfio-pci itself, since hull-init ran before the layout was known.
-- **Known limit: an unenrolled helm.** helm-main blocks in enrollment
-  before it opens the mailbox, so an unenrolled `kvm` host's helm never
-  answers "unprovisioned" today, and hull waits for a frame (the helm
-  supervisor may fence the guest at the 60 s grace). The "unprovisioned"
-  answer, hull's server-ID-0 state and the late frame are built and unit
-  tested; opening the mailbox before enrollment is a follow-up.
+- **An unenrolled helm answers on a mailbox of its own (task 13e).**
+  helm-main still enrolls before it builds its daemon (the master key is
+  made only after enrollment, server-provisioning Requirement 2.2), so on
+  `kvm` it opens an `UnenrolledMailbox` on the vsock first: every
+  `provision_request` is answered "unprovisioned", heartbeats go out as
+  the daemon's would, and whatever hull sends is dropped. Once enrolled
+  helm closes that connection; the daemon's mailbox is a new one, on
+  which hull starts its transfer over and gets the frame. Moving
+  enrollment into the daemon's loop was the alternative, rejected because
+  everything the daemon builds (keys, store keepers, the link) would have
+  to start without a server ID.
 - **Found by the tests.** hull's mailbox client sent only the events it
   knew by name, so it would have dropped `PROVISIONED` silently; the
   list now has it.
+
+### Decisions made building task 13e
+
+Built 2026-12-30. The harbor case is `harbor/kvm.sh smoke` after
+`build --service-vms`, which replaces case 12f's baked frame: hull.conf
+says `server-id mailbox` and the frame comes from helm.
+
+- **Two boots of one install.** The layout reaches helm over the
+  controller link, which comes up after hull first asks, so a layout
+  sent at registration races the frame. In production that is the rule
+  anyway (a new layout takes effect at the next host boot, Requirement
+  11), so the case is built on it: boot 1 checks the unprovisioned state
+  and the late frame (no layout; the controller sends the layout only
+  after hull measured the frame), boot 2, after a power cut, checks that
+  the stored layout reaches the frame and starts the service VMs.
+- **The epoch is checked across the helm restart.** helm crashes in
+  boot 1 after hull has its frame; boot 2's epoch must be boot 1's plus
+  one, which a restart that began a boot would have made plus two. The
+  restarted helm also logs `hull measured boot E (unverified)` and no
+  second `host boot ... begun`.
+- **PCR 15 is checked twice.** helm logs `matched` when hull's
+  `PROVISIONED` carries the digest of the frame it wrote, and harbor
+  checks that hull-agent's PCR 15 is exactly one extend of a reset PCR
+  with that digest. The S3 VM must quote the same value through hull's
+  TPM proxy.
+- **A stand-in for kythira metal's enrollment.** `harbor/enroll_endpoint.py`
+  serves `/v1/enroll/begin` and `finish` over TLS and refuses until the
+  case admits the host; `ak-harbor-enroll` makes the credential with
+  helm's own `make_credential`, so ActivateCredential in helm's
+  attestation element is exercised for real. The endpoint signs the CSR
+  with the run's CA (`urn:antikythera:server:7`, `DNS:server-7`), which
+  the test controller trusts. It does not check the quote: kythira's
+  tests do. The wire gained the endpoint's side (request decoders, reply
+  encoders, `parse_tpm2b_public`), each round-trip tested and fuzzed.
+- **helm's crash comes from inside the guest.** harbor's fault agent
+  (`ak-harbor-card-agent`, the BlueField-2 case's) runs in the test helm
+  guest image only (`build-helm-guest.sh --extra-bin`), reached through a
+  forward on the control port.
+- **helm says what it keeps.** helm logs the stored layout's generation
+  and size at start, which is how harbor sees that the layout survived
+  the restart.
+- **Renewals reconnect the controller link.** helm renews its
+  attestation on `PROVISIONED` and reloads its controller link with the
+  new certificate, which reconnects it. The stand-in serves
+  `/v1/enroll/renew/*`, the case waits for each boot's renewal before
+  the controller sends a command, and the test controller's `wait-file`
+  takes helm back when the link drops mid-wait.
+- **One firmware reset is allowed after the power cut.** OVMF
+  warm-resets once on the boot after hull's first (most likely applying
+  new memory type information), which `-no-reboot` turns into a QEMU
+  exit. The case powers L1 on again when it exits before its kernel
+  printed anything; an exit after that still fails.
+- **Console lines are mended before matching.** hull-agent and the
+  relayed helm guest console share L1's serial port, so a helm line can
+  arrive cut around a whole hull line. `console_text` rejoins them for
+  every console wait.

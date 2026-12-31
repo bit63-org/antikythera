@@ -9,7 +9,16 @@ Provisioning frame, so one hull image boots every model.
 models/<name>/hull.conf        hull's allow-list (src/hull/host_setup.hpp); required
 models/<name>/helm.conf        the helm guest's per-model lines (kvm hosts); optional
 models/<name>/card-init.conf   ak-card-init's per-machine lines; optional
+models/<name>/installer.args   ak-host-install's arguments (kvm models); required there
 ```
+
+`installer.args` is not part of the profile: the kvm installer runs
+before hull and helm, so its arguments go on the installer UKI's command
+line, and the release builds one installer per kvm model
+(`release/installer_models.py`, host-model-profiles task 14). They are
+`--disk DEV`, the model's helm disk (required), and `--check-device BDF`
+for each function hull will need alone in its IOMMU group (repeatable);
+nothing else.
 
 `<name>` is the model's name in the profile and in the controller's
 host records: 1 to 24 of `[a-z0-9-]`, not starting with `-`. A model

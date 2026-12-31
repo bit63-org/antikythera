@@ -17,7 +17,10 @@
 #                its dm-verity root and the AKCI container
 #   hull-storage the BlueField-2 storage host's UKI (hull plus the storage
 #                VM image), with AK_HOST_STORAGE_VM
-#   installer    a kvm host's installer UKI, with AK_CARDLESS_HOSTS
+#   installer-<model>  a kvm host's installer UKI, with AK_CARDLESS_HOSTS,
+#                one per kvm model in models/ (hull.conf `profile kvm`):
+#                its command line carries models/<model>/installer.args,
+#                which name the model's helm disk
 #
 # A kind whose option the profile turns off is left out and the manifest
 # says so (Requirement 1.3). The last three hold images the sign stage
@@ -147,6 +150,15 @@ builds() { wanted "$1" && [[ -z "${left_out[$1]:-}" ]]; }
 if builds installer && ! builds helm-guest; then fail "--skip helm-guest needs --skip installer"; fi
 if builds hull-storage && ! builds storage-vm; then fail "--skip storage-vm needs --skip hull-storage"; fi
 if builds installer && ! wanted hull; then fail "--skip hull needs --skip installer"; fi
+# One installer per kvm model (host-model-profiles task 14): each kvm
+# model's models/<name>/installer.args, checked now rather than after
+# the build, and kept for assemble.sh in parts/installer-args/.
+if builds installer; then
+    rm -rf "${work}/installer-args"
+    installer_models="$(python3 -I "${here}/installer_models.py" "${repo}/models" "${work}/installer-args")" ||
+        fail "models/: see release/installer_models.py"
+    say "installers for: $(paste -sd ' ' <<<"${installer_models}")"
+fi
 
 export SOURCE_DATE_EPOCH="${epoch}"
 KBUILD_BUILD_TIMESTAMP="$(date -u -d "@${epoch}" '+%a %b %e %H:%M:%S UTC %Y')"
@@ -408,10 +420,19 @@ done
 [[ -n "${ch}" ]] && install -m 0755 "${ch}" "${parts}/cloud-hypervisor"
 printf '%s\n' "${epoch}" >"${parts}/epoch"
 builds hull-storage && touch "${parts}/want-hull-storage"
-builds installer && touch "${parts}/want-installer"
+if builds installer; then
+    cp -r "${work}/installer-args" "${parts}/installer-args"
+    touch "${parts}/want-installer"
+fi
 builds card && touch "${parts}/want-card"
 "${here}/assemble.sh" --build "${out}" --out "${out}/assembled"
-for e in hull-storage:hull:hull-storage.efi installer:installer:installer.efi card:card:card.img; do
+assembled=(hull-storage:hull:hull-storage.efi card:card:card.img)
+if [[ -d "${parts}/installer-args" ]]; then
+    for a in "${parts}"/installer-args/*.args; do
+        assembled+=("installer-$(basename "${a}" .args):installer:installer.efi")
+    done
+fi
+for e in "${assembled[@]}"; do
     IFS=: read -r name kind file <<<"${e}"
     f="${out}/assembled/${name}/${file}"
     [[ -f "${f}" ]] || continue

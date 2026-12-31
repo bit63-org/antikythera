@@ -24,10 +24,13 @@
 #   initramfs.cpio            what is built in (reproducible, mkcpio.py)
 #
 # Usage: hull/build-helm-guest.sh --bin-dir DIR --etc DIR --linux SRC --out DIR
-#            [--init-extra FILE] [--image-version N] [--signing-key-id N]
-#            [--sysroot DIR] [-j N]
+#            [--init-extra FILE] [--extra-bin FILE]... [--image-version N]
+#            [--signing-key-id N] [--sysroot DIR] [-j N]
 #   --bin-dir   the build tree's src/ (ak-card-init, ak-helm, ak-image-pack)
 #   --linux     a Linux source tree for harbor/kernel/build.sh
+#   --extra-bin another program in /usr/bin, with its libraries: harbor's
+#               fault agent (src/harbor/card_agent.hpp), which only a test
+#               image carries and an --init-extra service line starts
 #
 # The kernel build takes several minutes; the image is the kernel, so
 # every change to the initramfs rebuilds it.
@@ -50,6 +53,7 @@ etc=""
 linux=""
 out=""
 init_extra=""
+extra_bins=()
 image_version=1
 signing_key_id=1
 jobs="$(nproc)"
@@ -63,6 +67,7 @@ while [[ $# -gt 0 ]]; do
         --linux) linux="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
         --init-extra) init_extra="$2"; shift 2 ;;
+        --extra-bin) extra_bins+=("$2"); shift 2 ;;
         --image-version) image_version="$2"; shift 2 ;;
         --signing-key-id) signing_key_id="$2"; shift 2 ;;
         --sysroot) sysroot="$2"; shift 2 ;;
@@ -89,6 +94,10 @@ mkdir -p "${root}"/{proc,sys,dev,run,tmp,etc/ak-card,var/lib,usr/bin}
 # --- 1. the root ------------------------------------------------------------
 install_bin "${bin_dir}/ak-card-init" /init
 install_bin "${bin_dir}/ak-helm" /usr/bin/ak-helm
+for b in "${extra_bins[@]+"${extra_bins[@]}"}"; do
+    [[ -f "${b}" ]] || die "--extra-bin: no such file: ${b}"
+    install_bin "${b}" "/usr/bin/$(basename "${b}")"
+done
 cat "${hull_dir}/helm-guest-init.conf" ${init_extra:+"${init_extra}"} >"${root}/etc/ak-card/init.conf"
 cp -r "${etc}" "${root}/etc/ak"
 for forbidden in bin/sh bin/bash usr/bin/sh usr/bin/bash bin/busybox usr/bin/busybox \

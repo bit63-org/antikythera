@@ -2213,6 +2213,18 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
                               .control_serial = std::string{args[2]},
                               .data_serial = split ? std::string{args[3]} : std::string{}}};
     }
+    if (verb == "service-vm-layout") {
+        if (args.size() != 2) {
+            return std::unexpected("service-vm-layout: want GENERATION FILE");
+        }
+        auto generation = number<std::uint64_t>(args[0], "service-vm-layout generation");
+        if (!generation || *generation == 0) {
+            return std::unexpected(generation ? "service-vm-layout: generation must be non-zero"
+                                              : generation.error());
+        }
+        return std::optional<Action>{
+            SendServiceVmLayout{.generation = *generation, .path = std::string{args[1]}}};
+    }
     if (verb == "host-power") {
         const bool force = args.size() == 2 && args[1] == "force";
         if (args.empty() || args.size() > 2 || (args.size() == 2 && !force)) {
@@ -3027,6 +3039,29 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                 }
                 proto::set_card_placement_signature(*frame, *sig);
                 return send(proto::RecordType::card_placement, *frame);
+            } else if constexpr (std::is_same_v<T, SendServiceVmLayout>) {
+                std::ifstream in{a.path, std::ios::binary};
+                if (!in) {
+                    return std::unexpected("service-vm-layout: cannot read " + a.path);
+                }
+                std::ostringstream lines;
+                lines << in.rdbuf();
+                auto frame = proto::encode_service_vm_layout(
+                    proto::ServiceVmLayout{.key_id = _options.key_id,
+                                           .server_id = _options.server_id,
+                                           .generation = a.generation,
+                                           .layout = lines.str(),
+                                           .signature = {}});
+                if (!frame) {
+                    return std::unexpected("service-vm-layout: " + a.path + ": " +
+                                           proto::to_string(frame.error()));
+                }
+                auto sig = _signer.sign(proto::service_vm_layout_signed_bytes(*frame));
+                if (!sig) {
+                    return std::unexpected("service-vm-layout: could not sign the record");
+                }
+                proto::set_service_vm_layout_signature(*frame, *sig);
+                return send(proto::RecordType::service_vm_layout, *frame);
             } else if constexpr (std::is_same_v<T, SendHostPower>) {
                 // In the command sequence: helm claims it like an envelope.
                 const auto seq = _next_seq;
@@ -3118,7 +3153,20 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                         [](const proto::Report&) { return false; },
                         std::min(deadline, tls::Clock::now() + std::chrono::milliseconds{250}));
                     if (!r) {
-                        return std::unexpected("wait-file: " + r.error());
+                        // helm reconnects whenever its certificate is
+                        // renewed (on PROVISIONED, task 13e), which can
+                        // fall in any wait: take it back and keep waiting.
+                        if (_listener == nullptr) {
+                            return std::unexpected("wait-file: " + r.error());
+                        }
+                        _stream.reset();
+                        if (auto ok = accept(*_listener); !ok) {
+                            return std::unexpected("wait-file: after " + r.error() + ": " +
+                                                   ok.error());
+                        }
+                        if (_options.on_reconnect) {
+                            _options.on_reconnect(a.path);
+                        }
                     }
                 }
                 return {};

@@ -176,6 +176,13 @@
 //                        cards by serial; helm keeps it and applies it at
 //                        the card's next boot (bluefield2-control-card
 //                        Requirement 8.2, task 12). No outcome comes back
+//   service-vm-layout GENERATION FILE
+//                        a signed service_vm_layout (link record 36): FILE's
+//                        `service-vm` lines, read when the line runs, at
+//                        GENERATION for this server; helm keeps the newest
+//                        and writes it into the next host boot's frame
+//                        (hull-host-agent Requirement 12.5, task 13e). No
+//                        outcome comes back
 //   decommission SEQ     the signed decommission (server-provisioning
 //                        Requirement 5): helm sanitizes, reports and forgets
 //                        its identity
@@ -190,7 +197,9 @@
 //                        the lines between)
 //   sleep MS             keeps the link served for MS milliseconds
 //   wait-file PATH       keeps the link served until PATH exists (a harbor
-//                        scenario's go-ahead), within the timeout
+//                        scenario's go-ahead), within the timeout; with a
+//                        listener, takes helm back if it drops the link
+//                        meanwhile (a renewed certificate reconnects it)
 //   wait KIND            wait for a report of KIND (inventory, command_outcome,
 //                        pool_state, vm_exited, map_applied, host_fault,
 //                        group_usage, replica_status, volume_fault,
@@ -215,6 +224,7 @@
 
 #include "helm/mailbox.hpp"
 #include "proto/card_placement.hpp"
+#include "proto/service_vm_layout.hpp"
 #include "proto/boot_image.hpp"
 #include "proto/host_lifecycle.hpp"
 #include "proto/power_policy.hpp"
@@ -395,6 +405,10 @@ struct SendCardPlacement {
     std::string control_serial;
     std::string data_serial;  // empty unless split
 };
+struct SendServiceVmLayout {
+    std::uint64_t generation{0};
+    std::string path;  // the lines, read when the action runs
+};
 struct SendHostPower {
     proto::HostPowerAction action{proto::HostPowerAction::on};
     bool force{false};
@@ -425,7 +439,7 @@ using Action =
                  SendGroupMembers, SendInstanceMetadata, SendSecurityPolicy, SendEdgeMapping,
                  IssueCredential, IssueRoleCertificate, SendRevocations, SendFrameNotice,
                  SendBootImage, SendPowerPolicy, SendDecommission, SendHostPower, SendCardPlacement,
-                 ExpectOutcome, WaitReport, SleepFor, WaitFile, WaitReconnect>;
+                 SendServiceVmLayout, ExpectOutcome, WaitReport, SleepFor, WaitFile, WaitReconnect>;
 
 // One script line: an action, nothing (blank or comment), or a message
 // saying what is wrong with it.
@@ -452,6 +466,9 @@ struct ControllerOptions {
     std::chrono::milliseconds timeout{std::chrono::seconds{30}};
     // Called with every report as it arrives (e.g. to print it).
     std::function<void(const proto::Report&)> on_report;
+    // Called when wait-file took helm back after it dropped the link (a
+    // renewed certificate reconnects it), with the file being waited for.
+    std::function<void(const std::string&)> on_reconnect;
 };
 
 class TestController {

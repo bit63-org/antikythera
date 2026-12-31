@@ -4,7 +4,7 @@
 
 # Enable arm64 as a foreign dpkg architecture on an Ubuntu 24.04 amd64 host
 # and install the GCC 14 aarch64 cross compiler plus the arm64 builds of
-# the libraries antikythera links (OpenSSL, Boost.Test). Used by the arm64
+# the libraries antikythera links (OpenSSL, Boost.Test, json-c). Used by the arm64
 # cross-build workflow; runnable in a cloud thread the same way.
 #
 # archive.ubuntu.com and its mirrors carry amd64 and i386 only; arm64 lives
@@ -45,6 +45,10 @@ packages=(
   # mke2fs's libraries, for the arm64 BlueField-2 card's installer
   # (harbor/bf2/fetch-arm64-tools.sh fetches mke2fs itself).
   libext2fs2t64:arm64 libcom-err2:arm64 libblkid1:arm64 libuuid1:arm64
+  # libvfio-user cross-built for the card's data role (ak-oar-net,
+  # ak-oar-blk): .github/scripts/build-libvfio-user.sh --cross aarch64.
+  # Its meson.build wants cmocka even with the tests off.
+  meson pkg-config libjson-c-dev:arm64 libcmocka-dev:arm64
 )
 
 # Without a bound, a stalled mirror connection hangs apt until the job's

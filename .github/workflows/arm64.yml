@@ -32,6 +32,8 @@ on:
       - "vcpkg-configuration.json"
       - ".github/workflows/arm64.yml"
       - ".github/scripts/arm64-multiarch.sh"
+      - ".github/scripts/build-libvfio-user.sh"
+      - "vcpkg-overlays/libvfio-user/**"
       - "card/**"
       - "src/card/**"
   push:
@@ -88,13 +90,18 @@ jobs:
           namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
           region: ${{ vars.OCI_CI_REGION }}
 
+      # The card's data role (ak-oar-net, ak-oar-blk) links libvfio-user:
+      # the overlay port's commit and patches, cross-built (seconds).
+      - name: Cross-build libvfio-user
+        run: .github/scripts/build-libvfio-user.sh "$RUNNER_TEMP/libvfio-user" --cross aarch64
+
       - name: Configure
         run: |
           cmake -S . -B build-arm64 \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/aarch64-linux-gnu.cmake \
             -DAK_COMPILER_LAUNCHER=${{ steps.oci.outputs.launcher || 'none' }} \
-            -DAK_VFIO_USER=OFF
+            -DAK_VFIO_USER=ON -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user"
 
       - name: Build
         run: cmake --build build-arm64 --parallel "$(nproc)"

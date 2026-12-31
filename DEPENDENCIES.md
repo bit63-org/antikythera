@@ -79,7 +79,11 @@ build also works against system packages. See
   `vfu_storage_test` (or its notify cases).
   CI builds it the same way, without vcpkg, in `.github/workflows/vfio-user.yml`
   (`.github/scripts/build-libvfio-user.sh`). Pulls in `json-c`, plus `cmocka`, which upstream's
-  meson build requires unconditionally.
+  meson build requires unconditionally. The BlueField-2 card links it
+  too (its ak-oar-net and ak-oar-blk): `build-libvfio-user.sh --cross
+  aarch64` cross-builds the same commit and patches against the arm64
+  json-c and cmocka of `.github/scripts/arm64-multiarch.sh`, for the
+  arm64 CI job and the release's card image (`release/build-images.sh`).
 - **Notes**: detected through `libvfio-user.pc`. Upstream v0.8 installs no
   `.pc` file, so the overlay port generates one (json-c under `Requires:`,
   since the library is static); a plain upstream `meson install` is found by

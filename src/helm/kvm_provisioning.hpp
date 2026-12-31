@@ -50,13 +50,16 @@
 // itself thread-safe.
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
 #include "helm/boot_state.hpp"
 #include "helm/ethernet_mailbox.hpp"
+#include "helm/frame_link.hpp"
 #include "helm/mailbox.hpp"
 #include "helm/sealed_store.hpp"
 #include "helm/service_vm_layout_keeper.hpp"
@@ -121,6 +124,45 @@ private:
     std::array<std::byte, 32> _sha256{};
     std::optional<BootStateFailure> _failure;
     KvmProvisionerStats _stats;
+};
+
+// UnenrolledMailbox: hull's mailbox while helm enrolls (task 13e). On
+// `kvm` hull asks for its frame as soon as it has promoted this guest, but
+// an unenrolled helm first enrolls with kythira metal, which can take
+// minutes (or wait for an operator), and only then builds its daemon and
+// the mailbox KvmProvisioner feeds. Meanwhile this mailbox, on its own
+// connection, answers every provision_request "unprovisioned", so hull
+// runs with server ID 0 (no command, no service VM, no tenant) and asks
+// again every few seconds, and sends helm's heartbeat, so the helm
+// supervisor does not fence a guest that is only enrolling. Every slot
+// hull sends is dropped: a hull with no server ID sends only its own
+// events, and they say nothing helm needs before it is enrolled.
+//
+// The owner closes the connection once enrolled. The daemon's mailbox is a
+// new connection, on which hull starts its transfer over (HelmFrameFetch)
+// and is given the frame: the late frame of Requirement 12.4, with no
+// reboot.
+//
+// step() runs on one thread: the owner's while it enrolls.
+class UnenrolledMailbox {
+public:
+    // `link` outlives the mailbox. `clock` stands in for the steady clock
+    // in tests.
+    explicit UnenrolledMailbox(
+        FrameLink& link, std::chrono::milliseconds heartbeat = EthernetMailbox::default_heartbeat,
+        std::function<EthernetMailbox::Clock::time_point()> clock = {});
+
+    // Handles what hull sent and sends a heartbeat when one is due.
+    auto step() -> void;
+
+    [[nodiscard]] auto fd() const noexcept -> int { return _mailbox.fd(); }
+    [[nodiscard]] auto stats() const -> EthernetMailboxStats { return _mailbox.stats(); }
+    // Slots hull sent that were dropped.
+    [[nodiscard]] auto dropped() const noexcept -> std::uint64_t { return _dropped; }
+
+private:
+    std::uint64_t _dropped{0};
+    EthernetMailbox _mailbox;
 };
 
 }  // namespace ak::helm

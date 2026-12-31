@@ -514,6 +514,10 @@ auto run(const helm::HelmConfig& cfg) -> int {
     if (const auto v = service_layouts.load();
         v != helm::PolicyVerdict::kept && v != helm::PolicyVerdict::none) {
         std::println(stderr, "{}: stored service VM layout: {}", log_name, helm::to_string(v));
+    } else if (const auto& kept = service_layouts.current()) {
+        // What the next host boot's frame carries (harbor's case 13e reads it).
+        std::println(stderr, "{}: stored service VM layout: generation {}, {} byte(s)", log_name,
+                     kept->generation, kept->layout.size());
     }
     daemon_config.service_layouts = &service_layouts;
 #endif
@@ -770,6 +774,40 @@ auto run(const helm::HelmConfig& cfg) -> int {
                 return helm::https_post(*anonymous, cfg.enroll_host, cfg.enroll_port, path, body,
                                         enroll_timeout);
             }};
+#if AK_CARDLESS_HOSTS
+        // kvm (hull-host-agent task 13e): hull asks this guest for its
+        // frame as soon as it is promoted, and the daemon's mailbox opens
+        // only once helm is enrolled. Until then hull is told
+        // "unprovisioned" on a connection of its own, with helm's
+        // heartbeat, and the connection closes when helm is enrolled (the
+        // link goes before the thread that uses it is joined).
+        std::unique_ptr<helm::RedialLink> unenrolled_link;
+        std::jthread unenrolled_runner;
+        if (cfg.mailbox_vsock && !enrollment.enrolled()) {
+            const auto port = *cfg.mailbox_vsock;
+            unenrolled_link = std::make_unique<helm::RedialLink>(
+                [port] { return helm::VsockLink::connect_vsock(helm::vsock_host_cid, port); });
+            std::println(stderr, "{}: mailbox: vsock port {}: unprovisioned until enrolled",
+                         log_name, port);
+            unenrolled_runner = std::jthread{[&unenrolled_link](const std::stop_token& st) {
+                helm::UnenrolledMailbox mb{*unenrolled_link};
+                std::uint64_t told = 0;
+                constexpr int tick_ms = 20;
+                while (!st.stop_requested()) {
+                    pollfd p{.fd = mb.fd(), .events = POLLIN, .revents = 0};
+                    (void)::poll(&p, 1, tick_ms);
+                    mb.step();
+                    if (const auto n = mb.stats().provision_unprovisioned; n != told) {
+                        if (told == 0) {
+                            std::println(stderr, "{}: mailbox: told hull it is unprovisioned",
+                                         log_name);
+                        }
+                        told = n;
+                    }
+                }
+            }};
+        }
+#endif
         auto delay = std::chrono::seconds{5};
         while (true) {
             const bool was_enrolled = enrollment.enrolled();
@@ -788,6 +826,15 @@ auto run(const helm::HelmConfig& cfg) -> int {
             }
             delay = std::min(delay * 2, std::chrono::seconds{300});
         }
+#if AK_CARDLESS_HOSTS
+        if (unenrolled_runner.joinable()) {
+            unenrolled_runner.request_stop();
+            unenrolled_runner.join();
+            unenrolled_link.reset();
+            std::println(stderr, "{}: mailbox: enrolled; hull asks the daemon's mailbox again",
+                         log_name);
+        }
+#endif
     } else if (enrollment.state() == helm::EnrollmentState::unenrolled) {
         if (!enrollment.apply(helm::EnrollmentEvent::begin) ||
             !enrollment.apply(helm::EnrollmentEvent::complete, cfg.server_id)) {

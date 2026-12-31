@@ -92,4 +92,20 @@ auto KvmProvisioner::on_provisioned(const mailbox::Provisioned& p) -> Provisione
     return ProvisionedVerdict::matched;
 }
 
+UnenrolledMailbox::UnenrolledMailbox(FrameLink& link, std::chrono::milliseconds heartbeat,
+                                     std::function<EthernetMailbox::Clock::time_point()> clock)
+    : _mailbox{link, 0,
+               [this](HostSlotKind /*kind*/, const mailbox::Slot& /*slot*/) { ++_dropped; },
+               EthernetMailbox::default_resend, std::move(clock)} {
+    // As the daemon's mailbox on kvm: hull's hello names the epoch.
+    _mailbox.follow_hello_epoch();
+    _mailbox.set_unprovisioned(true);
+    _mailbox.enable_heartbeat(heartbeat);
+}
+
+auto UnenrolledMailbox::step() -> void {
+    _mailbox.pump();
+    _mailbox.tick();
+}
+
 }  // namespace ak::helm

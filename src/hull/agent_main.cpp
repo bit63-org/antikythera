@@ -149,6 +149,7 @@
 #if AK_DIRECT_DRIVES
 #include "hull/direct_drives.hpp"
 #endif
+#include "hull/drive_notes.hpp"
 #include "hull/drive_sanitize.hpp"
 #include "hull/signature_verifier.hpp"
 #include "hull/vfio_mailbox.hpp"
@@ -1016,9 +1017,14 @@ auto take_helm_frame(const Options& opt, const KvmConfig& kvm, std::span<const s
 }
 #endif  // AK_CARDLESS_HOSTS
 
-// Sends every queued event (after the responses they follow).
-auto flush(VmSupervisor& sup, MailboxClient& client) -> void {
+// Sends every queued event (after the responses they follow), and prints
+// the direct drives' lines.
+auto flush(VmSupervisor& sup, MailboxClient& client, DriveNotes& notes) -> void {
     for (const auto& e : sup.take_events()) {
+        if (auto line = notes.note(e)) {
+            std::printf("hull-agent: %s\n", line->c_str());
+            std::fflush(stdout);
+        }
         (void)client.send_event(e);
     }
 }
@@ -1145,6 +1151,7 @@ auto main(int argc, char** argv) -> int {
     SysfsFunctionResetter resetter{opt.sysfs};
     VmSupervisor supervisor{allocator, launcher, resetter, inventory, opt.payload};
     AgentHandler handler{supervisor};
+    DriveNotes drive_notes;
 #if AK_DIRECT_DRIVES
     const auto direct = make_direct_drives(inventory, opt);
     if (direct) {
@@ -1232,7 +1239,7 @@ auto main(int argc, char** argv) -> int {
     // a tenant's data on it (storage-vm-nvme Requirement 20.3).
     if (direct) {
         direct->drives->start();
-        flush(supervisor, client);
+        flush(supervisor, client, drive_notes);
     }
 #endif
 
@@ -1274,7 +1281,7 @@ auto main(int argc, char** argv) -> int {
         }
         // The doorbell is the truth; a lost or merged interrupt only delays.
         while (client.service()) {
-            flush(supervisor, client);
+            flush(supervisor, client, drive_notes);
         }
         supervisor.poll_exits();
         supervisor.poll_detaches();
@@ -1298,6 +1305,6 @@ auto main(int argc, char** argv) -> int {
             }
         }
 #endif
-        flush(supervisor, client);
+        flush(supervisor, client, drive_notes);
     }
 }

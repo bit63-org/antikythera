@@ -13,11 +13,15 @@
 # (storage-vm-nvme task 12, `harbor/kvm.sh latency`): a tenant on a volume
 # the storage VM serves, timed with completions through the relay and
 # then through the notify device; the job summary has the table.
-# The service-vms job is a storage host's case (hull-host-agent task 12f):
-# hull boots kythira's real khold and S3 service VM images, built here by
-# kythira's images/uki/build.sh with this run's keys, from the kythira
-# commit of a Metal Module run whose build job kept the node binaries
-# (service-vm-nodes); see harbor/kvm.sh's service VM case.
+# The service-vms job is a storage host's case (hull-host-agent tasks 12f
+# and 13e): a host with `server-id mailbox` whose helm is not enrolled
+# runs unprovisioned, enrolls with harbor's stand-in for kythira metal and
+# gives hull its frame with no reboot; after a helm crash and a power cut
+# hull boots kythira's real khold and S3 service VM images from the layout
+# helm kept. The images are built here by kythira's images/uki/build.sh
+# with this run's keys, from the kythira commit of a Metal Module run
+# whose build job kept the node binaries (service-vm-nodes); see
+# harbor/kvm.sh's service VM case.
 #
 # Needs nested KVM, so a harbor host as a self-hosted runner labelled
 # `harbor` (harbor-virt-on-virt task 9); skipped until the repository
@@ -31,6 +35,7 @@ on:
       - "harbor/kvm.sh"
       - "harbor/kernel/**"
       - "harbor/akpv_frame.py"
+      - "harbor/enroll_endpoint.py"
       - "src/harbor/test_controller.*"
       - "src/khold/**"
       - "hull/**"
@@ -313,7 +318,8 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=Release \
             -DAK_COMPILER_LAUNCHER=none -DAK_VFIO_USER=OFF -DAK_TESTS=OFF "${keys[@]}"
           cmake --build build --parallel "$AK_JOBS" --target hull-init hull-agent \
-            ak-host-install ak-card-init ak-helm ak-image-pack ak-khold ak-test-controller
+            ak-host-install ak-card-init ak-helm ak-image-pack ak-khold ak-test-controller \
+            ak-harbor-enroll ak-harbor-card-agent
 
       - name: Images
         run: |

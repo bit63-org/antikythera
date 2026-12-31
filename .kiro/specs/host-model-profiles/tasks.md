@@ -137,3 +137,58 @@ kythira `.kiro/specs/image-release-pipeline/` and metal-host-lifecycle.
     ak-test-controller `boot-image ... FILE [PROFILE]`.
   - The kvm cases stay baked until hull task 13 gives a kvm host a way
     to receive a profile.
+
+## Open before a real fleet release
+
+Found building kythira's image-release-pipeline task 1
+(`release/build-images.sh`, docs/release-images.md). That script builds
+every kind for the test fleet only and refuses any other fleet until
+11-13 land; 14 and 15 are smaller.
+
+- [ ] 11. helm's identity from outside the image. Both the helm guest
+  image (`hull/build-helm-guest.sh --etc`) and the card image
+  (`card/build-image.sh --helm-conf`) bake a `helm.conf` whose
+  `server-id` is a required number, with the host's certificate paths
+  and its controller's address, so neither image is one per fleet.
+  Needs: split `helm.conf` into the fleet's lines (controller name and
+  address, CA, controller and image keys, enroll endpoint: these can
+  come from the fleet profile, which needs keys for them, and be baked)
+  and the host's (server ID), and a measured source for the host's.
+  kvm: hull already holds the frame's server ID (partition mode) and
+  could hand it to every helm guest beside `helm.conf.d/model.conf`;
+  in mailbox mode hull learns it from helm, so helm needs it first,
+  from its helm disk (written at install or at enrollment). Card: from
+  `ak-provisioning` or from the enrolled certificate. The fleet
+  profile (kythira `releases/fleet_profile.py`) gains the fleet's helm
+  values: today the test fleet stands its boot CA in for the
+  controller CA.
+- [ ] 12. Huge pages on a release hull. `hugepages=N` and `isolcpus=`
+  are per machine and a release hull's command line has neither (the
+  stub ignores the loader's), and hull-init reserves no 1 GiB pages at
+  runtime, so a release hull cannot give a tenant, helm guest or
+  storage VM memory. Needs: hull-init reserving pages (and isolating
+  cores, or hull-agent pinning without `isolcpus=`) from the model
+  profile's hull section, before any VM starts.
+- [ ] 13. Images that hold signed images, signed in order. The kvm
+  installer holds hull.efi and the helm guest's and storage VM's
+  signed descriptors, the BlueField-2 hull-storage UKI holds the
+  storage VM's descriptor, the card container holds two UKIs. The
+  build stage makes them from unsigned parts (`release/assemble.sh`);
+  kythira's sign stage must sign the inner images first, run
+  `release/assemble.sh --signed` in the release builder, then
+  Secure Boot sign and pack what it makes (kythira image-release-
+  pipeline task 7). Also: `hull/build-installer.sh` archives each
+  staged file with the time it was copied; `release/assemble.sh`
+  clamps them to `SOURCE_DATE_EPOCH` and rebuilds the archive and UKI
+  itself until `build-installer.sh` does (a `hull/` change, so it
+  waits for a PR that runs harbor anyway).
+- [ ] 14. The kvm installer per model: its UKI command line carries
+  ak-host-install's `--disk` (and `--check-device`), which name one
+  model's helm disk. Needs: those arguments in `models/<name>/`
+  (or the profile), one installer per model per release, as the card
+  installer already is. The test fleet uses harbor's
+  (`release/test-fleet/installer.args`).
+- [ ] 15. The card's data roles in a release: `release/build-images.sh`
+  cross-builds the card with `AK_VFIO_USER=OFF`, as the arm64 CI job
+  does, so the card image carries helm alone (no ak-oar-net or
+  ak-oar-blk) until those build for arm64 there.

@@ -1,0 +1,108 @@
+# Release images
+
+`release/build-images.sh` builds every antikythera image of a release,
+unsigned, for one fleet: kythira's release workflow
+(`.github/workflows/image-release.yml`, spec
+`.kiro/specs/image-release-pipeline/` in kythira) runs it on two runner
+pools beside kythira's own `releases/build-images.sh`, compares the
+bytes, then signs and publishes. This is that spec's task 1.
+
+```
+release/build-images.sh --profile RESOLVED_JSON --epoch SOURCE_DATE_EPOCH \
+    --linux LINUX_TREE --out OUT [--deps DIR] [-j N]
+```
+
+`--profile` is kythira's `releases/fleet_profile.py resolve` output. The
+script reads the fleet's image keys (`AK_HELM_IMAGE_KEYS`), controller
+keys (`AK_HULL_CONTROLLER_KEYS`), storage CA (`AK_STORAGE_CA_FILE`),
+signing key ID and the two host options (`cardless-hosts`,
+`host-storage-vm`) from it (`release/profile_values.py`), and configures
+both build trees from `configs/release_defconfig` with
+`AK_BAKED_HOST_CONFIG=OFF`.
+
+## What it builds
+
+| Image | File in OUT | Kind | Needs | Predicted PCR |
+|---|---|---|---|---|
+| hull | `hull/hull.efi` | `hull` | always | 11 |
+| helm guest | `helm-guest/helm-guest.raw` | `helm-guest` | cardless-hosts | 13 (its SHA-256) |
+| storage VM | `storage-vm/storage-vm.raw` | `storage-vm` | host-storage-vm | 13 (its SHA-256) |
+| card UKIs, root | `card/uki-{a,b}.efi`, `card/root.img` | parts of `card` | always | 11 |
+| card | `assembled/card/card.img` | `card` | always | |
+| hull-storage | `assembled/hull-storage/hull-storage.efi` | `hull` | host-storage-vm | 11 |
+| kvm installer | `assembled/installer/installer.efi` | (boot layer) | cardless-hosts | 11 |
+
+A kind whose option the profile turns off is left out, and
+`build-manifest.json`'s `left-out` says why. The manifest has, per
+image, its kind, file, size, SHA-256 and predicted PCR, in kythira's
+manifest format (format 1), plus the commit, options and toolchain.
+
+The hull image is the release form of `hull/build-image.sh`: no
+`hull.conf`, nothing per model or per host, a tree with
+`AK_BAKED_HOST_CONFIG=OFF`. It is built `--unsigned` because the sign
+stage signs it, so the script passes the release form's arguments
+itself rather than `--release`, which refuses `--unsigned`. Tenants boot
+rust-hypervisor-firmware, and with `host-storage-vm` on, hull carries
+the patched Cloud Hypervisor storage VMs need. Downloads are pinned by
+SHA-256 in `release/pins`; SPDK, libvfio-user and the patched Cloud
+Hypervisor come from their pinned commits and patches.
+
+## Nested images
+
+The installer, the hull-storage UKI and the card container hold images
+the sign stage signs (hull.efi, the helm guest's and storage VM's
+descriptors, the card's UKIs). The build makes them from the unsigned
+parts with `release/assemble.sh`, so both pools build and compare them,
+and lists them under `assemble`. The sign stage must sign the inner
+images first, then run, in the same release builder,
+
+```
+release/assemble.sh --build OUT --signed SIGNED_DIR --out ASSEMBLED \
+    [--service-vm khold|s3_storage IMAGE DESCRIPTOR]...
+```
+
+and sign and pack what it makes. `OUT/parts/` holds what that needs
+besides the signed files (hull's binaries, the kernels, the firmware,
+Cloud Hypervisor, ak-card-pack), so the sign stage needs no build tree.
+CI runs `assemble.sh` a second time over the same parts and checks the
+bytes match (`release/check_assembly.py`).
+
+`hull/build-installer.sh` keeps each staged file's copy time in its
+archive, so `assemble.sh` clamps the staged root to `SOURCE_DATE_EPOCH`
+and makes the archive and UKI again itself. Moving that clamp into
+`build-installer.sh` is a change under `hull/`, which starts harbor
+runs, so it waits for one that does.
+
+## The test fleet only
+
+The script refuses every fleet but `test`. The helm guest's and the
+card's `helm.conf` name one host: a required numeric `server-id`, the
+host's certificate paths and its controller. The test fleet builds them
+with the stand-in host in `release/test-fleet/` (harbor's server 7);
+`ak-helm --check` parses both before they go in.
+
+## Open before a real fleet
+
+Recorded as host-model-profiles tasks 11-15
+(`.kiro/specs/host-model-profiles/tasks.md`):
+
+- helm's identity from outside the image (task 11), and the fleet's
+  helm values (controller, controller CA, enroll endpoint) in the fleet
+  profile: the test fleet stands its boot CA in for the controller CA;
+- huge pages and isolated cores on a release hull (task 12): its
+  command line has no `hugepages=N`, and hull-init reserves none;
+- the sign stage assembling the nested images from signed parts (task
+  13, kythira image-release-pipeline task 7);
+- the kvm installer per model (task 14): its `--disk` argument names a
+  model's helm disk (`release/test-fleet/installer.args`);
+- the card's data roles (task 15): the card is cross-built with
+  `AK_VFIO_USER=OFF`, so it carries helm alone.
+
+## CI
+
+`.github/workflows/release-images.yml` runs the script on the test
+fleet, with keys made for that run (kythira's `fleet_profile.py
+make-run-keys`), on pull requests that change `release/`, weekly and by
+hand, and puts the manifest in the job summary. Packages are in
+`release/packages.txt`; the card also needs the arm64 multiarch
+libraries of `.github/scripts/arm64-multiarch.sh`.

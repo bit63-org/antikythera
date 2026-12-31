@@ -296,6 +296,73 @@ whose ports are fixed needs none.
 - Outside `--release`, a `--hull-conf` for a tree built with the option
   OFF is refused: that hull-init would ignore the file.
 
+## Huge pages and guest cores (Requirement 7, task 12)
+
+A release hull's command line is fixed (`intel_iommu=on iommu.strict=1
+pci=noats hugepagesz=1G` and nothing per machine: the stub ignores the
+loader's under Secure Boot), so what `hugepages=N` and `isolcpus=` did
+moves into two hull section lines that hull-init applies at runtime,
+right after it has verified the profile and before anything starts a
+VM (`src/hull/host_reserve.hpp`):
+
+```
+hugepages <n>               exactly n 1 GiB pages, split evenly over the
+                            NUMA nodes with memory (lowest nodes take the
+                            remainder); fewer on any node stops the boot
+hugepages keep <GiB>        each node's free memory in whole GiB (plus
+                            pages already reserved) less <GiB>; what the
+                            kernel gives is the answer
+guest-cpus <cpulist>        the guest pool; every other online CPU is
+                            the host's
+```
+
+- Pages are reserved per node (`devices/system/node/node<N>/hugepages/
+  hugepages-1048576kB/nr_hugepages`), not through the global pool, so
+  the split is ours and the socket split's per-node page check
+  (hull-host-agent task 12d) sees what the profile meant. A kernel
+  without NUMA nodes uses the global pool and `/proc/meminfo`.
+- They are reserved first, while memory is least fragmented. 1 GiB
+  pages after boot need the kernel's contiguous allocator
+  (`CONFIG_CONTIG_ALLOC`); the hull kernel gets it from `COMPACTION` and
+  `CMA` (the option that selects `MEMORY_ISOLATION`; no CMA area is
+  reserved), and `check-config.py` requires it.
+- A count is a promise the model makes to the controller, so a host
+  that cannot meet it fails closed (a hardware or firmware fault to
+  surface, not a smaller host to hide). `keep` is for models whose
+  memory varies between hosts; it never fails for a shortfall.
+- `guest-cpus` replaces `isolcpus=` by confinement rather than
+  isolation: hull-init makes a `host` cgroup (cpuset = the host CPUs)
+  and moves itself into it, so the agent and each VMM (until it is
+  cloned into its VM's cgroup, whose cpuset is its guest CPUs) inherit
+  it; it writes the host CPUs' mask to the unbound workqueue cpumask and
+  `/proc/irq/default_smp_affinity`. The agent gets the list as
+  `--guest-cpus` and uses it where it read `devices/system/cpu/
+  isolated`. What this does not do that `isolcpus=` with `nohz_full=`
+  would: per-CPU kernel threads and the scheduler tick still run on
+  guest CPUs, and interrupts requested before hull-init (none of
+  hull's own; the kernel's timers and IPIs) keep their affinity. With
+  `isolcpus=domain` (the default flag) that was already so, apart from
+  load balancing, which no longer matters since every task on a guest
+  CPU is pinned there by its cgroup.
+- If the command line does isolate CPUs (development images), they must
+  be exactly the line's, or the boot stops: two sources for one pool
+  would disagree about which is the agent's.
+- The parser checks that every helm seat's, board's and storage VM's
+  CPU is a guest CPU; service VMs' CPUs come from the frame's layout
+  and the agent checks them against its pool as before.
+- `hull/build-image.sh --release` refuses `hugepages=` and `isolcpus=`
+  in `--cmdline-extra`. harbor's BlueField-2 hull-boot (the release-
+  style image) drops them from its command line and its two profiles
+  say `hugepages 2` and `guest-cpus 2-3` instead, so harbor tests the
+  runtime path; the kvm cases keep their baked `hull.conf` and command
+  line until they move to profiles.
+- Open: a kvm host that takes its frame from the helm guest (hull task
+  13c) reads `hull.conf` before that frame, so its profile, when kvm
+  moves to profiles, cannot size the pages its own helm guests need;
+  the baked path today has no such problem. That move (with task 11's
+  helm identity) decides whether the helm seats' pages come from a
+  first, image-wide reservation.
+
 ## What kythira needs (its own spec changes)
 
 - Release pipeline: one profile per listed model per release, signed in

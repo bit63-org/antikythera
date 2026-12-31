@@ -146,7 +146,7 @@ auto ensure_enrolled(Enrollment& enrollment, EnrollmentClient& client, std::uint
         result = std::unexpected(std::move(issued.error()));
     } else if (auto kept = write_certificate(certificate, *issued); !kept) {
         result = store_error(std::move(kept.error()));
-    } else if (auto done = enrollment.apply(EnrollmentEvent::complete, server_id); !done) {
+    } else if (auto done = enrollment.apply(EnrollmentEvent::complete, issued->server_id); !done) {
         result = state_error(done.error());
     } else {
         return {};

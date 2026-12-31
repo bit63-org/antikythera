@@ -141,7 +141,20 @@ auto EnrollmentClient::enroll(std::uint64_t server_id)
             .detail = challenge ? "begin answered without a credential"
                                 : std::string{"begin: "} + enroll::to_string(challenge.error())});
     }
-    return finish(server_id, enroll::finish_path, *challenge, false);
+    // Server ID 0: helm asked metal who it is (server-provisioning
+    // Requirement 2.5), and the challenge must say. A begin that named its
+    // server may hear only that same ID back.
+    if (server_id == 0 && challenge->host_id == 0) {
+        return std::unexpected(EnrollError{.failure = EnrollFailure::bad_reply,
+                                           .detail = "begin named no server for helm"});
+    }
+    if (server_id != 0 && challenge->host_id != 0 && challenge->host_id != server_id) {
+        return std::unexpected(EnrollError{
+            .failure = EnrollFailure::wrong_identity,
+            .detail = std::format("begin named server {}, not {}", challenge->host_id, server_id)});
+    }
+    return finish(server_id != 0 ? server_id : challenge->host_id, enroll::finish_path, *challenge,
+                  false);
 }
 
 auto EnrollmentClient::renew(std::uint64_t server_id)
@@ -223,6 +236,7 @@ auto EnrollmentClient::finish(std::uint64_t server_id, std::string_view path,
         return std::unexpected(
             EnrollError{.failure = EnrollFailure::wrong_identity, .detail = ok.error()});
     }
+    issued->server_id = server_id;
     return std::move(*issued);
 }
 

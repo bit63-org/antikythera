@@ -68,7 +68,9 @@ struct CertificateLifetime {
     -> std::expected<void, std::string>;
 
 // See above. On success the certificate is at `certificate` and, if helm
-// was not enrolled, it now is, under `server_id`.
+// was not enrolled, it now is, under `server_id`, or with `server_id` 0
+// under the ID kythira metal found it to be (server-provisioning
+// Requirement 2.5): enrollment.server_id() says which.
 [[nodiscard]] auto ensure_enrolled(Enrollment& enrollment, EnrollmentClient& client,
                                    std::uint64_t server_id,
                                    const std::filesystem::path& certificate)

@@ -74,6 +74,10 @@ public:
     EnrollmentClient(AttestationElement& element, EnrollPost post) noexcept
         : _element{&element}, _post{std::move(post)} {}
 
+    // Enrolls as `server_id`, or with 0 asks kythira metal which server
+    // this is (server-provisioning Requirement 2.5): metal finds the server
+    // its EK is registered to and names it in the challenge. Either way
+    // the certificate must name the ID, which Issued::server_id carries.
     [[nodiscard]] auto enroll(std::uint64_t server_id)
         -> std::expected<enroll::Issued, EnrollError>;
     [[nodiscard]] auto renew(std::uint64_t server_id) -> std::expected<enroll::Issued, EnrollError>;

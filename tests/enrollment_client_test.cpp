@@ -79,6 +79,8 @@ struct Endpoint {
     std::vector<std::string> bodies;
     tpm2::Bytes nonce = tpm2::Bytes(32, std::byte{0x6E});
     long valid_for = 3600;  // seconds, from a minute ago
+    // The server begin says helm is (kythira metal's lookup by EK); 0: none.
+    std::uint64_t found_host_id{0};
 
     auto post() -> helm::EnrollPost {
         return [this](std::string_view path,
@@ -100,12 +102,15 @@ struct Endpoint {
                 const auto cred =
                     tpm2::make_credential(*element->endorsement_key(), tpm2::name_of(*ak),
                                           tpm2::Bytes(32, std::byte{0x5A}));
-                return helm::EnrollReply{.status = 200,
-                                         .body = R"({"id_object":")" +
-                                                 enroll::base64_encode(cred->id_object) +
-                                                 R"(","encrypted_secret":")" +
-                                                 enroll::base64_encode(cred->encrypted_secret) +
-                                                 "\"," + nonce_json + pcrs + "}"};
+                return helm::EnrollReply{
+                    .status = 200,
+                    .body = R"({"id_object":")" + enroll::base64_encode(cred->id_object) +
+                            R"(","encrypted_secret":")" +
+                            enroll::base64_encode(cred->encrypted_secret) + "\"," + nonce_json +
+                            pcrs +
+                            (found_host_id == 0 ? std::string{}
+                                                : ",\"host_id\":" + std::to_string(found_host_id)) +
+                            "}"};
             }
             if (path == enroll::renew_begin_path) {
                 return helm::EnrollReply{.status = 200, .body = "{" + nonce_json + pcrs + "}"};
@@ -397,6 +402,66 @@ BOOST_AUTO_TEST_CASE(ensure_enrolled_takes_helm_from_unenrolled_to_enrolled) {
     BOOST_TEST(helm::ensure_enrolled(enrollment, client, server, cert).has_value());
     BOOST_TEST((enrollment.state() == helm::EnrollmentState::decommissioning));
     BOOST_TEST(ep.paths.size() == 2U);
+}
+
+// A fleet's shared image names no server (server-provisioning Requirement
+// 2.5): helm begins as server 0, metal's challenge names the server its EK
+// is registered to, and helm finishes, makes its CSR and checks the
+// certificate under that ID.
+BOOST_AUTO_TEST_CASE(helm_with_no_server_id_learns_it_from_the_challenge) {
+    auto se = element();
+    Endpoint ep;
+    ep.element = se.get();
+    ep.found_host_id = server;
+    helm::EnrollmentClient client{*se, ep.post()};
+    const auto issued = client.enroll(0);
+    BOOST_REQUIRE_MESSAGE(issued.has_value(),
+                          (issued ? std::string{} : std::string{issued.error().detail}));
+    BOOST_TEST(issued->server_id == server);
+    BOOST_TEST(ep.bodies[0].starts_with(R"({"host_id":0,)"));
+    BOOST_TEST(ep.bodies[1].starts_with(R"({"host_id":)" + std::to_string(server) + ","));
+    BOOST_TEST(helm::check_issued(issued->certificate, server, *se->tls_key()).has_value());
+
+    // A begin that names nobody leaves helm unenrolled.
+    ep.found_host_id = 0;
+    auto refused = client.enroll(0);
+    BOOST_REQUIRE(!refused.has_value());
+    BOOST_TEST((refused.error().failure == helm::EnrollFailure::bad_reply));
+
+    // Metal names a server whose certificate the CA does not issue for.
+    ep.found_host_id = server + 1;
+    refused = client.enroll(0);
+    BOOST_REQUIRE(!refused.has_value());
+    BOOST_TEST((refused.error().failure == helm::EnrollFailure::wrong_identity));
+
+    // helm configured with an ID hears another one back: refused before
+    // anything is finished.
+    ep.paths.clear();
+    refused = client.enroll(server);
+    BOOST_REQUIRE(!refused.has_value());
+    BOOST_TEST((refused.error().failure == helm::EnrollFailure::wrong_identity));
+    BOOST_TEST(ep.paths.size() == 1U);
+
+    // The same ID back is fine.
+    ep.found_host_id = server;
+    BOOST_TEST(client.enroll(server).has_value());
+}
+
+// ensure_enrolled with server 0 records the learned ID.
+BOOST_AUTO_TEST_CASE(ensure_enrolled_keeps_the_learned_server_id) {
+    const TempDir dir;
+    const auto cert = dir.path / "helm.crt";
+    auto se = element();
+    Endpoint ep;
+    ep.element = se.get();
+    ep.found_host_id = server;
+    helm::EnrollmentClient client{*se, ep.post()};
+    helm::Enrollment enrollment{nullptr};
+    auto ok = helm::ensure_enrolled(enrollment, client, 0, cert);
+    BOOST_REQUIRE_MESSAGE(ok.has_value(), (ok ? std::string{} : ok.error().detail));
+    BOOST_TEST(enrollment.enrolled());
+    BOOST_TEST(enrollment.server_id() == server);
+    BOOST_TEST(helm::check_issued(slurp(cert), server, *se->tls_key()).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(a_failed_or_interrupted_enrollment_starts_again) {

@@ -462,6 +462,16 @@ BOOST_AUTO_TEST_CASE(enrollment_directives_parse) {
     BOOST_TEST(c->enroll_ca.string() == "/etc/ak/ca.pem");  // default ca
     BOOST_TEST(c->attestation->string() == "/var/lib/helm/tpm");
 
+    // A fleet's shared image names no server: with enroll, helm learns its
+    // ID when it enrolls (server-provisioning Requirement 2.5).
+    std::string shared = base;
+    shared.erase(shared.find("server-id 7\n"), std::string_view{"server-id 7\n"}.size());
+    const auto learned = helm::parse_helm_config(shared + store +
+                                                 "enroll metal.example:8443\n"
+                                                 "attestation /var/lib/helm/tpm\n");
+    BOOST_REQUIRE_MESSAGE(learned.has_value(), (learned ? std::string{} : learned.error()));
+    BOOST_TEST(learned->server_id == 0U);
+
     c = helm::parse_helm_config(base + store +
                                 "enroll 10.0.0.2:8443\nenroll-name metal\n"
                                 "enroll-ca /etc/ak/metal-ca.pem\nattestation /t\n");
@@ -506,7 +516,10 @@ BOOST_AUTO_TEST_CASE(ipv6_controllers_use_brackets) {
 }
 
 BOOST_AUTO_TEST_CASE(missing_directives_are_named) {
-    BOOST_TEST(contains(error_of(""), "missing server-id"));
+    BOOST_TEST(contains(error_of(""), "missing controller"));
+    std::string no_id = base;
+    no_id.erase(no_id.find("server-id 7\n"), std::string_view{"server-id 7\n"}.size());
+    BOOST_TEST(contains(error_of(no_id), "missing server-id (or enroll, to learn it)"));
     std::string no_slot = base.substr(0, base.find("slot 1"));
     BOOST_TEST(contains(error_of(no_slot), "missing slot"));
     std::string no_audit = base;

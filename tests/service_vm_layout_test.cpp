@@ -12,7 +12,9 @@
 
 #include <openssl/evp.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -361,6 +363,46 @@ BOOST_AUTO_TEST_CASE(without_a_store_every_boot_fails) {
     BOOST_TEST(!p.frame().has_value());
     BOOST_TEST(p.stats().boot_failures == 1U);
     BOOST_TEST(p.last_failure().has_value());
+}
+
+// Task 13e: while helm enrolls, hull is told "unprovisioned" on every ask,
+// hears helm's heartbeat, and nothing it sends reaches anyone.
+BOOST_AUTO_TEST_CASE(an_enrolling_helm_says_unprovisioned_and_beats) {
+    Link link;
+    using Clock = helm::EthernetMailbox::Clock;
+    Clock::time_point t{};
+    helm::UnenrolledMailbox mb{link, std::chrono::milliseconds{5000}, [&t] { return t; }};
+
+    const auto heartbeats = [&link] {
+        return std::ranges::count_if(
+            link.sent, [](const mf::Frame& f) { return f.kind == mf::FrameKind::heartbeat; });
+    };
+    mb.step();
+    BOOST_TEST(heartbeats() == 1);  // at once: the supervisor's grace starts now
+    t += std::chrono::milliseconds{4999};
+    mb.step();
+    BOOST_TEST(heartbeats() == 1);
+    t += std::chrono::milliseconds{1};
+    mb.step();
+    BOOST_TEST(heartbeats() == 2);
+
+    for (std::uint16_t i = 0; i < 3; ++i) {
+        link.inbox.push_back(
+            {.kind = mf::FrameKind::provision_request, .doorbell = 1U + i, .chunk = 0});
+        mb.step();
+        const auto& answer = link.sent.back();
+        BOOST_TEST((answer.kind == mf::FrameKind::provision));
+        BOOST_TEST((answer.status == mf::ProvisionStatus::unprovisioned));
+        BOOST_TEST(answer.provisioning.empty());
+    }
+    BOOST_TEST(mb.stats().provision_unprovisioned == 3U);
+
+    // hull's hello (epoch 0: no frame yet) then an event: acknowledged, so
+    // hull does not resend it, and dropped.
+    link.inbox.push_back({.kind = mf::FrameKind::hello, .epoch = 0, .doorbell = 1});
+    link.inbox.push_back({.kind = mf::FrameKind::event, .epoch = 0, .doorbell = 1});
+    mb.step();
+    BOOST_TEST(mb.dropped() == 1U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

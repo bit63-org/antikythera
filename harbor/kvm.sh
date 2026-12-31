@@ -26,6 +26,11 @@
 #         S3 drive    QEMU nvme 00:09.0  } and the S3 service VM's, its NIC
 #         S3 net      virtio-net 00:0a.0 } on 10.0.4.0/24
 #                     (.kiro/specs/hull-host-agent/ task 12f)
+#         root port   QEMU pcie-root-port 00:0b.0 } build --direct-drives
+#         direct drive QEMU nvme behind it        } only: hull's direct
+#                     drive 6.0 (.kiro/specs/storage-vm-nvme/ task 20d),
+#                     which needs harbor/deps.sh's QEMU (its nvme device
+#                     sanitizes: harbor/qemu-patches/0002)
 #
 # Commands (all take --run DIR, default harbor/.run/kvm):
 #
@@ -40,6 +45,7 @@
 #                 [--storage-vm [--storage-vm-cpus LIST]
 #                  [--storage-vm-memory MIB]]
 #                 [--service-vms --kythira SRC --kythira-nodes DIR]
+#                 [--direct-drives]
 #       everything L1 boots: a throwaway PKI and the helm guest's
 #       helm.conf (controller 10.0.2.2:7443), the helm guest image
 #       (hull/build-helm-guest.sh) with its descriptor signed by the image
@@ -78,7 +84,13 @@
 #       harbor's fault agent (ak-harbor-card-agent), which crashes helm
 #       for the restart check. Needs ak-khold, ak-test-controller,
 #       ak-harbor-enroll and ak-harbor-card-agent in --bin-dir, g++-14 and
-#       libboost-json-dev
+#       libboost-json-dev.
+#       --direct-drives (with --storage-vm: a tenant boots by its first
+#       volume) adds a whole NVMe drive behind L1's root port 00:0b.0 and
+#       hull.conf's `direct-drive 6 port 0000:00:0b.0 id 1b36:0010`, so it
+#       is drive 6.0, and grows the storage VM's drive to 3G for the two
+#       volumes of `drives`. QEMU must be harbor/deps.sh's: QEMU's nvme
+#       device has no Sanitize command or log without harbor's patch
 #   install       boot the installer against a blank helm disk: it writes
 #                 both slots and the ak-helm-a/b entries and powers off;
 #                 then the VM's firmware gets its Secure Boot keys
@@ -112,6 +124,22 @@
 #                 L1 stopped. Each mode's lines go to DIR/latency-MODE.txt,
 #                 and DIR/latency-summary.md compares the two (each figure
 #                 the median over the tenant's rounds)
+#   drives        (--direct-drives builds) the direct drive case of
+#                 storage-vm-nvme task 20d, on latency's direct image (its
+#                 storage VM formats its drive). L1 first boots with a
+#                 drive that may hold data (its Sanitize Status log has no
+#                 Global Data Erased, and a mark is written on it): hull
+#                 must hold it at boot, "data present at boot", and leave
+#                 the mark. Then L1 boots again with a new blank drive and
+#                 the test controller: hull reads the drive ready, helm's
+#                 capacity has the drive, VM 1 gets it at
+#                 create-vm (VM 3 asking for it then gets conflict) and
+#                 boots by a volume; its tenant (ak-harbor-tenant) finds the
+#                 drive blank and writes a pattern on it. VM 1 is destroyed:
+#                 hull sanitizes the drive (its DRIVE_SANITIZED ok reaches
+#                 the controller as a drive_sanitized report) and it is
+#                 ready again. VM 2 gets it and must find it blank, not VM
+#                 1's pattern; after VM 2 it is sanitized and ready again
 #
 # The service VM case (smoke after build --service-vms; hull-host-agent
 # Requirement 12.6, task 13e), two boots of one install:
@@ -171,6 +199,9 @@ enroll_port=7444
 agent_port=17600
 # The installer `install` boots (latency picks each mode's).
 installer="installer"
+# The direct drive's Sanitize Status at L1's start (drives' first boot:
+# off, a drive that may hold data).
+drive_sanitized=on
 # The controller helm.conf names (10.0.2.2:7443 is L0's loopback on QEMU's
 # user network) and latency's run of ak-test-controller.
 controller_port=7443
@@ -230,10 +261,10 @@ cmd_keys() {
             openssl genpkey -algorithm ed25519 -out "${keys}/${k}.pem" 2>/dev/null
         chmod 0600 "${keys}/${k}.pem"
     done
-    # A kvm host is cardless code and a storage VM host storage VM code
-    # (.kiro/specs/cardless-host-option/): -DAK_...=ON needs no kconfiglib
-    # on the runner.
-    printf -- '-DAK_CARDLESS_HOSTS=ON -DAK_HOST_STORAGE_VM=ON -DAK_HELM_IMAGE_KEYS=1:%s -DAK_HULL_CONTROLLER_KEYS=1:%s\n' \
+    # A kvm host is cardless code, a storage VM host storage VM code, and
+    # direct drives are their own (.kiro/specs/cardless-host-option/):
+    # -DAK_...=ON needs no kconfiglib on the runner.
+    printf -- '-DAK_CARDLESS_HOSTS=ON -DAK_HOST_STORAGE_VM=ON -DAK_DIRECT_DRIVES=ON -DAK_HELM_IMAGE_KEYS=1:%s -DAK_HULL_CONTROLLER_KEYS=1:%s\n' \
         "$(ed25519_hex "${keys}/image.pem")" "$(ed25519_hex "${keys}/controller.pem")"
 }
 
@@ -320,7 +351,7 @@ LAYOUT
 cmd_build() {
     local bin_dir="" linux="" jobs seat_cpus="1" seat_memory=1024 mem="" cpus=""
     local storage_vm=0 sv_cpus="2,3,4" sv_memory=2048
-    local service_vms=0 kythira="" kythira_nodes=""
+    local service_vms=0 kythira="" kythira_nodes="" direct_drives=0
     jobs="$(nproc)"
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -337,6 +368,7 @@ cmd_build() {
             --service-vms) service_vms=1; shift ;;
             --kythira) kythira="$2"; shift 2 ;;
             --kythira-nodes) kythira_nodes="$2"; shift 2 ;;
+            --direct-drives) direct_drives=1; shift ;;
             *) die "build: unknown argument: $1" ;;
         esac
     done
@@ -355,6 +387,8 @@ cmd_build() {
         done
         bins+=(ak-khold ak-test-controller ak-harbor-enroll ak-harbor-card-agent)
     fi
+    ((direct_drives && !storage_vm)) &&
+        die "build: --direct-drives needs --storage-vm (its tenants boot by a volume)"
     # The build tree must have the cardless code ('keys' prints the
     # argument): without it hull-init refuses this case's hull.conf.
     local autoconf="${bin_dir}/../generated/ak/autoconf.hpp"
@@ -365,6 +399,16 @@ cmd_build() {
         grep -qx '#define AK_HOST_STORAGE_VM 1' "${autoconf}" 2>/dev/null ||
             die "${bin_dir} was not built with AK_HOST_STORAGE_VM (see 'harbor/kvm.sh keys')"
         echo "kvm: build tree ${bin_dir}/..: AK_HOST_STORAGE_VM=y"
+    fi
+    if ((direct_drives)); then
+        grep -qx '#define AK_DIRECT_DRIVES 1' "${autoconf}" 2>/dev/null ||
+            die "${bin_dir} was not built with AK_DIRECT_DRIVES (see 'harbor/kvm.sh keys')"
+        echo "kvm: build tree ${bin_dir}/..: AK_DIRECT_DRIVES=y"
+        local q
+        q="$(qemu_bin)"
+        if [[ -z "${q}" ]] || ! "${q}" -device nvme,help 2>/dev/null | grep -q 'sanitized='; then
+            die "QEMU ${q:-(none)} has no nvme sanitize: build harbor's with harbor/deps.sh qemu"
+        fi
     fi
     for b in "${bins[@]}"; do
         [[ -f "${bin_dir}/${b}" ]] || die "${bin_dir}/${b} not built"
@@ -537,6 +581,10 @@ storage-vm 1 cpus ${sv_cpus} memory ${sv_memory} slot 4 functions 2
 storage-vm-drive 1 pci 0000:00:05.0
 storage-vm-net 1 pci 0000:00:06.0 address 10.0.3.15/24 gateway 10.0.3.2
 CONF
+        # The direct drive: QEMU's nvme (1b36:0010) behind root port
+        # 00:0b.0 (l1_args), alone in its IOMMU group as the port has ACS.
+        ((direct_drives)) &&
+            printf 'direct-drive 6 port 0000:00:0b.0 id 1b36:0010\n' >>"${run}/hull.conf"
         # One 1 GiB page more for latency's tenant, and the cores the helm
         # seat and the storage VM leave isolated for it: hull-agent gives
         # tenants only isolated cores.
@@ -638,6 +686,7 @@ CONF
         printf 'KVM_MEM=%q\nKVM_CPUS=%q\n' "${mem}" "${cpus}"
         printf 'KVM_STORAGE_VM=%q\n' "${storage_vm}"
         printf 'KVM_SERVICE_VMS=%q\n' "${service_vms}"
+        printf 'KVM_DIRECT_DRIVES=%q\n' "${direct_drives}"
     } >"$(env_file)"
     log "kvm mode built in ${run} (L1 on ${accel})"
 }
@@ -685,6 +734,21 @@ l1_args() {
             -device "nvme,serial=aksvdrive0,drive=sv1d0,bus=pcie.0,addr=0x5"
             -netdev "user,id=sv1n,net=10.0.3.0/24,restrict=on"
             -device "virtio-net-pci,netdev=sv1n,bus=pcie.0,addr=0x6,disable-legacy=on,iommu_platform=on")
+    fi
+    if [[ "${KVM_DIRECT_DRIVES:-0}" == 1 ]]; then
+        # The direct drive (storage-vm-nvme task 20d), behind a root port
+        # so it has a port for hull.conf's line. sanitized=on: its Sanitize
+        # Status log says nothing was written since its last sanitize
+        # (Global Data Erased), as a new drive's; off: it may hold data.
+        # The port's link is 5 GT/s: hull resets a drive a VM gave back
+        # with a secondary bus reset, after which Linux waits for Data
+        # Link Layer Link Active on a faster port, and QEMU's root port
+        # never sets it ("not set in 100 msec": the reset fails and hull
+        # holds the drive, reliant run 4). Up to 5 GT/s Linux waits a fixed
+        # delay instead, and the reset works (checked in a TCG guest).
+        a+=(-device "pcie-root-port,id=rp6,bus=pcie.0,addr=0xb,chassis=6,x-speed=5,x-width=4"
+            -drive "file=${run}/direct-drive.img,format=raw,if=none,id=dd6,discard=unmap"
+            -device "nvme,serial=akdirect0,drive=dd6,bus=rp6,sanitized=${drive_sanitized}")
     fi
     if [[ "${KVM_SERVICE_VMS:-0}" == 1 ]]; then
         # The service VMs' drives and NICs (task 12f), passed through by
@@ -763,7 +827,18 @@ cmd_install() {
     pid_running l1 && die "L1 is running: 'harbor/kvm.sh down' first"
     rm -f "${run}/helm-disk.img" "${run}/storage-drive.img" "${run}/console.log"
     truncate -s 10G "${run}/helm-disk.img"
-    [[ "${KVM_STORAGE_VM:-0}" == 1 ]] && truncate -s 1G "${run}/storage-drive.img"
+    if [[ "${KVM_STORAGE_VM:-0}" == 1 ]]; then
+        # drives makes two 1 GiB volumes on it.
+        if [[ "${KVM_DIRECT_DRIVES:-0}" == 1 ]]; then
+            truncate -s 3G "${run}/storage-drive.img"
+        else
+            truncate -s 1G "${run}/storage-drive.img"
+        fi
+    fi
+    if [[ "${KVM_DIRECT_DRIVES:-0}" == 1 ]]; then
+        rm -f "${run}/direct-drive.img"
+        truncate -s 1G "${run}/direct-drive.img"
+    fi
     if [[ "${KVM_SERVICE_VMS:-0}" == 1 ]]; then
         rm -f "${run}/khold-drive.img" "${run}/s3-drive.img"
         truncate -s 1G "${run}/khold-drive.img" "${run}/s3-drive.img"
@@ -820,12 +895,29 @@ cmd_up() {
 }
 
 cmd_down() {
-    local p
+    local p pids=()
     for p in l1 swtpm svc-controller controller enroll; do
         if pid_running "${p}"; then
-            kill "$(cat "${run}/${p}.pid")" 2>/dev/null || true
+            pids+=("$(cat "${run}/${p}.pid")")
+            kill "${pids[-1]}" 2>/dev/null || true
         fi
         rm -f "${run}/${p}.pid"
+    done
+    # Gone before returning: a QEMU still tearing down holds its image
+    # locks and swtpm its state's lock, and the next 'up' would race them.
+    # wait reaps this shell's own children (cmd_up's), so a zombie never
+    # passes for a running process; another shell's are reaped by init.
+    local deadline=$((SECONDS + 30)) pid
+    for pid in "${pids[@]}"; do
+        wait "${pid}" 2>/dev/null || true
+        while kill -0 "${pid}" 2>/dev/null; do
+            if ((SECONDS >= deadline)); then
+                kill -KILL "${pid}" 2>/dev/null || true
+                sleep 1
+                break
+            fi
+            sleep 0.2
+        done
     done
     log "L1 stopped"
 }
@@ -1395,6 +1487,163 @@ cmd_latency() {
     log "latency comparison done: ${run}/latency-summary.md"
 }
 
+# --- the direct drive case (storage-vm-nvme task 20d) ------------------------
+
+drives_exit() {
+    local rc=$?
+    if ((rc != 0)); then
+        if [[ -f "${run}/controller.log" ]]; then
+            log "controller log, last 40 lines:"
+            tail -n 40 "${run}/controller.log" >&2 || true
+        fi
+        if [[ -f "${run}/console.log" ]]; then
+            log "L1 console, hull, storage VM and tenant lines:"
+            tr -d '\r' <"${run}/console.log" |
+                grep -aoE "(hull-init|hull-agent|ak-storage-relay|ak-storage-vm|ak-harbor-tenant|ak-helm|cloud-hypervisor): .*" |
+                tail -n 200 || true
+            log "L1 console, last 150 lines:"
+            tr -d '\r' <"${run}/console.log" | grep -av "Could not get VFIO IRQ info" | tail -n 150
+        fi
+        local f
+        for f in qemu swtpm; do
+            if [[ -s "${run}/${f}.log" ]]; then
+                log "${f}.log, last 40 lines:"
+                tail -n 40 "${run}/${f}.log" || true
+            fi
+        done
+    fi
+    stop_controller
+    cmd_down
+}
+
+# Waits until L1's console has at least $2 lines matching $1.
+wait_console_count() {
+    local regex="$1" want="$2" timeout="${3:-${boot_timeout_s}}" deadline
+    deadline=$((SECONDS + timeout))
+    while (($(console_count "${regex}") < want)); do
+        ((SECONDS < deadline)) || die "L1: fewer than ${want} '${regex}' on the console after ${timeout} s"
+        pid_running l1 || die "L1 exited before ${want} '${regex}' (see ${run}/console.log)"
+        sleep 2
+    done
+}
+
+cmd_drives() {
+    load_env
+    [[ "${KVM_ACCEL}" == kvm ]] || die "drives needs /dev/kvm with nested virtualization"
+    [[ "${KVM_DIRECT_DRIVES:-0}" == 1 ]] || die "drives needs a --direct-drives build"
+    trap drives_exit EXIT
+    installer="installer-direct"
+    [[ -f "${run}/${installer}/installer.cpio.gz" ]] || die "no ${installer}: build with --storage-vm"
+    local drive="direct drive 6\\.0" ready="direct drive 6\\.0 \\(serial akdirect0, .*\\): ready"
+    local mark="harbor kvm drives: data hull must not wipe"
+
+    # 1. A drive that may hold data is held at boot and left alone
+    #    (Requirement 20.3, design "Boot"): hull never wipes at boot.
+    cmd_install
+    printf '%s\n' "${mark}" | dd of="${run}/direct-drive.img" conv=notrunc status=none
+    drive_sanitized=off
+    cmd_up
+    wait_console "hull-agent: ${drive} \\(serial akdirect0, model QEMU NVMe Ctrl, .*\\): held"
+    wait_console "hull-agent: ${drive} held: data present at boot" 30
+    log "ok: hull holds a drive that may hold data at boot"
+    wait_console "hull-agent: helm mailbox: connected"
+    (($(console_count "sanitiz") == 0)) || die "hull sanitized a drive at boot"
+    cmd_down
+    cp "${run}/console.log" "${run}/console-held.log"
+    head -c "${#mark}" "${run}/direct-drive.img" | grep -qxF "${mark}" ||
+        die "the held drive's data changed"
+    log "ok: hull left the held drive's data alone"
+
+    # 2. A blank drive: two tenants in turn, a sanitize after each. A
+    #    fresh install (its new, blank drive image too), as latency's
+    #    modes do: the second boot of one install has OVMF warm-reset
+    #    once (see svc_boot_again), which -no-reboot makes an exit; run 1
+    #    of this case saw exactly that. The install's new varstore has no
+    #    such reset.
+    rm -f "${run}"/drives.*
+    cmd_install
+    drive_sanitized=on
+    {
+        printf 'wait-file %s\n' "${run}/drives.go"
+        printf '%s\nexpect %s\n' "create-vm 1 1 1024 drive 6 0" ok \
+            "create-vm 3 1 1024 drive 6 0" conflict \
+            "create-volume 0x51 1 1" ok "attach-volume 0x51 1 4 0 nvme" ok
+        printf 'wait-file %s\n' "${run}/drives.vm1"
+        printf '%s\nexpect ok\n' "destroy-vm 1"
+        printf 'wait-file %s\n' "${run}/drives.vm2"
+        printf '%s\nexpect ok\n' "create-vm 2 1 1024 drive 6 0" "create-volume 0x52 2 1" \
+            "attach-volume 0x52 2 4 0 nvme"
+        printf 'wait-file %s\n' "${run}/drives.vm2-done"
+        printf '%s\nexpect ok\n' "destroy-vm 2"
+        printf 'wait-file %s\n' "${run}/drives.done"
+    } >"${run}/controller.script"
+    start_controller "${run}/controller.script"
+    cmd_up
+    wait_console "hull-agent: ${ready}"
+    log "ok: hull reads the blank drive ready"
+    wait_console "hull-agent: helm mailbox: connected"
+    # As latency's: the storage VM serves its formatted drive, helm has
+    # registered and released the host (its default policy's wait).
+    wait_console "\\(ak\\.format_blank\\)"
+    wait_console "1 drive\\(s\\), [0-9]+ image store\\(s\\), serving"
+    wait_log "${run}/controller.log" "server 7 registered" 300
+    wait_console "ak-helm: boot: .*host released" 600
+    # No hardware_identity check: this helm.conf has no board-serial, so
+    # helm keeps no identity to report (block_interfaces' direct drive bit
+    # is hardware_identity_test's); helm learning the drive shows as its
+    # capacity below.
+
+    : >"${run}/drives.go"
+    wait_console "hull-agent: ${drive} \\(serial akdirect0, .*\\): in use" 300
+    log "ok: VM 1 holds the drive"
+    # helm reports the slot's capacity on each change of the drive's
+    # state: by now at least once.
+    wait_log "${run}/controller.log" "kind=capacity slot=6 .*drives=1 " 120
+    log "ok: helm's capacity has the drive"
+    wait_console "ak-harbor-tenant: drive nvme[0-9]+n1 serial akdirect0 model QEMU NVMe Ctrl [0-9]+ MiB: " 600
+    wait_console "ak-harbor-tenant: drive nvme[0-9]+n1: wrote the harbor pattern" 120
+    (($(console_count "ak-harbor-tenant: drive .*: blank") == 1)) ||
+        die "VM 1's tenant did not find the new drive blank"
+    log "ok: VM 1's tenant found the drive blank and wrote its pattern"
+    : >"${run}/drives.vm1"
+    wait_console "hull-agent: ${drive} \\(serial akdirect0, .*\\): sanitizing" 300
+    wait_console "hull-agent: direct drive slot 6 sanitized: ok \\(" 900
+    wait_console_count "hull-agent: ${ready}" 2 300
+    wait_log "${run}/controller.log" "kind=drive_sanitized direct slot=6 result=0 " 120
+    log "ok: hull sanitized the drive after VM 1 and it is ready again"
+
+    : >"${run}/drives.vm2"
+    wait_console_count "hull-agent: ${drive} \\(serial akdirect0, .*\\): in use" 2 300
+    wait_console_count "ak-harbor-tenant: drive nvme[0-9]+n1: wrote the harbor pattern" 2 600
+    if (($(console_count "ak-harbor-tenant: drive .*: holds") != 0)); then
+        die "VM 2's tenant found data on the drive: $(tr -d '\r' <"${run}/console.log" |
+            grep -aoE "ak-harbor-tenant: drive .*: holds.*" | head -n 1)"
+    fi
+    (($(console_count "ak-harbor-tenant: drive .*: blank") == 2)) ||
+        die "VM 2's tenant did not find the drive blank"
+    log "ok: VM 2's tenant found the drive blank, not VM 1's pattern"
+    : >"${run}/drives.vm2-done"
+    wait_console_count "hull-agent: direct drive slot 6 sanitized: ok \\(" 2 900
+    wait_console_count "hull-agent: ${ready}" 3 300
+    log "ok: sanitized and ready again after VM 2"
+    if (($(console_count "hull-agent: ${drive} held") != 0)); then
+        die "hull held the drive in the blank case"
+    fi
+    : >"${run}/drives.done"
+    local pid
+    deadline=$((SECONDS + 60))
+    pid="$(cat "${run}/controller.pid")"
+    while kill -0 "${pid}" 2>/dev/null && ((SECONDS < deadline)); do
+        sleep 1
+    done
+    kill -0 "${pid}" 2>/dev/null && die "the controller did not finish its script"
+    wait "${pid}" || die "the controller's script failed (see ${run}/controller.log)"
+    rm -f "${run}/controller.pid"
+    cp "${run}/controller.log" "${run}/controller-drives.log"
+    cp "${run}/console.log" "${run}/console-drives.log"
+    log "direct drive case passed"
+}
+
 case "${command}" in
     keys) cmd_keys "$@" ;;
     build) cmd_build "$@" ;;
@@ -1406,5 +1655,6 @@ case "${command}" in
     cmdline) cmd_cmdline ;;
     smoke) cmd_smoke "$@" ;;
     latency) cmd_latency "$@" ;;
+    drives) cmd_drives "$@" ;;
     *) die "unknown command: ${command} (see --help)" ;;
 esac

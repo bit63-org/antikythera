@@ -23,6 +23,18 @@
 //          over the pattern, so a run shows that completions came as
 //          interrupts (one per I/O at depth 1), not by polling. After
 //          `rounds` rounds it prints "ak-harbor-tenant: latency done".
+//   drive  (harbor/kvm.sh drives, storage-vm-nvme task 20d) an NVMe
+//          controller that is not a volume (its model is not oar-blk's
+//          "Kythira Block Volume"): a whole drive hull passed through. It
+//          reads the drive's first and last MiB and says what they hold,
+//          then writes a pattern there and reads it back:
+//
+//            ak-harbor-tenant: drive NAME serial S model M SIZE MiB: blank
+//              (or: holds the harbor pattern, holds data)
+//            ak-harbor-tenant: drive NAME: wrote the harbor pattern
+//
+//          so a second tenant given the same drive after hull sanitized
+//          it must find it blank again.
 //   NIC    (harbor/bluefield2.sh hull-boot --guests, bluefield2-control-
 //          card task 11) its address from its NIC's MAC,
 //          10.0.0.<last byte>/24, so the one image serves every guest:
@@ -33,7 +45,9 @@
 //          L0, in the pcap QEMU's filter-dump writes for each host function,
 //          and the peer's kernel answers each echo.
 //
-// An NVMe namespace wins when a VM has both. It never exits: as PID 1
+// A drive wins over a volume, and an NVMe namespace over a NIC. It waits
+// (up to 10 s) for every NVMe controller to show its namespace before it
+// chooses. It never exits: as PID 1
 // that would panic the guest. No argument is read and no received frame
 // is parsed.
 
@@ -62,7 +76,9 @@
 #include <ctime>
 #include <dirent.h>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -195,22 +211,66 @@ constexpr int writes = 10'000;
     std::fflush(stdout);
 }
 
-// The first NVMe namespace in /sys/block (nvme<C>n<N>), if any.
-auto find_namespace() -> std::optional<std::string> {
+// Every NVMe namespace in /sys/block, sorted.
+auto namespaces() -> std::vector<std::string> {
+    std::vector<std::string> out;
     DIR* d = ::opendir("/sys/block");
     if (d == nullptr) {
-        return std::nullopt;
+        return out;
     }
-    std::optional<std::string> out;
     while (const dirent* e = ::readdir(d)) {
         const std::string name{e->d_name};
-        if (name.starts_with("nvme") && (!out || name < *out)) {
-            out = name;
+        if (name.starts_with("nvme")) {
+            out.push_back(name);
         }
     }
     ::closedir(d);
+    std::ranges::sort(out);
     return out;
 }
+
+// The NVMe controllers on the VM's PCI bus (class 0x010802), whether or not
+// their driver has bound yet.
+auto nvme_controllers() -> std::size_t {
+    std::size_t n = 0;
+    DIR* d = ::opendir("/sys/bus/pci/devices");
+    if (d == nullptr) {
+        return 0;
+    }
+    while (const dirent* e = ::readdir(d)) {
+        const std::string path = std::string{"/sys/bus/pci/devices/"} + e->d_name + "/class";
+        if (FILE* f = std::fopen(path.c_str(), "r"); f != nullptr) {
+            std::array<char, 16> text{};
+            if (std::fgets(text.data(), text.size(), f) != nullptr &&
+                std::string_view{text.data()}.starts_with("0x010802")) {
+                ++n;
+            }
+            std::fclose(f);
+        }
+    }
+    ::closedir(d);
+    return n;
+}
+
+// A namespace's controller attribute (model, serial), without padding.
+auto controller_text(const std::string& name, const char* attribute) -> std::string {
+    std::string out;
+    const auto path = "/sys/block/" + name + "/device/" + attribute;
+    if (FILE* f = std::fopen(path.c_str(), "r"); f != nullptr) {
+        std::array<char, 128> text{};
+        if (std::fgets(text.data(), text.size(), f) != nullptr) {
+            out = text.data();
+        }
+        std::fclose(f);
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+// oar-blk's controllers name themselves so (oar/blk/spdk/volume_controller.hpp).
+constexpr std::string_view volume_model = "Kythira Block Volume";
 
 // /dev/<name>, made from /sys/block/<name>/dev when devtmpfs is missing.
 auto open_namespace(const std::string& name) -> int {
@@ -377,6 +437,89 @@ auto time_pattern(int fd, int round, const char* pattern, bool write, std::uint6
     idle();
 }
 
+// ---- direct drives ----------------------------------------------------------
+
+constexpr std::size_t drive_region = std::size_t{1} << 20U;
+constexpr std::string_view drive_mark = "ak-harbor-tenant direct drive pattern\n";
+
+// The pattern for the region at `offset`: the mark, then 0x5A.
+auto fill_pattern(std::byte* buf, std::uint64_t offset) -> void {
+    std::memset(buf, 0x5A, drive_region);
+    std::memcpy(buf, drive_mark.data(), drive_mark.size());
+    std::memcpy(buf + drive_mark.size(), &offset, sizeof offset);
+}
+
+enum class Found {
+    blank,
+    pattern,
+    data
+};
+
+[[noreturn]] void check_drive(const std::string& name) {
+    const int fd = open_namespace(name);
+    std::uint64_t size = 0;
+    if (fd < 0 || ::ioctl(fd, BLKGETSIZE64, &size) != 0 || size < 2 * drive_region) {
+        say("ak-harbor-tenant: drive %s: cannot open it (%s)\n", name.c_str(),
+            std::strerror(errno));
+        idle();
+    }
+    void* mem = nullptr;
+    void* want_mem = nullptr;
+    if (::posix_memalign(&mem, block, drive_region) != 0 ||
+        ::posix_memalign(&want_mem, block, drive_region) != 0) {
+        idle();
+    }
+    auto* buf = static_cast<std::byte*>(mem);
+    auto* want = static_cast<std::byte*>(want_mem);
+    const std::array<std::uint64_t, 2> offsets{0, size - drive_region};
+
+    Found found = Found::blank;
+    for (const auto off : offsets) {
+        if (::pread(fd, buf, drive_region, static_cast<off_t>(off)) !=
+            static_cast<ssize_t>(drive_region)) {
+            say("ak-harbor-tenant: drive %s: read at %llu failed (%s)\n", name.c_str(),
+                static_cast<unsigned long long>(off), std::strerror(errno));
+            idle();
+        }
+        fill_pattern(want, off);
+        if (std::memcmp(buf, want, drive_region) == 0) {
+            found = found == Found::data ? Found::data : Found::pattern;
+        } else if (std::ranges::any_of(std::span{buf, drive_region},
+                                       [](std::byte b) { return b != std::byte{0}; })) {
+            found = Found::data;
+        }
+    }
+    const char* what = found == Found::blank     ? "blank"
+                       : found == Found::pattern ? "holds the harbor pattern"
+                                                 : "holds data";
+    say("ak-harbor-tenant: drive %s serial %s model %s %llu MiB: %s\n", name.c_str(),
+        controller_text(name, "serial").c_str(), controller_text(name, "model").c_str(),
+        static_cast<unsigned long long>(size >> 20U), what);
+
+    for (const auto off : offsets) {
+        fill_pattern(buf, off);
+        if (::pwrite(fd, buf, drive_region, static_cast<off_t>(off)) !=
+            static_cast<ssize_t>(drive_region)) {
+            say("ak-harbor-tenant: drive %s: write at %llu failed (%s)\n", name.c_str(),
+                static_cast<unsigned long long>(off), std::strerror(errno));
+            idle();
+        }
+    }
+    (void)::fsync(fd);
+    for (const auto off : offsets) {
+        fill_pattern(want, off);
+        if (::pread(fd, buf, drive_region, static_cast<off_t>(off)) !=
+                static_cast<ssize_t>(drive_region) ||
+            std::memcmp(buf, want, drive_region) != 0) {
+            say("ak-harbor-tenant: drive %s: the pattern did not read back at %llu\n", name.c_str(),
+                static_cast<unsigned long long>(off));
+            idle();
+        }
+    }
+    say("ak-harbor-tenant: drive %s: wrote the harbor pattern\n", name.c_str());
+    idle();
+}
+
 }  // namespace
 
 auto main() -> int {
@@ -403,11 +546,18 @@ auto main() -> int {
     // moment after init starts; an NVMe controller behind the relay can
     // take seconds to come ready.
     for (int i = 0; i < 600; ++i) {
-        if (const auto ns = find_namespace()) {
+        // Every controller's namespace, or what there is after 10 s.
+        if (const auto names = namespaces();
+            !names.empty() && (names.size() >= nvme_controllers() || i >= 100)) {
             if (fd >= 0) {
                 ::close(fd);
             }
-            time_nvme(*ns);
+            for (const auto& name : names) {
+                if (controller_text(name, "model") != volume_model) {
+                    check_drive(name);
+                }
+            }
+            time_nvme(names.front());
         }
         if (fd >= 0) {
             if (const auto nic = find_nic(fd)) {

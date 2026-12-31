@@ -217,6 +217,15 @@ BOOST_AUTO_TEST_CASE(commands_parse_to_their_bodies) {
         (body_of("create-vm 0x1001 4 8192  # boot from volume") ==
          mb::Body{mb::CreateVm{
              .vm_id = 0x1001, .vcpus = 4, .memory_mib = 8192, .boot_mode = mb::BootMode::volume}}));
+    // Direct drives (storage-vm-nvme Requirement 20.2) come with CREATE_VM.
+    BOOST_TEST((body_of("create-vm 1 1 1024 drive 6 0 drive 6 1") ==
+                mb::Body{mb::CreateVm{
+                    .vm_id = 1,
+                    .vcpus = 1,
+                    .memory_mib = 1024,
+                    .boot_mode = mb::BootMode::volume,
+                    .drives = {{.slot = 6, .type = mb::DeviceType::nvme_drive, .function = 0},
+                               {.slot = 6, .type = mb::DeviceType::nvme_drive, .function = 1}}}}));
     BOOST_TEST((body_of("destroy-vm 7") == mb::Body{mb::DestroyVm{.vm_id = 7}}));
     BOOST_TEST((body_of("detach-device 7 3 gpu-vf 2 60 destroy-vm") ==
                 mb::Body{mb::DetachDevice{
@@ -841,6 +850,9 @@ BOOST_AUTO_TEST_CASE(mistakes_are_named) {
     BOOST_TEST(parse_error("launch 7").find("unknown action") != std::string::npos);
     BOOST_TEST(parse_error("create-vm 7 2").find("wrong number") != std::string::npos);
     BOOST_TEST(parse_error("create-vm x 2 1024").find("bad VM id") != std::string::npos);
+    BOOST_TEST(parse_error("create-vm 7 2 1024 drive 6").find("wrong number") != std::string::npos);
+    BOOST_TEST(parse_error("create-vm 7 2 1024 disk 6 0").find("want 'drive'") !=
+               std::string::npos);
     BOOST_TEST(parse_error("vm-status 0x").find("bad VM id") != std::string::npos);
     BOOST_TEST(parse_error("attach-device 7 1 disk 0").find("device type") != std::string::npos);
     // A NIC needs its VPC, NIC ID and MAC; a GPU takes none.

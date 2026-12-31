@@ -558,6 +558,23 @@ them on its console, which the debug image puts on L1's;
 also needs SPDK (`AK_VFIO_USER=ON`) and the `ak-storage-vm`,
 `ak-storage-relay`, `ak-harbor-tenant` and `ak-test-controller` targets.
 
+`build --storage-vm --direct-drives` adds a whole NVMe drive behind L1's
+root port `00:0b.0`, hull.conf's direct drive 6.0
+([`.kiro/specs/storage-vm-nvme/`](../.kiro/specs/storage-vm-nvme/), task
+20d), and `drives` runs its case on latency's direct image. L1 first
+boots with a drive whose Sanitize Status log does not say Global Data
+Erased: hull must hold it ("data present at boot") and leave its data.
+Then L1 boots with a blank drive and the test controller: VM 1 gets the
+drive at `create-vm 1 1 1024 drive 6 0` (a second VM asking for it gets
+`conflict`) and boots by a volume, and its tenant finds the drive blank
+and writes a pattern on it. After `destroy-vm 1` hull sanitizes the drive
+and it is ready again; VM 2 gets it and must find it blank. hull prints
+each step (`direct drive 6.0 (...): ready`, `in use`, `sanitizing`,
+`direct drive slot 6 sanitized: ok (...)`). QEMU's nvme device has no
+Sanitize command or log, so this needs `deps.sh qemu`'s QEMU, with
+`qemu-patches/0002`; its `sanitized=on|off` property says whether the
+drive starts as erased.
+
 ## Layout
 
 | Path | Purpose |

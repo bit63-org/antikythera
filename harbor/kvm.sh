@@ -875,10 +875,12 @@ latency_mode() {
     start_controller "${run}/controller.script"
     cmd_up
     wait_console "hull-agent: helm mailbox: connected"
-    wait_console "ak-storage-vm: drive nvme0n1: no volume store, formatted"
     # Every guest's serial shares L1's console with hull's log, so a line
     # can be split by another (run 9 had "ak-st" + a hull line +
-    # "orage-vm: ..."): match the end of the line only.
+    # "orage-vm: ..."; AK #388's run 2 had "...nvme0n1: no v" + hull's
+    # heartbeat + "olume store, formatted (ak.format_blank)"): match the
+    # end of the line only.
+    wait_console "store, formatted \\(ak\\.format_blank\\)"
     wait_console "1 drive\\(s\\), [0-9]+ image store\\(s\\), serving"
     wait_console "hull-agent: storage VM 1 heartbeat"
     grep -q "server 7 registered" "${run}/controller.log" ||

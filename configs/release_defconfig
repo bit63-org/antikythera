@@ -1,0 +1,8 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# A release build (release/build-images.sh). AK_CARDLESS_HOSTS and
+# AK_HOST_STORAGE_VM come from the fleet profile (cardless-hosts,
+# host-storage-vm) as -D options, so they are not set here; setting them
+# would make a profile that disagrees a configure error.
+# CONFIG_AK_DIRECT_DRIVES is not set

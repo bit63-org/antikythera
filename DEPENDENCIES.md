@@ -261,6 +261,17 @@ build also works against system packages. See
   storage-vm kernel variant, a build tree with SPDK (`ak-storage-vm`;
   see "SPDK") and the same QEMU, whose emulated NVMe drive SPDK's own
   driver takes in the smoke; nothing new.
+- A release build of every image (`release/build-images.sh`, kythira's
+  image-release-pipeline task 1, `docs/release-images.md`) needs all of
+  the above, the card image tools and an arm64 cross toolchain with the
+  arm64 multiarch libraries, kconfiglib, and the packages listed in
+  `release/packages.txt`. It downloads, pinned in `release/pins`:
+  - **rust-hypervisor-firmware** 0.5.0 (`hypervisor-fw`, SHA-256
+    `4a0a1e97…ad958`, Apache-2.0), the firmware Cloud Hypervisor boots
+    tenants with, staged in the release hull image as its guest
+    firmware;
+  and builds SPDK, libvfio-user and the patched Cloud Hypervisor from
+  their pinned commits and patches, as CI does.
 
 ### NVIDIA virtio-net controller — vendored into the card image
 - **Status**: not yet vendored. `card/vendor.manifest` lists vendored

@@ -1,0 +1,57 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Ubuntu 24.04 packages release/build-images.sh needs, one per line: the
+# CI job installs them, and kythira's release builder (releases/builder/
+# Dockerfile) is to carry them. The card's arm64 libraries come from
+# .github/scripts/arm64-multiarch.sh.
+autoconf
+automake
+bc
+binutils
+bison
+build-essential
+bzip2
+ca-certificates
+cmake
+cpio
+cryptsetup-bin
+curl
+dosfstools
+e2fsprogs
+erofs-utils
+file
+flex
+g++-14
+g++-14-aarch64-linux-gnu
+gcc-aarch64-linux-gnu
+gdisk
+git
+libaio-dev
+libbpf-dev
+libcmocka-dev
+libelf-dev
+libjson-c-dev
+libnuma-dev
+libssl-dev
+libtool
+linux-source-6.8.0
+meson
+mtools
+musl-tools
+nasm
+ninja-build
+patch
+pkg-config
+python3
+python3-jinja2
+python3-pyelftools
+python3-tabulate
+python3-venv
+python3-yaml
+rustup
+systemd-boot-efi
+systemd-ukify
+uuid-dev
+xz-utils
+zstd

@@ -911,8 +911,10 @@ cmd_smoke() {
         wait_console "ak-storage-vm: storage network on .* 10.0.3.15/24"
         # The drive is blank: SPDK opens it, and oar-blk leaves it
         # unassigned (never formatted) until the controller assigns it,
-        # so the serving line counts no drives.
-        wait_console "ak-storage-vm: drive nvme0n1 .*no volume store, unassigned"
+        # so the serving line counts no drives. hull's heartbeat line
+        # often lands inside this one (it answers the storage VM's notify
+        # dial just before it), so match the tail only: L1 has one drive.
+        wait_console "no volume store, unassigned"
         wait_console "0 drive\\(s\\), [0-9]+ image store\\(s\\), serving"
         log "ok: oar-blk serves in it, with L1's NVMe drive under SPDK"
         wait_console "hull-agent: storage VM 1 heartbeat"
@@ -994,9 +996,10 @@ latency_mode() {
     # Every guest's serial shares L1's console with hull's log, so a line
     # can be split by another (run 9 had "ak-st" + a hull line +
     # "orage-vm: ..."; AK #388's run 2 had "...nvme0n1: no v" + hull's
-    # heartbeat + "olume store, formatted (ak.format_blank)"): match the
-    # end of the line only.
-    wait_console "store, formatted \\(ak\\.format_blank\\)"
+    # heartbeat + "olume store, formatted (ak.format_blank)"; AK #387's
+    # run 1 had "...format" + heartbeat + "ted (ak.format_blank)"): match
+    # a short tail only. Only a freshly formatted drive prints it.
+    wait_console "\\(ak\\.format_blank\\)"
     wait_console "1 drive\\(s\\), [0-9]+ image store\\(s\\), serving"
     wait_console "hull-agent: storage VM 1 heartbeat"
     grep -q "server 7 registered" "${run}/controller.log" ||

@@ -105,6 +105,14 @@ processes.
     it as kind 41. hull's `MailboxClient` now takes every event type by
     its range: its list had fallen behind `DRIVE_SANITIZED`,
     `SERVICE_VM_STATE` and `DIRECT_DRIVE`, which `send_event` dropped.
+  - Built (5b-5, standby images and the planned handover): hull asks
+    the active guest for a `helm_group`'s standby image
+    (`HANDOVER_ASKED` 0x020A), helm streams its signed `helm_guest`
+    image over vsock port 1023 (`helm/image_stream`), hull checks it
+    (`hull/helm_image_receiver`) and keeps it by digest, standbys
+    restart on it, and with `handover` set hull asks helm to hand over,
+    helm flushes and answers `HELM_HANDOVER` (0x0066), and hull moves
+    the group to the new image (10 s timeout).
   - Built (5b-3, the helm disk in helm's daemon): HELM_DISK_BOOT (mailbox
     0x0063) has hull set BootNext and the two slots' order in BootOrder
     for helm (`hull/helm_disk_boot`, efivarfs mounted by hull-init,

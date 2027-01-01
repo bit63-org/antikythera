@@ -12,6 +12,7 @@
 #include <utility>
 #include <variant>
 
+#include "helm/image_stream.hpp"
 #include "hull/helm_supervisor.hpp"
 #include "hull/hull_power.hpp"
 #include "hull/software_board.hpp"
@@ -74,6 +75,10 @@ auto KvmHost::note(const std::string& line) const -> void {
 }
 
 auto KvmHost::drop_guest() -> void {
+    _image_receiver.reset();
+    _image_listener.reset();
+    _asked_image.reset();
+    _asked_handover.reset();
     _relays.clear();
     _client.reset();
     _transport.reset();
@@ -110,6 +115,7 @@ auto KvmHost::on_promoted(std::uint32_t epoch, const fs::path& vsock,
                           std::unique_ptr<helm::VsockListener> mailbox) -> void {
     drop_guest();
     ++_stats.promotions;
+    _active_vsock = vsock;
     // Provisioned from helm (task 13c): every connection carries this
     // boot's epoch, so a helm finds it in the hello and spends none.
     _epoch = _config.boot_epoch ? static_cast<std::uint32_t>(*_config.boot_epoch) : epoch;
@@ -159,6 +165,8 @@ auto KvmHost::join_mailbox(std::unique_ptr<helm::VsockLink> link) -> void {
     _transport.reset();
     _link = std::move(link);
     _group_status_sent.clear();  // a new connection hears the group's state again
+    _asked_image.reset();        // and is asked again for what is still wanted
+    _asked_handover.reset();
     ++_stats.mailbox_connections;
     _transport = std::make_unique<EthernetTransport>(*_link, _epoch, _config.resend);
     _client = std::make_unique<MailboxClient>(*_transport, _config.server_id, *_verifier,
@@ -281,6 +289,68 @@ auto KvmHost::send_group_status() -> void {
     ++_stats.group_statuses;
 }
 
+auto KvmHost::step_images() -> void {
+    if (!_client) {
+        return;
+    }
+    if (const auto want = _helm->wanted_image()) {
+        if (_asked_image != want) {
+            _asked_image = want;  // once per connection, whatever happens next
+            if (_config.image_dir.empty() || _config.image_keys == nullptr) {
+                note("helm guest image " + proto::digest_hex(*want).substr(0, 16) +
+                     " wanted, but this host takes no streamed images");
+            } else {
+                _image_receiver.reset();
+                _image_listener =
+                    listen_for_guest(port_socket(_active_vsock, helm::image_stream::vsock_port));
+                if (!_image_listener) {
+                    ++_stats.listen_failures;
+                    note("helm image stream: cannot listen on vsock port " +
+                         std::to_string(helm::image_stream::vsock_port));
+                } else if (_client->send_event(mb::HandoverAsked{.op = mb::HandoverAsk::send_image,
+                                                                 .image = *want})) {
+                    ++_stats.images_asked;
+                    note("helm guest image " + proto::digest_hex(*want).substr(0, 16) +
+                         " asked of the active guest");
+                }
+            }
+        }
+        if (_image_listener) {
+            while (auto link = _image_listener->accept()) {
+                // A new connection replaces a stream that did not finish.
+                _image_receiver = std::make_unique<HelmImageReceiver>(
+                    std::move(*link), *want, _config.image_dir, *_config.image_keys);
+            }
+        }
+        if (_image_receiver && _image_receiver->pump()) {
+            if (_image_receiver->done()) {
+                ++_stats.images_staged;
+                _helm->stage_image(*want, _image_receiver->path());
+                note("helm guest image " + proto::digest_hex(*want).substr(0, 16) + " staged (" +
+                     std::to_string(_image_receiver->received()) + " bytes)");
+                _image_listener.reset();
+            } else {
+                ++_stats.image_failures;
+                note("helm image stream: " + _image_receiver->failed());
+            }
+            _image_receiver.reset();
+        }
+    } else {
+        _image_receiver.reset();
+        _image_listener.reset();
+    }
+    if (const auto to = _helm->handover_asked()) {
+        if (_asked_handover != to && _client->send_event(mb::HandoverAsked{
+                                         .op = mb::HandoverAsk::hand_over, .image = *to})) {
+            _asked_handover = to;
+            ++_stats.handovers_asked;
+            note("helm guest asked to hand over to image " + proto::digest_hex(*to).substr(0, 16));
+        }
+    } else {
+        _asked_handover.reset();
+    }
+}
+
 auto KvmHost::send_events() -> void {
     for (const auto& e : _tenants->take_events()) {
         if (auto line = _drive_notes.note(e)) {
@@ -327,6 +397,7 @@ auto KvmHost::step() -> void {
     accept_mailbox();
     accept_sidebands();
     service_mailbox();
+    step_images();
     // 4. The storage VMs, then the tenants, and a power order once its
     // answer is out.
 #if AK_HOST_STORAGE_VM
@@ -406,6 +477,12 @@ auto KvmHost::fds() const -> std::vector<int> {
     }
     if (_link && _link->fd() >= 0) {
         fds.push_back(_link->fd());
+    }
+    if (_image_listener) {
+        fds.push_back(_image_listener->fd());
+    }
+    if (_image_receiver) {
+        fds.push_back(_image_receiver->fd());
     }
     for (const auto& r : _relays) {
         fds.push_back(r->guest_fd());

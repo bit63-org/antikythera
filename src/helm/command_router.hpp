@@ -562,6 +562,9 @@ struct RouterConfig {
     // router put the drive in its pool, so the daemon can set
     // hardware_identity's direct_drive bit. Empty: pool and capacity only.
     std::function<void(const mailbox::DirectDriveEvent&)> on_direct_drive{};
+    // hull's HANDOVER_ASKED on kvm (helm-kvm-guests task 5b): send it a
+    // helm guest image, or hand over. Unset: counted and dropped.
+    std::function<void(const mailbox::HandoverAsked&)> on_handover_asked{};
     // hull's PROVISIONED on `kvm` (hull-host-agent task 13): audited, then
     // given here, where helm checks it against the frame it sent and
     // renews its attestation (helm/kvm_provisioning.hpp). Empty: audited
@@ -610,6 +613,7 @@ struct RouterStats {
     // bodies dropped: pieces out of order, or a body that would not decode.
     std::uint64_t helm_group_statuses{0};
     std::uint64_t helm_group_status_dropped{0};
+    std::uint64_t handovers_asked{0};  // HANDOVER_ASKED events from hull (kvm)
 };
 
 class CommandRouter {
@@ -699,6 +703,11 @@ public:
     using DiskBootDone =
         std::function<void(mailbox::Status, std::optional<mailbox::HelmDiskBootState>)>;
     auto relay_helm_disk_boot(const mailbox::HelmDiskBoot& request, DiskBootDone done) -> void;
+    // HELM_HANDOVER (task 5b): tells hull this guest has handed over to a
+    // standby on the named image. `done` gets hull's answer (timed_out
+    // if none), ahead of queued commands like a disk boot request.
+    using HandoverDone = std::function<void(mailbox::Status)>;
+    auto relay_helm_handover(const mailbox::HelmHandover& request, HandoverDone done) -> void;
     // Standing starts are held, running or may still retry.
     [[nodiscard]] auto standing() const noexcept -> bool { return _standing.has_value(); }
     // oar-net applied a mapping version (reported and kept for inventory).
@@ -950,6 +959,8 @@ private:
     auto power_relay_step() -> bool;
     auto on_power_response(mailbox::Status status) -> void;
     auto disk_boot_step() -> bool;
+    auto handover_step() -> bool;
+    auto on_handover_response(mailbox::Status status) -> void;
     auto census_step() -> bool;
     auto on_census_response(mailbox::Status status, std::span<const std::byte> payload) -> void;
     auto end_census(const std::vector<mailbox::CensusVm>& running) -> void;
@@ -1062,6 +1073,12 @@ private:
         bool posted{false};
     };
     std::deque<IScsiBootRequest> _iscsi_boot;
+    struct HandoverRequest {
+        mailbox::HelmHandover body;
+        HandoverDone done;
+        bool posted{false};
+    };
+    std::deque<HandoverRequest> _handover;
 
     RouterStats _stats;
 };

@@ -91,7 +91,7 @@ jobs:
             dosfstools e2fsprogs mtools cpio gdisk ovmf python3-virt-firmware qemu-system-x86 \
             swtpm swtpm-tools zstd curl ca-certificates meson libjson-c-dev libcmocka-dev git \
             python3 libbpf-dev libaio-dev uuid-dev libnuma-dev nasm python3-pyelftools python3-tabulate \
-            python3-yaml python3-jinja2 autoconf automake libtool musl-tools rustup xz-utils patch
+            python3-yaml python3-jinja2 autoconf automake libtool musl-tools rustup xz-utils patch gdb
           mkdir -p "$RUNNER_TEMP/linux"
           tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
             -C "$RUNNER_TEMP/linux" --strip-components=1

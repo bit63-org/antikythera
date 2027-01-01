@@ -625,7 +625,7 @@ drive starts as erased.
 | `bluefield2.sh`, `bf2/vm.sh`, `bf2/qmp.py`, `bf2/fwd.py`, `bf2/build.sh` | bluefield2 mode: prepare, install, power, hot-plug, smoke; the two VMs' QEMU; QMP; the image and installer build |
 | `bf2/storage_net.py` | bluefield2 storage VM case: the storage network's far end on the card's uplink |
 | `bf2/ipv4_pcap.py` | bluefield2 storage VM case: prints the host port's IPv4 frames (DHCP, HTTP Boot) when the host does not boot |
-| `bf2/link_sampler.py` | bluefield2 storage VM case: samples both ends of the host port's virtio queues and the card's link counters |
+| `bf2/link_sampler.py` | bluefield2 storage VM case: samples both ends of the host port's virtio queues and the card's link counters, and examines the card's QEMU (threads, sockets, gdb) when it stops answering QMP |
 | `bf2/link_relay.py` | bluefield2 storage VM case: the storage link between the two QEMUs, dropping what a side does not take instead of stalling QEMU |
 | `bmc_sim.py` | ak-bmc-sim, the bluefield2 mode's BMC (Redfish power, BIOS jobs, AC recovery, coupled card power) |
 | `kernel/` | hull kernel fragments (strict `hull.config`, per-arch, `l1-debug.config`), resolver and checker; see [`kernel/README.md`](kernel/README.md) |

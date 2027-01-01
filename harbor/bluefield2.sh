@@ -1328,6 +1328,10 @@ host_wait() {
             log "host port's virtio queues, both ends (link-sampler.log, last samples):"
             tail -n 200 "${run}/link-sampler.log" >&2 || true
         fi
+        if [[ -f "${run}/card-stall.log" ]]; then
+            log "card QEMU, healthy and while it didn't answer QMP (card-stall.log):"
+            head -n 3000 "${run}/card-stall.log" >&2 || true
+        fi
         log "card console (helm's mailbox and boot lines):"
         console_since card | tr -d '\r' | grep -aE 'mailbox|provision|boot function|http-boot' |
             tail -n 30 >&2 || true
@@ -1606,11 +1610,12 @@ cmd_storage_vm() {
     # Both ends of the host port's virtio queues every 10 s, for a host
     # that doesn't boot (harbor runs 4 and 5: the firmware's DHCP
     # discovers reached the card minutes late, together).
-    rm -f "${run}/link-sampler.log"
+    rm -f "${run}/link-sampler.log" "${run}/card-stall.log"
     local agent_port=()
     [[ -f "${run}/agent.port" ]] && agent_port=(--agent-port "$(cat "${run}/agent.port")")
     python3 -I "${bf2}/link_sampler.py" --card-qmp "${run}/card.qmp" --host-qmp "${run}/host.qmp" \
         --device hostport --link pf0hpf "${agent_port[@]}" --interval 10 \
+        --card-pid "${run}/card.pid" --stall-log "${run}/card-stall.log" \
         --log "${run}/link-sampler.log" >>"${run}/link-sampler.stderr" 2>&1 &
     printf '%s\n' "$!" >"${run}/link-sampler.pid"
 

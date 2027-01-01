@@ -166,7 +166,8 @@ CONF
 # init runs it in its own cgroup and restarts it, and helm's slot 1 only
 # opens its sideband (the slot line below, which has no ARGV). Its guest
 # ports are the first two guest NICs' representors; one card has no
-# peers, so the VTEP is the loopback address. The combined card's oar-net
+# peers, so the VTEP is the loopback address. It serves its guests'
+# instance metadata on a TUN device (--metadata). The combined card's oar-net
 # takes its server ID and VTEP from the identity file helm writes
 # (identity-file and vtep in helm.conf below), as a fleet's shared image
 # must (server-provisioning Requirement 2.7); the data card runs no helm,
@@ -183,7 +184,7 @@ data_slot=""
 split_conf=""
 combined_roles=(helm) control_roles=(helm) data_roles=()
 if [[ -f "${bin_dir}/ak-oar-net" ]]; then
-    role_args="--underlay-mtu 1500 --controller-key 1:${signing_pub} --addr 0x10 --helm-addr 0x08 --eid 9 --helm-eid 8 --guest-port pf0vf0,veth,pf0vf0 --guest-port pf0vf1,veth,pf0vf1 --guest-port-io packet"
+    role_args="--underlay-mtu 1500 --controller-key 1:${signing_pub} --addr 0x10 --helm-addr 0x08 --eid 9 --helm-eid 8 --guest-port pf0vf0,veth,pf0vf0 --guest-port pf0vf1,veth,pf0vf1 --guest-port-io packet --metadata akmd0"
     printf '%s\n' "service oar-net oar-net /usr/bin/ak-oar-net --identity /run/ak/identity ${role_args} --sideband /run/oar-net.sock" \
         "service oar-net-data oar-net /usr/bin/ak-oar-net --vtep ::1 --server-id 7 ${role_args} --sideband ether:p1 --sideband-slot 1 --sideband-key /var/lib/ak/sideband.key --sideband-pin /var/lib/ak/helm-sideband.pin" \
         >>"${out}/init-extra.conf"

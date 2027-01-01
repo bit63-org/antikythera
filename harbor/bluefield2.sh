@@ -337,7 +337,14 @@ wait_console() {
     local vm="$1" regex="$2" timeout="${3:-${boot_timeout_s}}" deadline
     deadline=$((SECONDS + timeout))
     while ! console_since "${vm}" | grep -aEq "${regex}"; do
-        ((SECONDS < deadline)) || die "${vm}: no '${regex}' on the console after ${timeout} s"
+        if ((SECONDS >= deadline)); then
+            # Why, where a CI log is all a reader has: the roles' own lines.
+            log "${vm}: its init's and data roles' last lines:"
+            console_since "${vm}" | tr -d '\r' |
+                grep -aoE "(ak-card-init|ak-oar-net|ak-oar-blk|ak-helm: boot|ak-helm: slot)[: ].*" |
+                tail -n 40 >&2 || true
+            die "${vm}: no '${regex}' on the console after ${timeout} s"
+        fi
         vm_running "${vm}" || die "${vm}: the VM exited before '${regex}' (see ${run}/${vm}-console.log)"
         sleep 2
     done
@@ -714,6 +721,8 @@ cmd_role_faults() {
     # (server-provisioning Requirement 2.7).
     wait_console card "ak-helm: wrote server 7 to /run/ak/identity" 60
     wait_console card "ak-oar-net: server 7 \(from /run/ak/identity\)" 60
+    # Its guests' instance metadata, on the card's own TCP stack.
+    wait_console card "ak-oar-net: metadata service on akmd0" 60
     log "card: helm linked to the data role ak-card-init runs"
     local host_pid
     host_pid="$(cat "${run}/host.pid")"

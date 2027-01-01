@@ -696,7 +696,7 @@ oar-blk's block layer.
     Clark's go), then the bench card when one exists.
   - _Requirements: 19_
 
-- [ ] 20. Direct-attached drives (design "Direct-attached drives"). Builds
+- [x] 20. Direct-attached drives (design "Direct-attached drives"). Builds
   with `AK_DIRECT_DRIVES` only; re-check the numbers against `main`.
   - [x] 20a. `direct-drive` allow-list lines, `DeviceType::nvme_drive`,
     `GuestBlockInterface::direct_drive`, CREATE_VM only, ATTACH/DETACH
@@ -717,6 +717,20 @@ oar-blk's block layer.
   - [x] 20c. helm: capacity rows and the `block_interfaces` bit.
     - Built 2026-12-30: the router keeps hull's drive states, takes only
       ready drives, and treats hull's sanitize as the drive's cleaning.
-  - [ ] 20d. harbor case on an emulated NVMe drive (runs need Clark's go).
+  - [x] 20d. harbor case on an emulated NVMe drive (runs need Clark's go).
+    - Built 2027-01-01 (AK #390, passed on reliant run 5 of 10):
+      `harbor/kvm.sh build --storage-vm --direct-drives` then `drives`,
+      job "kvm direct drives". QEMU's nvme device had no Sanitize
+      command or log, so harbor patches it
+      (`harbor/qemu-patches/0002-hw-nvme-sanitize.patch`; `sanitized=`
+      sets Global Data Erased at start). Boot 1: a drive with data is
+      held and left alone. Boot 2 (a fresh install): VM 1 gets the drive
+      (VM 3 conflict), its tenant finds it blank and writes a pattern,
+      hull sanitizes it, VM 2 finds it blank, sanitized again. The
+      drive's root port runs at 5 GT/s, since QEMU's port never sets
+      Data Link Layer Link Active after the bus reset hull uses.
+      No hardware_identity check: kvm's helm.conf has no board-serial.
+    - Found: hull's mailbox client dropped DIRECT_DRIVE, DRIVE_SANITIZED
+      and SERVICE_VM_STATE unsent (fixed in the same PR).
   - _Requirements: 20_
 

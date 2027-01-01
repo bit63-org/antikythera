@@ -7,12 +7,18 @@
 // driven by helm over its sideband socket.
 //
 //   ak-oar-net --vtep ADDR --server-id N --underlay-mtu N [--tunnel-overhead N]
+//              [--identity FILE]
 //              --controller-key ID:HEX [--controller-key ID:HEX ...]
 //              --sideband PATH --addr A --helm-addr A --eid E --helm-eid E
 //              --function SOCKET [--function SOCKET ...]
 //              [--port P] [--source-ports N] [--scope IFINDEX] [--metadata TUN]
 //              [--control-addr ADDR --role-ca FILE --role-cert FILE --role-key FILE
 //               [--frame-store HOST:PORT ...]]
+//
+// --identity FILE (server-provisioning Requirement 2.7) waits for the file
+// helm writes once it knows its server, /run/ak/identity on a card, and
+// takes --server-id and, when the file has one, --vtep from it; given on
+// the command line too, they must agree with it.
 //
 // --control-addr and the --role-* files are the role's identity for its
 // bulk channel (fleet-scale-networking Requirement 6.1, task 10), all of
@@ -175,6 +181,7 @@
 #include <unistd.h>
 
 #include "common/build_options.hpp"
+#include "common/identity_file.hpp"
 #include "helm/oar_link.hpp"
 #include "helm/sideband_binding.hpp"
 #include "helm/sideband_port.hpp"
@@ -489,6 +496,7 @@ auto role_usage() -> int {
         "usage: {} {} ADDR {} N {} N [{} N] {} ID:HEX [...] {} PATH {} A {} A {} E {} E "
         "{} SOCKET [...] [{} P] [{} N] [{} IFINDEX] [{} TUN]\n"
         "       [--serial TEXT [--firmware TEXT]] [--cell-id N]\n"
+        "       [--identity FILE: --server-id and --vtep from helm's identity file]\n"
         "       [--xdp-underlay IFNAME | --uplink IFNAME|vfio:BDF|dpdk:BDF [--uplink-prefix N]\n"
         "        [--uplink-gateway ADDR]\n"
         "        [--control-vlan N --control-function SOCKET [--control-mac MAC]]\n"
@@ -1732,7 +1740,17 @@ auto main(int argc, char** argv) -> int {
             return run_standalone(argc, argv);
         }
     }
-    const auto opts = parse_role(argc, argv);
+    // A fleet's shared card image names no server: --identity FILE takes
+    // --server-id and --vtep from what helm wrote once it knew
+    // (common/identity_file.hpp).
+    auto args = ak::identity_argv({argv, static_cast<std::size_t>(argc)}, role_log, arg_server_id,
+                                  arg_vtep);
+    if (!args) {
+        std::println(stderr, "{}: {}", role_log, args.error());
+        return exit_usage;
+    }
+    auto av = ak::argv_of(*args);
+    const auto opts = parse_role(static_cast<int>(args->size()), av.data());
     if (!opts) {
         return role_usage();
     }

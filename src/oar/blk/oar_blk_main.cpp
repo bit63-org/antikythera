@@ -11,6 +11,7 @@
 //              [--image-cache DIR [--image-cache-bytes N] --image-store ID=PATH ...]
 //              [--server-id N --controller-key ID:HEX [--controller-key ID:HEX ...]
 //               --storage-ca FILE --storage-cert FILE --storage-key FILE]
+//              [--identity FILE]
 //
 // Function i is the i-th --function: L0 QEMU attaches to its socket with
 // vfio-user-pci when the L1 host boots, and the L1 host binds it to
@@ -30,6 +31,11 @@
 // chunk cache all image volumes share (one unlinked file per image, so
 // nothing survives the process), --image-cache-bytes its budget (default
 // 1 GiB). Overlays go in the volume directory, also as unlinked files.
+//
+// --identity FILE (server-provisioning Requirement 2.7) waits for the file
+// helm writes once it knows its server and takes --server-id from it (the
+// same must, if given too); like --server-id, it goes with the network
+// volume arguments below.
 //
 // Network volumes (block-volume-service task 12): --server-id is this
 // server, each --controller-key a controller key ID and its Ed25519 public
@@ -75,6 +81,7 @@
 #include <poll.h>
 #include <sys/stat.h>
 
+#include "common/identity_file.hpp"
 #include "helm/oar_link.hpp"
 #include "helm/sideband_binding.hpp"
 #include "hull/cell_keys.hpp"
@@ -127,7 +134,8 @@ auto usage() -> int {
                  "usage: {} {} DIR {} PATH {} A {} A {} E {} E {} SOCKET [{} SOCKET ...] [{} N]\n"
                  "       [{} DIR [{} N] {} ID=PATH ...]\n"
                  "       [{} N {} ID:HEX [{} ID:HEX ...] {} FILE {} FILE {} FILE [--cell-id N]]\n"
-                 "       [--serial TEXT [--firmware TEXT] [--drive-serial SERIAL:BYTES ...]]",
+                 "       [--serial TEXT [--firmware TEXT] [--drive-serial SERIAL:BYTES ...]]\n"
+                 "       [--identity FILE: --server-id from helm's identity file]",
                  log_name, arg_volumes, arg_sideband, arg_addr, arg_helm_addr, arg_eid,
                  arg_helm_eid, arg_function, arg_function, arg_queues, arg_image_cache,
                  arg_image_cache_bytes, arg_image_store, arg_server_id, arg_controller_key,
@@ -343,7 +351,16 @@ auto parse(int argc, char** argv) -> std::optional<Options> {
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
-    const auto opts = parse(argc, argv);
+    // --identity FILE: --server-id from helm's identity file
+    // (common/identity_file.hpp), for a fleet's shared card image.
+    auto args = ak::identity_argv({argv, static_cast<std::size_t>(argc)}, log_name, arg_server_id,
+                                  std::nullopt);
+    if (!args) {
+        std::println(stderr, "{}: {}", log_name, args.error());
+        return exit_usage;
+    }
+    auto av = ak::argv_of(*args);
+    const auto opts = parse(static_cast<int>(args->size()), av.data());
     if (!opts) {
         return usage();
     }

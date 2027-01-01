@@ -94,7 +94,14 @@ reach volumes.
    port's MAC, the board's serial and firmware) SHALL come from a host
    section outside the signed image, on the card's state partition. It
    SHALL hold nothing else: no trust anchor, controller, enrollment
-   endpoint or server ID, and nothing the image already gives.
+   endpoint or server ID, and nothing the image already gives. The
+   board's underlay address (VTEP) is such a value too.
+7. The roles beside helm on a card (oar-net, oar-blk) come from the same
+   shared image, so they SHALL be able to take the server ID helm runs
+   as, and the VTEP from its host section, instead of their command line.
+   helm SHALL write them to a file in a tmpfs once it knows its ID, and
+   never before; a role SHALL wait for that file, and SHALL refuse to
+   start if its command line names a different server or VTEP.
 
 ### Requirement 3: Host power through helm
 

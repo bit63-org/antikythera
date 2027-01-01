@@ -710,6 +710,10 @@ cmd_role_faults() {
     cmd_power on
     wait_serving
     wait_console card "ak-helm: boot: 1 slot\(s\) ready" 600
+    # The data role's server came from helm, not its command line
+    # (server-provisioning Requirement 2.7).
+    wait_console card "ak-helm: wrote server 7 to /run/ak/identity" 60
+    wait_console card "ak-oar-net: server 7 \(from /run/ak/identity\)" 60
     log "card: helm linked to the data role ak-card-init runs"
     local host_pid
     host_pid="$(cat "${run}/host.pid")"

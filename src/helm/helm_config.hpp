@@ -229,6 +229,16 @@
 //                               reported
 //   board-firmware TEXT         this board's firmware version, likewise
 //                               (needs board-serial)
+//   identity-file PATH          once helm knows its server ID (configured,
+//                               or from its enrollment record), it writes
+//                               it, and vtep if given, to PATH
+//                               (common/identity_file.hpp) for the roles
+//                               beside it to take with --identity
+//                               (server-provisioning Requirement 2.7).
+//                               Optional: without, none is written
+//   vtep ADDR                   this board's underlay IPv6 address, for
+//                               the identity file only (a host section
+//                               line on a card). Optional
 //   power-on-policy apply|skip  `apply` (default) waits out the power-on
 //                               policy after helm's power returns; `skip`
 //                               releases the host at once (a harbor run that
@@ -368,6 +378,8 @@ struct HelmConfig {
     std::string board_serial;    // empty: no hardware identity reported
     std::string board_firmware;  // empty: none given
     std::filesystem::path power_marker{"/run/ak-helm/powered"};
+    std::optional<std::filesystem::path> identity_file;  // nullopt: none written
+    std::string vtep;                                    // empty: none given
     bool apply_power_policy{true};
     std::optional<std::filesystem::path> key_epochs;  // nullopt: in memory
     std::map<SlotNumber, SlotEntry> slots;
@@ -401,7 +413,7 @@ struct HelmConfig {
 // is a model section, then the host's own lines from the file ak-helm's
 // --host names, on the card's state partition (/var/lib/ak/host.conf),
 // outside the signed image. A host line is one of bmc-redfish, bmc-ipmi,
-// bmc-pin, bmc-system, http-boot-mac, board-serial and board-firmware:
+// bmc-pin, bmc-system, http-boot-mac, board-serial, board-firmware and vtep:
 // values that differ from card to card and that kythira metal holds no
 // record of yet. A trust anchor (ca, controller-keys, image-keys,
 // bmc-ca), the controller, the enrollment endpoint and the server ID

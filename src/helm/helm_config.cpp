@@ -3,6 +3,7 @@
 
 #include "helm/helm_config.hpp"
 #include "common/build_options.hpp"
+#include "common/identity_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -704,6 +705,16 @@ private:
                 return fail("power-on-policy must be apply or skip");
             }
             _config.apply_power_policy = value == "apply";
+        } else if (name == "identity-file") {
+            if (!value.starts_with('/')) {
+                return fail("identity-file must be an absolute path");
+            }
+            _config.identity_file = std::filesystem::path{value};
+        } else if (name == "vtep") {
+            if (!ak::detail::identity_ipv6_ok(value)) {
+                return fail("vtep must be an IPv6 address");
+            }
+            _config.vtep = value;
         } else if (name == "power-marker") {
             if (!value.starts_with('/')) {
                 return fail("power-marker must be an absolute path");
@@ -812,9 +823,9 @@ namespace {
 // record carries yet. None of them is a trust anchor helm checks the
 // controller or its images with, and none moves helm to another
 // controller.
-constexpr std::array<std::string_view, 7> host_directives = {
-    "bmc-redfish",   "bmc-ipmi",     "bmc-pin",       "bmc-system",
-    "http-boot-mac", "board-serial", "board-firmware"};
+constexpr std::array<std::string_view, 8> host_directives = {
+    "bmc-redfish",   "bmc-ipmi",     "bmc-pin",        "bmc-system",
+    "http-boot-mac", "board-serial", "board-firmware", "vtep"};
 
 enum class Section : std::uint8_t {
     image,

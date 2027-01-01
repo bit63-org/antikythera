@@ -145,7 +145,7 @@ Found building kythira's image-release-pipeline task 1
 every kind for the test fleet only and refuses any other fleet until
 11-13 land; 14 and 15 are smaller.
 
-- [ ] 11. helm's identity from outside the image. Both the helm guest
+- [x] 11. helm's identity from outside the image. Both the helm guest
   image (`hull/build-helm-guest.sh --etc`) and the card image
   (`card/build-image.sh --helm-conf`) bake a `helm.conf` whose
   `server-id` is a required number, with the host's certificate paths
@@ -162,6 +162,19 @@ every kind for the test fleet only and refuses any other fleet until
   profile (kythira `releases/fleet_profile.py`) gains the fleet's helm
   values: today the test fleet stands its boot CA in for the
   controller CA.
+  - Built (server-provisioning tasks 8, 8a; kythira metal-host-lifecycle
+    task 22): helm.conf's `server-id` is optional with `enroll`; helm
+    learns the ID from kythira metal at enrollment (metal finds the
+    antikythera host by its EK), keeps it in the sealed enrollment
+    record and restarts under it. The certificate and key are fixed
+    paths on `ak-state` that enrollment writes. A card's own BMC, host
+    port MAC, board identity and VTEP come from a host section
+    (`ak-helm --host /var/lib/ak/host.conf`), and helm writes the ID it
+    runs as to `/run/ak/identity` for oar-net and oar-blk (`--identity`).
+  - Left: how the host section reaches a real card (server-provisioning
+    open question 2); the fleet profile's controller address and enroll
+    endpoint (kythira `releases/fleet_profile.py`); the release
+    stand-ins in `release/test-fleet/` dropping `server-id`.
 - [ ] 12. Huge pages on a release hull. `hugepages=N` and `isolcpus=`
   are per machine and a release hull's command line has neither (the
   stub ignores the loader's), and hull-init reserves no 1 GiB pages at

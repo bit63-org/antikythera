@@ -752,6 +752,12 @@ hull image PRs):
   `handover` flag makes the controller's intent explicit instead of
   inferring it from a changed image. A handover needs `guests >= 2` and a
   non-zero image.
+- As built (task 5b-6): helm keeps the newest verified `helm_group` (in
+  the sealed store as `helm.helm-group`) and relays it to hull on
+  receipt, after each HOST_FAULT `agent_restarted` and at start, since
+  hull holds the applied group in memory only and a restarted agent
+  begins again from hull.conf's. An older or equal `group_version` is
+  refused by helm before hull sees it.
 - The mailbox commands carry whole records. `HOST_POWER` (0x0060) and
   `HELM_GROUP` (0x0061) are helm commands (unsigned slot, `key_id` 0, like
   `STANDING_CHUNK`) whose body is exactly the controller-signed

@@ -37,6 +37,8 @@
 namespace ak::helm {
 
 inline constexpr std::string_view decommission_object = "helm.decommission";
+// The helm_group record helm keeps on kvm (helm-kvm-guests task 5b).
+inline constexpr std::string_view helm_group_object = "helm.helm-group";
 inline constexpr std::uint32_t decommission_state_magic = 0x5044'4B41;  // "AKDP" as LE bytes
 inline constexpr std::uint16_t decommission_state_version = 1;
 inline constexpr std::size_t decommission_state_size = 8 + proto::decommission_size;

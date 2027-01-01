@@ -37,12 +37,14 @@
 # own build stamps are pinned from the epoch too (KBUILD_BUILD_*), and
 # every compiler sees fixed paths (-ffile-prefix-map).
 #
-# The test fleet only. A helm guest's and a card's helm.conf still name
-# one host (a numeric server-id, its certificate, its controller), so
-# neither is one image per fleet yet; this builds them with the stand-in
-# host of release/test-fleet/ and refuses every other fleet until helm
-# learns who it is from outside the image (see docs/release-images.md,
-# "Open before a real fleet").
+# The test fleet only. helm learns its server ID when it enrolls and a
+# card reads its own BMC and port values from a host section outside the
+# image, but the helm guest's and card's helm.conf still take the
+# controller, its CA and the enroll endpoint from release/test-fleet/'s
+# stand-in (the fleet profile has no helm values yet), the card's data
+# role takes its server ID on its command line, and a release hull
+# reserves no huge pages. So this refuses every other fleet (see
+# docs/release-images.md, "Open before a real fleet").
 #
 # Writes OUT/build-manifest.json: per image its name, kind (as
 # ak-image-pack --kind spells it; "installer" is none of those, metal's
@@ -131,7 +133,7 @@ cardless="" host_storage_vm=""
 # shellcheck disable=SC1091
 source "${fleet_dir}/values.sh"
 [[ "${fleet}" == test ]] ||
-    fail "fleet ${fleet}: only the test fleet builds yet. The helm guest and card images still bake one host's helm.conf (server-id, certificate, controller); a real fleet's release waits for helm to take those from outside the image (docs/release-images.md, \"Open before a real fleet\")"
+    fail "fleet ${fleet}: only the test fleet builds yet. The helm guest and card images still take their controller, its CA and the enroll endpoint from the test fleet's stand-in, and the card's data role its server ID; a real fleet's release waits for those and the rest of the open list (docs/release-images.md, \"Open before a real fleet\")"
 say "fleet ${fleet}, profile ${profile_digest}, epoch ${epoch}"
 say "AK_CARDLESS_HOSTS=${cardless}, AK_HOST_STORAGE_VM=${host_storage_vm}"
 
@@ -345,6 +347,14 @@ if builds storage-vm; then
 fi
 
 # --- helm guest ---------------------------------------------------------------
+# A helm.conf that goes in an image names no server (helm learns its ID
+# when it enrolls) and none of a host's own lines (a card's host section).
+no_host_values() {
+    if grep -qE '^(server-id|bmc-redfish|bmc-ipmi|bmc-pin|bmc-system|http-boot-mac|board-serial|board-firmware)[[:space:]]' "$1"; then
+        fail "$1 names a server or a host's own value: those stay out of the image"
+    fi
+}
+
 if builds helm-guest; then
     say "helm-guest (stand-in host: release/test-fleet/helm-guest.conf)"
     etc="${work}/helm-guest-etc"
@@ -354,6 +364,7 @@ if builds helm-guest; then
     sed -e "s/@CONTROLLER_KEYS@/${controller_keys}/" "${here}/test-fleet/helm-guest.conf" \
         >"${etc}/helm.conf"
     "${bin}/ak-helm" --check "${etc}/helm.conf" || fail "ak-helm refuses the helm guest's helm.conf"
+    no_host_values "${etc}/helm.conf"
     "${repo}/hull/build-helm-guest.sh" --bin-dir "${bin}" --etc "${etc}" --linux "${linux}" \
         --out "${out}/helm-guest" --signing-key-id "${signing_key_id}" -j "${jobs}"
     entry helm-guest helm-guest "${out}/helm-guest/helm-guest.raw" pcr13-digest -
@@ -401,7 +412,12 @@ if builds card; then
     install -m 0644 "${fleet_dir}/helm-ca.pem" "${card_etc}/etc/ak/ca.pem"
     sed -e "s/@CONTROLLER_KEYS@/${controller_keys}/" -e "s/@IMAGE_KEYS@/${image_keys}/" \
         "${here}/test-fleet/card-helm.conf" >"${work}/card-helm.conf"
-    "${bin}/ak-helm" --check "${work}/card-helm.conf" || fail "ak-helm refuses the card's helm.conf"
+    # The card's own values (BMC, host port MAC) are not in the image: a
+    # card reads them from /var/lib/ak/host.conf. The check uses the
+    # stand-in host section, and the image's file must need one.
+    "${bin}/ak-helm" --check "${work}/card-helm.conf" --host "${here}/test-fleet/card-host.conf" ||
+        fail "ak-helm refuses the card's helm.conf with the stand-in host section"
+    no_host_values "${work}/card-helm.conf"
     for role in ak-oar-net ak-oar-blk; do
         [[ -f "${arm}/src/${role}" ]] || fail "the arm64 tree has no ${role}: the card would carry no data role"
     done

@@ -87,11 +87,17 @@ runs, so it waits for one that does.
 
 ## The test fleet only
 
-The script refuses every fleet but `test`. The helm guest's and the
-card's `helm.conf` name one host: a required numeric `server-id`, the
-host's certificate paths and its controller. The test fleet builds them
-with the stand-in host in `release/test-fleet/` (harbor's server 7);
-`ak-helm --check` parses both before they go in.
+The script refuses every fleet but `test`. Neither `helm.conf` names a
+server: helm learns its ID from kythira metal when it enrolls and
+starts again under it (server-provisioning Requirement 2.5). The card's
+own values (its host's BMC address and pin, the host port's MAC) are
+host lines that a card reads from `/var/lib/ak/host.conf` on ak-state
+(Requirement 2.6), so they are not in the image either. What still
+names the test fleet is the controller, its CA and the enroll endpoint,
+from the stand-in in `release/test-fleet/` (harbor's addresses).
+`ak-helm --check` parses both files before they go in, the card's with
+`release/test-fleet/card-host.conf` as its host section, and the build
+fails if either names a server or a host line.
 
 The card carries its data role: the arm64 tree is built with
 `AK_VFIO_USER=ON` against libvfio-user cross-built from the overlay
@@ -108,9 +114,10 @@ card its storage runs in the host's storage VMs.
 Recorded as host-model-profiles tasks 11-15
 (`.kiro/specs/host-model-profiles/tasks.md`):
 
-- helm's identity from outside the image (task 11), and the fleet's
-  helm values (controller, controller CA, enroll endpoint) in the fleet
-  profile: the test fleet stands its boot CA in for the controller CA;
+- the fleet's helm values (controller, controller CA, enroll
+  endpoint) in the fleet profile: the test fleet stands its boot CA in
+  for the controller CA. helm's server ID and the card's own values
+  come from outside the image now (task 11);
 - huge pages and isolated cores on a release hull (task 12): its
   command line has no `hugepages=N`, and hull-init reserves none;
 - the sign stage assembling the nested images from signed parts (task

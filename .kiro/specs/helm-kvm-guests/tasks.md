@@ -98,6 +98,13 @@ processes.
     mailboxes and a BMC. Left: a BMC fallback for the power relay,
     `server-id mailbox` on kvm, standby images and the handover,
     `helm_group_status`.
+  - Built (5b-4, `helm_group_status`): hull's `KvmHost` sends
+    `HelmSupervisor::status()` with the boards' restarts to the active
+    guest as `HELM_GROUP_STATUS` pieces (mailbox event 0x0209) after each
+    connection and on every change, and helm's `CommandRouter` reports
+    it as kind 41. hull's `MailboxClient` now takes every event type by
+    its range: its list had fallen behind `DRIVE_SANITIZED`,
+    `SERVICE_VM_STATE` and `DIRECT_DRIVE`, which `send_event` dropped.
   - Built (5b-3, the helm disk in helm's daemon): HELM_DISK_BOOT (mailbox
     0x0063) has hull set BootNext and the two slots' order in BootOrder
     for helm (`hull/helm_disk_boot`, efivarfs mounted by hull-init,

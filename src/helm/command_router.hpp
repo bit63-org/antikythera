@@ -606,6 +606,10 @@ struct RouterStats {
     std::uint64_t iscsi_boots{0};          // hull booted the VM from it
     std::uint64_t iscsi_not_boot{0};       // conflict: not the VM's boot volume
     std::uint64_t iscsi_boot_failures{0};  // refused otherwise, timed out or not posted
+    // helm_group_status reports put together from hull's pieces (kvm), and
+    // bodies dropped: pieces out of order, or a body that would not decode.
+    std::uint64_t helm_group_statuses{0};
+    std::uint64_t helm_group_status_dropped{0};
 };
 
 class CommandRouter {
@@ -964,6 +968,7 @@ private:
     // when hull says ready, and faulted when hull holds it; then the
     // slot's capacity report.
     auto on_direct_drive(const mailbox::DirectDriveEvent& e) -> void;
+    auto on_helm_group_status(const mailbox::HelmGroupStatusChunk& c) -> void;
     auto report_direct_capacity(std::uint8_t slot) -> void;
 
     // Pool moves that report themselves.
@@ -1007,6 +1012,10 @@ private:
     };
     std::map<VolumeId, Attachment> _attached;
     std::set<std::uint8_t> _storage_vm_slots;  // hull named a storage VM's loss here
+    // The helm_group_status body hull is sending in pieces (kvm), and its
+    // total; empty between bodies.
+    std::vector<std::byte> _group_status;
+    std::uint32_t _group_status_total{0};
     // hull's direct drives (storage-vm-nvme Requirement 20), as its last
     // DIRECT_DRIVE for each said.
     std::map<FunctionId, mailbox::DirectDriveEvent> _direct_drives;

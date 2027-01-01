@@ -677,6 +677,7 @@ hull image PRs):
 | Link records | 27 `helm_group`. The 2026-12-01 pick, 41, was found taken on 2026-12-24 by `bluefield2-control-card` task 1: fleet-cells holds 40-49 (41 is `cell_key_revocations`), `card_placement` became 26 and `host_firmware_apply` 28 |
 | Report kinds | 41 `helm_group_status` (40 is `card_status`) |
 | Mailbox commands | 0x0060 `host_power`, 0x0061 `helm_group` |
+| Mailbox events | 0x0209 `helm_group_status` (task 5b; 0x0208 is storage-vm-nvme's `direct_drive`) |
 | Mailbox frame kinds | 6 `heartbeat` |
 | Trust levels (kythira metal) | `hosted-tpm`, `hosted-software` |
 | Decode errors | `bad_helm_group` |
@@ -708,6 +709,18 @@ hull image PRs):
   entry per guest (id, `starting/standby/active/fenced`, restarts in
   place, image) and per software board (oar-net, oar-blk, restarts).
   Exactly the named guest is active.
+- As built (task 5b): hull's `KvmHost` sends the body to the active
+  guest as mailbox event `HELM_GROUP_STATUS` (0x0209), because a whole
+  body (up to 192 bytes with three guests and two boards) is more than
+  one slot's 160. The event has `STANDING_CHUNK`'s layout (total,
+  offset, length, piece) and its chunk rules, so the largest body is two
+  pieces sent back to back. hull sends it after each connection of the
+  active guest and whenever the encoded body changes (a guest starting,
+  going standby or active, a fence, a resize, a board restart); helm's
+  `CommandRouter` puts the pieces together, drops a body whose pieces do
+  not follow on, and reports hull's body unchanged under its own header.
+  A group with nothing to report (between a fence and the next
+  promotion there is no connection anyway) sends nothing.
 - `hardware_identity`: two of the fixed part's reserved bytes become
   `key_custody` (`tpm` or `software`, non-zero exactly with profile `kvm`)
   and `guest_flags` (bit 0 confidential guest, `kvm` only). Earlier

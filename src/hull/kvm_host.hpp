@@ -37,6 +37,10 @@
 //     and asks hull for its VMs, as after any agent restart.
 //   - A relayed host_power order (HullPower) is stepped after the mailbox
 //     answered it.
+//   - The group's state (HelmSupervisor::status(), with the boards'
+//     restarts) goes to helm as a helm_group_status body in
+//     HELM_GROUP_STATUS pieces after each connection and whenever it
+//     changes, for helm to report (Requirement 10.8).
 //   - With storage VMs (set_storage_vms), they are stepped before the
 //     tenants, so a tenant's storage function finds its storage VM's
 //     latest state, and their sidebands follow promotion like the boards'
@@ -119,6 +123,7 @@ struct KvmHostStats {
     std::uint64_t board_restarts{0};
     std::uint64_t storage_vm_restarts{0};  // exits, fences and planned restarts
     std::uint64_t service_vm_restarts{0};  // exits, fences and stops
+    std::uint64_t group_statuses{0};       // helm_group_status bodies sent to helm
 };
 
 class KvmHost {
@@ -183,6 +188,7 @@ private:
     auto accept_sidebands() -> void;
     auto service_mailbox() -> void;
     auto send_events() -> void;
+    auto send_group_status() -> void;
     auto note_launches() -> void;
 
     KvmHostConfig _config;
@@ -211,6 +217,9 @@ private:
     std::optional<Clock::time_point> _heard;  // the transport's last heartbeat
     // The direct drives' console lines (each state change once).
     DriveNotes _drive_notes;
+    // The helm_group_status body the active guest's connection was last
+    // sent; empty until this connection has been sent one.
+    std::vector<std::byte> _group_status_sent;
     // What the log has said of the group's launches, so a seat retrying
     // every second logs each new kind of failure once.
     std::uint64_t _launches_noted{0};

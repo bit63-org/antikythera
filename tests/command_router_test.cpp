@@ -3210,3 +3210,59 @@ BOOST_AUTO_TEST_CASE(a_drive_is_free_again_once_hull_sanitized_it,
         }
     }
 }
+
+// helm-kvm-guests task 5b (Requirement 10.8): hull's HELM_GROUP_STATUS
+// pieces become one helm_group_status report, hull's body as it sent it;
+// pieces out of order are dropped, not reported.
+namespace {
+
+auto group_status_body() -> std::vector<std::byte> {
+    proto::HelmGroupStatus g;
+    g.group_version = 3;
+    g.epoch = 2;
+    g.failovers = 1;
+    g.active = 2;
+    g.change = proto::HelmGroupChange::failover;
+    g.measured_image.fill(std::byte{0x22});
+    for (std::uint8_t id = 1; id <= 3; ++id) {
+        proto::HelmGuest guest{
+            .id = id,
+            .state = id == 2 ? proto::HelmGuestState::active : proto::HelmGuestState::standby,
+            .restarts = id,
+            .image = {}};
+        guest.image.fill(std::byte{0x22});
+        g.guests.push_back(guest);
+    }
+    g.boards = {{.board = proto::SoftwareBoard::oar_net, .restarts = 4}};
+    return proto::encode_helm_group_status_body(g).value();
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(helm_group_status_pieces_become_one_report,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    hull_is_up(h);
+    const auto body = group_status_body();
+    const auto pieces = mb::helm_group_status_chunks(body);
+    BOOST_REQUIRE(pieces.size() == 2U);
+    const auto before = h.reports.all.size();
+    h.router.on_host_slot(host_slot(pieces[0]));
+    BOOST_TEST(h.reports.all.size() == before);  // not whole yet
+    h.router.on_host_slot(host_slot(pieces[1]));
+    BOOST_REQUIRE(h.reports.all.size() == before + 1);
+    const auto* got = std::get_if<proto::HelmGroupStatus>(&h.reports.all.back());
+    BOOST_REQUIRE(got != nullptr);
+    BOOST_TEST((*got == proto::decode_helm_group_status_body(body).value()));
+    BOOST_TEST(h.router.stats().helm_group_statuses == 1U);
+
+    // The second piece alone follows nothing: dropped.
+    h.router.on_host_slot(host_slot(pieces[1]));
+    BOOST_TEST(h.reports.all.size() == before + 1);
+    BOOST_TEST(h.router.stats().helm_group_status_dropped == 1U);
+    // A new body starts again at offset 0 and is reported.
+    h.router.on_host_slot(host_slot(pieces[0]));
+    h.router.on_host_slot(host_slot(pieces[1]));
+    BOOST_TEST(h.reports.all.size() == before + 2);
+    BOOST_TEST(h.router.stats().helm_group_statuses == 2U);
+}

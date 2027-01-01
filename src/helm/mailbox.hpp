@@ -136,12 +136,13 @@ enum class Type : std::uint16_t {
     vm_exited = 0x0200,
     device_released = 0x0201,  // slot/function reset done; control plane wipes or scrubs next
     host_fault = 0x0202,
-    scrub_done = 0x0203,        // reserved for GPU scrub
-    boot_released = 0x0204,     // hull is done with the boot function
-    drive_sanitized = 0x0205,   // one service VM drive's sanitize finished
-    service_vm_state = 0x0206,  // a service VM's state, on each change and each connect
-    provisioned = 0x0207,       // kvm: the frame hull measured this boot (epoch, SHA-256)
-    direct_drive = 0x0208,      // one direct drive's state (storage-vm-nvme Requirement 20)
+    scrub_done = 0x0203,         // reserved for GPU scrub
+    boot_released = 0x0204,      // hull is done with the boot function
+    drive_sanitized = 0x0205,    // one service VM drive's sanitize finished
+    service_vm_state = 0x0206,   // a service VM's state, on each change and each connect
+    provisioned = 0x0207,        // kvm: the frame hull measured this boot (epoch, SHA-256)
+    direct_drive = 0x0208,       // one direct drive's state (storage-vm-nvme Requirement 20)
+    helm_group_status = 0x0209,  // kvm: one piece of a helm_group_status report body
 };
 
 [[nodiscard]] auto is_command(Type t) noexcept -> bool;
@@ -1024,6 +1025,35 @@ struct DirectDriveEvent {
     friend auto operator==(const DirectDriveEvent&, const DirectDriveEvent&) -> bool = default;
 };
 
+// HELM_GROUP_STATUS (helm-kvm-guests Requirement 10.8, task 5b): the
+// STANDING_CHUNK layout and chunk rules, carrying one helm_group_status
+// report body (proto/report.hpp, kind 41) of up to
+// proto::max_helm_group_status_size (192) bytes, more than one slot
+// holds, so it takes two pieces at most. hull sends the whole body,
+// offset 0 first and each piece right after the last, whenever the
+// group's state changes and after each connection of the active guest;
+// helm reports it once the last piece arrives and drops a body whose
+// pieces do not follow on. An event: nothing answers it.
+inline constexpr std::uint32_t max_helm_group_status_transfer = 192;
+
+struct HelmGroupStatusChunk {
+    std::uint32_t total{0};
+    std::uint32_t offset{0};
+    std::uint16_t len{0};
+    std::array<std::byte, max_standing_chunk> bytes{};
+
+    [[nodiscard]] auto chunk_bytes() const noexcept -> std::span<const std::byte> {
+        return std::span{bytes}.first(std::min<std::size_t>(len, max_standing_chunk));
+    }
+    friend auto operator==(const HelmGroupStatusChunk&, const HelmGroupStatusChunk&)
+        -> bool = default;
+};
+
+// The pieces of `body` (1 to max_helm_group_status_transfer bytes) in
+// the order hull sends them; empty for a body outside those sizes.
+[[nodiscard]] auto helm_group_status_chunks(std::span<const std::byte> body)
+    -> std::vector<HelmGroupStatusChunk>;
+
 // A space-padded NVMe text field of N bytes: the first N characters of
 // `text`, non-printables as '?'.
 template<std::size_t N>
@@ -1045,7 +1075,8 @@ using Body = std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, 
                           DeviceReleased, HostFault, ScrubDone, BootReleased, ConvertVolume,
                           StandingChunk, StandingStart, CellKeyChunk, HostPowerRelay,
                           HelmGroupRelay, HelmDiskBoot, VmCensus, IScsiBoot, ServiceVmCommand,
-                          DriveSanitized, ServiceVmStateEvent, Provisioned, DirectDriveEvent>;
+                          DriveSanitized, ServiceVmStateEvent, Provisioned, DirectDriveEvent,
+                          HelmGroupStatusChunk>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

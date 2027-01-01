@@ -4835,4 +4835,24 @@ inline auto write_body(wire::Writer& w, const ReportBody& body) -> void {
     return out;
 }
 
+// A helm_group_status body alone, without the report header: what hull
+// hands the active helm guest in HELM_GROUP_STATUS pieces on `kvm`
+// (helm/mailbox.hpp), and helm reports under its own header. Both check
+// every rule decode_report checks for kind 41.
+[[nodiscard]] inline auto encode_helm_group_status_body(const HelmGroupStatus& g)
+    -> std::expected<std::vector<std::byte>, DecodeError> {
+    if (auto ok = detail::check_body(g); !ok) {
+        return std::unexpected(ok.error());
+    }
+    std::vector<std::byte> body;
+    wire::Writer w{body};
+    detail::write_helm_group_status(w, g);
+    return body;
+}
+
+[[nodiscard]] inline auto decode_helm_group_status_body(std::span<const std::byte> body)
+    -> std::expected<HelmGroupStatus, DecodeError> {
+    return detail::decode_helm_group_status(body);
+}
+
 }  // namespace ak::proto

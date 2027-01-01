@@ -704,6 +704,11 @@ public:
     // if none), ahead of queued commands like a disk boot request.
     using HandoverDone = std::function<void(mailbox::Status)>;
     auto relay_helm_handover(const mailbox::HelmHandover& request, HandoverDone done) -> void;
+    // HELM_GROUP (task 5b): relays a controller-signed helm_group frame
+    // to hull in the same queue; `done` gets hull's answer (timed_out if
+    // none). False, and `done` never called, for a frame of the wrong
+    // size.
+    auto relay_helm_group(std::span<const std::byte> frame, HandoverDone done) -> bool;
     // Standing starts are held, running or may still retry.
     [[nodiscard]] auto standing() const noexcept -> bool { return _standing.has_value(); }
     // oar-net applied a mapping version (reported and kept for inventory).
@@ -955,8 +960,8 @@ private:
     auto power_relay_step() -> bool;
     auto on_power_response(mailbox::Status status) -> void;
     auto disk_boot_step() -> bool;
-    auto handover_step() -> bool;
-    auto on_handover_response(mailbox::Status status) -> void;
+    auto relay_step() -> bool;
+    auto on_relay_response(mailbox::Status status) -> void;
     auto census_step() -> bool;
     auto on_census_response(mailbox::Status status, std::span<const std::byte> payload) -> void;
     auto end_census(const std::vector<mailbox::CensusVm>& running) -> void;
@@ -1060,12 +1065,14 @@ private:
         bool posted{false};
     };
     std::deque<DiskBootRequest> _disk_boot;
-    struct HandoverRequest {
-        mailbox::HelmHandover body;
+    // helm's own group commands to hull (HELM_HANDOVER, HELM_GROUP), one
+    // at a time, in order.
+    struct RelayRequest {
+        mailbox::Body body;
         HandoverDone done;
         bool posted{false};
     };
-    std::deque<HandoverRequest> _handover;
+    std::deque<RelayRequest> _relays;
 
     RouterStats _stats;
 };

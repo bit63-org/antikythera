@@ -250,6 +250,7 @@
 #include "helm/time_floor.hpp"
 #include "helm/tunnel_keyring.hpp"
 #include "proto/envelope.hpp"
+#include "proto/helm_group.hpp"
 #include "proto/report.hpp"
 #include "proto/tunnel_peers.hpp"
 
@@ -483,6 +484,13 @@ struct DaemonConfig {
     // the outcome is reported and before_host_off called first, then a
     // GracefulShutdown (ForceOff with force) or a reset. Not owned.
     bool relay_host_power{false};
+    // On `kvm` (helm-kvm-guests Requirements 10.6 and 11.1): a verified
+    // helm_group record newer than the one kept is kept (in `store` as
+    // helm_group_object, when there is one) and relayed to hull as
+    // HELM_GROUP, again after each of hull's agent restarts and at start,
+    // because hull keeps the group it applied in memory only. Off: every
+    // helm_group is refused and counted.
+    bool relay_helm_group{false};
     HostPower* relay_fallback{nullptr};
     // The card's own image (bluefield2-control-card task 6): boot_image
     // records of kind card go to card_images (a keeper of kind card) and
@@ -724,6 +732,12 @@ struct DaemonStats {
     std::uint64_t boot_orders_set{0};
     std::uint64_t boot_orders_current{0};
     std::uint64_t boot_orders_failed{0};
+    // helm_group records (kvm): kept, refused (off, unsigned, not newer),
+    // and hull's answers to the relay (ok, or anything else).
+    std::uint64_t helm_groups{0};
+    std::uint64_t helm_groups_refused{0};
+    std::uint64_t helm_groups_applied{0};
+    std::uint64_t helm_groups_not_applied{0};
 };
 
 class HelmDaemon final : public ControllerSink, public ReportSink, public SequencerObserver {
@@ -879,6 +893,8 @@ public:
     auto on_host_firmware_apply(const proto::HostFirmwareApply& order,
                                 std::span<const std::byte> frame) -> void override;
     auto on_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
+        -> void override;
+    auto on_helm_group(const proto::HelmGroup& group, std::span<const std::byte> frame)
         -> void override;
     auto on_decommission(const proto::Decommission& order, std::span<const std::byte> frame)
         -> void override;
@@ -1038,6 +1054,10 @@ private:
         proto::ServiceVmLayout layout;
         std::vector<std::byte> frame;
     };
+    struct HelmGroupFrame {
+        proto::HelmGroup group;
+        std::vector<std::byte> frame;
+    };
     // How one slot's media sanitize stands.
     enum class SanitizeStep : std::uint8_t {
         pending,
@@ -1057,7 +1077,7 @@ private:
         MetadataFrame, LayoutFrame, proto::SelfTest, PowerPolicyFrame, StandingSetFrame,
         BootImageFrame, HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
         RevocationsFrame, SecurityFrame, CellKeyFrame, EdgeFrame, proto::FrameNotice, StreamFrame,
-        EdgeGroupFrame, FirmwareApplyFrame, CardPlacementFrame, ServiceLayoutFrame>;
+        EdgeGroupFrame, FirmwareApplyFrame, CardPlacementFrame, ServiceLayoutFrame, HelmGroupFrame>;
     // Where a NIC with a kept record is plugged: its network role's slot
     // and function.
     struct MetadataHome {
@@ -1235,6 +1255,9 @@ private:
     // A host_firmware_apply record: verified, sequenced, staged, reported.
     auto apply_host_firmware(const proto::HostFirmwareApply& order,
                              std::span<const std::byte> frame) -> proto::CommandStatus;
+    auto apply_helm_group(const proto::HelmGroup& group, std::span<const std::byte> frame) -> bool;
+    auto relay_helm_group() -> void;
+    auto load_helm_group() -> void;
     auto apply_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
         -> proto::CommandStatus;
     // host_power on: boots, or releases a held host onto a filled boot
@@ -1337,6 +1360,11 @@ private:
     bool _disk_read_pending{false};
     std::optional<Clock::time_point> _disk_read_at;
     std::optional<std::uint8_t> _boot_order_primary;  // put first in the BMC's order
+    // The kept helm_group frame (kvm), and hull's agent restarts when it
+    // was last relayed.
+    std::vector<std::byte> _helm_group;
+    std::uint64_t _helm_group_version{0};
+    std::uint64_t _helm_group_restarts{0};
     // The card lets helm serve the host (or there is no card).
     [[nodiscard]] auto card_serves() const noexcept -> bool {
         return _config.card_gate == nullptr || _config.card_gate->serve();

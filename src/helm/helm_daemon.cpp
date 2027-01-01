@@ -503,6 +503,9 @@ auto HelmDaemon::now() const -> Clock::time_point {
 auto HelmDaemon::boot() -> BootResult {
     _boot_at.reset();
     _booted = true;
+    if (_helm_group.empty()) {
+        load_helm_group();  // kvm: the group kept before this restart
+    }
     // The boot function is filled before the host can read it
     // (cold-start Requirement 2.1); with no image the host stays held.
     if (_config.enrollment != nullptr && _config.enrollment->enrolled() && !enrolled() &&
@@ -1356,6 +1359,9 @@ auto HelmDaemon::run_once(std::chrono::milliseconds wait) -> void {
     if (_booted) {
         read_disk_boot();
     }
+    if (!_helm_group.empty() && _router.stats().agent_restarts != _helm_group_restarts) {
+        relay_helm_group();  // hull's new agent starts from hull.conf's group
+    }
     _router.poll();
     check_host_start();
     check_boot_release();
@@ -1549,6 +1555,61 @@ auto HelmDaemon::on_host_firmware_apply(const proto::HostFirmwareApply& order,
 auto HelmDaemon::on_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
     -> void {
     enqueue(HostPowerFrame{.order = order, .frame = {frame.begin(), frame.end()}});
+}
+
+auto HelmDaemon::on_helm_group(const proto::HelmGroup& group, std::span<const std::byte> frame)
+    -> void {
+    enqueue(HelmGroupFrame{.group = group, .frame = {frame.begin(), frame.end()}});
+}
+
+// helm verifies a helm_group itself, as hull does again: helm keeps it and
+// sends it to hull after every agent restart, so an unsigned one must not
+// take the kept one's place. Only a newer group_version replaces it.
+auto HelmDaemon::apply_helm_group(const proto::HelmGroup& group, std::span<const std::byte> frame)
+    -> bool {
+    if (!_config.relay_helm_group || _config.controller_keys == nullptr ||
+        frame.size() != proto::helm_group_size || group.server_id != _router.server_id() ||
+        !_config.controller_keys->verify(proto::helm_group_signed_bytes(frame), group.signature,
+                                         group.key_id) ||
+        (!_helm_group.empty() && group.group_version <= _helm_group_version)) {
+        return false;
+    }
+    _helm_group.assign(frame.begin(), frame.end());
+    _helm_group_version = group.group_version;
+    if (_config.store != nullptr) {
+        // Best effort: without it the controller's next copy does.
+        (void)_config.store->put(helm_group_object, frame);
+    }
+    relay_helm_group();
+    return true;
+}
+
+auto HelmDaemon::relay_helm_group() -> void {
+    if (_helm_group.empty()) {
+        return;
+    }
+    _helm_group_restarts = _router.stats().agent_restarts;
+    (void)_router.relay_helm_group(_helm_group, [this](helm::mailbox::Status status) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(status == helm::mailbox::Status::ok ? _stats.helm_groups_applied
+                                               : _stats.helm_groups_not_applied);
+    });
+}
+
+// The group kept before a restart, checked again (a store rolled back or
+// written by an older helm must not skip the signature).
+auto HelmDaemon::load_helm_group() -> void {
+    if (!_config.relay_helm_group || _config.store == nullptr) {
+        return;
+    }
+    const auto bytes = _config.store->get(helm_group_object);
+    if (!bytes || !*bytes) {
+        return;
+    }
+    const auto group = proto::decode_helm_group(**bytes);
+    if (!group || !apply_helm_group(*group, **bytes)) {
+        (void)_config.store->remove(helm_group_object);
+    }
 }
 
 auto HelmDaemon::on_decommission(const proto::Decommission& order, std::span<const std::byte> frame)
@@ -1937,6 +1998,10 @@ auto HelmDaemon::handle(Item& item) -> void {
         const std::scoped_lock lock{_inbox_mutex};
         ++(status == proto::CommandStatus::ok ? _stats.firmware_applies
                                               : _stats.firmware_applies_refused);
+    } else if (const auto* helm_group = std::get_if<HelmGroupFrame>(&item)) {
+        const bool kept = apply_helm_group(helm_group->group, helm_group->frame);
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(kept ? _stats.helm_groups : _stats.helm_groups_refused);
     } else if (const auto* order = std::get_if<HostPowerFrame>(&item)) {
         const auto status = apply_host_power(order->order, order->frame);
         const std::scoped_lock lock{_inbox_mutex};

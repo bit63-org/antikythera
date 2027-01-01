@@ -316,6 +316,10 @@ host_args() {
         if [[ "${name}" == guest* ]]; then
             addr=",addr=0x$(printf '%x' $((0x18 + ${name#guest})))"
             printf '%s\n' -object "filter-dump,id=dump-${name},netdev=${name},file=${run}/${name}.pcap"
+        elif [[ "${name}" == hostport ]] && storage_vm; then
+            # The firmware's DHCP and HTTP Boot with helm, for a failed
+            # boot's log (harbor/bf2/ipv4_pcap.py).
+            printf '%s\n' -object "filter-dump,id=dump-${name},netdev=${name},file=${run}/${name}.pcap"
         fi
         printf '%s\n' -device "pcie-root-port,id=hf${i},chassis=$((64 + i)),slot=$((64 + i))${addr}" \
             -netdev "stream,id=${name},server=off,${reconnect},addr.type=unix,addr.path=${run}/${name}.sock" \

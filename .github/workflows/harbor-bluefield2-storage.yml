@@ -167,4 +167,4 @@ jobs:
             ${{ runner.temp }}/bf2-run/*.cmdline
             ${{ runner.temp }}/bf2-run/bf2.env
             ${{ runner.temp }}/bf2-run/controller.script
-            ${{ runner.temp }}/bf2-run/storage.pcap
+            ${{ runner.temp }}/bf2-run/*.pcap

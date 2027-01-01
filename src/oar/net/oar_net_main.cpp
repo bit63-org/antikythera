@@ -1298,20 +1298,17 @@ auto run_role(const RoleOptions& opts) -> int {
     const bool tunnel = opts.tunnel_overhead != 0;
     std::optional<net::NetRoleConfig::Metadata> metadata;
     if (opts.metadata) {
-        auto tun = net::open_metadata_tun(*opts.metadata);
-        if (!tun) {
-            std::println(stderr, "{}: metadata TUN {}: {}", role_log, *opts.metadata, tun.error());
+        // In a namespace of its own (open_metadata_service).
+        auto service = net::open_metadata_service(*opts.metadata);
+        if (!service) {
+            std::println(stderr, "{}: metadata service {}: {}", role_log, *opts.metadata,
+                         service.error());
             return EXIT_FAILURE;
         }
-        auto listener = net::open_metadata_listener();
-        if (!listener) {
-            ::close(tun->fd);
-            std::println(stderr, "{}: metadata listener: {}", role_log, listener.error());
-            return EXIT_FAILURE;
-        }
-        metadata = net::NetRoleConfig::Metadata{.tun_fd = tun->fd, .listen_fd = *listener};
+        metadata = net::NetRoleConfig::Metadata{.tun_fd = service->tun.fd,
+                                                .listen_fd = service->listen_fd};
         std::println(stderr, "{}: metadata service on {}{}", role_log, *opts.metadata,
-                     tun->ipv6 ? "" : " (IPv4 only)");
+                     service->tun.ipv6 ? "" : " (IPv4 only)");
     }
     int storage_tun = -1;
     if (opts.storage_target) {

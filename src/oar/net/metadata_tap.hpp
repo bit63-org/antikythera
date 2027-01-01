@@ -126,6 +126,23 @@ inline constexpr std::string_view storage_tun_name = "akst0";
 [[nodiscard]] auto open_metadata_listener(std::uint16_t port = metadata_port)
     -> std::expected<int, std::string>;
 
+struct MetadataService {
+    MetadataTun tun;
+    int listen_fd{-1};
+};
+
+// The TUN and the listener together, in a network namespace of their own
+// that nothing else joins: the listener takes port 80 of every address
+// there, so in the role's own namespace it would also answer on the
+// machine's other interfaces (a card's out-of-band port) and collide with
+// anything else on port 80 (helm's HTTP Boot server on the card's host
+// port). Made with unshare(CLONE_NEWNET) on the calling thread, which
+// then returns to its namespace; the TUN's and the socket's references
+// keep the new one alive. Needs CAP_SYS_ADMIN and CAP_NET_ADMIN.
+[[nodiscard]] auto open_metadata_service(std::string_view name = metadata_tun_name,
+                                         std::uint16_t port = metadata_port)
+    -> std::expected<MetadataService, std::string>;
+
 // The NIC a metadata connection's peer address stands for, through its
 // alias (an IPv4 alias may arrive v4-mapped on a dual-stack socket).
 [[nodiscard]] auto resolve_peer(const AliasTable& aliases, const sockaddr_storage& peer,

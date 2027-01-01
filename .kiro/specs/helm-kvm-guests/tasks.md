@@ -329,6 +329,19 @@ processes.
     the guest is promoted but too slow to dial the mailbox before the
     fence, so `smoke` needs nested KVM: task 14. Left: two servers, the
     lifecycle, faults, resize and migration scenarios.
+  - 12c built: two `kvm` servers and the helm group resize.
+    `harbor/kvm.sh build --pair` builds servers 7 and 8 (the second in
+    `server-8/`, sharing keys and kernel build trees, each hull.conf with
+    a standby seat), and `pair`, the `harbor kvm` workflow's new job,
+    boots both with a test controller each: hull's one-guest group
+    reaches the controller as `helm_group_status`, then a signed
+    `helm_group` grows it to an active guest and a standby and another
+    shrinks it back, on both servers at once. ak-test-controller gained
+    `helm-group VERSION GUESTS` and `wait-helm-group GUESTS`. Writing it
+    found that helm dropped every `helm_group` record (5b-6). Left: the
+    lifecycle, tenants across servers, faults, the planned handover
+    (it needs a second helm guest image in the boot stores) and
+    migration scenarios.
 
 - [x] 13. Confidential helm guest check (paper)
   - whether Cloud Hypervisor's KVM backend runs SEV-SNP (EPYC 7003, as

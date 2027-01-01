@@ -183,6 +183,12 @@ processes.
     the role polling an underlay that has no fd. Left: the `XdpUplink`
     hull kernel fragment (after the BlueField-2 kernel changes land),
     and the first real NIC (open question 1)
+  - 8d built: the `XdpUplink` hull kernel, variant `hull-xdp`
+    (`harbor/kernel/hull-xdp.config` on top of `hull-packet`: the mlx5
+    Ethernet driver with IPv4 code and no IPv6, plus `BPF_SYSCALL` and
+    `XDP_SOCKETS`, no BPF JIT since hull has no modules), checked by
+    `check-config.py` and resolved in CI's kernel job. Left: the first
+    real NIC (open question 1)
   - _Requirements: 6.2, 6.3_
 
 - [ ] 9. Control port

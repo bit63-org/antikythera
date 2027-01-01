@@ -444,6 +444,13 @@ which implementation is built first (open question 1).
   hull kernel fragment for `XdpUplink` NIC drivers waits for the
   BlueField-2 kernel changes to land, and the first real NIC follows
   open question 1.
+- As built (task 8d, `harbor/kernel/hull-xdp.config`): the `XdpUplink`
+  kernel is `hull-packet` (the ConnectX mlx5 Ethernet driver and the
+  IPv4 code it depends on, no IPv6, so the port has no address and no
+  autoconfiguration) plus `BPF_SYSCALL` and `XDP_SOCKETS`. There is no
+  BPF JIT, which needs modules in Linux 6.8; the redirect program runs
+  in the interpreter, as on the card. The hull image takes it like
+  `hull-packet`'s kernel.
 
 ### Control port
 

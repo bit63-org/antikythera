@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Fuzzes helm's Redfish reader (.kiro/specs/dpu-profiles/ Requirement 3):
-// whole HTTP replies from the BMC, the JSON reader and the ComputerSystem
-// fields. Every path an accepted reply yields must be one helm may put in
+// whole HTTP replies from the BMC, the JSON reader, the ComputerSystem
+// fields and boot options. Every path an accepted reply yields must be one helm may put in
 // a request line, and an accepted body must fit its limit.
 
 #include <algorithm>
@@ -72,6 +72,36 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     std::abort();
                 }
             }
+        }
+    }
+    // The boot order (helm-kvm-guests task 10d): an accepted BootOrder
+    // writes back as a body that parses to the same references, and its
+    // BootOptions path is usable; an option's reference is a Boot####.
+    if (const auto sys = helm::parse_system(text); sys) {
+        if (sys->boot_options && !helm::valid_redfish_path(*sys->boot_options)) {
+            std::abort();
+        }
+        if (sys->boot_order) {
+            if (sys->boot_order->size() > helm::max_redfish_boot_order) {
+                std::abort();
+            }
+            auto doc = helm::parse_json(helm::boot_order_body(*sys->boot_order));
+            const auto* boot = doc ? doc->find("Boot") : nullptr;
+            const auto* order = boot != nullptr ? boot->find("BootOrder") : nullptr;
+            if (order == nullptr || order->items.size() != sys->boot_order->size()) {
+                std::abort();
+            }
+            for (std::size_t i = 0; i < order->items.size(); ++i) {
+                if (order->items[i].text != (*sys->boot_order)[i]) {
+                    std::abort();
+                }
+            }
+        }
+    }
+    if (const auto opt = helm::parse_boot_option(text); opt) {
+        if (!helm::valid_boot_reference(opt->reference) ||
+            opt->display_name.size() > helm::max_boot_display_name) {
+            std::abort();
         }
     }
     // A path the reader accepts never yields a request that breaks framing.

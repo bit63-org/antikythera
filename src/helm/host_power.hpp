@@ -84,17 +84,18 @@ enum class HostPowerState : std::uint8_t {
 [[nodiscard]] auto to_string(HostPowerState s) noexcept -> const char*;
 
 enum class PowerError : std::uint8_t {
-    bad_config,    // no BMC trust anchor, a CA file that does not load, or a bad field
-    unreachable,   // the BMC's name did not resolve, or TCP did not connect
-    tls,           // the handshake failed, or the certificate did not verify or match the pin
-    timed_out,     // the BMC or the tool did not finish in time
-    denied,        // 401 or 403: wrong credentials, or not allowed
-    no_system,     // 404, or no single ComputerSystem to discover
-    refused,       // any other 4xx (412 when the ETag moved, 409 when busy)
-    bmc_error,     // 5xx
-    bad_response,  // a reply that does not parse, or an unexpected status
-    no_http_boot,  // the BMC does not allow UefiHttp as a boot override target
-    tool_failed,   // ipmitool could not run or exited non-zero
+    bad_config,      // no BMC trust anchor, a CA file that does not load, or a bad field
+    unreachable,     // the BMC's name did not resolve, or TCP did not connect
+    tls,             // the handshake failed, or the certificate did not verify or match the pin
+    timed_out,       // the BMC or the tool did not finish in time
+    denied,          // 401 or 403: wrong credentials, or not allowed
+    no_system,       // 404, or no single ComputerSystem to discover
+    refused,         // any other 4xx (412 when the ETag moved, 409 when busy)
+    bmc_error,       // 5xx
+    bad_response,    // a reply that does not parse, or an unexpected status
+    no_http_boot,    // the BMC does not allow UefiHttp as a boot override target
+    tool_failed,     // ipmitool could not run or exited non-zero
+    no_boot_option,  // a boot option helm named is not in the BMC's BootOptions or BootOrder
 };
 
 [[nodiscard]] auto to_string(PowerError e) noexcept -> const char*;
@@ -144,6 +145,25 @@ public:
     virtual auto stage_bios(std::span<const BiosSetting> settings)
         -> std::expected<void, PowerError> = 0;
     [[nodiscard]] virtual auto power_on_reason() -> PowerOnReason = 0;
+};
+
+// A host's UEFI boot order as its BMC keeps it (helm-kvm-guests task
+// 10d): on firmware that rebuilds its BootOrder variable from its own
+// settings, the helm disk's entries stay first only if they are first
+// there too.
+class HostBootOrder {
+public:
+    HostBootOrder() = default;
+    HostBootOrder(const HostBootOrder&) = delete;
+    auto operator=(const HostBootOrder&) -> HostBootOrder& = delete;
+    HostBootOrder(HostBootOrder&&) = delete;
+    auto operator=(HostBootOrder&&) -> HostBootOrder& = delete;
+    virtual ~HostBootOrder() = default;
+
+    // Puts the boot options with these display names first, in this
+    // order. true: the order was changed; false: it already was so.
+    virtual auto put_first(std::span<const std::string_view> names)
+        -> std::expected<bool, PowerError> = 0;
 };
 
 // ---- the PowerSequencer's view ---------------------------------------------
@@ -329,7 +349,7 @@ struct RedfishConfig {
     bool http_boot{true};
 };
 
-class RedfishPower final : public HostPower, public HostBios {
+class RedfishPower final : public HostPower, public HostBios, public HostBootOrder {
 public:
     RedfishPower(RedfishConfig config, BmcCredentials credentials,
                  std::unique_ptr<HttpsTransport> transport) noexcept;
@@ -348,6 +368,11 @@ public:
         -> std::expected<void, PowerError> override;
     // From the system's LastResetCause.
     [[nodiscard]] auto power_on_reason() -> PowerOnReason override;
+    // GET the system, its BootOptions collection and each option (at most
+    // max_redfish_boot_order), then PATCH Boot.BootOrder with the system's ETag
+    // when it changes.
+    auto put_first(std::span<const std::string_view> names)
+        -> std::expected<bool, PowerError> override;
 
     // The system path in use (after discovery), or empty.
     [[nodiscard]] auto system_path() const noexcept -> const std::string& { return _system; }

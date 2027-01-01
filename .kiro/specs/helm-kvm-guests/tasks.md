@@ -230,6 +230,16 @@ processes.
     `InstallProfile` and its /init helpers (`card/install_support`).
     Left: Redfish boot order where the firmware resets `efivars`, and
     the metal boot layer's marked-host rule (kythira)
+  - 10d built (Redfish boot order): on a kvm host whose helm.conf names
+    a Redfish BMC, helm puts the primary slot's entry, then the other's,
+    first in the BMC's `Boot.BootOrder` (matched by the BootOptions'
+    DisplayName `ak-helm-a`/`-b`, PATCHed with the system's ETag) after
+    each of hull's HELM_DISK_BOOT answers that names a new primary;
+    a failure is tried again on hull's next answer. hull's efivars
+    writes stay, so hosts without a BMC are unchanged. The installer
+    itself still sets only efivars (it has no BMC credentials; helm does
+    it on its first boot). Left: `BootNext` through the BMC for firmware
+    that also drops that variable
   - 10c built: `hull/build-installer.sh` (installer UKI on the new
     x86_64 `host-installer` kernel variant: the card installer kernel
     plus NVMe and AHCI), `hull/install-smoke.sh` in CI's hull-image job

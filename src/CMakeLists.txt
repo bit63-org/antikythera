@@ -228,6 +228,7 @@ add_library(ak_helm
   helm/enrollment_flow.cpp
   helm/hpke.cpp
   helm/image_cache.cpp
+  helm/image_store_table.cpp
   helm/key_store.cpp
   helm/mailbox.cpp
   helm/mailbox_device.cpp
@@ -1075,7 +1076,7 @@ if(AK_HAS_SPDK)
     add_library(ak::oar_blk_spdk_role ALIAS ak_oar_blk_spdk_role)
     target_link_libraries(ak_oar_blk_spdk_role
       PUBLIC ak::oar_blk_spdk ak::oar_blk_network ak::oar_blk_image ak::oar_blk_storage_vm ak::helm
-      PRIVATE ak::warnings ak::hardening)
+      PRIVATE OpenSSL::Crypto ak::warnings ak::hardening)
     target_compile_options(ak_oar_blk_spdk_role PRIVATE -Wno-pedantic)
     # The storage VM's program (task 9): SPDK's app with the role on helm's
     # sideband.

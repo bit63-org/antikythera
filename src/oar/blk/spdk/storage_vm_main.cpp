@@ -51,9 +51,11 @@
 // names an object store by the ID volumes carry and the file configuring
 // it (image_store_config.hpp); --image-cache is the directory of the chunk
 // cache they share, --image-cache-bytes its budget (default 1 GiB). Each
-// attachment's overlay is the volume's own data area on the drive. Boot
-// mode has no image stores yet: the image carries no store configuration
-// or credentials (a gap noted in tasks.md).
+// attachment's overlay is the volume's own data area on the drive. helm
+// may also send stores over the sideband (image_stores, task 6d), which
+// need --image-cache; an ID it sends overrides the --image-store of that
+// ID. Boot mode has only helm's: the image carries no store settings or
+// keys.
 //
 // Target functions (task 17): --targets N with --target-address serves
 // NVMe/TCP and iSCSI attachments on that address (storage_role.hpp), and
@@ -83,7 +85,8 @@
 // (169.254.169.252, and fd00:ec2::252 where the kernel has IPv6) with the
 // guest alias prefixes routed on-link (storage_vm_net.hpp), and the role
 // offers storage_vm_targets target functions on both addresses; without
-// it, or without a storage network, it offers none.
+// it, or without a storage network, it offers none. Image volumes use a
+// 256 MiB chunk cache under /run/ak-storage-vm and the stores helm sends.
 //
 // SIGINT or SIGTERM: every function is cleaned (controllers stopped, keys
 // wiped), the stores are unloaded, then SPDK stops.
@@ -183,6 +186,10 @@ struct Options {
 constexpr std::string_view boot_reactor_mask = "0x2";  // vCPU 1
 constexpr const char* hugepage_dir = "/dev/hugepages";
 constexpr std::string_view boot_run_dir = "/run/ak-storage-vm";
+// --boot's image chunk cache budget: the cache is in /run, so in the VM's
+// memory beside SPDK's pages (the overlay of each attachment is on its
+// volume, so this holds only image chunks read ahead).
+constexpr std::uint64_t boot_image_cache_bytes = std::uint64_t{256} << 20U;
 constexpr std::string_view drivers_probe = "/sys/bus/pci/drivers_probe";
 // The image's (hull/storage-vm-openssl.cnf): SPDK's environment will not
 // start without a configuration file, and the image has no /usr/lib/ssl.
@@ -454,6 +461,15 @@ auto boot(Options& o) -> std::expected<void, std::string> {
         return std::unexpected(std::string{"storage network: no single Ethernet interface"});
     } else {
         std::println(stderr, "{}: no storage network function", log_name);
+    }
+    // Image volumes: the chunk cache in the VM's memory; the stores come
+    // from helm over the sideband (image_stores, task 6d), never from the
+    // image, so the role takes image volumes once helm has sent some.
+    o.image_cache = std::string{boot_run_dir} + "/image-cache";
+    o.image_cache_bytes = boot_image_cache_bytes;
+    std::filesystem::create_directories(o.image_cache, ec);
+    if (ec) {
+        return std::unexpected(std::format("{}: {}", o.image_cache, ec.message()));
     }
     if (b->server_id) {
         const auto keys = ak::hull::parse_controller_keys(sb::compiled_storage_controller_keys());

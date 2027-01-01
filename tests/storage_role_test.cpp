@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <future>
 #include <memory>
@@ -872,6 +873,74 @@ BOOST_AUTO_TEST_CASE(an_image_volume_with_its_overlay_on_the_drive) {
     BOOST_TEST((r.role->delete_volume({.volume_id = vol_img}) == Status::ok));
     BOOST_TEST(r.role->volumes().empty());
     BOOST_TEST((r.deliver(1, vol_img) == Status::busy));
+}
+
+// Task 6d: helm's image stores, on top of the ones the role started with.
+BOOST_AUTO_TEST_CASE(image_stores_come_from_helm) {
+    BOOST_TEST_REQUIRE(g->app->ok());
+    const std::string store_5 =
+        std::format("endpoint = http://127.0.0.1:{}\nbucket = images\n", free_port());
+    const std::string store_6 =
+        "endpoint = http://127.0.0.1:9\nbucket = other\n"
+        "access_key = AK\nsecret_key = SK\n";
+    const objstore::ImageDigest name{std::byte{1}};
+    {
+        // No chunk cache: no image volumes, so no stores either.
+        Role plain;
+        oar::ImageStores t;
+        t.stores.push_back({.id = 5, .text = store_5, .ca_pem = {}});
+        BOOST_TEST((plain.role->image_stores(t) == Status::unsupported));
+    }
+    Role r{nullptr, std::nullopt, true};
+    BOOST_TEST((r.create_image(0x5001, name, 5) == Status::unsupported));
+    oar::ImageStores t;
+    t.stores.push_back({.id = 5, .text = store_5, .ca_pem = {}});
+    BOOST_REQUIRE(r.role->image_stores(t) == Status::ok);
+    BOOST_TEST((r.create_image(0x5001, name, 5) == Status::ok));
+    // The same table again changes nothing.
+    BOOST_TEST((r.role->image_stores(t) == Status::ok));
+    BOOST_TEST((r.create_image(0x5002, name, 5) == Status::ok));
+
+    // A table with a store that does not parse, or a CA that is not one,
+    // is refused whole: the old one stays.
+    oar::ImageStores bad;
+    bad.stores.push_back({.id = 5, .text = store_5, .ca_pem = {}});
+    bad.stores.push_back({.id = 6, .text = "bucket = b\n", .ca_pem = {}});
+    BOOST_TEST((r.role->image_stores(bad) == Status::bad_request));
+    bad.stores[1] = {.id = 6,
+                     .text = "endpoint = https://127.0.0.1:9\nbucket = b\n",
+                     .ca_pem = "not a certificate"};
+    BOOST_TEST((r.role->image_stores(bad) == Status::bad_request));
+    BOOST_TEST((r.create_image(0x5003, name, 6) == Status::unsupported));
+    BOOST_TEST((r.create_image(0x5003, name, 5) == Status::ok));
+
+    // A new table replaces helm's stores, and the started store stays:
+    // its image volume still attaches and reads.
+    oar::ImageStores next;
+    next.stores.push_back({.id = 6, .text = store_6, .ca_pem = {}});
+    BOOST_REQUIRE(r.role->image_stores(next) == Status::ok);
+    BOOST_TEST((r.create_image(0x5004, name, 5) == Status::unsupported));
+    BOOST_TEST((r.create_image(0x5004, name, 6) == Status::ok));
+    const auto published = ak::test::publish_image(r.store, image_prefix, image_raw(), img_block);
+    BOOST_TEST((r.create_image(vol_img, published) == Status::ok));
+    BOOST_REQUIRE(r.prepare(0, vol_img) == Status::ok);
+    BOOST_REQUIRE(r.deliver(0, vol_img) == Status::ok);
+    BOOST_TEST((read_block(vol_img, 3) == image_block(3)));
+
+    // helm's table may override a started store's ID; an empty table
+    // drops helm's stores and the started one is back.
+    oar::ImageStores over;
+    over.stores.push_back({.id = image_store_id, .text = store_6, .ca_pem = {}});
+    BOOST_REQUIRE(r.role->image_stores(over) == Status::ok);
+    BOOST_TEST((r.create_image(0x5005, published) == Status::ok));  // store 4 is helm's now
+    BOOST_TEST((read_block(vol_img, 3) == image_block(3)));  // the open volume keeps its store
+    BOOST_REQUIRE(r.role->image_stores({}) == Status::ok);
+    BOOST_TEST((r.create_image(0x5006, published, 6) == Status::unsupported));
+    BOOST_TEST((r.clean(0) == Status::ok));
+    BOOST_REQUIRE(r.prepare(1, vol_img) == Status::ok);  // from the started store again
+    BOOST_REQUIRE(r.deliver(1, vol_img) == Status::ok);
+    BOOST_TEST((read_block(vol_img, 3) == image_block(3)));
+    BOOST_TEST((r.clean(1) == Status::ok));
 }
 
 BOOST_AUTO_TEST_CASE(an_image_volume_whose_image_is_gone) {

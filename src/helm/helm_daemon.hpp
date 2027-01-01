@@ -511,6 +511,11 @@ struct DaemonConfig {
     HelmDiskUpdater* helm_disk{nullptr};
     BootImageKeeper* helm_guest_images{nullptr};
     BootImageKeeper* storage_vm_images{nullptr};
+    // The image stores every blk role is given when its sideband comes up
+    // (storage-vm-nvme task 6d; helm.conf's image-store lines, read by
+    // load_image_stores). Empty: none are sent, and a role keeps the
+    // stores it was started with. Not owned; holds secret keys.
+    const oar::ImageStores* image_stores{nullptr};
     std::array<BootImageKeeper*, proto::max_service_vms> service_vm_images{};
     RelayedBootControl* disk_boot{nullptr};
     std::chrono::seconds card_fetch_timeout{300};
@@ -593,8 +598,10 @@ struct DaemonStats {
     std::uint64_t power_policies_refused{0};  // stale, another server's, unsigned or unstorable
     std::uint64_t images_promoted{0};         // keep_image made a held image the LKG
     std::uint64_t image_promotions_failed{
-        0};                          // keep_image named no held image, or the store failed
-    std::uint64_t standing_sets{0};  // verified, newer and kept
+        0};                                 // keep_image named no held image, or the store failed
+    std::uint64_t image_stores{0};          // tables a blk role took
+    std::uint64_t image_stores_refused{0};  // a blk role refused one, or its link failed
+    std::uint64_t standing_sets{0};         // verified, newer and kept
     std::uint64_t standing_sets_refused{0};
     std::uint64_t standing_frames{0};           // network frames kept for standing NICs
     std::uint64_t standing_frames_refused{0};   // for a standing NIC, but unsigned or unstorable
@@ -1148,6 +1155,9 @@ private:
     auto storage_nic_cleaned(SlotNumber slot, oar::FunctionNumber fn) -> void;
     auto update_storage_access(VmId vm) -> void;
     auto replay_storage_access(SlotState& slot) -> void;
+    // A blk role's image stores (storage-vm-nvme task 6d), whole, each
+    // time its sideband comes up.
+    auto send_image_stores(SlotState& slot) -> void;
     auto replay_metadata(SlotState& slot) -> void;
     auto count_metadata_refusal(const std::expected<void, LinkError>& r) -> void;
     // Block volumes: to every attached hold role.

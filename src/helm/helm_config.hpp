@@ -92,6 +92,19 @@
 //                               right (kythira fleet-cells task 9,
 //                               helm/release_fetch.hpp); requires
 //                               boot-function or http-boot, or profile kvm
+//   image-store ID PATH         an object store that image volumes name by
+//                               ID (1 to 65535), as an image store file
+//                               (objstore/image_store_config.hpp) that
+//                               helm reads at start, checked as the boot
+//                               layer's is; repeatable, at most
+//                               oar::max_image_stores. helm sends the
+//                               table, with each file's CA certificates,
+//                               to every blk role when its sideband comes
+//                               up (storage-vm-nvme task 6d): a storage VM
+//                               image carries no store settings or keys.
+//                               Keep the files on helm's state partition,
+//                               not in an image. Optional: without, a role
+//                               has only the stores it was started with
 //   host-start-timeout-ms N     how long hull's agent has to come up before
 //                               helm reboots the host once onto another
 //                               image (default 120000 with a mailbox; with
@@ -342,6 +355,9 @@ struct HelmConfig {
     std::optional<std::filesystem::path> boot_function;  // nullopt: helm does not fill it
     std::optional<std::filesystem::path> boot_layer;     // nullopt: no fetches
     std::vector<std::filesystem::path> boot_caches;      // rack caches, asked first
+    // image-store: the object stores image volumes name, by ID, each an
+    // image store file outside any image (storage-vm-nvme task 6d).
+    std::map<std::uint16_t, std::filesystem::path> image_stores;
     std::optional<std::chrono::milliseconds> host_start_timeout;
     proto::Profile profile{proto::Profile::harbor};
     std::optional<std::filesystem::path> mailbox;  // nullopt: no mailbox function

@@ -75,6 +75,10 @@ struct S3Config {
     bool path_style{true};
     std::optional<SigV4Credentials> credentials;  // none: anonymous
     std::string ca_file;                          // empty: system trust store
+    // PEM certificates to trust instead of ca_file, for a process with no
+    // file to name (the storage VM: helm sends the store's CA with the
+    // store, storage-vm-nvme task 6d). Set at most one of the two.
+    std::string ca_pem;
     std::size_t max_idle_connections{8};
     // Empty: system_clock::now (for x-amz-date).
     std::function<std::chrono::system_clock::time_point()> clock;

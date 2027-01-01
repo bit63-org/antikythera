@@ -24,6 +24,8 @@
 //                      --image-store name it, with its fetcher; a file
 //                      holding a secret key must not be readable by group
 //                      or others
+//   load_image_store_text  the same from the file's text and its CA's
+//                      certificates, as helm's image_stores carries them
 
 #include <chrono>
 #include <cstdint>
@@ -32,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "objstore/chunk_cache.hpp"
 #include "objstore/fetcher.hpp"
@@ -69,6 +72,13 @@ struct LoadedImageStore {
 
 // What failed, for the log.
 [[nodiscard]] auto load_image_store(const std::filesystem::path& path)
+    -> std::expected<LoadedImageStore, std::string>;
+
+// The same from the file's text, as helm sends it (image_stores,
+// storage-vm-nvme task 6d): `ca_pem`, when not empty, is the certificates
+// of the CA file the text names, trusted in its place, since that file
+// is helm's. What failed, for the log; it never quotes the text.
+[[nodiscard]] auto load_image_store_text(std::string_view text, std::string_view ca_pem)
     -> std::expected<LoadedImageStore, std::string>;
 
 struct OpenedImage {

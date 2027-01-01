@@ -94,6 +94,8 @@
 //                          instance metadata (StorageLogin below)
 //   instance_secrets    0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
 //                          InstanceSecrets frame (below), for the net role
+//   image_stores        0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
+//                          ImageStores frame (below), for a blk role
 //   security_policy     0  total u32 | 4  offset u32 | 8  chunk (as map_update): one
 //                          controller proto::SecurityPolicy (signed; at most
 //                          max_security_policy_frame bytes), for the net role
@@ -283,6 +285,25 @@
 // and values of 1 to proto::max_secret_size bytes. A frame with no
 // entries removes the NIC's secrets. The role keeps them until it cleans
 // the NIC.
+//
+// image_stores (storage-vm-nvme task 6d) gives a blk role the object
+// stores its image volumes name: create_volume's image_store is one of
+// these IDs. Like instance_secrets it is helm's, unsigned, and may hold a
+// store's secret key, so both ends wipe it. helm reads each store from an
+// image store file (objstore/image_store_config.hpp) that its helm.conf
+// names, and sends the file's text as it is, with the certificates of the
+// CA file it names, since the storage VM has no file to name. The frame:
+//
+//   0  count u8 | 1  reserved [7]
+//   8  count x { id u16 | text_size u16 | ca_size u16 | reserved u16 | text | ca }
+//
+// with at most max_image_stores entries, IDs non-zero and strictly
+// ascending, text 1 to max_image_store_text bytes and ca 0 to
+// max_image_store_ca (0: the text names no CA file). The table replaces
+// the role's whole table; volumes opened from a store the new table drops
+// or changes keep theirs until they close. helm sends it each time the
+// role's sideband comes up, before any attachment, and the role keeps it
+// only in memory.
 //
 // Responses (oar -> helm) start with a 2-byte head:
 //
@@ -563,6 +584,16 @@ inline constexpr std::size_t max_instance_secrets_frame =
     (proto::max_instance_secrets *
      (instance_secret_entry_head_size + proto::max_secret_name_size + proto::max_secret_size));
 static_assert(max_instance_secrets_frame <= max_map_frame);
+// ImageStores frames: the header and entries, each as big as allowed.
+inline constexpr std::size_t image_stores_head_size = 8;
+inline constexpr std::size_t image_store_entry_head_size = 8;
+inline constexpr std::size_t max_image_stores = 16;
+inline constexpr std::size_t max_image_store_text = 4096;
+inline constexpr std::size_t max_image_store_ca = 16384;
+inline constexpr std::size_t max_image_stores_frame =
+    image_stores_head_size +
+    (max_image_stores * (image_store_entry_head_size + max_image_store_text + max_image_store_ca));
+static_assert(max_image_stores_frame <= max_map_frame);
 inline constexpr std::size_t membership_request_size = 8;
 inline constexpr std::size_t membership_head_size = 12;
 inline constexpr std::size_t membership_entry_size = 32;
@@ -1456,6 +1487,30 @@ struct InstanceSecrets {
     -> std::expected<InstanceSecrets, BodyError>;
 // Wipes every value and empties the list.
 auto wipe(InstanceSecrets& s) noexcept -> void;
+
+// One object store as helm sends it (image_stores): the text of its image
+// store file and the certificates of the CA file that names, if any.
+// `text` can hold a secret key: whoever holds one wipes it.
+struct ImageStoreEntry {
+    std::uint16_t id{0};
+    std::string text;
+    std::string ca_pem;
+    friend auto operator==(const ImageStoreEntry&, const ImageStoreEntry&) -> bool = default;
+};
+
+struct ImageStores {
+    std::vector<ImageStoreEntry> stores;  // IDs strictly ascending; empty: none
+    friend auto operator==(const ImageStores&, const ImageStores&) -> bool = default;
+};
+
+// image_stores frames. Neither wipes its input; the encoder's output and
+// the decoder's texts hold the secrets.
+[[nodiscard]] auto encode_image_stores(const ImageStores& s)
+    -> std::expected<std::vector<std::byte>, BodyError>;
+[[nodiscard]] auto decode_image_stores(std::span<const std::byte> frame)
+    -> std::expected<ImageStores, BodyError>;
+// Wipes every text and certificate and empties the table.
+auto wipe(ImageStores& s) noexcept -> void;
 
 // A board's identity (.kiro/specs/server-provisioning/ Requirement 6.1):
 // its serial and firmware, and for a storage role each drive it serves.

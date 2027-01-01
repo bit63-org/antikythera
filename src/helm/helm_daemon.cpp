@@ -2248,6 +2248,17 @@ auto HelmDaemon::update_storage_logins(SlotState& slot, oar::FunctionNumber fn, 
     }
 }
 
+auto HelmDaemon::send_image_stores(SlotState& slot) -> void {
+    if (!is_blk(slot) || _config.image_stores == nullptr || _config.image_stores->stores.empty()) {
+        return;
+    }
+    // A role that predates the table refuses it (unsupported): counted,
+    // and it keeps the stores it was started with.
+    const bool sent = slot.link->image_stores(*_config.image_stores).has_value();
+    const std::scoped_lock lock{_inbox_mutex};
+    ++(sent ? _stats.image_stores : _stats.image_stores_refused);
+}
+
 auto HelmDaemon::replay_storage_access(SlotState& slot) -> void {
     std::set<VmId> vms;
     for (auto& [key, nic] : _storage_nics) {
@@ -3193,7 +3204,8 @@ auto HelmDaemon::attach(SlotState& slot) -> bool {
         _nat_usage.add_slot(slot.number, slot.port);
         _stream_status.add_slot(slot.number, slot.port);
     }
-    replay_layouts(slot);  // blk roles: before an attach can need one
+    send_image_stores(slot);  // blk roles: before an image volume is prepared
+    replay_layouts(slot);     // blk roles: before an attach can need one
     // What the role still serves for a VM: kept, not cleaned, when helm
     // restarted under running guests (task 12). A role that predates the
     // request, or fails it, has its functions cleaned as before.

@@ -2476,6 +2476,120 @@ auto wipe(InstanceSecrets& s) noexcept -> void {
     s.secrets.clear();
 }
 
+// ---- image_stores -------------------------------------------------------------
+
+namespace {
+
+auto wipe_text(std::string& t) noexcept -> void {
+    secure_zero(std::as_writable_bytes(std::span{t.data(), t.size()}));
+    t.clear();
+}
+
+auto check_image_store(const ImageStoreEntry& e, const ImageStoreEntry* previous) -> bool {
+    return e.id != 0 && (previous == nullptr || previous->id < e.id) && !e.text.empty() &&
+           e.text.size() <= max_image_store_text && e.ca_pem.size() <= max_image_store_ca;
+}
+
+}  // namespace
+
+auto encode_image_stores(const ImageStores& s) -> std::expected<std::vector<std::byte>, BodyError> {
+    if (s.stores.size() > max_image_stores) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    std::size_t size = image_stores_head_size;
+    for (std::size_t i = 0; i < s.stores.size(); ++i) {
+        const auto& e = s.stores[i];
+        if (!check_image_store(e, i == 0 ? nullptr : &s.stores[i - 1])) {
+            return std::unexpected(e.id == 0 ? BodyError::zero_id : BodyError::bad_text);
+        }
+        size += image_store_entry_head_size + e.text.size() + e.ca_pem.size();
+    }
+    std::vector<std::byte> out;
+    out.reserve(size);  // never reallocated: no stray copy of a key
+    wire::Writer w{out};
+    w.u8(static_cast<std::uint8_t>(s.stores.size()));
+    for (int i = 0; i < 7; ++i) {
+        w.u8(0);
+    }
+    for (const auto& e : s.stores) {
+        w.le16(e.id);
+        w.le16(static_cast<std::uint16_t>(e.text.size()));
+        w.le16(static_cast<std::uint16_t>(e.ca_pem.size()));
+        w.le16(0);
+        w.bytes(std::as_bytes(std::span{e.text.data(), e.text.size()}));
+        w.bytes(std::as_bytes(std::span{e.ca_pem.data(), e.ca_pem.size()}));
+    }
+    return out;
+}
+
+auto decode_image_stores(std::span<const std::byte> frame)
+    -> std::expected<ImageStores, BodyError> {
+    if (frame.size() > max_image_stores_frame) {
+        return std::unexpected(BodyError::trailing_bytes);
+    }
+    wire::Reader r{frame};
+    if (r.remaining() < image_stores_head_size) {
+        return std::unexpected(BodyError::truncated);
+    }
+    const auto count = r.u8().value_or(0);
+    const auto reserved = r.bytes(7).value_or(std::span<const std::byte>{});
+    if (!all_zero(reserved)) {
+        return std::unexpected(BodyError::reserved_not_zero);
+    }
+    if (count > max_image_stores) {
+        return std::unexpected(BodyError::too_many_entries);
+    }
+    ImageStores s;
+    // On any failure the texts decoded so far are wiped.
+    auto fail = [&s](BodyError e) -> std::expected<ImageStores, BodyError> {
+        wipe(s);
+        return std::unexpected(e);
+    };
+    s.stores.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (r.remaining() < image_store_entry_head_size) {
+            return fail(BodyError::truncated);
+        }
+        ImageStoreEntry e;
+        e.id = r.le16().value_or(0);
+        const auto text_size = r.le16().value_or(0);
+        const auto ca_size = r.le16().value_or(0);
+        if (r.le16().value_or(0) != 0) {
+            return fail(BodyError::reserved_not_zero);
+        }
+        auto text = r.bytes(text_size);
+        auto ca = text ? r.bytes(ca_size) : text;
+        if (!text || !ca) {
+            return fail(BodyError::truncated);
+        }
+        e.text.reserve(text_size);
+        for (const auto b : *text) {
+            e.text.push_back(static_cast<char>(b));
+        }
+        for (const auto b : *ca) {
+            e.ca_pem.push_back(static_cast<char>(b));
+        }
+        if (!check_image_store(e, s.stores.empty() ? nullptr : &s.stores.back())) {
+            const auto err = e.id == 0 ? BodyError::zero_id : BodyError::bad_text;
+            wipe_text(e.text);
+            return fail(err);
+        }
+        s.stores.push_back(std::move(e));
+    }
+    if (r.remaining() != 0) {
+        return fail(BodyError::trailing_bytes);
+    }
+    return s;
+}
+
+auto wipe(ImageStores& s) noexcept -> void {
+    for (auto& e : s.stores) {
+        wipe_text(e.text);
+        wipe_text(e.ca_pem);
+    }
+    s.stores.clear();
+}
+
 // ---- Role identity ----------------------------------------------------------
 
 namespace {

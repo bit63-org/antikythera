@@ -1609,6 +1609,84 @@ BOOST_AUTO_TEST_CASE(instance_secrets_round_trip_and_rules) {
     BOOST_TEST(s.secrets.empty());
 }
 
+// storage-vm-nvme task 6d: helm's ImageStores frame.
+BOOST_AUTO_TEST_CASE(image_stores_round_trip_and_rules) {
+    oar::ImageStores s;
+    s.stores.push_back({.id = 1,
+                        .text = "endpoint = https://s3.example\nbucket = images\n"
+                                "access_key = AK\nsecret_key = SK\n",
+                        .ca_pem = "-----BEGIN CERTIFICATE-----\n"});
+    s.stores.push_back(
+        {.id = 7, .text = std::string(oar::max_image_store_text, 'x'), .ca_pem = {}});
+    const auto frame = oar::encode_image_stores(s);
+    BOOST_REQUIRE(frame.has_value());
+    BOOST_TEST(frame->size() == oar::image_stores_head_size + (2 * 8) + s.stores[0].text.size() +
+                                    s.stores[0].ca_pem.size() + oar::max_image_store_text);
+    const auto back = oar::decode_image_stores(*frame);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((*back == s));
+
+    // No entries: the role has no stores.
+    const oar::ImageStores none;
+    const auto empty = oar::encode_image_stores(none);
+    BOOST_REQUIRE(empty.has_value());
+    BOOST_TEST(empty->size() == oar::image_stores_head_size);
+    BOOST_TEST((oar::decode_image_stores(*empty).value() == none));
+
+    // Encoder rules.
+    auto bad = s;
+    bad.stores[0].id = 0;
+    BOOST_TEST((oar::encode_image_stores(bad).error() == BodyError::zero_id));
+    bad = s;
+    std::swap(bad.stores[0], bad.stores[1]);  // out of order
+    BOOST_TEST((oar::encode_image_stores(bad).error() == BodyError::bad_text));
+    bad = s;
+    bad.stores[1].id = 1;  // twice
+    BOOST_TEST((oar::encode_image_stores(bad).error() == BodyError::bad_text));
+    bad = s;
+    bad.stores[0].text.clear();
+    BOOST_TEST((oar::encode_image_stores(bad).error() == BodyError::bad_text));
+    bad = s;
+    bad.stores[1].text.push_back('x');
+    BOOST_TEST((oar::encode_image_stores(bad).error() == BodyError::bad_text));
+    bad = s;
+    bad.stores[1].ca_pem.assign(oar::max_image_store_ca + 1, 'c');
+    BOOST_TEST((oar::encode_image_stores(bad).error() == BodyError::bad_text));
+    bad.stores.clear();
+    for (std::uint16_t id = 1; id <= oar::max_image_stores + 1; ++id) {
+        bad.stores.push_back({.id = id, .text = "t", .ca_pem = {}});
+    }
+    BOOST_TEST((oar::encode_image_stores(bad).error() == BodyError::too_many_entries));
+
+    // Decoder rules, from the good frame.
+    auto f = *frame;
+    f[3] = std::byte{1};  // reserved
+    BOOST_TEST((oar::decode_image_stores(f).error() == BodyError::reserved_not_zero));
+    f = *frame;
+    f[oar::image_stores_head_size + 6] = std::byte{1};  // an entry's reserved word
+    BOOST_TEST((oar::decode_image_stores(f).error() == BodyError::reserved_not_zero));
+    f = *frame;
+    f[oar::image_stores_head_size] = std::byte{0};  // the first ID
+    BOOST_TEST((oar::decode_image_stores(f).error() == BodyError::zero_id));
+    f = *frame;
+    f[oar::image_stores_head_size] = std::byte{9};  // after the second's 7
+    BOOST_TEST((oar::decode_image_stores(f).error() == BodyError::bad_text));
+    f = *frame;
+    f.pop_back();
+    BOOST_TEST((oar::decode_image_stores(f).error() == BodyError::truncated));
+    f = *frame;
+    f.push_back(std::byte{0});
+    BOOST_TEST((oar::decode_image_stores(f).error() == BodyError::trailing_bytes));
+    f = *frame;
+    f[0] = std::byte{oar::max_image_stores + 1};  // count
+    BOOST_TEST((oar::decode_image_stores(f).error() == BodyError::too_many_entries));
+    BOOST_TEST(
+        (oar::decode_image_stores(std::span(*frame).first(5)).error() == BodyError::truncated));
+
+    oar::wipe(s);
+    BOOST_TEST(s.stores.empty());
+}
+
 BOOST_AUTO_TEST_CASE(role_identity_round_trip_and_rules) {
     oar::RoleIdentity id{.serial = ak::proto::identity_text("BOARD-7"),
                          .firmware = ak::proto::identity_text("fw 3.1"),

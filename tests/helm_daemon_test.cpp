@@ -573,6 +573,18 @@ public:
         _layouts.emplace_back(frame.begin(), frame.end());
         return layout_status.load();
     }
+    // storage-vm-nvme task 6d: the image store tables helm sends, as
+    // decoded, answered with stores_status.
+    std::atomic<oar::Status> stores_status{oar::Status::ok};
+    [[nodiscard]] auto store_tables() const -> std::vector<oar::ImageStores> {
+        const std::scoped_lock lock{_mutex};
+        return _store_tables;
+    }
+    auto image_stores(const oar::ImageStores& stores) -> oar::Status override {
+        const std::scoped_lock lock{_mutex};
+        _store_tables.push_back(stores);
+        return stores_status.load();
+    }
     auto self_test() -> oar::Status override {
         if (_inventory.role != oar::Role::khold) {
             return oar::Status::unsupported;
@@ -617,6 +629,7 @@ private:
     mutable std::mutex _mutex;
     std::vector<std::vector<std::byte>> _configs;
     std::vector<std::vector<std::byte>> _layouts;
+    std::vector<oar::ImageStores> _store_tables;
     std::vector<std::vector<std::byte>> _ops;
     std::vector<oar::LeaseGrant> _grants;
     oar::ReportQueue _reports;
@@ -2236,6 +2249,43 @@ BOOST_AUTO_TEST_CASE(a_restarted_khold_or_blk_role_gets_its_layouts_again) {
     r.daemon.on_slot_recovered(blk_slot);
     BOOST_REQUIRE(r.blk.role.layouts().size() == 2U);
     BOOST_TEST((r.blk.role.layouts()[1] == attached2));
+}
+
+// storage-vm-nvme task 6d: every blk role gets helm's image stores when
+// its sideband comes up, and no other role does.
+BOOST_AUTO_TEST_CASE(blk_roles_get_the_image_stores_when_they_come_up) {
+    oar::ImageStores table;
+    table.stores.push_back({.id = 3, .text = "endpoint = http://s3\nbucket = b\n", .ca_pem = {}});
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          true,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [&table](helm::DaemonConfig& c) { c.image_stores = &table; }};
+    (void)r.daemon.boot();
+    r.daemon.run_once(0ms);
+    BOOST_REQUIRE(r.blk.role.store_tables().size() == 1U);
+    BOOST_TEST((r.blk.role.store_tables()[0] == table));
+    BOOST_TEST(r.net.role.store_tables().empty());
+    BOOST_TEST(r.khold.role.store_tables().empty());
+    BOOST_TEST(r.daemon.stats().image_stores == 1U);
+
+    // Again after the role comes back; a refusal is counted.
+    r.blk.role.stores_status = oar::Status::unsupported;
+    r.daemon.on_slot_recovered(blk_slot);
+    BOOST_TEST(r.blk.role.store_tables().size() == 2U);
+    BOOST_TEST(r.daemon.stats().image_stores_refused == 1U);
+
+    // No table: nothing is sent.
+    Rig none{link_timeout};
+    (void)none.daemon.boot();
+    none.daemon.run_once(0ms);
+    BOOST_TEST(none.blk.role.store_tables().empty());
 }
 
 BOOST_AUTO_TEST_CASE(khold_reports_are_relayed_by_kind_with_the_slot) {

@@ -17,7 +17,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
@@ -250,6 +252,43 @@ S3ObjectStore::S3ObjectStore(S3Config config, std::unique_ptr<TlsContext> tls)
 
 S3ObjectStore::~S3ObjectStore() = default;
 
+namespace {
+
+// Adds every certificate in `pem` to `ctx`'s trust store: 1 when there was
+// at least one and each parsed, as SSL_CTX_load_verify_locations answers.
+auto load_ca_pem(SSL_CTX* ctx, std::string_view pem) -> int {
+    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+    if (bio == nullptr) {
+        return 0;
+    }
+    X509_STORE* store = SSL_CTX_get_cert_store(ctx);
+    int added = 0;
+    bool bad = false;
+    while (true) {
+        X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+        if (cert == nullptr) {
+            // The end of the text, or a block that did not parse.
+            const auto err = ERR_peek_last_error();
+            bad = ERR_GET_REASON(err) != PEM_R_NO_START_LINE || added == 0;
+            ERR_clear_error();
+            break;
+        }
+        if (X509_STORE_add_cert(store, cert) != 1) {
+            bad = true;
+        } else {
+            ++added;
+        }
+        X509_free(cert);
+        if (bad) {
+            break;
+        }
+    }
+    BIO_free(bio);
+    return bad ? 0 : 1;
+}
+
+}  // namespace
+
 auto S3ObjectStore::create(S3Config config)
     -> std::expected<std::unique_ptr<S3ObjectStore>, S3ConfigError> {
     if (config.host.empty()) {
@@ -266,9 +305,15 @@ auto S3ObjectStore::create(S3Config config)
             return std::unexpected(S3ConfigError::tls_failure);
         }
         SSL_CTX_set_verify(tls->ctx, SSL_VERIFY_PEER, nullptr);
-        const int loaded = config.ca_file.empty() ? SSL_CTX_set_default_verify_paths(tls->ctx)
-                                                  : SSL_CTX_load_verify_locations(
-                                                        tls->ctx, config.ca_file.c_str(), nullptr);
+        if (!config.ca_file.empty() && !config.ca_pem.empty()) {
+            return std::unexpected(S3ConfigError::bad_ca_file);
+        }
+        const int loaded =
+            !config.ca_pem.empty()
+                ? load_ca_pem(tls->ctx, config.ca_pem)
+                : (config.ca_file.empty()
+                       ? SSL_CTX_set_default_verify_paths(tls->ctx)
+                       : SSL_CTX_load_verify_locations(tls->ctx, config.ca_file.c_str(), nullptr));
         if (loaded != 1) {
             ERR_clear_error();
             return std::unexpected(S3ConfigError::bad_ca_file);

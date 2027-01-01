@@ -814,6 +814,47 @@ BOOST_AUTO_TEST_CASE(tls_verifies_the_server, *boost::unit_test::timeout(unit_ti
                    .error() == objstore::S3ConfigError::bad_ca_file);
 }
 
+// ca_pem: the CA's certificate in memory, as a storage VM is given it
+// with an image store (storage-vm-nvme task 6d).
+BOOST_AUTO_TEST_CASE(tls_trusts_a_ca_given_as_text,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    ak::test::TestCa ca{"s3-ca"};
+    const auto leaf = ca.issue("s3", "IP:127.0.0.1");
+    Emulator emu;
+    emu.objects["/images/a/data"] = pattern(100);
+    MockServer server{std::ref(emu), &leaf};
+    auto config = s3_config("127.0.0.1", server.port(), "images", test_creds, true);
+    ak::test::TestCa other{"other-ca"};
+    // Two certificates: the server's CA need not be the first.
+    config.ca_pem = other.cert_pem() + ca.cert_pem();
+    auto store = objstore::S3ObjectStore::create(config);
+    BOOST_REQUIRE(store.has_value());
+    std::vector<std::byte> out(10);
+    BOOST_REQUIRE((*store)->get_range("a/data", 50, out, soon()).has_value());
+    BOOST_TEST(as_string(out) == pattern(100).substr(50, 10));
+
+    config.ca_pem = other.cert_pem();
+    auto untrusting = objstore::S3ObjectStore::create(config);
+    BOOST_REQUIRE(untrusting.has_value());
+    BOOST_TEST((*untrusting)->get_range("a/data", 0, out, soon()).error() ==
+               objstore::FetchError::denied);
+
+    // Text with no certificate, a broken one, or both ways of naming a CA.
+    for (const std::string& bad : {std::string{"not a certificate"},
+                                   std::string{"-----BEGIN CERTIFICATE-----\nAAAA\n"
+                                               "-----END CERTIFICATE-----\n"},
+                                   ca.cert_pem() + "-----BEGIN CERTIFICATE-----\nAAAA\n"
+                                                   "-----END CERTIFICATE-----\n"}) {
+        config.ca_pem = bad;
+        BOOST_TEST(objstore::S3ObjectStore::create(config).error() ==
+                   objstore::S3ConfigError::bad_ca_file);
+    }
+    config.ca_pem = ca.cert_pem();
+    config.ca_file = "/etc/ssl/certs/ca-certificates.crt";
+    BOOST_TEST(objstore::S3ObjectStore::create(config).error() ==
+               objstore::S3ConfigError::bad_ca_file);
+}
+
 BOOST_AUTO_TEST_CASE(refuses_bad_configs, *boost::unit_test::timeout(unit_timeout_seconds)) {
     BOOST_TEST(objstore::S3ObjectStore::create(s3_config("", 0, "b", std::nullopt)).error() ==
                objstore::S3ConfigError::no_host);

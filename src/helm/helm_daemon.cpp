@@ -393,6 +393,7 @@ auto HelmDaemon::on_disk_boot(mailbox::Status status,
 #else
     const bool was_known = _config.disk_boot->known();
     _config.disk_boot->answered(status, state);
+    keep_boot_order();
     if (was_known || !_config.disk_boot->known() || _config.helm_disk == nullptr) {
         return;
     }
@@ -402,6 +403,29 @@ auto HelmDaemon::on_disk_boot(mailbox::Status status,
         return;
     }
     apply_helm_disk();  // an assignment that arrived first
+#endif
+}
+
+// The BMC's copy of the boot order follows hull's entries: the primary
+// slot's entry first, then the other's. Only a change of primary is sent
+// (a failure is tried again on hull's next answer).
+auto HelmDaemon::keep_boot_order() -> void {
+#if AK_CARDLESS_HOSTS
+    const auto& state = _config.disk_boot->state();
+    if (_config.boot_order == nullptr || !state || state->primary == _boot_order_primary) {
+        return;
+    }
+    const bool a = state->primary == std::to_underlying(proto::CardSlot::a);
+    const std::array<std::string_view, 2> first{a ? helm_entry_a : helm_entry_b,
+                                                a ? helm_entry_b : helm_entry_a};
+    const auto put = _config.boot_order->put_first(first);
+    const std::scoped_lock lock{_inbox_mutex};
+    if (!put) {
+        ++_stats.boot_orders_failed;
+        return;
+    }
+    _boot_order_primary = state->primary;
+    ++(*put ? _stats.boot_orders_set : _stats.boot_orders_current);
 #endif
 }
 

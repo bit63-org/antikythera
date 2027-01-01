@@ -8,6 +8,7 @@
 #define BOOST_TEST_MODULE redfish_test
 #include <boost/test/unit_test.hpp>
 
+#include <array>
 #include <cstddef>
 #include <span>
 #include <string>
@@ -228,6 +229,72 @@ BOOST_AUTO_TEST_CASE(system_without_optional_fields) {
     BOOST_REQUIRE(no_http);
     BOOST_REQUIRE(no_http->uefi_http_allowed.has_value());
     BOOST_TEST(!*no_http->uefi_http_allowed);
+}
+
+// helm-kvm-guests task 10d: the boot order and its options, read
+// leniently on the system (the power calls read it too) and strictly on
+// each option.
+BOOST_AUTO_TEST_CASE(boot_order_and_options) {
+    const auto sys = helm::parse_system(
+        R"({"PowerState":"On","Boot":{"BootOrder":["Boot0001","Boot000A","Boot0003"],)"
+        R"("BootOptions":{"@odata.id":"/redfish/v1/Systems/1/BootOptions"}}})");
+    BOOST_REQUIRE(sys);
+    BOOST_REQUIRE(sys->boot_order.has_value());
+    BOOST_TEST((*sys->boot_order == std::vector<std::string>{"Boot0001", "Boot000A", "Boot0003"}));
+    BOOST_TEST(sys->boot_options.value_or("") == "/redfish/v1/Systems/1/BootOptions");
+    for (const auto* odd : {R"({"PowerState":"On","Boot":{"BootOrder":["Pxe"]}})",
+                            R"({"PowerState":"On","Boot":{"BootOrder":"Boot0001"}})",
+                            R"({"PowerState":"On","Boot":{"BootOrder":[1]}})",
+                            R"({"PowerState":"On","Boot":{"BootOptions":{"@odata.id":"x y"}}})"}) {
+        BOOST_TEST_CONTEXT(odd) {
+            const auto s = helm::parse_system(odd);
+            BOOST_REQUIRE(s);  // still powers the host
+            BOOST_TEST(!s->boot_order.has_value());
+            BOOST_TEST(!s->boot_options.has_value());
+        }
+    }
+    BOOST_TEST(helm::valid_boot_reference("Boot00ff"));
+    BOOST_TEST(!helm::valid_boot_reference("Boot001"));
+    BOOST_TEST(!helm::valid_boot_reference("boot0001"));
+    BOOST_TEST(!helm::valid_boot_reference("Boot00G1"));
+
+    const auto opt = helm::parse_boot_option(
+        R"({"BootOptionReference":"Boot0004","DisplayName":"ak-helm-b","UefiDevicePath":"x"})");
+    BOOST_REQUIRE(opt);
+    BOOST_TEST(opt->reference == "Boot0004");
+    BOOST_TEST(opt->display_name == "ak-helm-b");
+    BOOST_TEST(helm::parse_boot_option(R"({"DisplayName":"x"})").error() ==
+               RedfishError::missing_field);
+    BOOST_TEST(helm::parse_boot_option(R"({"BootOptionReference":"Boot\"1"})").error() ==
+               RedfishError::bad_value);
+    BOOST_TEST(helm::parse_boot_option(R"({"BootOptionReference":"Boot0001","DisplayName":")" +
+                                       std::string(helm::max_boot_display_name + 1, 'x') + "\"}")
+                   .error() == RedfishError::bad_value);
+}
+
+BOOST_AUTO_TEST_CASE(helm_entries_go_first) {
+    const std::vector<std::string> order{"Boot0000", "Boot0003", "Boot0001", "Boot0002"};
+    const std::vector<helm::RedfishBootOption> options{
+        {.reference = "Boot0000", .display_name = "PXE"},
+        {.reference = "Boot0001", .display_name = "ak-helm-a"},
+        {.reference = "Boot0002", .display_name = "ak-helm-b"},
+        {.reference = "Boot0003", .display_name = "Shell"}};
+    const std::array<std::string_view, 2> b_first{"ak-helm-b", "ak-helm-a"};
+    const auto got = helm::helm_first_boot_order(order, options, b_first);
+    BOOST_REQUIRE(got.has_value());
+    BOOST_TEST((*got == std::vector<std::string>{"Boot0002", "Boot0001", "Boot0000", "Boot0003"}));
+    BOOST_TEST(helm::boot_order_body(*got) ==
+               R"({"Boot":{"BootOrder":["Boot0002","Boot0001","Boot0000","Boot0003"]}})");
+    // Already first: the same order back.
+    const auto again = helm::helm_first_boot_order(*got, options, b_first);
+    BOOST_TEST((again == got));
+    // An entry the BMC does not list, or one outside the order: no change.
+    const std::array<std::string_view, 1> missing{"ak-helm-c"};
+    BOOST_TEST(!helm::helm_first_boot_order(order, options, missing).has_value());
+    const std::vector<std::string> short_order{"Boot0000", "Boot0001"};
+    BOOST_TEST(!helm::helm_first_boot_order(short_order, options, b_first).has_value());
+    const std::vector<std::string> bad{"Boot0001", "Pxe"};
+    BOOST_TEST(helm::boot_order_body(bad).empty());
 }
 
 BOOST_AUTO_TEST_CASE(system_refusals) {

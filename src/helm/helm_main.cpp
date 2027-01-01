@@ -736,6 +736,10 @@ auto run(helm::HelmConfig cfg) -> int {
         } else {
             bmc_power = std::move(*opened);
             daemon_config.relay_fallback = bmc_power.get();
+            // Over Redfish it also keeps the helm disk's entries first in
+            // the BMC's boot order (task 10d), for firmware that rebuilds
+            // the BootOrder variable hull sets.
+            daemon_config.boot_order = dynamic_cast<helm::HostBootOrder*>(bmc_power.get());
         }
     } else if (cfg.bmc_protocol) {
         auto opened = open_bmc(cfg, *store);

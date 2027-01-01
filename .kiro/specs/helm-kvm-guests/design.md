@@ -639,6 +639,13 @@ store; tenants and the software boards stop at once. On `kvm`, `hold`
 needs no tenant VM even with `force` (helm cannot stop a tenant without
 hull) and only marks the host held. The BMC fallback reports and
 flushes first, because a reset or ForceOff ends helm with the host.
+As built (task 11b): the BMC is optional on `kvm` and named in helm.conf
+as on a BlueField-2 (`bmc-redfish` or `bmc-ipmi`, credentials sealed in
+the store). It is only the fallback: it sets no HTTP Boot override
+(the host boots its helm disk), is not helm's backplane, and does not
+set the cold start's stagger. A BMC that cannot be opened at start
+leaves helm running without a fallback, since hull still powers the
+host.
 
 Cold start: the stagger is the BMC's AC recovery delay, written by helm
 from each `power_policy` record (as `bluefield2-control-card` design

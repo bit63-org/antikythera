@@ -257,6 +257,14 @@ processes.
     `kvm` wiring (task 5b; ak-helm still refuses `profile kvm`), and the
     AC recovery delay, which already comes from `power_policy` through
     the BMC wherever helm has one (bluefield2-control-card task 4)
+  - Built (11b, the BMC fallback on `kvm`): helm.conf may name a kvm
+    host's BMC (`bmc-redfish` or `bmc-ipmi`, with the store for its
+    credentials); ak-helm opens it only as `relay_fallback`, with no
+    boot override and not as the backplane, and runs without the
+    fallback if the BMC cannot be opened at start. Left: the AC
+    recovery delay on `kvm` (helm's guest restarts under a running
+    host, so the BMC's LastResetCause does not say what a cold start
+    is there).
 
 - [ ] 12. harbor `kvm` mode, scenarios, faults and migration paths
   - topology `profile: kvm`; L1 with control and uplink NICs, a helm disk

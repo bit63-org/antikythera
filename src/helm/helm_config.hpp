@@ -193,8 +193,12 @@
 //                               Requirement 3, helm/host_power.hpp) and,
 //                               over Redfish, reads the host's BIOS
 //                               (bluefield2-control-card Requirements 3.2
-//                               and 3.5). One of the two; profile
-//                               bluefield2 only, and required there.
+//                               and 3.5). One of the two; required on
+//                               profile bluefield2. On profile kvm it
+//                               is optional and only cycles or stops
+//                               the host when hull does not answer a
+//                               relayed host_power (helm-kvm-guests
+//                               Requirement 9.3). No other profile.
 //                               Requires store: the BMC's credentials live
 //                               in the sealed store
 //   bmc-ca PATH                 Redfish: verify the BMC's chain and name

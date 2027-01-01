@@ -42,7 +42,7 @@ auto known_command(std::uint16_t raw) -> std::optional<mb::Type> {
         detach_device, create_volume,   delete_volume,  attach_volume,  detach_volume,
         rewrap_volume, withdraw_detach, convert_volume, create_network, delete_network,
         gpu_vf_config, standing_chunk,  standing_start, cell_key_chunk, host_power,
-        helm_group,    helm_disk_boot};
+        helm_group,    helm_disk_boot,  helm_handover};
     const auto* const it = std::ranges::find(commands, static_cast<mb::Type>(raw));
     if (it == commands.end()) {
         return std::nullopt;
@@ -256,6 +256,18 @@ auto MailboxClient::service_helm_command(const mb::Message& msg) -> void {
     if (std::holds_alternative<mb::VmCensus>(*body)) {
         ++_stats.commands;
         respond(msg.header.seq, msg.header.type, _handler->handle(msg, *body));
+        return;
+    }
+    // HELM_HANDOVER (helm-kvm-guests task 5b): the active guest's word
+    // that it handed over; it lets hull stop only that guest.
+    if (const auto* handover = std::get_if<mb::HelmHandover>(&*body)) {
+        if (_helm_group == nullptr) {
+            ++_stats.unsupported;
+            reply(mb::Status::unsupported);
+            return;
+        }
+        ++_stats.commands;
+        reply(_helm_group->handover_ready(handover->image));
         return;
     }
     // HELM_DISK_BOOT (helm-kvm-guests task 5b): helm's own request, which

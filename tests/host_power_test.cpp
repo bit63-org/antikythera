@@ -11,6 +11,7 @@
 
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstddef>
@@ -148,6 +149,57 @@ BOOST_AUTO_TEST_CASE(discovers_the_only_system_and_reads_its_state) {
     f.bmc->replies = {ok_json(system_json("Off"))};
     BOOST_TEST(f.power->state().value_or(HostPowerState::on) == HostPowerState::off);
     BOOST_TEST(f.seen.size() == 3U);
+}
+
+// helm-kvm-guests task 10d: the helm disk's entries first in the BMC's
+// BootOrder, with the system's ETag, and only when that changes it.
+BOOST_AUTO_TEST_CASE(puts_the_helm_entries_first_in_the_boot_order) {
+    const std::string sys =
+        R"({"PowerState":"On","Boot":{"BootOrder":["Boot0000","Boot0001","Boot0002"],)"
+        R"("BootOptions":{"@odata.id":"/redfish/v1/Systems/1/BootOptions"}}})";
+    const std::string options =
+        R"({"Members":[{"@odata.id":"/redfish/v1/Systems/1/BootOptions/0"},)"
+        R"({"@odata.id":"/redfish/v1/Systems/1/BootOptions/1"},)"
+        R"({"@odata.id":"/redfish/v1/Systems/1/BootOptions/2"}]})";
+    const auto option = [](std::string_view ref, std::string_view name) {
+        return ok_json(R"({"BootOptionReference":")" + std::string{ref} + R"(","DisplayName":")" +
+                       std::string{name} + R"("})");
+    };
+    const std::array<std::string_view, 2> a_first{"ak-helm-a", "ak-helm-b"};
+    {
+        RedfishFixture f{std::string{system_path}};
+        f.bmc->replies = {ok_json(sys, "ETag: \"7\"\r\n"), ok_json(options),
+                          option("Boot0000", "PXE"),       option("Boot0001", "ak-helm-b"),
+                          option("Boot0002", "ak-helm-a"), std::string{no_content}};
+        const auto put = f.power->put_first(a_first);
+        BOOST_REQUIRE(put);
+        BOOST_TEST(*put);
+        BOOST_REQUIRE(f.seen.size() == 6U);
+        BOOST_TEST(f.line(1) == "GET /redfish/v1/Systems/1/BootOptions HTTP/1.1");
+        BOOST_TEST(f.line(5) == "PATCH /redfish/v1/Systems/1 HTTP/1.1");
+        BOOST_TEST(f.seen[5].find("If-Match: \"7\"\r\n") != std::string::npos);
+        BOOST_TEST(body_of(f.seen[5]) ==
+                   R"({"Boot":{"BootOrder":["Boot0002","Boot0001","Boot0000"]}})");
+    }
+    {
+        // Already first: read, nothing written.
+        RedfishFixture f{std::string{system_path}};
+        f.bmc->replies = {ok_json(sys), ok_json(options), option("Boot0000", "ak-helm-a"),
+                          option("Boot0001", "ak-helm-b"), option("Boot0002", "PXE")};
+        const auto put = f.power->put_first(a_first);
+        BOOST_REQUIRE(put);
+        BOOST_TEST(!*put);
+        BOOST_TEST(f.seen.size() == 5U);
+    }
+    {
+        // A BMC without the entries, or without BootOptions at all.
+        RedfishFixture f{std::string{system_path}};
+        f.bmc->replies = {ok_json(sys), ok_json(options), option("Boot0000", "PXE"),
+                          option("Boot0001", "ak-helm-b"), option("Boot0002", "Shell")};
+        BOOST_TEST(f.power->put_first(a_first).error() == PowerError::no_boot_option);
+        f.bmc->replies = {ok_json(system_json("On"))};
+        BOOST_TEST(f.power->put_first(a_first).error() == PowerError::no_boot_option);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(never_guesses_among_several_systems) {

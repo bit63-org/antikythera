@@ -819,6 +819,19 @@ BOOST_AUTO_TEST_CASE(lifecycle_lines_parse) {
          {"host-power", "host-power sleep", "host-power off now", "host-power off force again"}) {
         BOOST_TEST(parse_error(bad).find("want on|off|cycle|hold") != std::string::npos, bad);
     }
+    // helm-group and wait-helm-group (helm-kvm-guests task 12).
+    const auto grow = std::get<harbor::SendHelmGroup>(action("helm-group 2 3"));
+    BOOST_TEST(grow.group_version == 2U);
+    BOOST_TEST(grow.guests == 3U);
+    BOOST_TEST(std::get<harbor::WaitHelmGroup>(action("wait-helm-group 1")).guests == 1U);
+    for (const auto* bad : {"helm-group", "helm-group 1", "helm-group 1 2 3"}) {
+        BOOST_TEST(parse_error(bad).find("want VERSION GUESTS") != std::string::npos, bad);
+    }
+    for (const auto* bad : {"helm-group 0 2", "helm-group 1 0", "helm-group 1 4"}) {
+        BOOST_TEST(parse_error(bad).find("1 to 3 guests") != std::string::npos, bad);
+    }
+    BOOST_TEST(parse_error("wait-helm-group 4").find("1 to 3 guests") != std::string::npos);
+    BOOST_TEST(parse_error("wait-helm-group").find("want GUESTS") != std::string::npos);
     // card-placement (task 12): the migration's record.
     const auto split = std::get<harbor::SendCardPlacement>(
         action("card-placement 2 split HARBOR-BF2-0 HARBOR-BF2-1"));

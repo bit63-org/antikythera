@@ -571,11 +571,13 @@ public:
     std::map<std::uint8_t, GuestLog*> logs;  // the latest guest per seat
     std::map<std::uint8_t, FakeGuest*> live;
     std::vector<std::pair<std::uint8_t, HelmSeat>> launches;
-    int fail{0};  // refuse this many launches
+    std::map<std::uint8_t, std::filesystem::path> images;  // each seat's latest image (empty: boot)
+    int fail{0};                                           // refuse this many launches
 
-    auto launch(std::uint8_t guest, const HelmSeat& seat)
+    auto launch(std::uint8_t guest, const HelmSeat& seat, const std::filesystem::path& image)
         -> std::expected<std::unique_ptr<HelmGuestVm>, LaunchFailure> override {
         launches.emplace_back(guest, seat);
+        images[guest] = image;
         if (fail > 0) {
             --fail;
             return std::unexpected(LaunchFailure{.error = LaunchError::jail, .detail = {}});
@@ -862,23 +864,138 @@ BOOST_AUTO_TEST_CASE(helm_group_resizes_within_the_seats,
     g.group_version = 6;
     g.guests = 4;
     BOOST_TEST((h.supervisor.apply_group(g) == mb::Status::insufficient_resources));
-    // A new image or a handover needs the streamed image: not yet.
+    // A new image is taken and wanted until the agent stages it (task 5b).
     g.guests = 2;
     g.standby_image.fill(std::byte{0x11});
-    BOOST_TEST((h.supervisor.apply_group(g) == mb::Status::unsupported));
-    g.standby_image = supervisor::Harness::digest();  // the image it already runs
     BOOST_TEST((h.supervisor.apply_group(g) == mb::Status::ok));
     BOOST_TEST(h.supervisor.state(3) == State::fenced);  // shrunk away
+    BOOST_TEST((h.supervisor.wanted_image() == std::optional{g.standby_image}));
     g.group_version = 7;
-    g.flags = proto::helm_group_handover;
-    BOOST_TEST((h.supervisor.apply_group(g) == mb::Status::unsupported));
+    g.standby_image = supervisor::Harness::digest();  // the image it already runs
+    BOOST_TEST((h.supervisor.apply_group(g) == mb::Status::ok));
+    BOOST_TEST(!h.supervisor.wanted_image().has_value());
 
     const auto s = h.supervisor.status({{.board = proto::SoftwareBoard::oar_net, .restarts = 2}});
-    BOOST_TEST(s.group_version == 6U);
+    BOOST_TEST(s.group_version == 7U);
     BOOST_TEST(s.change == proto::HelmGroupChange::group);
     BOOST_TEST_REQUIRE(s.boards.size() == 1U);
     BOOST_TEST(s.boards[0].restarts == 2U);
-    BOOST_TEST(h.supervisor.stats().groups_applied == 2U);
+    BOOST_TEST(h.supervisor.stats().groups_applied == 3U);
+}
+
+// Task 5b, design "Planned handover": a standby image hull does not hold
+// is wanted until staged; standbys then move to it; with the handover
+// flag the active guest is asked to hand over, fenced on its word (or
+// after the timeout), and the standby on the new image takes over. From
+// then on a restart in place keeps the new image.
+namespace {
+
+auto new_image() -> proto::ImageDigest {
+    proto::ImageDigest d{};
+    d.fill(std::byte{0x5C});
+    return d;
+}
+
+auto handover_group(std::uint64_t version, const proto::ImageDigest& image) -> proto::HelmGroup {
+    return {.key_id = 1,
+            .server_id = 7,
+            .group_version = version,
+            .guests = 2,
+            .flags = proto::helm_group_handover,
+            .standby_image = image,
+            .signature = {}};
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_planned_handover_moves_the_group_to_the_new_image,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    namespace mb = ak::helm::mailbox;
+    supervisor::Harness h;
+    h.supervisor.poll();
+    h.up(1);
+    (void)h.promoted();
+    BOOST_TEST((h.supervisor.apply_group(handover_group(2, new_image())) == mb::Status::ok));
+    BOOST_TEST((h.supervisor.wanted_image() == std::optional{new_image()}));
+    // Not held yet: the standby boots on the image there is.
+    h.supervisor.poll();
+    BOOST_TEST_REQUIRE(h.launcher.launches.size() == 2U);
+    BOOST_TEST(h.launcher.images.at(2).empty());
+    h.up(2);
+    BOOST_TEST(h.supervisor.state(2) == State::standby);
+    BOOST_TEST(!h.supervisor.handover_asked().has_value());  // nothing on the new image yet
+    // A handover nobody asked for is refused.
+    BOOST_TEST((h.supervisor.handover_ready(new_image()) == mb::Status::conflict));
+
+    // Staged: the standby on the old image makes way for one on the new.
+    h.supervisor.stage_image(new_image(), "/run/hull/helm-images/5c.raw");
+    BOOST_TEST(!h.supervisor.wanted_image().has_value());
+    h.supervisor.poll();
+    BOOST_TEST(h.supervisor.state(2) == State::starting);
+    BOOST_TEST(h.launcher.images.at(2) == fs::path{"/run/hull/helm-images/5c.raw"});
+    BOOST_TEST(h.supervisor.state(1) == State::active);  // untouched
+    h.up(2);
+    BOOST_TEST((h.supervisor.handover_asked() == std::optional{new_image()}));
+    BOOST_TEST((h.supervisor.handover_ready(supervisor::Harness::digest()) ==
+                mb::Status::conflict));  // not the image it hands to
+    BOOST_TEST((h.supervisor.handover_ready(new_image()) == mb::Status::ok));
+    BOOST_TEST(h.supervisor.state(1) == State::active);  // fenced at the poll, not in the answer
+
+    h.supervisor.poll();
+    BOOST_TEST(h.supervisor.state(1) != State::active);
+    BOOST_TEST(h.supervisor.active() == std::optional<std::uint8_t>{2});
+    BOOST_TEST(!h.supervisor.handover_asked().has_value());
+    BOOST_TEST(h.supervisor.stats().handovers == 1U);
+    BOOST_TEST(h.supervisor.stats().handover_timeouts == 0U);
+    // The replacement standby boots the new image too.
+    BOOST_TEST(h.launcher.images.at(1) == fs::path{"/run/hull/helm-images/5c.raw"});
+    const auto s = h.supervisor.status();
+    BOOST_TEST(s.change == proto::HelmGroupChange::handover);
+    BOOST_TEST(s.failovers == 1U);
+    BOOST_TEST((s.measured_image == supervisor::Harness::digest()));  // still the boot image
+    for (const auto& guest : s.guests) {
+        BOOST_TEST((guest.image == new_image()));
+    }
+
+    // A restart in place keeps the new image: no guest left at all.
+    BOOST_TEST(h.supervisor.fence(1));
+    BOOST_TEST(h.supervisor.fence(2));
+    h.supervisor.poll();
+    BOOST_TEST(h.launcher.images.at(1) == fs::path{"/run/hull/helm-images/5c.raw"});
+}
+
+BOOST_AUTO_TEST_CASE(a_silent_active_guest_is_stopped_after_the_handover_timeout,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    namespace mb = ak::helm::mailbox;
+    using std::chrono::seconds;
+    supervisor::Harness h;
+    h.supervisor.poll();
+    h.up(1);
+    h.supervisor.stage_image(new_image(), "/run/hull/helm-images/5c.raw");
+    BOOST_TEST((h.supervisor.apply_group(handover_group(2, new_image())) == mb::Status::ok));
+    h.supervisor.poll();
+    h.up(2);
+    BOOST_TEST(h.supervisor.handover_asked().has_value());
+    const auto asked = h.now;
+    h.now = asked + seconds{9};
+    h.supervisor.poll();
+    BOOST_TEST(h.supervisor.active() == std::optional<std::uint8_t>{1});
+    h.now = asked + seconds{10};
+    h.supervisor.poll();
+    BOOST_TEST(h.supervisor.active() == std::optional<std::uint8_t>{2});
+    BOOST_TEST(h.supervisor.stats().handover_timeouts == 1U);
+
+    // Rolled back the same way: a later group naming the boot image.
+    BOOST_TEST((h.supervisor.apply_group(handover_group(3, supervisor::Harness::digest())) ==
+                mb::Status::ok));
+    h.supervisor.poll();  // the standby on the new image makes way
+    h.up(1);
+    BOOST_TEST(h.launcher.images.at(1).empty());  // the boot image
+    BOOST_TEST((h.supervisor.handover_asked() == std::optional{supervisor::Harness::digest()}));
+    BOOST_TEST((h.supervisor.handover_ready(supervisor::Harness::digest()) == mb::Status::ok));
+    h.supervisor.poll();
+    BOOST_TEST(h.supervisor.active() == std::optional<std::uint8_t>{1});
+    BOOST_TEST(h.supervisor.stats().handovers == 2U);
 }
 
 // Task 11: before a power order the group stops: every guest fenced,

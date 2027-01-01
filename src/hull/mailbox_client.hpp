@@ -93,6 +93,12 @@ public:
 
     [[nodiscard]] virtual auto apply_group(const proto::HelmGroup& group)
         -> helm::mailbox::Status = 0;
+    // HELM_HANDOVER (task 5b): the active guest handed over to a standby
+    // on `image`. A handler without planned handovers refuses it.
+    [[nodiscard]] virtual auto handover_ready(const proto::ImageDigest& /*image*/)
+        -> helm::mailbox::Status {
+        return helm::mailbox::Status::unsupported;
+    }
 };
 
 // Where a verified host_power record goes on `kvm` (helm-kvm-guests

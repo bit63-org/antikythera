@@ -296,6 +296,9 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
                           _config.identity->set_direct_drive(e.slot, e.function);
                       }
                   };
+                  router.on_handover_asked = [this](const mailbox::HandoverAsked& a) {
+                      on_handover_asked(a);
+                  };
                   return router;
               }(),
               _pool,
@@ -390,6 +393,7 @@ auto HelmDaemon::on_disk_boot(mailbox::Status status,
 #else
     const bool was_known = _config.disk_boot->known();
     _config.disk_boot->answered(status, state);
+    keep_boot_order();
     if (was_known || !_config.disk_boot->known() || _config.helm_disk == nullptr) {
         return;
     }
@@ -399,6 +403,29 @@ auto HelmDaemon::on_disk_boot(mailbox::Status status,
         return;
     }
     apply_helm_disk();  // an assignment that arrived first
+#endif
+}
+
+// The BMC's copy of the boot order follows hull's entries: the primary
+// slot's entry first, then the other's. Only a change of primary is sent
+// (a failure is tried again on hull's next answer).
+auto HelmDaemon::keep_boot_order() -> void {
+#if AK_CARDLESS_HOSTS
+    const auto& state = _config.disk_boot->state();
+    if (_config.boot_order == nullptr || !state || state->primary == _boot_order_primary) {
+        return;
+    }
+    const bool a = state->primary == std::to_underlying(proto::CardSlot::a);
+    const std::array<std::string_view, 2> first{a ? helm_entry_a : helm_entry_b,
+                                                a ? helm_entry_b : helm_entry_a};
+    const auto put = _config.boot_order->put_first(first);
+    const std::scoped_lock lock{_inbox_mutex};
+    if (!put) {
+        ++_stats.boot_orders_failed;
+        return;
+    }
+    _boot_order_primary = state->primary;
+    ++(*put ? _stats.boot_orders_set : _stats.boot_orders_current);
 #endif
 }
 
@@ -438,6 +465,37 @@ auto HelmDaemon::apply_helm_disk() -> void {
 #endif
 }
 
+auto HelmDaemon::on_handover_asked(const mailbox::HandoverAsked& ask) -> void {
+    if (ask.op == mailbox::HandoverAsk::send_image) {
+        // Only the image the controller assigned (and the image key
+        // signed): hull checks it again, but helm sends nothing else.
+        const auto descriptor = _config.helm_guest_images != nullptr
+                                    ? _config.helm_guest_images->descriptor()
+                                    : std::span<const std::byte>{};
+        const auto image = proto::decode_host_image(descriptor);
+        const bool known = image && image->digest == ask.image && _config.stream_helm_image;
+        if (known) {
+            _config.stream_helm_image({descriptor.begin(), descriptor.end()});
+        }
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(known ? _stats.helm_images_streamed : _stats.helm_images_unknown);
+        return;
+    }
+    if (!_config.before_handover) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.handovers_refused;
+        return;
+    }
+    // What a restart in place would lose goes out first; hull stops this
+    // guest once it has the word.
+    _config.before_handover();
+    _router.relay_helm_handover(
+        mailbox::HelmHandover{.image = ask.image}, [this](mailbox::Status status) {
+            const std::scoped_lock lock{_inbox_mutex};
+            ++(status == mailbox::Status::ok ? _stats.handovers : _stats.handovers_refused);
+        });
+}
+
 auto HelmDaemon::now() const -> Clock::time_point {
     return _config.clock ? _config.clock() : Clock::now();
 }
@@ -445,6 +503,9 @@ auto HelmDaemon::now() const -> Clock::time_point {
 auto HelmDaemon::boot() -> BootResult {
     _boot_at.reset();
     _booted = true;
+    if (_helm_group.empty()) {
+        load_helm_group();  // kvm: the group kept before this restart
+    }
     // The boot function is filled before the host can read it
     // (cold-start Requirement 2.1); with no image the host stays held.
     if (_config.enrollment != nullptr && _config.enrollment->enrolled() && !enrolled() &&
@@ -1298,6 +1359,9 @@ auto HelmDaemon::run_once(std::chrono::milliseconds wait) -> void {
     if (_booted) {
         read_disk_boot();
     }
+    if (!_helm_group.empty() && _router.stats().agent_restarts != _helm_group_restarts) {
+        relay_helm_group();  // hull's new agent starts from hull.conf's group
+    }
     _router.poll();
     check_host_start();
     check_boot_release();
@@ -1491,6 +1555,61 @@ auto HelmDaemon::on_host_firmware_apply(const proto::HostFirmwareApply& order,
 auto HelmDaemon::on_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
     -> void {
     enqueue(HostPowerFrame{.order = order, .frame = {frame.begin(), frame.end()}});
+}
+
+auto HelmDaemon::on_helm_group(const proto::HelmGroup& group, std::span<const std::byte> frame)
+    -> void {
+    enqueue(HelmGroupFrame{.group = group, .frame = {frame.begin(), frame.end()}});
+}
+
+// helm verifies a helm_group itself, as hull does again: helm keeps it and
+// sends it to hull after every agent restart, so an unsigned one must not
+// take the kept one's place. Only a newer group_version replaces it.
+auto HelmDaemon::apply_helm_group(const proto::HelmGroup& group, std::span<const std::byte> frame)
+    -> bool {
+    if (!_config.relay_helm_group || _config.controller_keys == nullptr ||
+        frame.size() != proto::helm_group_size || group.server_id != _router.server_id() ||
+        !_config.controller_keys->verify(proto::helm_group_signed_bytes(frame), group.signature,
+                                         group.key_id) ||
+        (!_helm_group.empty() && group.group_version <= _helm_group_version)) {
+        return false;
+    }
+    _helm_group.assign(frame.begin(), frame.end());
+    _helm_group_version = group.group_version;
+    if (_config.store != nullptr) {
+        // Best effort: without it the controller's next copy does.
+        (void)_config.store->put(helm_group_object, frame);
+    }
+    relay_helm_group();
+    return true;
+}
+
+auto HelmDaemon::relay_helm_group() -> void {
+    if (_helm_group.empty()) {
+        return;
+    }
+    _helm_group_restarts = _router.stats().agent_restarts;
+    (void)_router.relay_helm_group(_helm_group, [this](helm::mailbox::Status status) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(status == helm::mailbox::Status::ok ? _stats.helm_groups_applied
+                                               : _stats.helm_groups_not_applied);
+    });
+}
+
+// The group kept before a restart, checked again (a store rolled back or
+// written by an older helm must not skip the signature).
+auto HelmDaemon::load_helm_group() -> void {
+    if (!_config.relay_helm_group || _config.store == nullptr) {
+        return;
+    }
+    const auto bytes = _config.store->get(helm_group_object);
+    if (!bytes || !*bytes) {
+        return;
+    }
+    const auto group = proto::decode_helm_group(**bytes);
+    if (!group || !apply_helm_group(*group, **bytes)) {
+        (void)_config.store->remove(helm_group_object);
+    }
 }
 
 auto HelmDaemon::on_decommission(const proto::Decommission& order, std::span<const std::byte> frame)
@@ -1879,6 +1998,10 @@ auto HelmDaemon::handle(Item& item) -> void {
         const std::scoped_lock lock{_inbox_mutex};
         ++(status == proto::CommandStatus::ok ? _stats.firmware_applies
                                               : _stats.firmware_applies_refused);
+    } else if (const auto* helm_group = std::get_if<HelmGroupFrame>(&item)) {
+        const bool kept = apply_helm_group(helm_group->group, helm_group->frame);
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(kept ? _stats.helm_groups : _stats.helm_groups_refused);
     } else if (const auto* order = std::get_if<HostPowerFrame>(&item)) {
         const auto status = apply_host_power(order->order, order->frame);
         const std::scoped_lock lock{_inbox_mutex};

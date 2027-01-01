@@ -98,6 +98,28 @@ processes.
     mailboxes and a BMC. Left: a BMC fallback for the power relay,
     `server-id mailbox` on kvm, standby images and the handover,
     `helm_group_status`.
+  - Built (5b-4, `helm_group_status`): hull's `KvmHost` sends
+    `HelmSupervisor::status()` with the boards' restarts to the active
+    guest as `HELM_GROUP_STATUS` pieces (mailbox event 0x0209) after each
+    connection and on every change, and helm's `CommandRouter` reports
+    it as kind 41. hull's `MailboxClient` now takes every event type by
+    its range: its list had fallen behind `DRIVE_SANITIZED`,
+    `SERVICE_VM_STATE` and `DIRECT_DRIVE`, which `send_event` dropped.
+  - Built (5b-5, standby images and the planned handover): hull asks
+    the active guest for a `helm_group`'s standby image
+    (`HANDOVER_ASKED` 0x020A), helm streams its signed `helm_guest`
+    image over vsock port 1023 (`helm/image_stream`), hull checks it
+    (`hull/helm_image_receiver`) and keeps it by digest, standbys
+    restart on it, and with `handover` set hull asks helm to hand over,
+    helm flushes and answers `HELM_HANDOVER` (0x0065), and hull moves
+    the group to the new image (10 s timeout).
+  - Built (5b-6, helm relays `helm_group`): helm's daemon had no
+    `on_helm_group`, so a controller's record was decoded and dropped
+    and hull's HELM_GROUP path was unreachable. On `kvm` helm now
+    verifies it (controller key, this server, a newer `group_version`),
+    keeps it in the sealed store (`helm.helm-group`) and relays it to
+    hull as HELM_GROUP, again after each agent restart (hull keeps the
+    applied group in memory only) and at start from the store.
   - Built (5b-3, the helm disk in helm's daemon): HELM_DISK_BOOT (mailbox
     0x0063) has hull set BootNext and the two slots' order in BootOrder
     for helm (`hull/helm_disk_boot`, efivarfs mounted by hull-init,
@@ -168,6 +190,12 @@ processes.
     the role polling an underlay that has no fd. Left: the `XdpUplink`
     hull kernel fragment (after the BlueField-2 kernel changes land),
     and the first real NIC (open question 1)
+  - 8d built: the `XdpUplink` hull kernel, variant `hull-xdp`
+    (`harbor/kernel/hull-xdp.config` on top of `hull-packet`: the mlx5
+    Ethernet driver with IPv4 code and no IPv6, plus `BPF_SYSCALL` and
+    `XDP_SOCKETS`, no BPF JIT since hull has no modules), checked by
+    `check-config.py` and resolved in CI's kernel job. Left: the first
+    real NIC (open question 1)
   - _Requirements: 6.2, 6.3_
 
 - [ ] 9. Control port
@@ -215,6 +243,16 @@ processes.
     `InstallProfile` and its /init helpers (`card/install_support`).
     Left: Redfish boot order where the firmware resets `efivars`, and
     the metal boot layer's marked-host rule (kythira)
+  - 10d built (Redfish boot order): on a kvm host whose helm.conf names
+    a Redfish BMC, helm puts the primary slot's entry, then the other's,
+    first in the BMC's `Boot.BootOrder` (matched by the BootOptions'
+    DisplayName `ak-helm-a`/`-b`, PATCHed with the system's ETag) after
+    each of hull's HELM_DISK_BOOT answers that names a new primary;
+    a failure is tried again on hull's next answer. hull's efivars
+    writes stay, so hosts without a BMC are unchanged. The installer
+    itself still sets only efivars (it has no BMC credentials; helm does
+    it on its first boot). Left: `BootNext` through the BMC for firmware
+    that also drops that variable
   - 10c built: `hull/build-installer.sh` (installer UKI on the new
     x86_64 `host-installer` kernel variant: the card installer kernel
     plus NVMe and AHCI), `hull/install-smoke.sh` in CI's hull-image job
@@ -242,6 +280,14 @@ processes.
     `kvm` wiring (task 5b; ak-helm still refuses `profile kvm`), and the
     AC recovery delay, which already comes from `power_policy` through
     the BMC wherever helm has one (bluefield2-control-card task 4)
+  - Built (11b, the BMC fallback on `kvm`): helm.conf may name a kvm
+    host's BMC (`bmc-redfish` or `bmc-ipmi`, with the store for its
+    credentials); ak-helm opens it only as `relay_fallback`, with no
+    boot override and not as the backplane, and runs without the
+    fallback if the BMC cannot be opened at start. Left: the AC
+    recovery delay on `kvm` (helm's guest restarts under a running
+    host, so the BMC's LastResetCause does not say what a cold start
+    is there).
 
 - [ ] 12. harbor `kvm` mode, scenarios, faults and migration paths
   - topology `profile: kvm`; L1 with control and uplink NICs, a helm disk
@@ -283,6 +329,19 @@ processes.
     the guest is promoted but too slow to dial the mailbox before the
     fence, so `smoke` needs nested KVM: task 14. Left: two servers, the
     lifecycle, faults, resize and migration scenarios.
+  - 12c built: two `kvm` servers and the helm group resize.
+    `harbor/kvm.sh build --pair` builds servers 7 and 8 (the second in
+    `server-8/`, sharing keys and kernel build trees, each hull.conf with
+    a standby seat), and `pair`, the `harbor kvm` workflow's new job,
+    boots both with a test controller each: hull's one-guest group
+    reaches the controller as `helm_group_status`, then a signed
+    `helm_group` grows it to an active guest and a standby and another
+    shrinks it back, on both servers at once. ak-test-controller gained
+    `helm-group VERSION GUESTS` and `wait-helm-group GUESTS`. Writing it
+    found that helm dropped every `helm_group` record (5b-6). Left: the
+    lifecycle, tenants across servers, faults, the planned handover
+    (it needs a second helm guest image in the boot stores) and
+    migration scenarios.
 
 - [x] 13. Confidential helm guest check (paper)
   - whether Cloud Hypervisor's KVM backend runs SEV-SNP (EPYC 7003, as

@@ -118,7 +118,8 @@ auto helm_seat_allocation(std::uint8_t guest, const HelmSeat& seat) -> Allocatio
                       .hugepages = (seat.memory_mib + mib_per_hugepage - 1) / mib_per_hugepage};
 }
 
-auto JailedHelmGuestLauncher::launch(std::uint8_t guest, const HelmSeat& seat)
+auto JailedHelmGuestLauncher::launch(std::uint8_t guest, const HelmSeat& seat,
+                                     const fs::path& image)
     -> std::expected<std::unique_ptr<HelmGuestVm>, LaunchFailure> {
     const auto allocation = helm_seat_allocation(guest, seat);
     auto vmm = _vmm->launch(allocation);
@@ -147,7 +148,14 @@ auto JailedHelmGuestLauncher::launch(std::uint8_t guest, const HelmSeat& seat)
         extras.tpm = tpm->socket();
     }
     auto& api = (*vmm)->api();
-    if (auto r = api.create(vm_config_json(allocation, _payload, extras)); !r) {
+    // A staged image (task 5b) in place of the boot image: the same
+    // initrd and the same (empty) command line, only another kernel. Its
+    // directory is among the helm VMMs' read-only paths (hull-agent).
+    auto payload = _payload;
+    if (!image.empty()) {
+        payload.kernel = image;
+    }
+    if (auto r = api.create(vm_config_json(allocation, payload, extras)); !r) {
         return std::unexpected(
             LaunchFailure{.error = LaunchError::exited, .detail = "vm.create", .sys_errno = 0});
     }
@@ -165,7 +173,64 @@ auto JailedHelmGuestLauncher::launch(std::uint8_t guest, const HelmSeat& seat)
 }
 
 HelmSupervisor::HelmSupervisor(HelmSupervisorConfig config, HelmGuestLauncher& launcher)
-    : _config{std::move(config)}, _launcher{&launcher}, _guests(_config.seats.size()) {}
+    : _config{std::move(config)},
+      _launcher{&launcher},
+      _guests(_config.seats.size()),
+      _active_image{_config.measured_image} {}
+
+namespace {
+
+auto is_zero(const proto::ImageDigest& d) -> bool {
+    return std::ranges::all_of(d, [](std::byte b) { return b == std::byte{0}; });
+}
+
+}  // namespace
+
+auto HelmSupervisor::holds(const proto::ImageDigest& image) const -> bool {
+    return image == _config.measured_image || _staged.contains(image);
+}
+
+auto HelmSupervisor::group_image() const -> proto::ImageDigest {
+    return is_zero(_standby_image) ? _active_image : _standby_image;
+}
+
+auto HelmSupervisor::next_image() const -> proto::ImageDigest {
+    if (running() == 0) {
+        return _active_image;  // a restart in place keeps the active guest's image
+    }
+    const auto want = group_image();
+    return holds(want) ? want : _active_image;
+}
+
+auto HelmSupervisor::wanted_image() const -> std::optional<proto::ImageDigest> {
+    if (is_zero(_standby_image) || holds(_standby_image)) {
+        return std::nullopt;
+    }
+    return _standby_image;
+}
+
+auto HelmSupervisor::stage_image(const proto::ImageDigest& image, fs::path path) -> void {
+    if (image == _config.measured_image || is_zero(image)) {
+        return;
+    }
+    _staged[image] = std::move(path);
+    ++_stats.images_staged;
+}
+
+auto HelmSupervisor::handover_asked() const -> std::optional<proto::ImageDigest> {
+    if (!_handover_asked) {
+        return std::nullopt;
+    }
+    return group_image();
+}
+
+auto HelmSupervisor::handover_ready(const proto::ImageDigest& image) -> helm::mailbox::Status {
+    if (!_handover_asked || image != group_image()) {
+        return helm::mailbox::Status::conflict;
+    }
+    _handover_ready = true;
+    return helm::mailbox::Status::ok;
+}
 
 auto HelmSupervisor::active() const noexcept -> std::optional<std::uint8_t> {
     for (std::size_t i = 0; i < _guests.size(); ++i) {
@@ -311,6 +376,7 @@ auto HelmSupervisor::promote(std::uint8_t guest, Guest& g) -> bool {
         g.held.push_back(&f);
     }
     g.state = proto::HelmGuestState::active;
+    _active_image = g.image;
     _change = _stats.promotions == 0 ? proto::HelmGroupChange::boot : _next_change;
     // It is fenced if nothing is heard by the end of its grace.
     _heard = _now() + _config.heartbeat_grace - (_config.heartbeat * _config.misses);
@@ -335,7 +401,10 @@ auto HelmSupervisor::fill() -> bool {
             continue;
         }
         const auto id = static_cast<std::uint8_t>(i + 1);
-        auto vm = _launcher->launch(id, _config.seats[i]);
+        const auto image = next_image();
+        const auto staged = _staged.find(image);
+        auto vm = _launcher->launch(id, _config.seats[i],
+                                    staged == _staged.end() ? fs::path{} : staged->second);
         if (!vm) {
             ++_stats.launch_failures;
             _last_failure = vm.error();
@@ -348,6 +417,7 @@ auto HelmSupervisor::fill() -> bool {
         }
         g.used = true;
         g.vm = std::move(*vm);
+        g.image = image;
         g.state = proto::HelmGuestState::starting;
         ++_stats.launched;
         return true;
@@ -379,21 +449,83 @@ auto HelmSupervisor::poll() -> bool {
             changed = true;
         }
     }
-    // 3. A standby takes over when no guest is active: the lowest seat.
+    // 3. The group's standby image and a planned handover (task 5b).
+    changed = step_handover() || changed;
+    // 4. A standby takes over when no guest is active: the lowest seat on
+    // the group's image, else the lowest seat.
     if (!active()) {
+        const auto want = group_image();
+        std::optional<std::size_t> pick;
         for (std::size_t i = 0; i < _guests.size(); ++i) {
-            auto& g = _guests[i];
-            if (g.vm && g.state == proto::HelmGuestState::standby) {
-                changed = promote(static_cast<std::uint8_t>(i + 1), g) || changed;
-                break;
+            const auto& g = _guests[i];
+            if (g.vm && g.state == proto::HelmGuestState::standby &&
+                (!pick || (g.image == want && _guests[*pick].image != want))) {
+                pick = i;
             }
         }
+        if (pick) {
+            changed = promote(static_cast<std::uint8_t>(*pick + 1), _guests[*pick]) || changed;
+        }
     }
-    // 4. Fill free seats up to the group's size.
+    // 5. Fill free seats up to the group's size.
     while (fill()) {
         changed = true;
     }
     return changed;
+}
+
+auto HelmSupervisor::step_handover() -> bool {
+    bool changed = false;
+    const auto want = group_image();
+    // Standbys follow the group's image once hull holds it: one on another
+    // image is stopped (it holds nothing) and its seat refilled on it.
+    if (holds(want)) {
+        for (std::size_t i = 0; i < _guests.size(); ++i) {
+            auto& g = _guests[i];
+            if (g.vm && g.state != proto::HelmGuestState::active && g.image != want) {
+                reap(static_cast<std::uint8_t>(i + 1), g);
+                changed = true;
+            }
+        }
+    }
+    const auto current = active();
+    if (!_handover || !current) {
+        return changed;
+    }
+    auto& active_guest = _guests[*current - 1U];
+    if (active_guest.image == want) {
+        // Done (or the group named the active guest's own image).
+        _handover = false;
+        _handover_asked.reset();
+        _handover_ready = false;
+        return changed;
+    }
+    const bool standby_up = std::ranges::any_of(_guests, [&](const Guest& g) {
+        return g.vm && g.state == proto::HelmGuestState::standby && g.image == want;
+    });
+    if (!standby_up) {
+        // Not yet, or the standby went: ask again once one is up.
+        _handover_asked.reset();
+        _handover_ready = false;
+        return changed;
+    }
+    const auto now = _now();
+    if (!_handover_asked) {
+        _handover_asked = now;
+        return true;
+    }
+    if (!_handover_ready && now < *_handover_asked + _config.handover_timeout) {
+        return changed;
+    }
+    ++_stats.handovers;
+    if (!_handover_ready) {
+        ++_stats.handover_timeouts;
+    }
+    _handover_asked.reset();
+    _handover_ready = false;
+    reap(*current, active_guest);
+    _next_change = proto::HelmGroupChange::handover;
+    return true;
 }
 
 auto HelmSupervisor::note_heartbeat() -> void {
@@ -426,15 +558,15 @@ auto HelmSupervisor::apply_group(const proto::HelmGroup& group) -> helm::mailbox
     if (group.guests == 0 || group.guests > _guests.size()) {
         return mb::Status::insufficient_resources;
     }
-    const bool other_image =
-        std::ranges::any_of(group.standby_image, [](std::byte b) { return b != std::byte{0}; }) &&
-        group.standby_image != _config.measured_image;
-    if ((group.flags & proto::helm_group_handover) != 0 || other_image) {
-        return mb::Status::unsupported;
-    }
     if (!resize(group.guests)) {
         return mb::Status::internal_error;
     }
+    // The images follow in poll() (task 5b): the stream for one hull does
+    // not hold, then standbys on it, then the handover.
+    _standby_image = group.standby_image;
+    _handover = (group.flags & proto::helm_group_handover) != 0;
+    _handover_asked.reset();
+    _handover_ready = false;
     _group_version = group.group_version;
     _change = proto::HelmGroupChange::group;
     ++_stats.groups_applied;
@@ -456,10 +588,11 @@ auto HelmSupervisor::status(std::vector<proto::SoftwareBoardStatus> boards) cons
         if (!g.used) {
             continue;
         }
-        s.guests.push_back(proto::HelmGuest{.id = static_cast<std::uint8_t>(i + 1),
-                                            .state = g.state,
-                                            .restarts = g.restarts,
-                                            .image = _config.measured_image});
+        s.guests.push_back(
+            proto::HelmGuest{.id = static_cast<std::uint8_t>(i + 1),
+                             .state = g.state,
+                             .restarts = g.restarts,
+                             .image = is_zero(g.image) ? _config.measured_image : g.image});
     }
     return s;
 }

@@ -115,6 +115,7 @@
 #include "helm/helm_disk.hpp"
 #include "helm/helm_disk_boot.hpp"
 #if AK_CARDLESS_HOSTS
+#include "helm/image_stream.hpp"
 #include "helm/kvm_provisioning.hpp"
 #endif
 #include "helm/sideband_binding.hpp"
@@ -307,7 +308,8 @@ auto make_daemon_config(const helm::HelmConfig& cfg) -> helm::DaemonConfig {
 // The host's BMC on a BlueField card (dpu-profiles Requirement 3): the
 // credentials file, if the operator left one, goes into the sealed store
 // first, then helm talks to the BMC with the stored credentials only.
-auto open_bmc(const helm::HelmConfig& cfg, helm::SealedStore& store)
+// `http_boot` false leaves the host's boot order alone (a kvm host).
+auto open_bmc(const helm::HelmConfig& cfg, helm::SealedStore& store, bool http_boot = true)
     -> std::expected<std::unique_ptr<helm::HostPower>, std::string> {
     if (cfg.bmc_credentials) {
         auto imported = helm::import_bmc_credentials(store, *cfg.bmc_credentials);
@@ -335,7 +337,7 @@ auto open_bmc(const helm::HelmConfig& cfg, helm::SealedStore& store)
                                                                   .port = cfg.bmc_port,
                                                                   .tool = "ipmitool",
                                                                   .timeout = timeout,
-                                                                  .http_boot = true},
+                                                                  .http_boot = http_boot},
                                                  std::move(**creds),
                                                  std::make_unique<helm::SpawnRunner>());
     }
@@ -350,7 +352,7 @@ auto open_bmc(const helm::HelmConfig& cfg, helm::SealedStore& store)
         return std::unexpected(std::string{"TLS: "} + helm::to_string(transport.error()));
     }
     return std::make_unique<helm::RedfishPower>(
-        helm::RedfishConfig{.host = host, .system = cfg.bmc_system, .http_boot = true},
+        helm::RedfishConfig{.host = host, .system = cfg.bmc_system, .http_boot = http_boot},
         std::move(**creds), std::move(*transport));
 }
 
@@ -718,10 +720,28 @@ auto run(helm::HelmConfig cfg) -> int {
     helm::Backplane* active_backplane = cfg.profile == ak::proto::Profile::kvm
                                             ? static_cast<helm::Backplane*>(&hull_backplane)
                                             : &backplane;
-    // On kvm cycle and off go to hull (task 11). There is no BMC fallback
-    // yet: a BMC is a BlueField-2's in helm.conf.
-    daemon_config.relay_host_power = cfg.profile == ak::proto::Profile::kvm;
-    if (cfg.bmc_protocol) {
+    // On kvm cycle and off go to hull (task 11). A kvm host's BMC, when
+    // helm.conf names one, is only the relay's fallback (Requirement 9.3):
+    // it powers nothing else and is not the backplane, and it sets no
+    // boot override, since the host boots its own helm disk.
+    const bool kvm = cfg.profile == ak::proto::Profile::kvm;
+    daemon_config.relay_host_power = kvm;
+    daemon_config.relay_helm_group = kvm;  // the controller's helm group, to hull
+    if (cfg.bmc_protocol && kvm) {
+        auto opened = open_bmc(cfg, *store, false);
+        if (!opened) {
+            // hull still powers the host: run without the fallback.
+            std::println(stderr, "{}: bmc {}:{}: {}; the power relay has no fallback", log_name,
+                         cfg.bmc_host, cfg.bmc_port, opened.error());
+        } else {
+            bmc_power = std::move(*opened);
+            daemon_config.relay_fallback = bmc_power.get();
+            // Over Redfish it also keeps the helm disk's entries first in
+            // the BMC's boot order (task 10d), for firmware that rebuilds
+            // the BootOrder variable hull sets.
+            daemon_config.boot_order = dynamic_cast<helm::HostBootOrder*>(bmc_power.get());
+        }
+    } else if (cfg.bmc_protocol) {
         auto opened = open_bmc(cfg, *store);
         if (!opened) {
             std::println(stderr, "{}: bmc {}:{}: {}", log_name, cfg.bmc_host, cfg.bmc_port,
@@ -1202,6 +1222,12 @@ auto run(helm::HelmConfig cfg) -> int {
     std::optional<helm::BootImageKeeper> storage_vm_images;
     std::array<std::optional<helm::BootImageKeeper>, ak::proto::max_service_vms> service_vm_images;
     std::optional<helm::HelmDiskUpdater> helm_disk;
+    // The planned handover (task 5b): the helm guest image hull asks for,
+    // fetched from the boot stores and streamed on hull's image port on a
+    // thread of its own, one at a time.
+    helm::ImageFetch guest_image_fetch;
+    std::atomic<bool> image_upload_busy{false};
+    std::jthread image_upload;
     if (cfg.profile == ak::proto::Profile::kvm) {
         auto layout = helm::find_helm_disk_layout();
         if (!layout) {
@@ -1220,11 +1246,43 @@ auto run(helm::HelmConfig cfg) -> int {
                 std::println(stderr, "{}: stored helm guest image assignment: {}", log_name,
                              helm::to_string(v));
             }
-            helm_disk.emplace(
-                &*store, disk_boot, *disk_storage,
+            guest_image_fetch =
                 card_stores.empty()
                     ? helm::ImageFetch{}
-                    : helm::release_fetch(card_stores, image_verifier.get(), &fetch_stats));
+                    : helm::release_fetch(card_stores, image_verifier.get(), &fetch_stats);
+            helm_disk.emplace(&*store, disk_boot, *disk_storage, guest_image_fetch);
+            if (guest_image_fetch && cfg.mailbox_vsock) {
+                daemon_config.stream_helm_image = [&image_upload, &image_upload_busy,
+                                                   &guest_image_fetch](
+                                                      std::vector<std::byte> descriptor) {
+                    if (image_upload_busy.exchange(true)) {
+                        std::println(stderr, "{}: helm image stream: one is already running",
+                                     log_name);
+                        return;
+                    }
+                    image_upload = std::jthread{[&image_upload_busy, &guest_image_fetch,
+                                                 descriptor = std::move(descriptor)] {
+                        const auto deadline =
+                            std::chrono::steady_clock::now() + std::chrono::minutes{5};
+                        const auto image = ak::proto::decode_host_image(descriptor);
+                        std::expected<std::vector<std::byte>, ak::objstore::FetchError> bytes =
+                            std::unexpected(ak::objstore::FetchError::not_found);
+                        if (image) {
+                            bytes = guest_image_fetch(*image, deadline);
+                        }
+                        auto link = helm::VsockLink::connect_vsock(helm::vsock_host_cid,
+                                                                   helm::image_stream::vsock_port);
+                        const bool sent = bytes && link &&
+                                          helm::image_stream::send_all(std::move(*link), descriptor,
+                                                                       std::move(*bytes), deadline);
+                        std::println(stderr, "{}: helm image stream: {}", log_name,
+                                     sent     ? "sent"
+                                     : !bytes ? "the image could not be fetched"
+                                              : "hull did not take it");
+                        image_upload_busy = false;
+                    }};
+                };
+            }
             daemon_config.helm_disk = &*helm_disk;
             daemon_config.helm_guest_images = &*helm_guest_images;
             // The storage VM image the slots carry (storage-vm-nvme task 6).
@@ -1348,8 +1406,10 @@ auto run(helm::HelmConfig cfg) -> int {
     // stagger is the BMC's AC recovery delay (bluefield2-control-card
     // Requirement 3.5): helm keeps it in step with the policy and waits
     // only the remainder, and only after an AC loss (LastResetCause).
+    // A kvm host's BMC is only the power relay's fallback: helm's guest
+    // restarts under a running host, so the stagger is not the BMC's.
     bool bmc_delay = false;
-    if (bmc_power) {
+    if (bmc_power && cfg.profile != ak::proto::Profile::kvm) {
         constexpr helm::BmcDelayRange bmc_range{};
         if (host_bios != nullptr) {
             const auto synced = helm::sync_power_recovery(*host_bios, policy, bmc_range);
@@ -1464,6 +1524,12 @@ auto run(helm::HelmConfig cfg) -> int {
             std::this_thread::sleep_for(std::chrono::milliseconds{50});
         }
     };
+    // A planned handover on kvm (task 5b) ends this guest the same way:
+    // the reports go out first. The sealed store writes through, so it
+    // holds nothing to flush.
+    if (cfg.profile == ak::proto::Profile::kvm) {
+        daemon_config.before_handover = daemon_config.before_host_off;
+    }
     const bool power_returned = returned.value_or(true);
     daemon_config.on_boot = [&link, &daemon_ptr, &time_floor, &store, power_returned, started_at,
                              rtc_below_floor, bmc_delay,

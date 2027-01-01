@@ -742,6 +742,18 @@ auto take_helm_frame(const Options& opt, const KvmConfig& kvm, std::span<const s
         say("helm guests: the model profile's helm section as their initrd (" +
             std::to_string(text.size()) + " bytes)");
     }
+    // Helm guest images taken by the image stream for a planned handover
+    // (task 5b): a root-owned directory the helm VMMs may only read, whose
+    // files hull writes only once they verify under the helm image keys.
+    const auto helm_images = opt.run_dir / "helm-images";
+    if (std::error_code dir_ec;
+        !std::filesystem::create_directories(helm_images, dir_ec) && dir_ec) {
+        die("cannot make " + helm_images.string() + ": " + dir_ec.message());
+    }
+    if (::chmod(helm_images.c_str(), 0755) != 0) {
+        die("cannot open " + helm_images.string() + " to the helm guests' VMMs");
+    }
+    helm_launch.extra_paths.push_back({.path = helm_images, .access = PathAccess::read_only});
     helm_launch.mems = "0";
     helm_launch.payload = helm_payload;
     // --vmm-stderr (a debug image): each helm guest's serial console too
@@ -956,7 +968,9 @@ auto take_helm_frame(const Options& opt, const KvmConfig& kvm, std::span<const s
                           std::fprintf(stderr, "hull-agent: %s\n", line.c_str());
                       },
                   .boot_epoch = fetched ? std::optional{id.boot_epoch} : std::nullopt,
-                  .provisioned = fetched ? id.provisioned : std::nullopt},
+                  .provisioned = fetched ? id.provisioned : std::nullopt,
+                  .image_dir = helm_images,
+                  .image_keys = &*image_verifier},
                  helm,
                  tenants,
                  handler,

@@ -188,6 +188,15 @@
 //   decommission SEQ     the signed decommission (server-provisioning
 //                        Requirement 5): helm sanitizes, reports and forgets
 //                        its identity
+//   helm-group VERSION GUESTS
+//                        a signed helm_group (link record 27) for a kvm
+//                        host: the group's size, 1 to 3, with the
+//                        active guest's image. No outcome comes back;
+//                        wait-helm-group reads the result
+//   wait-helm-group GUESTS
+//                        wait for a helm_group_status report listing
+//                        GUESTS guests, exactly one active and the rest
+//                        standby (helm-kvm-guests task 12)
 //   wait-reconnect       keeps the link served until helm drops it (its card
 //                        powered off or rebooted), then waits for helm to
 //                        connect and register again, within the timeout
@@ -226,6 +235,7 @@
 
 #include "helm/mailbox.hpp"
 #include "proto/card_placement.hpp"
+#include "proto/helm_group.hpp"
 #include "proto/service_vm_layout.hpp"
 #include "proto/boot_image.hpp"
 #include "proto/host_lifecycle.hpp"
@@ -411,6 +421,13 @@ struct SendServiceVmLayout {
     std::uint64_t generation{0};
     std::string path;  // the lines, read when the action runs
 };
+struct SendHelmGroup {
+    std::uint64_t group_version{0};
+    std::uint8_t guests{1};
+};
+struct WaitHelmGroup {
+    std::uint8_t guests{1};
+};
 struct SendHostPower {
     proto::HostPowerAction action{proto::HostPowerAction::on};
     bool force{false};
@@ -441,7 +458,8 @@ using Action =
                  SendGroupMembers, SendInstanceMetadata, SendSecurityPolicy, SendEdgeMapping,
                  IssueCredential, IssueRoleCertificate, SendRevocations, SendFrameNotice,
                  SendBootImage, SendPowerPolicy, SendDecommission, SendHostPower, SendCardPlacement,
-                 SendServiceVmLayout, ExpectOutcome, WaitReport, SleepFor, WaitFile, WaitReconnect>;
+                 SendServiceVmLayout, ExpectOutcome, WaitReport, SleepFor, WaitFile, WaitReconnect,
+                 SendHelmGroup, WaitHelmGroup>;
 
 // One script line: an action, nothing (blank or comment), or a message
 // saying what is wrong with it.

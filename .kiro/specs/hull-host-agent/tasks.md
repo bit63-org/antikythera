@@ -225,7 +225,7 @@
     antikythera host's PCR 15) and is fenced and restarted, which the
     case checks. See design "Decisions made building task 12f". Passed
     on reliant in run 6 of the 10 (2026-12-29).
-- [ ] 13. Provisioning a `kvm` host from helm (design "Where a cardless
+- [x] 13. Provisioning a `kvm` host from helm (design "Where a cardless
   host's frame comes from"). Re-check link type 36 and event 0x0207
   against `main` first. _Requirements: 11.1, 12_
   - [x] 13a. Codec: `provision` chunks (`chunk`/`chunks` in the
@@ -275,4 +275,6 @@
       standing in for metal's enrollment. helm now answers
       "unprovisioned" before it enrolls. Passed on reliant (runs 5-6).
       kythira metal 16c is still open.
+    - kythira metal 16c-3 landed January 1, 2027 (kythira `fe52135`):
+      metal now sends `service_vm_layout` and `boot_image` version 2.
 

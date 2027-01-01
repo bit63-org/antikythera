@@ -15,7 +15,7 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
     existing mailbox tests run unchanged against it
   - _Requirements: 1.2, 1.4_
 
-- [ ] 3. Ethernet mailbox
+- [x] 3. Ethernet mailbox
   - `EthernetMailbox` frame codec (vectors, fuzz target), helm side on a
     representor, hull side as a userspace virtio-net driver over VFIO
     (preferred) and on `AF_PACKET` (fallback); harbor case on a veth pair;
@@ -27,8 +27,11 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
     required there), and hull runs on `AF_PACKET` (`mailbox ... packet`
     in hull.conf, the `hull-packet` kernel; the veth test prepares hull's
     end the same way). Open: the harbor case.
+  - The harbor case is harbor's bluefield2 mode (`harbor/bluefield2.sh`,
+    harbor-virt-on-virt): hull's mailbox function (`--host-mailbox
+    virtio|e1000e`) talks to helm on the card VM over that link.
 
-- [ ] 4. Host power through the BMC
+- [x] 4. Host power through the BMC
   - `HostPower` interface; `RedfishPower` and `IpmiPower`; BMC
     credentials sealed; harbor case against a Redfish mock; unenrolled
     helm keeps the host off
@@ -40,6 +43,9 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
     bluefield2-control-card Requirement 3.1) with a netns case against
     the mock (`tests/helm_bluefield2_netns.sh`). Open: harbor's
     bluefield2 VM mode running this helm.
+  - harbor's bluefield2 mode now runs this helm against ak-bmc-sim
+    (`harbor/bmc_sim.py`), the server's Redfish BMC, which powers the card
+    with the host.
 
 - [ ] 5. HTTP boot from helm
   - `HttpBootServer` (one-client DHCPv4, two-object HTTP) from the image

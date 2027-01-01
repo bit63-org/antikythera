@@ -309,7 +309,8 @@ auto make_daemon_config(const helm::HelmConfig& cfg) -> helm::DaemonConfig {
 // The host's BMC on a BlueField card (dpu-profiles Requirement 3): the
 // credentials file, if the operator left one, goes into the sealed store
 // first, then helm talks to the BMC with the stored credentials only.
-auto open_bmc(const helm::HelmConfig& cfg, helm::SealedStore& store)
+// `http_boot` false leaves the host's boot order alone (a kvm host).
+auto open_bmc(const helm::HelmConfig& cfg, helm::SealedStore& store, bool http_boot = true)
     -> std::expected<std::unique_ptr<helm::HostPower>, std::string> {
     if (cfg.bmc_credentials) {
         auto imported = helm::import_bmc_credentials(store, *cfg.bmc_credentials);
@@ -337,7 +338,7 @@ auto open_bmc(const helm::HelmConfig& cfg, helm::SealedStore& store)
                                                                   .port = cfg.bmc_port,
                                                                   .tool = "ipmitool",
                                                                   .timeout = timeout,
-                                                                  .http_boot = true},
+                                                                  .http_boot = http_boot},
                                                  std::move(**creds),
                                                  std::make_unique<helm::SpawnRunner>());
     }
@@ -352,7 +353,7 @@ auto open_bmc(const helm::HelmConfig& cfg, helm::SealedStore& store)
         return std::unexpected(std::string{"TLS: "} + helm::to_string(transport.error()));
     }
     return std::make_unique<helm::RedfishPower>(
-        helm::RedfishConfig{.host = host, .system = cfg.bmc_system, .http_boot = true},
+        helm::RedfishConfig{.host = host, .system = cfg.bmc_system, .http_boot = http_boot},
         std::move(**creds), std::move(*transport));
 }
 
@@ -720,10 +721,23 @@ auto run(helm::HelmConfig cfg) -> int {
     helm::Backplane* active_backplane = cfg.profile == ak::proto::Profile::kvm
                                             ? static_cast<helm::Backplane*>(&hull_backplane)
                                             : &backplane;
-    // On kvm cycle and off go to hull (task 11). There is no BMC fallback
-    // yet: a BMC is a BlueField-2's in helm.conf.
-    daemon_config.relay_host_power = cfg.profile == ak::proto::Profile::kvm;
-    if (cfg.bmc_protocol) {
+    // On kvm cycle and off go to hull (task 11). A kvm host's BMC, when
+    // helm.conf names one, is only the relay's fallback (Requirement 9.3):
+    // it powers nothing else and is not the backplane, and it sets no
+    // boot override, since the host boots its own helm disk.
+    const bool kvm = cfg.profile == ak::proto::Profile::kvm;
+    daemon_config.relay_host_power = kvm;
+    if (cfg.bmc_protocol && kvm) {
+        auto opened = open_bmc(cfg, *store, false);
+        if (!opened) {
+            // hull still powers the host: run without the fallback.
+            std::println(stderr, "{}: bmc {}:{}: {}; the power relay has no fallback", log_name,
+                         cfg.bmc_host, cfg.bmc_port, opened.error());
+        } else {
+            bmc_power = std::move(*opened);
+            daemon_config.relay_fallback = bmc_power.get();
+        }
+    } else if (cfg.bmc_protocol) {
         auto opened = open_bmc(cfg, *store);
         if (!opened) {
             std::println(stderr, "{}: bmc {}:{}: {}", log_name, cfg.bmc_host, cfg.bmc_port,
@@ -1400,8 +1414,10 @@ auto run(helm::HelmConfig cfg) -> int {
     // stagger is the BMC's AC recovery delay (bluefield2-control-card
     // Requirement 3.5): helm keeps it in step with the policy and waits
     // only the remainder, and only after an AC loss (LastResetCause).
+    // A kvm host's BMC is only the power relay's fallback: helm's guest
+    // restarts under a running host, so the stagger is not the BMC's.
     bool bmc_delay = false;
-    if (bmc_power) {
+    if (bmc_power && cfg.profile != ak::proto::Profile::kvm) {
         constexpr helm::BmcDelayRange bmc_range{};
         if (host_bios != nullptr) {
             const auto synced = helm::sync_power_recovery(*host_bios, policy, bmc_range);

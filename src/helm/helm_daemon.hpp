@@ -513,6 +513,12 @@ struct DaemonConfig {
     BootImageKeeper* storage_vm_images{nullptr};
     std::array<BootImageKeeper*, proto::max_service_vms> service_vm_images{};
     RelayedBootControl* disk_boot{nullptr};
+    // A kvm host's BMC boot order (helm-kvm-guests task 10d): after each
+    // of hull's answers that names a new primary slot, helm puts that
+    // slot's entry, then the other's, first in the BMC's BootOrder too,
+    // for firmware that rebuilds its efivars from its own settings.
+    // Null: efivars only. Not owned.
+    HostBootOrder* boot_order{nullptr};
     std::chrono::seconds card_fetch_timeout{300};
     // The planned handover on kvm (helm-kvm-guests task 5b, design
     // "Planned handover"). hull asks for a helm guest image by digest:
@@ -712,6 +718,12 @@ struct DaemonStats {
     std::uint64_t edge_groups{0};
     std::uint64_t edge_groups_stale{0};
     std::uint64_t edge_groups_refused{0};
+    // The helm disk's entries first in the BMC's boot order (helm-kvm-
+    // guests task 10d): changed there, already first, and failed (asked
+    // again on hull's next answer).
+    std::uint64_t boot_orders_set{0};
+    std::uint64_t boot_orders_current{0};
+    std::uint64_t boot_orders_failed{0};
 };
 
 class HelmDaemon final : public ControllerSink, public ReportSink, public SequencerObserver {
@@ -1215,6 +1227,7 @@ private:
     auto on_power_relayed(const proto::HostPower& order, helm::mailbox::Status status) -> void;
     // kvm's helm disk (task 5b).
     auto read_disk_boot() -> void;
+    auto keep_boot_order() -> void;
     auto on_disk_boot(mailbox::Status status,
                       const std::optional<mailbox::HelmDiskBootState>& state, bool read) -> void;
     auto apply_helm_disk() -> void;
@@ -1323,6 +1336,7 @@ private:
     bool _card_reported{false};
     bool _disk_read_pending{false};
     std::optional<Clock::time_point> _disk_read_at;
+    std::optional<std::uint8_t> _boot_order_primary;  // put first in the BMC's order
     // The card lets helm serve the host (or there is no card).
     [[nodiscard]] auto card_serves() const noexcept -> bool {
         return _config.card_gate == nullptr || _config.card_gate->serve();

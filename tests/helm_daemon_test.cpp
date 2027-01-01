@@ -18,6 +18,8 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <deque>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -3810,6 +3812,21 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
         return a;
     };
     helm::RelayedBootControl disk_boot;
+    // helm-kvm-guests task 10d: the BMC's boot order follows hull's
+    // primary slot; the first try fails and is made again on hull's next
+    // answer, and an unchanged primary is not sent again.
+    struct BootOrder final : helm::HostBootOrder {
+        std::vector<std::vector<std::string>> calls;
+        std::deque<std::expected<bool, helm::PowerError>> results;
+        auto put_first(std::span<const std::string_view> names)
+            -> std::expected<bool, helm::PowerError> override {
+            calls.emplace_back(names.begin(), names.end());
+            auto r = results.front();
+            results.pop_front();
+            return r;
+        }
+    } boot_order;
+    boot_order.results = {std::unexpected(helm::PowerError::unreachable), true};
     helm::HelmDiskUpdater updater{
         nullptr, disk_boot, storage,
         [&layer](const proto::HostImage& img,
@@ -3845,6 +3862,7 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
               c.service_vm_images = {&kholds, nullptr};
               c.helm_disk = &updater;
               c.disk_boot = &disk_boot;
+              c.boot_order = &boot_order;
           }};
     // The disk requests hull got, oldest first.
     std::size_t seen = 0;
@@ -3888,6 +3906,10 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
     BOOST_REQUIRE(updater.status().has_value());
     BOOST_TEST((updater.status()->running == helm::DiskSlot::a));
     BOOST_TEST(r.daemon.stats().helm_disk_unread == 0U);
+    const std::vector<std::string> a_first{"ak-helm-a", "ak-helm-b"};
+    BOOST_REQUIRE(boot_order.calls.size() == 1U);
+    BOOST_TEST((boot_order.calls[0] == a_first));
+    BOOST_TEST(r.daemon.stats().boot_orders_failed == 1U);
 
     // The hull image alone writes nothing; with its guest image, the pair
     // goes to slot B and hull is asked to arm it.
@@ -3906,6 +3928,9 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
     BOOST_TEST(arm.slot == 2U);
     answer(arm_seq, {.running = 1, .primary = 1, .next = 2});
     BOOST_TEST((disk_boot.state()->next == 2U));
+    BOOST_REQUIRE(boot_order.calls.size() == 2U);  // tried again
+    BOOST_TEST((boot_order.calls[1] == a_first));
+    BOOST_TEST(r.daemon.stats().boot_orders_set == 1U);
     BOOST_TEST(disk_boot.stats().refused == 0U);
     BOOST_TEST(r.backplane.host);  // nothing restarted
 
@@ -3923,6 +3948,7 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
     BOOST_TEST((rearm.op == mb::HelmDiskBootOp::arm_next));
     answer(rearm_seq, {.running = 1, .primary = 1, .next = 2});
     BOOST_TEST(r.daemon.stats().helm_disk_images_refused == 0U);
+    BOOST_TEST(boot_order.calls.size() == 2U);  // same primary: not sent again
 
     // hull-host-agent task 12e-2: a service VM image joins the set too,
     // by its service's keeper; one for a service with no keeper is refused.

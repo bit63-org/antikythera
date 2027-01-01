@@ -73,6 +73,8 @@ auto to_string(PowerError e) noexcept -> const char* {
             return "no UEFI HTTP boot";
         case PowerError::tool_failed:
             return "tool failed";
+        case PowerError::no_boot_option:
+            return "no such boot option";
     }
     return "unknown";
 }
@@ -848,6 +850,51 @@ auto RedfishPower::stage_bios(std::span<const BiosSetting> settings)
         return std::unexpected(reply.error());
     }
     return {};
+}
+
+auto RedfishPower::put_first(std::span<const std::string_view> names)
+    -> std::expected<bool, PowerError> {
+    auto f = fetch();
+    if (!f) {
+        return std::unexpected(f.error());
+    }
+    if (!f->system.boot_order || !f->system.boot_options) {
+        return std::unexpected(PowerError::no_boot_option);
+    }
+    auto list = call(HttpVerb::get, *f->system.boot_options, {});
+    if (!list) {
+        return std::unexpected(list.error());
+    }
+    const auto members = parse_systems(list->body);
+    if (!members || members->size() > max_redfish_boot_order) {
+        return std::unexpected(PowerError::bad_response);
+    }
+    std::vector<RedfishBootOption> options;
+    options.reserve(members->size());
+    for (const auto& path : *members) {
+        auto reply = call(HttpVerb::get, path, {});
+        if (!reply) {
+            return std::unexpected(reply.error());
+        }
+        auto option = parse_boot_option(reply->body);
+        if (!option) {
+            return std::unexpected(PowerError::bad_response);
+        }
+        options.push_back(std::move(*option));
+    }
+    const auto& current = *f->system.boot_order;
+    const auto wanted = helm_first_boot_order(current, options, names);
+    if (!wanted) {
+        return std::unexpected(PowerError::no_boot_option);
+    }
+    if (*wanted == current) {
+        return false;
+    }
+    auto reply = call(HttpVerb::patch, _system, boot_order_body(*wanted), f->etag.value_or(""));
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    return true;
 }
 
 auto RedfishPower::power_on_reason() -> PowerOnReason {

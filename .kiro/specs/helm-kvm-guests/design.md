@@ -578,6 +578,19 @@ helm disk (dedicated drive, e.g. a Dell BOSS or an M.2 NVMe; >= 32 GB)
   the disk is touched. The boot order is set through `efivars` on every
   host, since the installer runs on the host's own UEFI; Redfish
   `Boot.BootOrder` is left for firmware that rewrites it.
+- As built (task 10d): that Redfish step is helm's, not the installer's,
+  because the BMC's credentials live only in helm's sealed store. On a
+  kvm host with a Redfish BMC, whenever hull's HELM_DISK_BOOT answer
+  names a primary slot helm has not yet put first, helm reads the
+  system's `Boot.BootOrder` and its `BootOptions`, finds `ak-helm-a`
+  and `ak-helm-b` by DisplayName, and PATCHes the order with the
+  primary's entry, then the other's, in front of the rest (If-Match the
+  system's ETag). It writes nothing when they already lead, and tries a
+  failure again on hull's next answer. The BootOrder read with the
+  system is taken leniently (anything but a list of `Boot####` is
+  ignored) so a BMC's odd value cannot stop the power calls; each
+  BootOption is parsed strictly and fuzzed. The one-shot `BootNext`
+  stays hull's efivars write.
 - As built (task 10c, `hull/build-installer.sh`, `hull/install-smoke.sh`):
   the installer's kernel is a new `host-installer` variant, the x86_64
   card installer kernel plus the helm disk's controllers (NVMe, AHCI

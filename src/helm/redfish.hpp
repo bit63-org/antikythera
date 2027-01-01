@@ -42,6 +42,14 @@
 //                      changes go to (@Redfish.Settings).
 //   bios_settings_body the PATCH body that stages attributes for the next
 //                      boot (@Redfish.SettingsApplyTime OnReset).
+//   parse_boot_option  a BootOption (helm-kvm-guests task 10d): its
+//                      BootOptionReference and DisplayName. The
+//                      ComputerSystem's Boot.BootOrder and BootOptions
+//                      link come with parse_system; a BootOrder that is
+//                      not a list of BootOptionReferences is ignored
+//                      (nullopt) rather than failing the power calls.
+//   helm_first_boot_order  the BootOrder with the named options first.
+//   boot_order_body    the PATCH body that sets Boot.BootOrder.
 //
 // Every path taken from a BMC reply goes back into a request line, so it
 // must start with "/redfish/v1/", be at most max_redfish_path bytes, and
@@ -169,7 +177,38 @@ struct RedfishSystem {
     // LastResetCause (ComputerSystem v1.23): why the host last started.
     // nullopt: the BMC does not say.
     std::optional<std::string> last_reset_cause;
+    // Boot.BootOrder, each a BootOptionReference ("Boot" and 4 hex
+    // digits), at most max_redfish_boot_order. nullopt: absent or not that.
+    std::optional<std::vector<std::string>> boot_order;
+    std::optional<std::string> boot_options;  // Boot.BootOptions/@odata.id
 };
+
+inline constexpr std::size_t max_redfish_boot_order = 64;
+inline constexpr std::size_t max_boot_display_name = 128;
+
+// "Boot" and exactly 4 hex digits: a UEFI Boot#### variable's name.
+[[nodiscard]] auto valid_boot_reference(std::string_view ref) noexcept -> bool;
+
+struct RedfishBootOption {
+    std::string reference;     // BootOptionReference
+    std::string display_name;  // DisplayName, empty if absent
+    friend auto operator==(const RedfishBootOption&, const RedfishBootOption&) -> bool = default;
+};
+
+[[nodiscard]] auto parse_boot_option(std::string_view body)
+    -> std::expected<RedfishBootOption, RedfishError>;
+
+// `order` with the options named `first` (by DisplayName, in that order)
+// moved to its front, the rest kept in their order. nullopt: an option
+// in `first` is not in `options`, or its reference is not in `order`
+// (the firmware would not boot it, so nothing is changed).
+[[nodiscard]] auto helm_first_boot_order(std::span<const std::string> order,
+                                         std::span<const RedfishBootOption> options,
+                                         std::span<const std::string_view> first)
+    -> std::optional<std::vector<std::string>>;
+
+// {"Boot":{"BootOrder":[...]}}. Empty if a reference is not valid.
+[[nodiscard]] auto boot_order_body(std::span<const std::string> order) -> std::string;
 
 inline constexpr std::size_t max_bios_attributes = 4096;
 inline constexpr std::size_t max_bios_name = 64;
@@ -194,7 +233,8 @@ struct BiosSetting {
 // a control byte, or a number is not digits.
 [[nodiscard]] auto bios_settings_body(std::span<const BiosSetting> settings) -> std::string;
 
-// A ComputerSystem collection (/redfish/v1/Systems): its member paths.
+// A collection's member paths: the ComputerSystems (/redfish/v1/Systems)
+// or a system's BootOptions.
 [[nodiscard]] auto parse_systems(std::string_view body)
     -> std::expected<std::vector<std::string>, RedfishError>;
 

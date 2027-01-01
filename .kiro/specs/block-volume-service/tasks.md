@@ -170,11 +170,14 @@ repository. Prerequisites outside this spec: oar-blk task 14
   (checked against AWS's documented PUT Object example) and holds HEAD
   and PUT answers to strict rules. oar-blk refuses a chunked manifest as
   an image volume.
-- [ ] 21. Snapshots: single-volume cut, multi-volume prepare/commit cut,
+- [x] 21. (Superseded: not built on hold. Clark decided on November 26,
+  2026 that snapshots are built once, on khold: kythira
+  `khold-block-service` tasks 27-28.) Snapshots: single-volume cut, multi-volume prepare/commit cut,
   `FICLONE` freeze, incremental upload, deletion with lineage
   mark-and-sweep GC; tests against the loopback S3 emulator and
   SeaweedFS. _Requirements: 11.1-11.3, 11.8-11.9_ (cloud)
-- [ ] 22. Same-lineage restore and clones: hold-side on-demand and
+- [x] 22. (Superseded: not built on hold, as task 21; kythira
+  `khold-block-service` task 28 builds restores and clones.) Same-lineage restore and clones: hold-side on-demand and
   background hydration at a set rate, fast restore, `FICLONE` clones.
   _Requirements: 2.3, 11.4-11.6_ (cloud)
 - [x] 23. Foreign-key restore: `HydratingBackend` in oar-blk for public

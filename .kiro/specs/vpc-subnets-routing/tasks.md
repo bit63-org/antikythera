@@ -97,7 +97,7 @@ end) for task 11.
 
 ### Phase D: controller and API
 
-- [ ] 10. Amend the kythira `ec2-compatible-api` spec and build it: VPC
+- [x] 10. Amend the kythira `ec2-compatible-api` spec and build it: VPC
   CIDR blocks and secondary blocks, subnets beyond one per VPC with
   reserved addresses, route tables and associations, `local` and NIC
   routes with `blackhole` state, the actions of Requirement 7.1 and the
@@ -109,6 +109,10 @@ end) for task 11.
     rewritten, design "VPCs, subnets and route tables", task 10
     expanded). The build waits for that spec's tasks 1 to 9 (the EC2
     module does not exist yet).
+  - Built in kythira as `ec2-compatible-api` task 10 (December 23, 2026,
+    kythira #1289-#1295): the network group, the 25 VPC, subnet, route
+    table and interface operations, and the frames and publisher. Calling
+    the publisher from attach and detach moved to its task 13.
 - [ ] 11. End to end from the AWS CLI: `create-vpc`, two
   `create-subnet`s, `create-route-table` and `associate-route-table`,
   `run-instances` into each subnet on harbor, ping and TCP from one to

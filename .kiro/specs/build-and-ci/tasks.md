@@ -42,6 +42,11 @@
   - [ ] 8.5 Every job a required check on main. `build (gcc-14)`,
     `build (clang-19)`, `lint` and `kernel-interop` are required;
     `kernel-config` is not yet. _Requirements: 5.6_
+    - Checked January 1, 2027: main's required checks are `build
+      (gcc-14)`, `build (clang-19)`, `lint` and `kernel-config`. Not
+      required: `clang-tidy`, `hull-image`, `harbor-host` and
+      `kernel-interop` (harbor jobs run on reliant and are merged by
+      hand).
 - [x] 9. OCI L2 cache: port kythira's `oci-build-cache` composite action,
   wire `scripts/oci-build-cache/start-sccache.sh`, add antikythera's three
   credentials. **Clark's go given (real-cloud spend).**

@@ -35,7 +35,7 @@ Build after antikythera #363 and #353 merge (design "Sequencing").
     `HostPortSidebands` (bluefield2, storage VM option only). Checked
     locally in four trees: both options (265 tests), storage VM only
     (251), cardless only (256), and neither (241).
-- [ ] 7. `AK_DIRECT_DRIVES` (antikythera) and `ANTIKYTHERA_DIRECT_DRIVES`
+- [x] 7. `AK_DIRECT_DRIVES` (antikythera) and `ANTIKYTHERA_DIRECT_DRIVES`
   (kythira), default n, with their refusals and CI coverage in
   `ci_full_defconfig`. _Requirements: 6, 4_
   - antikythera half built 2026-12-30 with storage-vm-nvme task 20: the

@@ -9,8 +9,8 @@
 #
 #   hull         the host UKI (hull/build-image.sh, the release form: no
 #                hull.conf, AK_BAKED_HOST_CONFIG=OFF, nothing per model
-#                or per host), with rust-hypervisor-firmware as the
-#                tenants' firmware (release/pins)
+#                or per host), with EDK2 CloudHvX64 as the tenants'
+#                firmware (hull/guest-firmware/)
 #   helm-guest   a kvm host's helm guest image, with AK_CARDLESS_HOSTS
 #   storage-vm   the storage VM image, with AK_HOST_STORAGE_VM
 #   card         the BlueField-2 card image (arm64 cross): its two UKIs,
@@ -380,19 +380,21 @@ fi
 firmware=""
 ch=""
 if wanted hull || builds hull-storage; then
-    firmware="$(pinned hypervisor-fw)"
-    if [[ "${host_storage_vm}" == ON ]]; then
-        # A profile may name storage VMs: their memory windows and notify
-        # device need the patched build, held to CH_AK_BIN_SHA256.
-        if ! echo "${CH_AK_BIN_SHA256}  ${CH_AK_DIR}/cloud-hypervisor" |
-            sha256sum -c --quiet - 2>/dev/null; then
-            "${repo}/hull/cloud-hypervisor/build.sh" --out "${CH_AK_DIR}"
-        fi
-        ch="${CH_AK_DIR}/cloud-hypervisor"
-    else
-        "${repo}/harbor/deps.sh" ch
-        ch="${CH_DIR}/cloud-hypervisor"
+    # Tenants' firmware: EDK2 CloudHvX64 with the iSCSI boot patch, built
+    # from its pinned commit (hull/guest-firmware/build.sh), and the
+    # patched Cloud Hypervisor on every profile: its fw_cfg feature carries
+    # an iSCSI boot volume's settings to that firmware (storage-vm-nvme
+    # task 17d), and a profile with storage VMs needs its memory windows
+    # and notify device. Both are held to their pins.
+    if ! echo "${FW_SHA256}  ${FW_DIR}/guest-firmware" | sha256sum -c --quiet - 2>/dev/null; then
+        "${repo}/hull/guest-firmware/build.sh" --out "${FW_DIR}"
     fi
+    firmware="${FW_DIR}/guest-firmware"
+    if ! echo "${CH_AK_BIN_SHA256}  ${CH_AK_DIR}/cloud-hypervisor" |
+        sha256sum -c --quiet - 2>/dev/null; then
+        "${repo}/hull/cloud-hypervisor/build.sh" --out "${CH_AK_DIR}"
+    fi
+    ch="${CH_AK_DIR}/cloud-hypervisor"
 fi
 hull_args=(--bin-dir "${bin}" --kernel "${hull_kernel}" --guest-firmware "${firmware}"
     --cloud-hypervisor "${ch}" --unsigned)

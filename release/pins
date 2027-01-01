@@ -5,8 +5,6 @@
 # SHA-256 (kythira's image-release-pipeline Requirement 1.5: nothing by a
 # moving name). NAME URL SHA-256, one per line.
 #
-# hypervisor-fw: rust-hypervisor-firmware 0.5.0, the firmware Cloud
-# Hypervisor boots tenants with (hull-host-agent Requirement 2), in the
-# hull image at /usr/lib/hull/guest-firmware. Digest taken from the
-# release asset on 2026-12-31.
-hypervisor-fw https://github.com/cloud-hypervisor/rust-hypervisor-firmware/releases/download/0.5.0/hypervisor-fw 4a0a1e977368f6b15d2198a216bdedf9a350bf5e5ae07e29e695373ec16ad958
+# None at present: the tenants' firmware, once rust-hypervisor-firmware
+# from here, is EDK2 built from its pinned commit with the iSCSI boot
+# patch (hull/guest-firmware/, storage-vm-nvme task 17d).

@@ -15,12 +15,16 @@ harbor/kernel/build.sh --src ~/src/linux --variant hull --build
 # hull-init and hull-agent.
 cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target hull-init hull-agent
-# Cloud Hypervisor v54.0, checked against its pinned digest.
-harbor/deps.sh ch
+# Cloud Hypervisor v54.0 with hull's patches and fw_cfg, and the tenants'
+# firmware (EDK2 with the iSCSI boot patch), each checked against its
+# pinned digest.
+hull/cloud-hypervisor/build.sh
+hull/guest-firmware/build.sh
 
 hull/build-image.sh --bin-dir build/src \
     --kernel harbor/.run/kernel/hull/arch/x86/boot/bzImage \
-    --hull-conf hull.conf --guest-firmware hypervisor-fw \
+    --hull-conf hull.conf --guest-firmware "$FW_DIR/guest-firmware" \
+    --cloud-hypervisor "$CH_AK_DIR/cloud-hypervisor" \
     --key db.key --cert db.crt \
     --cmdline-extra "hugepages=64 isolcpus=4-63 nohz_full=4-63" \
     --out out/
@@ -71,7 +75,7 @@ hull's UKI:
 hull/build-storage-vm.sh ... --out sv/   # then sign the descriptor (ak-image-sign)
 hull/build-image.sh --bin-dir build/src \
     --kernel harbor/.run/kernel/hull-packet/arch/x86/boot/bzImage \
-    --guest-firmware hypervisor-fw --cloud-hypervisor "$CH_AK_DIR/cloud-hypervisor" \
+    --guest-firmware "$FW_DIR/guest-firmware" --cloud-hypervisor "$CH_AK_DIR/cloud-hypervisor" \
     --storage-vm sv/storage-vm.raw --storage-vm-descriptor sv/storage-vm.raw.akhi.raw \
     --key db.key --cert db.crt --out out-storage/
 ```

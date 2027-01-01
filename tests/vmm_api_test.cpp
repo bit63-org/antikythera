@@ -518,6 +518,26 @@ BOOST_AUTO_TEST_CASE(client_wires_a_notify_slot, *boost::unit_test::timeout(unit
     }
 }
 
+BOOST_AUTO_TEST_CASE(an_iscsi_boot_guest_gets_fw_cfg_and_an_rng,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const ak::hull::Allocation a{.vm_id = 7, .vcpus = 1, .cpus = {4}, .hugepages = 1};
+    const ak::hull::BootPayload p{
+        .firmware = "/usr/share/ak/guest-firmware", .kernel = {}, .cmdline = {}, .initramfs = {}};
+    const auto doc =
+        json::parse(ak::hull::vm_config_json(a, p, {.iscsi_boot_file = "/run/ak/vm-7/iscsi-boot"}));
+    BOOST_TEST_REQUIRE(doc.has_value());
+    BOOST_TEST(*doc->find("rng")->find("src")->as_string() == "/dev/urandom");
+    const auto* fw_cfg = doc->find("payload")->find("fw_cfg_config");
+    BOOST_TEST_REQUIRE(fw_cfg != nullptr);
+    const auto* item = fw_cfg->find("items")->find("item_list");
+    BOOST_TEST_REQUIRE(item != nullptr);
+    // Without the settings file: no fw_cfg device and no RNG.
+    const auto plain = json::parse(ak::hull::vm_config_json(a, p, {}));
+    BOOST_TEST_REQUIRE(plain.has_value());
+    BOOST_TEST(plain->find("rng") == nullptr);
+    BOOST_TEST(plain->find("payload")->find("fw_cfg_config") == nullptr);
+}
+
 BOOST_AUTO_TEST_CASE(a_storage_vm_has_its_notify_device,
                      *boost::unit_test::timeout(unit_timeout_seconds)) {
     const ak::hull::Allocation a{.vm_id = 7, .vcpus = 1, .cpus = {4}, .hugepages = 1};

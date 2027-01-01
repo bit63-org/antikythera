@@ -5,6 +5,7 @@
 # CI job installs them, and kythira's release builder (releases/builder/
 # Dockerfile) is to carry them. The card's arm64 libraries come from
 # .github/scripts/arm64-multiarch.sh.
+acpica-tools
 autoconf
 automake
 bc

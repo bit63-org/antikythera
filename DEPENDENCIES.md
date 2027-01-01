@@ -269,13 +269,10 @@ build also works against system packages. See
   image-release-pipeline task 1, `docs/release-images.md`) needs all of
   the above, the card image tools and an arm64 cross toolchain with the
   arm64 multiarch libraries, kconfiglib, and the packages listed in
-  `release/packages.txt`. It downloads, pinned in `release/pins`:
-  - **rust-hypervisor-firmware** 0.5.0 (`hypervisor-fw`, SHA-256
-    `4a0a1e97…ad958`, Apache-2.0), the firmware Cloud Hypervisor boots
-    tenants with, staged in the release hull image as its guest
-    firmware;
-  and builds SPDK, libvfio-user and the patched Cloud Hypervisor from
-  their pinned commits and patches, as CI does.
+  `release/packages.txt`. It downloads nothing by URL at present
+  (`release/pins` is empty), and builds SPDK, libvfio-user, the tenants'
+  firmware (see "EDK2") and the patched Cloud Hypervisor from their
+  pinned commits and patches, as CI does.
 
 ### NVIDIA virtio-net controller — vendored into the card image
 - **Status**: not yet vendored. `card/vendor.manifest` lists vendored
@@ -390,8 +387,11 @@ dependencies. `harbor/check-host.sh` checks them all.
   `cloud-hypervisor-v54.0.tar.xz` (SHA-256
   `72681ec9c85fe7a456f21eb9e716c690ff1e16a154e396fb8d0cc42e89b3db7f`,
   every crate vendored, so the build is offline), with the patches in
-  `hull/cloud-hypervisor/patches/` and the `ivshmem` cargo feature, which
-  the upstream release binaries leave out.
+  `hull/cloud-hypervisor/patches/` and the `ivshmem` and `fw_cfg` cargo
+  features, which the upstream release binaries leave out. `fw_cfg`
+  carries an iSCSI boot volume's settings to the tenant's firmware
+  (storage-vm-nvme task 17d), so release hull images carry this build on
+  every profile, not only those with storage VMs.
 - **Why patched**: v54.0's ivshmem device is one per VM and cold-plug
   only, and passed-through devices cannot DMA into it. The patches allow
   several, add and remove them at runtime, and map them into the VFIO
@@ -403,6 +403,30 @@ dependencies. `harbor/check-host.sh` checks them all.
 - **Check**: `hull/cloud-hypervisor/window-check.sh` needs `/dev/kvm`,
   `busybox-static`, `cpio`, `zstd` (to unpack Ubuntu's kernel) and Python
   3. CI runs both in `.github/workflows/storage-vm-cloud-hypervisor.yml`.
+
+### EDK2 — the tenants' firmware
+- **Status**: needed only to build the firmware hull images carry
+  (`hull/guest-firmware/build.sh`, storage-vm-nvme task 17d); not a build
+  dependency of the C++ tree. See `docs/guest-firmware.md`.
+- **Version**: **edk2-stable202611** (commit
+  `556dcfb466e9f05affeaff881d738807f8156d3c`, checked after the clone)
+  with its submodules, BSD-2-Clause-Patent, and the patch in
+  `hull/guest-firmware/patches/`: IScsiDxe takes one boot attempt from a
+  platform library, which OvmfPkg's fw_cfg instance reads from the file
+  hull writes. The build is CloudHvX64 RELEASE with
+  `NETWORK_ISCSI_DEFAULT_ENABLE=TRUE` (IScsiDxe on without a fw_cfg
+  switch), reproducible, and held to
+  `FW_SHA256` in `harbor/lib.sh` (Ubuntu 24.04: gcc 13, nasm 2.16).
+  It replaces rust-hypervisor-firmware 0.5.0, which has no iSCSI
+  initiator.
+- **Prerequisites**: `git`, `build-essential`, `nasm`, `acpica-tools`
+  (`iasl`), `uuid-dev`, Python 3.
+- **Check**: `hull/guest-firmware/check.sh` boots a disk from the
+  storage VM's own iSCSI target (`ak-iscsi-boot-target`, a build with
+  SPDK) with `gdisk`, `dosfstools` and `mtools` for the disk, and either
+  QEMU (`qemu-system-x86`, TCG, the OvmfPkgX64 build of the same code) or
+  the patched Cloud Hypervisor under `/dev/kvm` with `dnsmasq`, `iproute2`
+  and sudo. CI runs both in `.github/workflows/guest-firmware.yml`.
 
 ### kythira's service VM images — harbor's kvm service VM case
 - **Status**: needed only by `harbor/kvm.sh build --service-vms`

@@ -38,7 +38,8 @@ CH_DIR="${PREFIX}/cloud-hypervisor-${CH_PIN_VERSION}"
 # Cloud Hypervisor with the storage VM's patches (.kiro/specs/storage-vm-nvme/
 # task 2, hull/cloud-hypervisor/): built from the release's vendored source
 # archive, which needs no network to build, with the toolchain and target
-# of the upstream static release and the ivshmem feature on.
+# of the upstream static release and the ivshmem and fw_cfg features on
+# (fw_cfg: a tenant's iSCSI boot settings, storage-vm-nvme task 17d).
 CH_SRC_URL="${CH_URL_BASE}/cloud-hypervisor-${CH_PIN_VERSION}.tar.xz"
 CH_SRC_SHA256="72681ec9c85fe7a456f21eb9e716c690ff1e16a154e396fb8d0cc42e89b3db7f"
 CH_RUST_TOOLCHAIN="1.89.0"
@@ -46,8 +47,19 @@ CH_TARGET="x86_64-unknown-linux-musl"
 CH_AK_DIR="${PREFIX}/cloud-hypervisor-${CH_PIN_VERSION}-ak"
 # What that build gives, byte for byte, on Ubuntu 24.04 (musl-tools 1.2.4).
 # A patch change moves both: build.sh prints the new values to put here.
-CH_AK_BIN_SHA256="78945a7bd4607a3e9dec0aa24931bfe26097f5bd5fc497ddb053660f3d885290"  # cloud-hypervisor
-CH_AK_REMOTE_SHA256="f9cd080eaa4c04631e62be771c1b345805d57b9a49bf03dccd4417bd469905f7"  # ch-remote
+CH_AK_BIN_SHA256="ba36f3a824d39878d1baed532ad934c36209acff11d7add4237be94c859decef"  # cloud-hypervisor
+CH_AK_REMOTE_SHA256="6bfad9f8a40d4aae55952d0c67e59f38416a8bcb9acfba55a50d7a21692206d4"  # ch-remote
+
+# The firmware Cloud Hypervisor boots tenants with (hull/guest-firmware/,
+# .kiro/specs/storage-vm-nvme/ task 17d): EDK2's CloudHvX64 at this tag,
+# checked against its commit, with the carried patches.
+EDK2_URL="https://github.com/tianocore/edk2.git"
+EDK2_TAG="edk2-stable202611"
+EDK2_COMMIT="556dcfb466e9f05affeaff881d738807f8156d3c"
+# What that build gives, byte for byte, on Ubuntu 24.04 (gcc 13, nasm
+# 2.16). A patch change moves it: build.sh prints the new value.
+FW_SHA256="48d081a5f2f3a7175bfca437d2bddd30dd5ccb07fc22848ecdd59a8395163a56"  # guest-firmware
+FW_DIR="${PREFIX}/guest-firmware-${EDK2_TAG}"
 
 # vfio-user test device identity (src/oar/testdev/main.cpp).
 TESTDEV_VENDOR="1de5"

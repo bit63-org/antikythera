@@ -10,7 +10,8 @@
 # Downloads the release's vendored source archive (or takes --source),
 # checks its pinned SHA-256, applies hull/cloud-hypervisor/patches/ in
 # order, and builds static cloud-hypervisor and ch-remote offline with the
-# release's toolchain and musl target and the ivshmem feature on. The two
+# release's toolchain and musl target and the ivshmem and fw_cfg features
+# on (fw_cfg carries a tenant's iSCSI boot settings to its firmware). The two
 # binaries go to --out (default harbor/.prefix/cloud-hypervisor-<v>-ak),
 # with SHA256SUMS beside them. The build is reproducible: same source,
 # patches, toolchain and target give the same bytes in any directory and
@@ -90,7 +91,7 @@ patches=("${here}"/patches/*.patch)
 log "building Cloud Hypervisor ${CH_PIN_VERSION} with ${#patches[@]} patches"
 (cd "${src}" &&
     cargo "+${CH_RUST_TOOLCHAIN}" build --offline --locked --release \
-        --target "${CH_TARGET}" --features ivshmem \
+        --target "${CH_TARGET}" --features ivshmem,fw_cfg \
         --bin cloud-hypervisor --bin ch-remote)
 
 mkdir -p "${out}"

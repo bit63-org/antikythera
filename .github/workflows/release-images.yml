@@ -83,7 +83,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/deps
-          key: release-deps-${{ hashFiles('release/pins', 'vcpkg-overlays/spdk/**', 'vcpkg-overlays/libvfio-user/**', '.github/scripts/build-spdk.sh', '.github/scripts/build-libvfio-user.sh', 'hull/cloud-hypervisor/**', 'harbor/lib.sh', 'harbor/bf2/fetch-arm64-tools.sh') }}
+          key: release-deps-${{ hashFiles('release/pins', 'vcpkg-overlays/spdk/**', 'vcpkg-overlays/libvfio-user/**', '.github/scripts/build-spdk.sh', '.github/scripts/build-libvfio-user.sh', 'hull/cloud-hypervisor/**', 'hull/guest-firmware/**', 'harbor/lib.sh', 'harbor/bf2/fetch-arm64-tools.sh') }}
 
       - name: Test fleet profile
         run: |

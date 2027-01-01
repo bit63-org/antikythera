@@ -727,6 +727,7 @@ auto run(helm::HelmConfig cfg) -> int {
     // boot override, since the host boots its own helm disk.
     const bool kvm = cfg.profile == ak::proto::Profile::kvm;
     daemon_config.relay_host_power = kvm;
+    daemon_config.relay_helm_group = kvm;  // the controller's helm group, to hull
     if (cfg.bmc_protocol && kvm) {
         auto opened = open_bmc(cfg, *store, false);
         if (!opened) {

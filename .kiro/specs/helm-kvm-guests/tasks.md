@@ -113,6 +113,13 @@ processes.
     restart on it, and with `handover` set hull asks helm to hand over,
     helm flushes and answers `HELM_HANDOVER` (0x0066), and hull moves
     the group to the new image (10 s timeout).
+  - Built (5b-6, helm relays `helm_group`): helm's daemon had no
+    `on_helm_group`, so a controller's record was decoded and dropped
+    and hull's HELM_GROUP path was unreachable. On `kvm` helm now
+    verifies it (controller key, this server, a newer `group_version`),
+    keeps it in the sealed store (`helm.helm-group`) and relays it to
+    hull as HELM_GROUP, again after each agent restart (hull keeps the
+    applied group in memory only) and at start from the store.
   - Built (5b-3, the helm disk in helm's daemon): HELM_DISK_BOOT (mailbox
     0x0063) has hull set BootNext and the two slots' order in BootOrder
     for helm (`hull/helm_disk_boot`, efivarfs mounted by hull-init,

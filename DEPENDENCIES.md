@@ -98,7 +98,10 @@ build also works against system packages. See
 ### SPDK — the storage VM
 - **Status**: Optional, QUIET. Enabled by the `spdk` vcpkg feature
   (`vcpkg install --x-feature=spdk`), or built without vcpkg by
-  `.github/scripts/build-spdk.sh PREFIX`. Linux x64 only. `AK_HAS_SPDK`
+  `.github/scripts/build-spdk.sh PREFIX`. Linux x64, and Linux arm64
+  cross-built by `build-spdk.sh PREFIX --cross aarch64` for the
+  BlueField-2 card's storage target (dpu-profiles task 8; the vcpkg port
+  is x64 only). `AK_HAS_SPDK`
   is ON when CMake finds `spdk_nvmf.pc`, `spdk_env_dpdk.pc`,
   `spdk_event.pc`, `spdk_event_bdev.pc`, `spdk_event_nvmf.pc` and
   `spdk_syslibs.pc` (put the prefix's `lib/pkgconfig` on
@@ -116,12 +119,22 @@ build also works against system packages. See
   port's commit and patches, not its own submodule copy. Static.
   Built for `-march=x86-64-v2` (SPDK's and DPDK's default is `native`):
   the storage VM image is one file for every server of a release, and a
-  native build on a host with AVX-512 dies with SIGILL elsewhere.
+  native build on a host with AVX-512 dies with SIGILL elsewhere. The
+  arm64 cross build is for `-march=armv8-a` with DPDK's `generic`
+  platform, through a meson cross file for `aarch64-linux-gnu-gcc-14`
+  that the script puts in place of SPDK's refusal to cross-build DPDK
+  and hands libvfio-user's sub-build too; ISA-L gets the host triplet.
+  The CMake toolchain file names `aarch64-linux-gnu-pkg-config`, which
+  Ubuntu doesn't ship, so configure that tree with
+  `-DPKG_CONFIG_EXECUTABLE=/usr/bin/pkg-config` (the arm64 workflow's
+  storage target job).
 - **Prerequisites**: `nasm`, `python3-pyelftools`, `python3-tabulate`,
   `libaio-dev`, `libnuma-dev`, `uuid-dev`, `autoconf`, `automake`,
   `libtool`, plus what libvfio-user needs. libuuid comes from the
   system (`uuid-dev`, util-linux), not vcpkg: vcpkg's `libuuid` port is
-  the old standalone 1.0.3 release, which lacks `uuid_generate_sha1`. About 75 seconds on four
+  the old standalone 1.0.3 release, which lacks `uuid_generate_sha1`.
+  The arm64 build needs the `:arm64` headers of libaio, libnuma, uuid,
+  openssl, json-c and cmocka (`.github/scripts/arm64-multiarch.sh`). About 75 seconds on four
   cores (DPDK is built with only what SPDK uses).
 - **Notes**: `ak::spdk` links SPDK's and DPDK's archives whole, because
   their transports, bdev modules and drivers register from constructors,

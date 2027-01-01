@@ -8,15 +8,31 @@
 # installed under PREFIX. CI uses it because its jobs take libraries from
 # the Ubuntu archive, not vcpkg.
 #
-#   .github/scripts/build-spdk.sh PREFIX
+#   .github/scripts/build-spdk.sh PREFIX [--cross aarch64]
+#
+# --cross aarch64  cross-build for 64-bit Arm Linux (the BlueField-2
+#                  card's storage target, dpu-profiles task 8) with the
+#                  compilers and arm64 pkg-config directory of the CMake
+#                  toolchain file and build-libvfio-user.sh --cross: DPDK
+#                  for the generic armv8-a platform, ISA-L for the host
+#                  triplet. SPDK's own makefiles refuse a DPDK cross build
+#                  and build libvfio-user natively, so the script hands
+#                  both a meson cross file.
 #
 # Needs git, make, meson, ninja, nasm, python3-pyelftools and the headers
-# of libaio, libnuma, uuid, openssl, json-c and cmocka. About 10 minutes on
-# four cores.
+# of libaio, libnuma, uuid, openssl, json-c and cmocka (the arm64 ones for
+# --cross: .github/scripts/arm64-multiarch.sh plus libaio-dev:arm64,
+# libnuma-dev:arm64 and uuid-dev:arm64). About 10 minutes on four cores.
 
 set -euo pipefail
 
-prefix="${1:?usage: build-spdk.sh PREFIX}"
+usage="usage: build-spdk.sh PREFIX [--cross aarch64]"
+prefix="${1:?${usage}}"
+cross=""
+if [[ $# -gt 1 ]]; then
+    [[ "$2" == --cross && "${3:-}" == aarch64 && $# -eq 3 ]] || { echo "${usage}" >&2; exit 2; }
+    cross=aarch64
+fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 port="$(cd "${here}/../../vcpkg-overlays/spdk" && pwd)"
 lvu_port="$(cd "${here}/../../vcpkg-overlays/libvfio-user" && pwd)"
@@ -54,9 +70,47 @@ for p in "${lvu_port}"/*.patch; do
 done
 
 cd "${work}/spdk"
-./configure --prefix="${prefix}" --with-vfio-user="${work}/libvfio-user" "${options[@]}"
-make -j"$(nproc)"
-make install
+configure_env=()
+if [[ "${cross}" == aarch64 ]]; then
+    cat >"${work}/cross.ini" <<'CROSS'
+[binaries]
+c = 'aarch64-linux-gnu-gcc-14'
+cpp = 'aarch64-linux-gnu-g++-14'
+ar = 'aarch64-linux-gnu-gcc-ar-14'
+strip = 'aarch64-linux-gnu-strip'
+pkg-config = 'pkg-config'
+
+[properties]
+pkg_config_libdir = ['/usr/lib/aarch64-linux-gnu/pkgconfig', '/usr/share/pkgconfig']
+platform = 'generic'
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'armv8-a'
+endian = 'little'
+CROSS
+    # DPDK: the cross file in place of SPDK's refusal; libvfio-user: the
+    # same file, or meson would take the cross compiler as a native one.
+    sed -i -E 's#^\$\(error Automatic DPDK cross build is not supported.*#DPDK_OPTS += --cross-file '"${work}"'/cross.ini#; /^with e\.g\. `meson build --cross-file/d' \
+        dpdkbuild/Makefile
+    grep -q -- "--cross-file ${work}/cross.ini" dpdkbuild/Makefile ||
+        { echo "build-spdk: dpdkbuild/Makefile changed; the cross build needs a new edit" >&2; exit 1; }
+    # shellcheck disable=SC2016  # $(VFIO_USER_CFG_OPTS) is make's
+    sed -i -E 's#meson setup \$\(VFIO_USER_CFG_OPTS\)#meson setup --cross-file '"${work}"'/cross.ini $(VFIO_USER_CFG_OPTS)#' \
+        vfiouserbuild/Makefile
+    grep -q -- "--cross-file ${work}/cross.ini" vfiouserbuild/Makefile ||
+        { echo "build-spdk: vfiouserbuild/Makefile changed; the cross build needs a new edit" >&2; exit 1; }
+    # armv8-a for DPDK's and SPDK's -march; the x86 option goes.
+    mapfile -t options < <(printf '%s\n' "${options[@]}" | grep -v '^--target-arch=')
+    options+=(--target-arch=armv8-a --cross-prefix=aarch64-linux-gnu)
+    configure_env=(CC=aarch64-linux-gnu-gcc-14 CXX=aarch64-linux-gnu-g++-14
+        AR=aarch64-linux-gnu-gcc-ar-14 LD=aarch64-linux-gnu-ld
+        PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig)
+fi
+env "${configure_env[@]}" ./configure --prefix="${prefix}" --with-vfio-user="${work}/libvfio-user" "${options[@]}"
+env "${configure_env[@]}" make -j"$(nproc)"
+env "${configure_env[@]}" make install
 
 # Static only, as vcpkg's default triplet: without the shared DPDK libraries
 # the linker cannot pick them over the archives. spdk_syslibs.pc names

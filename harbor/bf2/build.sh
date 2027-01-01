@@ -231,10 +231,11 @@ if [[ -f "${bin_dir}/ak-oar-net" ]]; then
     combined_roles+=(oar-net) data_roles+=(oar-net-data)
     # The host_storage placement's data role (--storage-vm): the same role
     # with p1 as its uplink (a VTEP of its own there, as the storage VLAN
-    # needs one) and the storage function's representor as storage port 1
-    # on VLAN 30, whose storage VM serves the guest storage address.
+    # needs one, so not the identity file's) and the storage function's
+    # representor as storage port 1 on VLAN 30, whose storage VM serves the
+    # guest storage address.
     if [[ "${storage_vm}" == yes ]]; then
-        printf '%s\n' "service oar-net-storage oar-net /usr/bin/ak-oar-net ${role_args/--vtep ::1/--vtep fd00:bf2::7 --uplink p1} --storage-rep 30:pf0sv0,veth,pf0sv0 --storage-target-port 1 --sideband /run/oar-net.sock" \
+        printf '%s\n' "service oar-net-storage oar-net /usr/bin/ak-oar-net --vtep fd00:bf2::7 --server-id 7 --uplink p1 ${role_args} --storage-rep 30:pf0sv0,veth,pf0sv0 --storage-target-port 1 --sideband /run/oar-net.sock" \
             >>"${out}/init-extra.conf"
         host_storage_roles+=(oar-net-storage)
         # Storage VM 1's sideband: slot 4 (the model's storage-vm line),

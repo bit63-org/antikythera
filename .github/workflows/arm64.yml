@@ -33,7 +33,10 @@ on:
       - ".github/workflows/arm64.yml"
       - ".github/scripts/arm64-multiarch.sh"
       - ".github/scripts/build-libvfio-user.sh"
+      - ".github/scripts/build-spdk.sh"
       - "vcpkg-overlays/libvfio-user/**"
+      - "vcpkg-overlays/spdk/**"
+      - "src/oar/blk/**"
       - "card/**"
       - "src/card/**"
   push:
@@ -136,3 +139,43 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends erofs-utils cryptsetup-bin
           card/build-image.sh --arch arm64 --bin-dir build-arm64/src \
             --out "$RUNNER_TEMP/card" --root-only
+
+  # The card's storage target (dpu-profiles task 8): SPDK cross-built by
+  # .github/scripts/build-spdk.sh --cross aarch64 and ak-storage-vm linked
+  # against it. A job of its own, since SPDK and DPDK take longer to build
+  # than the rest of the tree and the other job stays SPDK-free.
+  storage-target:
+    name: arm64 storage target (gcc-14 cross, SPDK)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross toolchain and arm64 libraries
+        run: .github/scripts/arm64-multiarch.sh
+
+      - name: Cross-build libvfio-user and SPDK
+        run: |
+          .github/scripts/build-libvfio-user.sh "$RUNNER_TEMP/libvfio-user" --cross aarch64
+          .github/scripts/build-spdk.sh "$RUNNER_TEMP/spdk" --cross aarch64
+
+      # The toolchain file names aarch64-linux-gnu-pkg-config, which Ubuntu
+      # does not ship; plain pkg-config with the file's PKG_CONFIG_LIBDIR
+      # and SPDK's directory reads the same arm64 .pc files.
+      - name: Configure
+        run: |
+          PKG_CONFIG_PATH="$RUNNER_TEMP/spdk/lib/pkgconfig" cmake -S . -B build-arm64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/aarch64-linux-gnu.cmake \
+            -DPKG_CONFIG_EXECUTABLE=/usr/bin/pkg-config -DAK_TESTS=OFF -DAK_COMPILER_LAUNCHER=none \
+            -DPython3_EXECUTABLE="$(.github/scripts/kconfig-python.sh)" \
+            -DAK_KCONFIG=configs/ci_full_defconfig \
+            -DAK_VFIO_USER=ON -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libvfio-user" \
+            | tee configure.log
+          grep -q "building the storage VM's parts" configure.log
+
+      - name: Build
+        run: cmake --build build-arm64 --parallel "$(nproc)" --target ak-storage-vm
+
+      - name: Check target architecture
+        run: file -b build-arm64/src/ak-storage-vm | grep 'ARM aarch64'

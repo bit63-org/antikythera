@@ -49,6 +49,10 @@ packages=(
   # ak-oar-blk): .github/scripts/build-libvfio-user.sh --cross aarch64.
   # Its meson.build wants cmocka even with the tests off.
   meson pkg-config libjson-c-dev:arm64 libcmocka-dev:arm64
+  # SPDK cross-built for the card's storage target (ak-storage-vm,
+  # dpu-profiles task 8): .github/scripts/build-spdk.sh --cross aarch64.
+  nasm python3-pyelftools python3-tabulate
+  libaio-dev:arm64 libnuma-dev:arm64 uuid-dev:arm64
 )
 
 # Without a bound, a stalled mirror connection hangs apt until the job's

@@ -94,10 +94,12 @@
 // wiped), the stores are unloaded, then SPDK stops.
 
 #include <fcntl.h>
-#include <linux/vm_sockets.h>
 #include <poll.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+// After <sys/socket.h>: it uses struct sockaddr and sa_family_t without
+// including them (arm64's libc headers don't bring them in beforehand).
+#include <linux/vm_sockets.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>

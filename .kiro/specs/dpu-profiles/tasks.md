@@ -112,9 +112,17 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
   - Since built (storage-vm-nvme 17d): guest firmware with `IScsiDxe`
     and its iSCSI boot settings (EDK2 CloudHvX64 with a patch, the
     settings through fw_cfg after helm's ISCSI_BOOT).
-  - Left: packaging that on the card (it needs SPDK's port on arm64,
-    a network namespace for oar-blk, and the card's init.conf services
-    for it).
+  - Since built: SPDK cross-built for arm64
+    (`.github/scripts/build-spdk.sh --cross aarch64`) and `ak-storage-vm`
+    linked against it, checked by the arm64 workflow's storage target
+    job.
+  - Left: packaging that on the card. `ak-storage-vm` has no card mode
+    yet: it wants at least one vfio-user function, hull's notify and
+    heartbeat ports, and network-volume trust on its command line, where
+    the card has no guest functions, no hull, and its identity in
+    `/run/ak/identity`. The card also needs a network namespace for it
+    (ak-card-init has no directive for one), a helm slot for its
+    sideband, and the card image build carrying the arm64 SPDK tree.
 
 - [ ] 9. BlueField-3 checks (paper, before any BlueField-3 is bought)
   - DevEmu for a BAR-only mailbox; fTPM on the chosen card; SNAP-4

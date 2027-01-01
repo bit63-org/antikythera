@@ -224,6 +224,34 @@ auto open_metadata_tun(std::string_view name) -> std::expected<MetadataTun, std:
     return open_service_tun(name, metadata_ipv4, metadata_ipv6);
 }
 
+auto open_metadata_service(std::string_view name, std::uint16_t port)
+    -> std::expected<MetadataService, std::string> {
+    const Fd home{::open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC)};
+    if (home.get() < 0) {
+        return std::unexpected{failure("open /proc/thread-self/ns/net")};
+    }
+    if (::unshare(CLONE_NEWNET) != 0) {
+        return std::unexpected{failure("unshare CLONE_NEWNET")};
+    }
+    auto tun = open_metadata_tun(name);
+    std::expected<int, std::string> listener = std::unexpected(std::string{});
+    if (tun) {
+        listener = open_metadata_listener(port);
+    }
+    if (::setns(home.get(), CLONE_NEWNET) != 0) {
+        // As open_storage_tun: this thread cannot carry on elsewhere.
+        std::abort();
+    }
+    if (!tun) {
+        return std::unexpected{std::move(tun.error())};
+    }
+    if (!listener) {
+        ::close(tun->fd);
+        return std::unexpected{std::move(listener.error())};
+    }
+    return MetadataService{.tun = *tun, .listen_fd = *listener};
+}
+
 auto open_storage_tun(std::string_view netns, std::string_view name)
     -> std::expected<MetadataTun, std::string> {
     if (netns.empty()) {

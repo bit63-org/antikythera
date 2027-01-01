@@ -310,6 +310,62 @@ BOOST_AUTO_TEST_CASE(the_kernel_answers_through_the_tun) {
     BOOST_TEST(WEXITSTATUS(status) == 0);
 }
 
+// open_metadata_service: the TUN and the listener live in a namespace of
+// their own, so port 80 may already be taken in the role's (helm's HTTP
+// Boot server on a card), the TUN is not among the role's interfaces, and
+// the kernel still answers through it. Skipped as above.
+BOOST_AUTO_TEST_CASE(the_service_gets_a_namespace_of_its_own) {
+    constexpr int skip = 77;
+    const pid_t child = ::fork();
+    BOOST_REQUIRE(child >= 0);
+    if (child == 0) {
+        if (::unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) {
+            ::_exit(skip);
+        }
+        const auto taken = net::open_metadata_listener();  // port 80 here is in use
+        if (!taken) {
+            ::_exit(skip);
+        }
+        const auto service = net::open_metadata_service();
+        if (!service) {
+            ::_exit(2);
+        }
+        if (::if_nametoindex(std::string{net::metadata_tun_name}.c_str()) != 0) {
+            ::_exit(3);  // the TUN is in this namespace
+        }
+        const pk::Ipv4 alias{std::byte{100}, std::byte{64}, std::byte{0}, std::byte{1}};
+        const auto syn = pk::tcp4(alias, md4, 40000, 80);
+        const int tun = service->tun.fd;
+        if (::write(tun, syn.data(), syn.size()) != static_cast<ssize_t>(syn.size())) {
+            ::_exit(4);
+        }
+        std::array<std::byte, 2048> buf{};
+        for (int tries = 0; tries < 50; ++tries) {
+            pollfd p{.fd = tun, .events = POLLIN, .revents = 0};
+            if (::poll(&p, 1, 100) <= 0) {
+                continue;
+            }
+            const auto n = ::read(tun, buf.data(), buf.size());
+            if (n < 40 || (std::to_integer<unsigned>(buf[0]) >> 4U) != 4) {
+                continue;
+            }
+            const auto flags = std::to_integer<unsigned>(buf[20 + 13]);
+            const bool syn_ack =
+                (flags & (pk::tcp_syn | pk::tcp_ack)) == (pk::tcp_syn | pk::tcp_ack);
+            ::_exit(v4(buf, 16) == alias && syn_ack ? 0 : 5);
+        }
+        ::_exit(6);
+    }
+    int status = 0;
+    BOOST_REQUIRE(::waitpid(child, &status, 0) == child);
+    BOOST_REQUIRE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == skip) {
+        BOOST_TEST_MESSAGE("no user and network namespace here: skipped");
+        return;
+    }
+    BOOST_TEST(WEXITSTATUS(status) == 0);
+}
+
 // dpu-profiles task 8: the same translation for the storage target, on
 // its two ports only.
 BOOST_AUTO_TEST_CASE(the_storage_target_translates_on_its_ports) {

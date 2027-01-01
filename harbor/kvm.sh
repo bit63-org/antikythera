@@ -46,6 +46,8 @@
 #                  [--storage-vm-memory MIB]]
 #                 [--service-vms --kythira SRC --kythira-nodes DIR]
 #                 [--direct-drives]
+#                 [--pair | --server-id N --controller-port P --standby
+#                  --kernels-from DIR]
 #       everything L1 boots: a throwaway PKI and the helm guest's
 #       helm.conf (controller 10.0.2.2:7443), the helm guest image
 #       (hull/build-helm-guest.sh) with its descriptor signed by the image
@@ -91,6 +93,15 @@
 #       is drive 6.0, and grows the storage VM's drive to 3G for the two
 #       volumes of `drives`. QEMU must be harbor/deps.sh's: QEMU's nvme
 #       device has no Sanitize command or log without harbor's patch
+#       --pair builds the two-server case (helm-kvm-guests task 12):
+#       server 7 here and server 8 in DIR/server-8, each with its own PKI,
+#       helm.conf (server 8's controller is 10.0.2.2:7445), helm guest
+#       image, hull image and installer, the keys shared, and both
+#       hull.confs with a standby seat (--standby: `max 2`, the standby on
+#       CPU 2; L1 gets 6G). Server 8 is built by the same command with
+#       --server-id 8 --controller-port 7445 --standby --kernels-from DIR,
+#       which copies server 7's kernel build trees so only the helm
+#       guest's initramfs is linked again. Needs ak-test-controller
 #   install       boot the installer against a blank helm disk: it writes
 #                 both slots and the ak-helm-a/b entries and powers off;
 #                 then the VM's firmware gets its Secure Boot keys
@@ -140,6 +151,16 @@
 #                 the controller as a drive_sanitized report) and it is
 #                 ready again. VM 2 gets it and must find it blank, not VM
 #                 1's pattern; after VM 2 it is sanitized and ready again
+#   pair          (--pair builds) two servers at once: both installed and
+#                 booted, each with its own ak-test-controller (server 7's
+#                 on L0's 127.0.0.1:7443, server 8's on :7445). On each,
+#                 hull-agent runs the kvm host and helm guest 1 is active
+#                 on the mailbox; the controller sees hull's one-guest
+#                 group in helm_group_status (hull to helm to controller),
+#                 sends a signed helm_group growing it to two, waits for
+#                 an active guest and a standby, then shrinks it to one
+#                 and waits for that; both servers' scripts run side by
+#                 side. Then both L1s are stopped
 #
 # The service VM case (smoke after build --service-vms; hull-host-agent
 # Requirement 12.6, task 13e), two boots of one install:
@@ -205,6 +226,9 @@ drive_sanitized=on
 # The controller helm.conf names (10.0.2.2:7443 is L0's loopback on QEMU's
 # user network) and latency's run of ak-test-controller.
 controller_port=7443
+# The pair's second server's controller (helm reaches it as 10.0.2.2:7445).
+pair_port=7445
+pair_timeout_s="${KVM_PAIR_TIMEOUT_S:-1200}"
 latency_timeout_s="${KVM_LATENCY_TIMEOUT_S:-1200}"
 
 args=()
@@ -352,6 +376,7 @@ cmd_build() {
     local bin_dir="" linux="" jobs seat_cpus="1" seat_memory=1024 mem="" cpus=""
     local storage_vm=0 sv_cpus="2,3,4" sv_memory=2048
     local service_vms=0 kythira="" kythira_nodes="" direct_drives=0
+    local server_id=7 ctl_port="${controller_port}" standby=0 kernels_from="" two=0
     jobs="$(nproc)"
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -369,10 +394,22 @@ cmd_build() {
             --kythira) kythira="$2"; shift 2 ;;
             --kythira-nodes) kythira_nodes="$2"; shift 2 ;;
             --direct-drives) direct_drives=1; shift ;;
+            --server-id) server_id="$2"; shift 2 ;;
+            --controller-port) ctl_port="$2"; shift 2 ;;
+            --standby) standby=1; shift ;;
+            --kernels-from) kernels_from="$2"; shift 2 ;;
+            --pair) two=1; standby=1; shift ;;
             *) die "build: unknown argument: $1" ;;
         esac
     done
     [[ -n "${bin_dir}" && -n "${linux}" ]] || die "build: --bin-dir DIR and --linux SRC are required"
+    [[ "${server_id}" =~ ^[1-9][0-9]*$ ]] || die "build: --server-id takes a server number"
+    if ((two)); then
+        ((storage_vm || service_vms || direct_drives)) && die "build: --pair is a case of its own"
+        ((server_id == 7)) || die "build: --pair builds servers 7 and 8"
+    fi
+    ((storage_vm || service_vms)) && ((server_id != 7 || standby)) &&
+        die "build: --server-id and --standby are the plain case's (and --pair's)"
     [[ -f "${keys}/image.pem" && -f "${keys}/controller.pem" ]] ||
         die "no keys in ${keys}: run 'harbor/kvm.sh keys' and build with its arguments"
     local b
@@ -416,6 +453,10 @@ cmd_build() {
     if ((storage_vm || service_vms)); then
         mem="${mem:-8G}"
         cpus="${cpus:-6}"
+    elif ((standby)); then
+        # One 1 GiB page more for the standby's seat, on CPU 2.
+        mem="${mem:-6G}"
+        cpus="${cpus:-4}"
     else
         mem="${mem:-4G}"
         cpus="${cpus:-4}"
@@ -435,6 +476,18 @@ cmd_build() {
         command -v "${tool}" >/dev/null || die "${tool} not found (harbor/deps.sh system)"
     done
     mkdir -p "${run}"
+    # A second server of a pair reuses the first's kernel build trees: the
+    # kernels are the same, and make only relinks what changed (the helm
+    # guest's initramfs).
+    if [[ -n "${kernels_from}" ]]; then
+        local k
+        for k in kernel-hull kernel-installer helm-guest/kernel; do
+            [[ -d "${kernels_from}/${k}" ]] || continue
+            mkdir -p "$(dirname "${run}/${k}")"
+            rm -rf "${run:?}/${k}"
+            cp -a "${kernels_from}/${k}" "${run}/${k}"
+        done
+    fi
 
     # --- the helm guest: PKI, helm.conf, image, signed descriptor ---------
     local pki="${run}/pki" etc="${run}/helm-etc" ec
@@ -443,7 +496,7 @@ cmd_build() {
         ec=(-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30)
         openssl req -x509 "${ec[@]}" -subj "/CN=harbor kvm CA" \
             -keyout "${pki}/ca.key" -out "${pki}/ca.pem" 2>/dev/null
-        for who in server-7 controller; do
+        for who in "server-${server_id}" controller; do
             openssl req "${ec[@]}" -subj "/CN=${who}" -keyout "${pki}/${who}.key" \
                 -out "${pki}/${who}.csr" 2>/dev/null
             openssl x509 -req -in "${pki}/${who}.csr" -CA "${pki}/ca.pem" -CAkey "${pki}/ca.key" \
@@ -486,20 +539,24 @@ controller-keys 1:$(ed25519_hex "${keys}/controller.pem")
 mailbox-vsock 1024
 CONF
     else
-        install -m 0644 "${pki}/server-7.pem" "${etc}/"
-        install -m 0600 "${pki}/server-7.key" "${etc}/"
+        install -m 0644 "${pki}/server-${server_id}.pem" "${etc}/"
+        install -m 0600 "${pki}/server-${server_id}.key" "${etc}/"
         cat >"${etc}/helm.conf" <<CONF
-server-id 7
+server-id ${server_id}
 profile kvm
-controller 10.0.2.2:7443
+controller 10.0.2.2:${ctl_port}
 controller-name controller
 ca /etc/ak/ca.pem
-cert /etc/ak/server-7.pem
-key /etc/ak/server-7.key
+cert /etc/ak/server-${server_id}.pem
+key /etc/ak/server-${server_id}.key
 audit-log /run/helm-audit.log
 master-key ephemeral
 mailbox-vsock 1024
 CONF
+        # The resize case's helm verifies the controller's helm_group
+        # records (helm-kvm-guests task 5b-6) with the run's controller key.
+        ((standby)) && printf 'controller-keys 1:%s\n' "$(ed25519_hex "${keys}/controller.pem")" \
+            >>"${etc}/helm.conf"
     fi
     # The khold service VM's sideband: hull joins vsock port 1056 + khold
     # (1) to the VM's 2050. Bus addresses and EIDs as the khold image's
@@ -559,14 +616,19 @@ CONF
     # bus (cmd_up), each alone in its IOMMU group.
     local server_id_line="server-id cmdline" isolate=""
     ((service_vms)) && server_id_line="server-id mailbox"
+    # --standby: the group may grow to two guests, the standby on CPU 2
+    # with the active guest's memory (helm-kvm-guests task 12's resize).
+    local group_max=""
+    ((standby)) && group_max=" max 2 standby-cpus 2 standby-memory ${seat_memory}"
     cat >"${run}/hull.conf" <<CONF
 ${server_id_line}
 profile kvm
-helm-guest cpus ${seat_cpus} memory ${seat_memory}
+helm-guest cpus ${seat_cpus} memory ${seat_memory}${group_max}
 helm-control-port pci 0000:00:03.0
 helm-disk pci 0000:00:04.0
 CONF
     local pages=$(((seat_memory + 1023) / 1024 + 1))
+    ((standby)) && pages=$((pages + (seat_memory + 1023) / 1024))
     local cmdline_extra guest_payload=()
     "${REPO_DIR}/harbor/kernel/build.sh" --src "${linux}" --out "${run}/kernel-hull" --variant hull \
         --build -j "${jobs}"
@@ -611,7 +673,7 @@ CONF
             die "${ch_ak} is not the pinned patched build (harbor/lib.sh CH_AK_BIN_SHA256)"
         guest_payload+=(--cloud-hypervisor "${ch_ak}")
     else
-        cmdline_extra="hugepages=${pages} hull.server_id=7"
+        cmdline_extra="hugepages=${pages} hull.server_id=${server_id}"
         head -c 4096 /dev/zero >"${run}/guest-firmware"
         guest_payload=(--guest-firmware "${run}/guest-firmware")
     fi
@@ -667,7 +729,7 @@ CONF
             "${installer_sv[@]+"${installer_sv[@]}"}" "${installer_svc[@]+"${installer_svc[@]}"}" \
             --out "${run}/${pair%%:*}" --initramfs-only
     done
-    if ((storage_vm || service_vms)); then
+    if ((storage_vm || service_vms || two)); then
         install -m 0755 "${bin_dir}/ak-test-controller" "${run}/ak-test-controller"
     fi
     ((service_vms)) && install -m 0755 "${bin_dir}/ak-harbor-enroll" "${run}/ak-harbor-enroll"
@@ -687,8 +749,23 @@ CONF
         printf 'KVM_STORAGE_VM=%q\n' "${storage_vm}"
         printf 'KVM_SERVICE_VMS=%q\n' "${service_vms}"
         printf 'KVM_DIRECT_DRIVES=%q\n' "${direct_drives}"
+        printf 'KVM_SERVER_ID=%q\nKVM_CONTROLLER_PORT=%q\nKVM_PAIR=%q\n' "${server_id}" \
+            "${ctl_port}" "${two}"
     } >"$(env_file)"
-    log "kvm mode built in ${run} (L1 on ${accel})"
+    log "kvm mode built in ${run} (server ${server_id}, L1 on ${accel})"
+    if ((two)); then
+        # The pair's second server: its own run directory, PKI, helm
+        # guest image (server 8's helm.conf), hull image and installer,
+        # with this run's image and controller keys.
+        local second="${run}/server-8"
+        mkdir -p "${second}"
+        rm -rf "${second}/keys"
+        cp -a "${keys}" "${second}/keys"
+        "${BASH_SOURCE[0]}" --run "${second}" build --bin-dir "${bin_dir}" --linux "${linux}" \
+            -j "${jobs}" --seat-cpus "${seat_cpus}" --seat-memory "${seat_memory}" \
+            --mem "${mem}" --cpus "${cpus}" --server-id 8 --controller-port "${pair_port}" \
+            --standby --kernels-from "${run}"
+    fi
 }
 
 pid_running() { [[ -f "${run}/$1.pid" ]] && kill -0 "$(cat "${run}/$1.pid")" 2>/dev/null; }
@@ -987,7 +1064,7 @@ cmd_smoke() {
     wait_console "hull-init: PCR 11 sha256 ${pcr11}"
     log "ok: Secure Boot booted slot A's hull image (PCR 11 ${pcr11})"
     wait_console "hull-init: helm guest image version .* matches its descriptor"
-    wait_console "hull-agent: kvm, server 7"
+    wait_console "hull-agent: kvm, server ${KVM_SERVER_ID:-7}"
     log "ok: hull-agent runs the kvm host"
     wait_console "hull-agent: helm guest 1 active"
     log "ok: helm guest 1 booted and was promoted"
@@ -1644,6 +1721,99 @@ cmd_drives() {
     log "direct drive case passed"
 }
 
+# --- the two-server case (helm-kvm-guests task 12) ---------------------------
+
+# One server's controller: ak-test-controller on L0's 127.0.0.1:PORT (helm
+# dials 10.0.2.2:PORT) with that server's PKI and the run's controller key,
+# running the resize script: the one-guest group hull reports through helm
+# (helm_group_status), then a signed helm_group growing it to two, a
+# standby up beside the active guest, and one shrinking it back.
+pair_controller() {
+    local dir="$1" server="$2" port="$3"
+    python3 -I -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1])))' \
+        "${port}" 2>/dev/null || die "127.0.0.1:${port} is taken: server ${server}'s controller must be there"
+    printf '%s\n' "wait-helm-group 1" "helm-group 1 2" "wait-helm-group 2" \
+        "helm-group 2 1" "wait-helm-group 1" >"${dir}/pair.script"
+    "${run}/ak-test-controller" --listen "127.0.0.1:${port}" --ca "${dir}/pki/ca.pem" \
+        --cert "${dir}/pki/controller.pem" --key "${dir}/pki/controller.key" \
+        --signing-key "${keys}/controller.pem" --key-id 1 --server-id "${server}" \
+        --client-name "server-${server}" --timeout "${pair_timeout_s}" \
+        --script "${dir}/pair.script" >"${dir}/controller.log" 2>&1 &
+    printf '%s\n' "$!" >"${dir}/controller.pid"
+    local _
+    for _ in $(seq 1 100); do
+        grep -q "listening on" "${dir}/controller.log" && return 0
+        sleep 0.1
+    done
+    die "server ${server}'s ak-test-controller did not start (see ${dir}/controller.log)"
+}
+
+pair_exit() {
+    local rc=$? second="${run}/server-8" dir
+    if ((rc != 0)); then
+        for dir in "${run}" "${second}"; do
+            if [[ -f "${dir}/controller.log" ]]; then
+                log "${dir}: controller log, last 30 lines:"
+                tail -n 30 "${dir}/controller.log" >&2 || true
+            fi
+            if [[ -f "${dir}/console.log" ]]; then
+                log "${dir}: L1 console, every hull and helm line:"
+                tr -d '\r' <"${dir}/console.log" |
+                    grep -aoE "(hull-init|hull-agent|ak-helm|ak-card-init): .*" | tail -n 200 || true
+            fi
+        done
+    fi
+    "${BASH_SOURCE[0]}" --run "${second}" down || true
+    cmd_down
+}
+
+# Waits for a controller to finish its script; fails on its failure.
+pair_wait_controller() {
+    local dir="$1" server="$2" pid
+    pid="$(cat "${dir}/controller.pid")"
+    if ! wait "${pid}"; then
+        die "server ${server}: the controller's resize script failed (see ${dir}/controller.log)"
+    fi
+    rm -f "${dir}/controller.pid"
+}
+
+cmd_pair() {
+    load_env
+    [[ "${KVM_ACCEL}" == kvm ]] || die "pair needs /dev/kvm with nested virtualization"
+    [[ "${KVM_PAIR:-0}" == 1 ]] || die "pair needs a 'build --pair'"
+    local second="${run}/server-8" dir
+    [[ -f "${second}/kvm.env" ]] || die "no second server in ${second}: build again with --pair"
+    trap pair_exit EXIT
+    cmd_install
+    "${BASH_SOURCE[0]}" --run "${second}" install
+    pair_controller "${run}" 7 "${controller_port}"
+    pair_controller "${second}" 8 "${pair_port}"
+    cmd_up
+    "${BASH_SOURCE[0]}" --run "${second}" up
+    local server
+    for server in 7 8; do
+        dir="${run}"
+        ((server == 8)) && dir="${second}"
+        "${BASH_SOURCE[0]}" --run "${dir}" wait "hull-agent: kvm, server ${server}"
+        "${BASH_SOURCE[0]}" --run "${dir}" wait "hull-agent: helm guest 1 active"
+        "${BASH_SOURCE[0]}" --run "${dir}" wait "hull-agent: helm mailbox: connected"
+        log "ok: server ${server}: hull runs the kvm host, helm guest 1 is active on its mailbox"
+    done
+    for server in 7 8; do
+        dir="${run}"
+        ((server == 8)) && dir="${second}"
+        wait_log "${dir}/controller.log" "server ${server} registered" 600
+        log "ok: server ${server}'s helm registered with its controller"
+    done
+    # Both scripts run at once: each server's group grows and shrinks
+    # while the other's runs.
+    pair_wait_controller "${run}" 7
+    log "ok: server 7: one guest reported, grown to an active guest and a standby, shrunk back"
+    pair_wait_controller "${second}" 8
+    log "ok: server 8: the same, beside server 7"
+    log "kvm pair passed"
+}
+
 case "${command}" in
     keys) cmd_keys "$@" ;;
     build) cmd_build "$@" ;;
@@ -1656,5 +1826,6 @@ case "${command}" in
     smoke) cmd_smoke "$@" ;;
     latency) cmd_latency "$@" ;;
     drives) cmd_drives "$@" ;;
+    pair) cmd_pair "$@" ;;
     *) die "unknown command: ${command} (see --help)" ;;
 esac

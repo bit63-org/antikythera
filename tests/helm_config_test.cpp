@@ -854,3 +854,28 @@ BOOST_AUTO_TEST_CASE(a_cards_host_section_carries_its_own_bmc_and_identity) {
     BOOST_TEST(contains(host_error("bmc-system nope\n"), "host section line 7:"),
                host_error("bmc-system nope\n"));
 }
+
+BOOST_AUTO_TEST_CASE(the_image_names_an_identity_file_and_the_host_its_vtep) {
+    // server-provisioning Requirement 2.7: the image says where helm
+    // writes its identity for the roles, the card's host section its VTEP.
+    const auto c = helm::parse_helm_config(base + "identity-file /run/ak/identity\n", std::nullopt,
+                                           std::string{"vtep fd00::7\n"});
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_REQUIRE(c->identity_file.has_value());
+    BOOST_TEST(c->identity_file->string() == "/run/ak/identity");
+    BOOST_TEST(c->vtep == "fd00::7");
+    const auto none = helm::parse_helm_config(base);
+    BOOST_REQUIRE(none.has_value());
+    BOOST_TEST(!none->identity_file.has_value());
+    BOOST_TEST(none->vtep.empty());
+
+    BOOST_TEST(contains(error_of(base + "identity-file run/ak/identity\n"),
+                        "identity-file must be an absolute path"));
+    BOOST_TEST(contains(error_of(base + "vtep 10.0.0.7\n"), "vtep must be an IPv6 address"));
+    BOOST_TEST(contains(error_of(base + "vtep ::1\nvtep ::1\n"), "duplicate vtep"));
+    // The identity file's place is the image's, not a host line.
+    const auto moved =
+        helm::parse_helm_config(base, std::nullopt, std::string{"identity-file /tmp/x\n"});
+    BOOST_REQUIRE(!moved.has_value());
+    BOOST_TEST(contains(moved.error(), "is not a host line"), moved.error());
+}

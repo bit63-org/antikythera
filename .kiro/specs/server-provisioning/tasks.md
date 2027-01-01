@@ -173,7 +173,25 @@ and 16 there). Each task is one PR unless noted.
     and harbor/kvm.sh's case 13e helm.conf names no server, so that case
     runs the learn-and-restart path.
   - Left: writing the host section onto a real card (design open question 2);
+    the roles beside helm taking the same ID (task 8a);
     the release's helm.conf files dropping `server-id` and per-host
     paths (host-model-profiles task 11, antikythera PR 393's
     `release/test-fleet/`), and the fleet profile gaining the controller
     address and enroll endpoint (kythira `releases/fleet_profile.py`)
+
+- [x] 8a. The roles take helm's identity
+  - helm writes the server ID it runs as, and the host section's VTEP,
+    to an identity file the card's oar-net and oar-blk read (design
+    "Identity from outside the image", "The roles' identity")
+  - _Requirements: 2.6, 2.7_
+  - Built: `src/common/identity_file.hpp` (parse, format, atomic write,
+    `identity_argv` merging `--identity FILE` into a role's argv, unit
+    test and fuzz target); helm.conf `identity-file PATH` and `vtep
+    ADDR` (a host line); ak-oar-net `--identity` for `--server-id` and
+    `--vtep`, ak-oar-blk for `--server-id`. harbor/bf2's combined card
+    runs oar-net with `--identity /run/ak/identity` and no ID of its
+    own, and role-faults checks both lines.
+  - Left: the data card of a split placement (no helm of its own; the
+    control card's helm would send the ID over the sideband); the
+    release card image's roles lines (host-model-profiles task 15b,
+    antikythera PR 397's `release/test-fleet/card-roles.conf`).

@@ -72,6 +72,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/identity_file.hpp"
 #include "helm/attestation.hpp"
 #include "helm/audit_log.hpp"
 #include "helm/boot_state.hpp"
@@ -539,6 +540,19 @@ auto run(helm::HelmConfig cfg) -> int {
                          cfg.server_id);
             enrolled_before_restart = learned_this_boot(cfg.server_id);
         }
+    }
+    // The roles beside helm take the same server (Requirement 2.7): an
+    // unenrolled helm writes nothing until it has learned the ID and
+    // started again.
+    if (cfg.identity_file && cfg.server_id != 0) {
+        const ak::IdentityFile id{.server_id = cfg.server_id, .vtep = cfg.vtep};
+        if (auto wrote = ak::write_identity_file(*cfg.identity_file, id); !wrote) {
+            std::println(stderr, "{}: identity-file {}: {}", log_name, cfg.identity_file->string(),
+                         wrote.error());
+            return exit_failed;
+        }
+        std::println(stderr, "{}: wrote server {} to {}", log_name, cfg.server_id,
+                     cfg.identity_file->string());
     }
 
     // The power-on policy (cold-start Requirement 3): the newest verified

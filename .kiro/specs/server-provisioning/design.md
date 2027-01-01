@@ -148,7 +148,7 @@ into either. helm's settings fall into three kinds:
 |---|---|---|
 | Fleet | `controller`, `controller-name`, `ca`, `enroll`, `enroll-name`, `enroll-ca`, `controller-keys`, `image-keys`, file paths | the image's `helm.conf`, from the fleet profile |
 | Server ID | `server-id` | learned at enrollment (Requirement 2.5) |
-| Card's own | `bmc-redfish` / `bmc-ipmi`, `bmc-pin`, `bmc-system`, `http-boot-mac`, `board-serial`, `board-firmware` | the host section, `/var/lib/ak/host.conf` on `ak-state` (Requirement 2.6) |
+| Card's own | `bmc-redfish` / `bmc-ipmi`, `bmc-pin`, `bmc-system`, `http-boot-mac`, `board-serial`, `board-firmware`, `vtep` | the host section, `/var/lib/ak/host.conf` on `ak-state` (Requirement 2.6) |
 
 In the release's helm.conf the certificate and key are fixed names on the
 state partition (`/var/lib/ak/helm.pem`, `/var/lib/ak/helm.key`), the same on every
@@ -178,7 +178,7 @@ firmware apply (bluefield2-control-card Requirement 3.2).
 **The host section.** `ak-helm --host PATH` names a file of host lines,
 parsed after the image's helm.conf (and a kvm guest's model section)
 with the same parser, so a host line the image already gives is a
-duplicate and refused. Only the seven directives above are host lines;
+duplicate and refused. Only the eight directives above are host lines;
 none is a trust anchor helm checks its controller or images with, so a
 host section can neither move helm to another controller nor give it
 another identity. The card image's init starts helm with `--host
@@ -193,6 +193,25 @@ reaches `ak-state` on a real card is open, as it already is for
 shared too. The end state is that metal records them with the host and
 sends them in a signed record after enrollment, which retires the host
 section (open question 2).
+
+**The roles' identity.** On a card, ak-card-init starts oar-net and
+oar-blk beside helm from the same image, and they need the server ID
+too (oar-net also its VTEP). helm.conf's `identity-file PATH` has helm
+write `server-id N` and, when the host section gives one, `vtep ADDR`
+to PATH (`/run/ak/identity`, a tmpfs) as soon as it knows its ID: at
+start for a configured or recorded ID, after its restart for a learned
+one. The file is replaced whole (written beside, then renamed), so a
+role never reads half of it, and an unenrolled helm writes none. A role
+given `--identity PATH` waits for the file, then takes from it the
+`--server-id` (and `--vtep`) its command line lacks; a command-line
+value that disagrees is refused, so a stale line cannot run a role as
+another server than the one helm enrolled as. The format and the
+argument merge are one header (`src/common/identity_file.hpp`) that
+helm and the roles share. A file rather than a mailbox message, because
+init, not helm, starts the roles and restarts them, and a restarted
+role finds the file still there. The data card of a split placement
+runs no helm, so its oar-net-data keeps a command-line ID until the
+control card's helm sends one over the card sideband.
 
 ### Decommission order
 

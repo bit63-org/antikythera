@@ -54,6 +54,13 @@ auto vm_config_json(const Allocation& allocation, const BootPayload& payload,
     if (extras.pci_segments > 1) {
         j += ",\"platform\":{\"num_pci_segments\":" + std::to_string(extras.pci_segments) + "}";
     }
+    // A guest that may boot from iSCSI gets a virtio RNG: the firmware's
+    // network stack will not start without an RNG protocol, and
+    // CloudHvX64's only source is VirtioRngDxe. The jail already lets the
+    // VMM read /dev/urandom.
+    if (!payload.firmware.empty() && extras.iscsi_boot_file) {
+        j += ",\"rng\":{\"src\":\"/dev/urandom\"}";
+    }
     j += ",\"payload\":{";
     if (!payload.firmware.empty()) {
         j += "\"firmware\":" + json::quote(payload.firmware.native());

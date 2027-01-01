@@ -1,0 +1,762 @@
+From f0e684a8e7bd735d01dad694c670f1a486c35756 Mon Sep 17 00:00:00 2001
+From: Clark Rawlins <clark@bit63.org>
+Date: Fri, 1 Jan 2027 12:19:48 +0000
+Subject: [PATCH] NetworkPkg/IScsiDxe: take boot settings from a platform
+ library
+
+IScsiBootConfigLib hands IScsiDxe one boot attempt for the first NIC it
+starts, with no HII form or stored variables: the Null instance offers
+none, and OvmfPkg's IScsiBootConfigLibFwCfg reads the fw_cfg file
+opt/org.bit63.antikythera/iscsi-boot that antikythera's hull writes for
+a VM whose boot volume is an iSCSI attachment.
+
+CloudHvX64 also gains Hash2DxeCrypto, as OvmfPkgX64 has it: TcpDxe
+depends on the Hash2 service binding, so without it TcpDxe never
+loads and IScsiDxe never binds to a NIC.
+---
+ NetworkPkg/IScsiDxe/IScsiDriver.c             |   6 +
+ NetworkPkg/IScsiDxe/IScsiDxe.inf              |   1 +
+ NetworkPkg/IScsiDxe/IScsiImpl.h               |   1 +
+ NetworkPkg/IScsiDxe/IScsiMisc.c               | 176 ++++++++++++++
+ NetworkPkg/IScsiDxe/IScsiMisc.h               |  13 ++
+ .../Include/Library/IScsiBootConfigLib.h      |  57 +++++
+ .../IScsiBootConfigLibNull.c                  |  25 ++
+ .../IScsiBootConfigLibNull.inf                |  21 ++
+ NetworkPkg/NetworkLibs.dsc.inc                |   2 +
+ NetworkPkg/NetworkPkg.dec                     |   4 +
+ NetworkPkg/NetworkPkg.dsc                     |   1 +
+ OvmfPkg/CloudHv/CloudHvX64.dsc                |   8 +
+ OvmfPkg/CloudHv/CloudHvX64.fdf                |   7 +
+ OvmfPkg/Include/Dsc/NetworkComponents.dsc.inc |   7 +
+ .../IScsiBootConfigLibFwCfg.c                 | 216 ++++++++++++++++++
+ .../IScsiBootConfigLibFwCfg.inf               |  30 +++
+ 16 files changed, 575 insertions(+)
+ create mode 100644 NetworkPkg/Include/Library/IScsiBootConfigLib.h
+ create mode 100644 NetworkPkg/Library/IScsiBootConfigLibNull/IScsiBootConfigLibNull.c
+ create mode 100644 NetworkPkg/Library/IScsiBootConfigLibNull/IScsiBootConfigLibNull.inf
+ create mode 100644 OvmfPkg/Library/IScsiBootConfigLibFwCfg/IScsiBootConfigLibFwCfg.c
+ create mode 100644 OvmfPkg/Library/IScsiBootConfigLibFwCfg/IScsiBootConfigLibFwCfg.inf
+
+diff --git a/NetworkPkg/IScsiDxe/IScsiDriver.c b/NetworkPkg/IScsiDxe/IScsiDriver.c
+index abe1d2a..8aab529 100644
+--- a/NetworkPkg/IScsiDxe/IScsiDriver.c
++++ b/NetworkPkg/IScsiDxe/IScsiDriver.c
+@@ -444,6 +444,12 @@ IScsiStart (
+     return Status;
+   }
+ 
++  //
++  // The platform's boot settings, if it has any, become an attempt for
++  // this NIC, the first one started.
++  //
++  IScsiApplyBootConfig (ControllerHandle);
++
+   //
+   // Create the instance private data.
+   //
+diff --git a/NetworkPkg/IScsiDxe/IScsiDxe.inf b/NetworkPkg/IScsiDxe/IScsiDxe.inf
+index 1dde56d..9d6f9f5 100644
+--- a/NetworkPkg/IScsiDxe/IScsiDxe.inf
++++ b/NetworkPkg/IScsiDxe/IScsiDxe.inf
+@@ -71,6 +71,7 @@
+   DebugLib
+   DevicePathLib
+   HiiLib
++  IScsiBootConfigLib
+   MemoryAllocationLib
+   NetLib
+   PrintLib
+diff --git a/NetworkPkg/IScsiDxe/IScsiImpl.h b/NetworkPkg/IScsiDxe/IScsiImpl.h
+index 6f3f873..bb2f3be 100644
+--- a/NetworkPkg/IScsiDxe/IScsiImpl.h
++++ b/NetworkPkg/IScsiDxe/IScsiImpl.h
+@@ -40,6 +40,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <Library/DebugLib.h>
+ #include <Library/DevicePathLib.h>
+ #include <Library/HiiLib.h>
++#include <Library/IScsiBootConfigLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/NetLib.h>
+ #include <Library/PrintLib.h>
+diff --git a/NetworkPkg/IScsiDxe/IScsiMisc.c b/NetworkPkg/IScsiDxe/IScsiMisc.c
+index 1d150a3..147a25d 100644
+--- a/NetworkPkg/IScsiDxe/IScsiMisc.c
++++ b/NetworkPkg/IScsiDxe/IScsiMisc.c
+@@ -1603,6 +1603,182 @@ IScsiCleanAttemptVariable (
+   return;
+ }
+ 
++/**
++  Turn the platform's iSCSI boot settings (IScsiBootConfigLib), if it has
++  any, into an enabled attempt for this NIC, and set the initiator name
++  from them. Only the first NIC started gets it; later calls do nothing.
++
++  The attempt is "Attempt 1", which IScsiCreateAttempts made at the
++  driver's start, and it becomes the whole AttemptOrder, so any attempt
++  configured through HII is left out of this boot. The NIC's address
++  comes from DHCP; the target, its port and LUN, and CHAP (one-way or
++  mutual) come from the settings.
++
++  @param[in]  Controller        The NIC just recorded by IScsiAddNic.
++
++**/
++VOID
++IScsiApplyBootConfig (
++  IN EFI_HANDLE  Controller
++  )
++{
++  STATIC BOOLEAN               Done = FALSE;
++  ISCSI_BOOT_CONFIG            *Config;
++  ISCSI_ATTEMPT_CONFIG_NVDATA  *Attempt;
++  ISCSI_SESSION_CONFIG_NVDATA  *Session;
++  ISCSI_NIC_INFO               *NicInfo;
++  EFI_STATUS                   Status;
++  EFI_MAC_ADDRESS              MacAddr;
++  UINTN                        HwAddressSize;
++  UINT16                       VlanId;
++  CHAR16                       MacString[ISCSI_MAX_MAC_STRING_LEN];
++  CHAR16                       AttemptName[ISCSI_NAME_IFR_MAX_SIZE];
++  UINT8                        Order;
++  UINTN                        NameSize;
++
++  if (Done) {
++    return;
++  }
++
++  DEBUG ((DEBUG_INFO, "%a: asking the platform for boot settings\n", __func__));
++  Config = AllocateZeroPool (sizeof (ISCSI_BOOT_CONFIG));
++  if (Config == NULL) {
++    return;
++  }
++
++  Attempt = NULL;
++  Status  = IScsiBootConfigGet (Config);
++  if (EFI_ERROR (Status)) {
++    if (Status != EFI_NOT_FOUND) {
++      DEBUG ((DEBUG_ERROR, "%a: the platform's iSCSI boot settings: %r\n", __func__, Status));
++    }
++
++    Done = TRUE;
++    goto Exit;
++  }
++
++  //
++  // Every string must end in its array; an empty target, initiator or
++  // CHAP name or secret is no setting at all.
++  //
++  if ((AsciiStrnLenS (Config->TargetName, sizeof (Config->TargetName)) == 0) ||
++      (AsciiStrnLenS (Config->TargetName, sizeof (Config->TargetName)) == sizeof (Config->TargetName)) ||
++      (AsciiStrnLenS (Config->InitiatorName, sizeof (Config->InitiatorName)) == 0) ||
++      (AsciiStrnLenS (Config->InitiatorName, sizeof (Config->InitiatorName)) == sizeof (Config->InitiatorName)) ||
++      (AsciiStrnLenS (Config->ChapName, sizeof (Config->ChapName)) == 0) ||
++      (AsciiStrnLenS (Config->ChapName, sizeof (Config->ChapName)) == sizeof (Config->ChapName)) ||
++      (AsciiStrnLenS (Config->ChapSecret, sizeof (Config->ChapSecret)) < ISCSI_CHAP_SECRET_MIN_LEN) ||
++      (AsciiStrnLenS (Config->ChapSecret, sizeof (Config->ChapSecret)) == sizeof (Config->ChapSecret)) ||
++      (Config->MutualChap &&
++       ((AsciiStrnLenS (Config->ReverseChapName, sizeof (Config->ReverseChapName)) == 0) ||
++        (AsciiStrnLenS (Config->ReverseChapName, sizeof (Config->ReverseChapName)) == sizeof (Config->ReverseChapName)) ||
++        (AsciiStrnLenS (Config->ReverseChapSecret, sizeof (Config->ReverseChapSecret)) < ISCSI_CHAP_SECRET_MIN_LEN) ||
++        (AsciiStrnLenS (Config->ReverseChapSecret, sizeof (Config->ReverseChapSecret)) == sizeof (Config->ReverseChapSecret)))))
++  {
++    DEBUG ((DEBUG_ERROR, "%a: the platform's iSCSI boot settings are incomplete\n", __func__));
++    Done = TRUE;
++    goto Exit;
++  }
++
++  Status = NetLibGetMacAddress (Controller, &MacAddr, &HwAddressSize);
++  if (EFI_ERROR (Status)) {
++    goto Exit;
++  }
++
++  VlanId = NetLibGetVlanId (Controller);
++  IScsiMacAddrToStr (&MacAddr, (UINT32)HwAddressSize, VlanId, MacString);
++
++  NicInfo = IScsiGetNicInfoByIndex (mPrivate->CurrentNic);
++  if (NicInfo == NULL) {
++    goto Exit;
++  }
++
++  Done  = TRUE;
++  Order = 1;
++  UnicodeSPrint (AttemptName, sizeof (AttemptName), L"Attempt %d", (UINTN)Order);
++  Status = GetVariable2 (AttemptName, &gEfiIScsiInitiatorNameProtocolGuid, (VOID **)&Attempt, NULL);
++  if (EFI_ERROR (Status) || (Attempt == NULL)) {
++    DEBUG ((DEBUG_ERROR, "%a: no %s to configure: %r\n", __func__, AttemptName, Status));
++    goto Exit;
++  }
++
++  Attempt->AttemptConfigIndex = Order;
++  Attempt->NicIndex           = NicInfo->NicIndex;
++  Attempt->Actived            = ISCSI_ACTIVE_ENABLED;
++  UnicodeStrToAsciiStrS (AttemptName, Attempt->AttemptName, ATTEMPT_NAME_SIZE);
++  UnicodeStrToAsciiStrS (MacString, Attempt->MacString, ISCSI_MAX_MAC_STRING_LEN);
++
++  Session = &Attempt->SessionConfigData;
++  ZeroMem (Session, sizeof (*Session));
++  Session->Enabled               = ISCSI_ENABLED;
++  Session->IpMode                = IP_MODE_IP4;
++  Session->InitiatorInfoFromDhcp = TRUE;
++  Session->TargetInfoFromDhcp    = FALSE;
++  Session->DnsMode               = FALSE;
++  CopyMem (&Session->TargetIp.v4, &Config->TargetIp, sizeof (EFI_IPv4_ADDRESS));
++  Session->TargetPort        = Config->TargetPort;
++  Session->PrefixLength      = 0;
++  Session->ConnectTimeout    = CONNECT_DEFAULT_TIMEOUT;
++  Session->ConnectRetryCount = CONNECT_MAX_RETRY;
++  CopyMem (Session->BootLun, Config->BootLun, sizeof (Session->BootLun));
++  AsciiStrCpyS (Session->TargetName, sizeof (Session->TargetName), Config->TargetName);
++  //
++  // OUI-format ISID from the MAC, as an attempt added through HII gets.
++  //
++  CopyMem (Session->IsId, &NicInfo->PermanentAddress, 6);
++  Session->IsId[0] = (UINT8)(Session->IsId[0] & 0x3F);
++
++  Attempt->AuthenticationType = ISCSI_AUTH_TYPE_CHAP;
++  ZeroMem (&Attempt->AuthConfigData, sizeof (Attempt->AuthConfigData));
++  Attempt->AuthConfigData.CHAP.CHAPType = Config->MutualChap ? ISCSI_CHAP_MUTUAL : ISCSI_CHAP_UNI;
++  AsciiStrCpyS (Attempt->AuthConfigData.CHAP.CHAPName, ISCSI_CHAP_NAME_STORAGE, Config->ChapName);
++  AsciiStrCpyS (Attempt->AuthConfigData.CHAP.CHAPSecret, ISCSI_CHAP_SECRET_STORAGE, Config->ChapSecret);
++  if (Config->MutualChap) {
++    AsciiStrCpyS (Attempt->AuthConfigData.CHAP.ReverseCHAPName, ISCSI_CHAP_NAME_STORAGE, Config->ReverseChapName);
++    AsciiStrCpyS (Attempt->AuthConfigData.CHAP.ReverseCHAPSecret, ISCSI_CHAP_SECRET_STORAGE, Config->ReverseChapSecret);
++  }
++
++  NameSize = AsciiStrSize (Config->InitiatorName);
++  Status   = gIScsiInitiatorName.Set (&gIScsiInitiatorName, &NameSize, Config->InitiatorName);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "%a: initiator name: %r\n", __func__, Status));
++    goto Exit;
++  }
++
++  Status = gRT->SetVariable (
++                  AttemptName,
++                  &gEfiIScsiInitiatorNameProtocolGuid,
++                  ISCSI_CONFIG_VAR_ATTR,
++                  sizeof (ISCSI_ATTEMPT_CONFIG_NVDATA),
++                  Attempt
++                  );
++  if (!EFI_ERROR (Status)) {
++    Status = gRT->SetVariable (
++                    L"AttemptOrder",
++                    &gIScsiConfigGuid,
++                    ISCSI_CONFIG_VAR_ATTR,
++                    sizeof (Order),
++                    &Order
++                    );
++  }
++
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "%a: %s: %r\n", __func__, AttemptName, Status));
++    goto Exit;
++  }
++
++  DEBUG ((DEBUG_INFO, "%a: %s on %s for %a\n", __func__, AttemptName, MacString, Config->TargetName));
++
++Exit:
++  if (Attempt != NULL) {
++    ZeroMem (Attempt, sizeof (ISCSI_ATTEMPT_CONFIG_NVDATA));
++    FreePool (Attempt);
++  }
++
++  ZeroMem (Config, sizeof (ISCSI_BOOT_CONFIG));
++  FreePool (Config);
++}
++
+ /**
+   Get the recorded NIC info from global structure by the Index.
+ 
+diff --git a/NetworkPkg/IScsiDxe/IScsiMisc.h b/NetworkPkg/IScsiDxe/IScsiMisc.h
+index 96e28d3..896e05b 100644
+--- a/NetworkPkg/IScsiDxe/IScsiMisc.h
++++ b/NetworkPkg/IScsiDxe/IScsiMisc.h
+@@ -283,6 +283,19 @@ IScsiCleanAttemptVariable (
+   IN   VOID
+   );
+ 
++/**
++  Turn the platform's iSCSI boot settings (IScsiBootConfigLib), if it has
++  any, into an enabled attempt for this NIC, and set the initiator name
++  from them. Only the first NIC started gets it; later calls do nothing.
++
++  @param[in]  Controller        The NIC just recorded by IScsiAddNic.
++
++**/
++VOID
++IScsiApplyBootConfig (
++  IN EFI_HANDLE  Controller
++  );
++
+ /**
+   Get the recorded NIC information from a global structure by the Index.
+ 
+diff --git a/NetworkPkg/Include/Library/IScsiBootConfigLib.h b/NetworkPkg/Include/Library/IScsiBootConfigLib.h
+new file mode 100644
+index 0000000..bb0df08
+--- /dev/null
++++ b/NetworkPkg/Include/Library/IScsiBootConfigLib.h
+@@ -0,0 +1,57 @@
++/** @file
++  The platform's iSCSI boot settings: an attempt that IScsiDxe adds for the
++  first NIC it starts on, in place of one configured through HII.
++
++  A platform that is told how to boot (by its VMM, say) provides an
++  instance; the default one, IScsiBootConfigLibNull, provides nothing.
++
++  Copyright (c) 2027, Clark Rawlins. All rights reserved.<BR>
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++
++**/
++
++#ifndef ISCSI_BOOT_CONFIG_LIB_H_
++#define ISCSI_BOOT_CONFIG_LIB_H_
++
++#include <Uefi.h>
++
++#define ISCSI_BOOT_CONFIG_NAME_SIZE         224 // ISCSI_NAME_MAX_SIZE
++#define ISCSI_BOOT_CONFIG_CHAP_NAME_SIZE    127 // ISCSI_CHAP_NAME_STORAGE
++#define ISCSI_BOOT_CONFIG_CHAP_SECRET_SIZE  17  // ISCSI_CHAP_SECRET_STORAGE
++
++///
++/// One iSCSI boot attempt over IPv4. The NIC's own address comes from
++/// DHCP; the target is named outright. Every string is NUL-terminated
++/// within its array. CHAP is always used: one-way, or mutual when
++/// MutualChap is set.
++///
++typedef struct {
++  EFI_IPv4_ADDRESS    TargetIp;
++  UINT16              TargetPort;
++  UINT8               BootLun[8];
++  CHAR8               TargetName[ISCSI_BOOT_CONFIG_NAME_SIZE];
++  CHAR8               InitiatorName[ISCSI_BOOT_CONFIG_NAME_SIZE];
++  BOOLEAN             MutualChap;
++  CHAR8               ChapName[ISCSI_BOOT_CONFIG_CHAP_NAME_SIZE];
++  CHAR8               ChapSecret[ISCSI_BOOT_CONFIG_CHAP_SECRET_SIZE];
++  CHAR8               ReverseChapName[ISCSI_BOOT_CONFIG_CHAP_NAME_SIZE];
++  CHAR8               ReverseChapSecret[ISCSI_BOOT_CONFIG_CHAP_SECRET_SIZE];
++} ISCSI_BOOT_CONFIG;
++
++/**
++  Get the platform's iSCSI boot settings.
++
++  @param[out]  Config  The settings. The caller wipes them once used.
++
++  @retval EFI_SUCCESS    Config holds the settings.
++  @retval EFI_NOT_FOUND  The platform gives none.
++  @retval Others         The platform's settings could not be read; none
++                         are used.
++**/
++EFI_STATUS
++EFIAPI
++IScsiBootConfigGet (
++  OUT ISCSI_BOOT_CONFIG  *Config
++  );
++
++#endif
+diff --git a/NetworkPkg/Library/IScsiBootConfigLibNull/IScsiBootConfigLibNull.c b/NetworkPkg/Library/IScsiBootConfigLibNull/IScsiBootConfigLibNull.c
+new file mode 100644
+index 0000000..12e5577
+--- /dev/null
++++ b/NetworkPkg/Library/IScsiBootConfigLibNull/IScsiBootConfigLibNull.c
+@@ -0,0 +1,25 @@
++/** @file
++  No platform iSCSI boot settings.
++
++  Copyright (c) 2027, Clark Rawlins. All rights reserved.<BR>
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++
++**/
++
++#include <Library/IScsiBootConfigLib.h>
++
++/**
++  Get the platform's iSCSI boot settings: there are none.
++
++  @param[out]  Config  Unused.
++
++  @retval EFI_NOT_FOUND  Always.
++**/
++EFI_STATUS
++EFIAPI
++IScsiBootConfigGet (
++  OUT ISCSI_BOOT_CONFIG  *Config
++  )
++{
++  return EFI_NOT_FOUND;
++}
+diff --git a/NetworkPkg/Library/IScsiBootConfigLibNull/IScsiBootConfigLibNull.inf b/NetworkPkg/Library/IScsiBootConfigLibNull/IScsiBootConfigLibNull.inf
+new file mode 100644
+index 0000000..34f2335
+--- /dev/null
++++ b/NetworkPkg/Library/IScsiBootConfigLibNull/IScsiBootConfigLibNull.inf
+@@ -0,0 +1,21 @@
++## @file
++#  No platform iSCSI boot settings.
++#
++#  Copyright (c) 2027, Clark Rawlins. All rights reserved.<BR>
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++
++[Defines]
++  INF_VERSION    = 0x00010005
++  BASE_NAME      = IScsiBootConfigLibNull
++  FILE_GUID      = 2f0b9d1e-6c3a-4b7e-9a58-3d4e1c2b7f60
++  MODULE_TYPE    = BASE
++  VERSION_STRING = 1.0
++  LIBRARY_CLASS  = IScsiBootConfigLib
++
++[Sources]
++  IScsiBootConfigLibNull.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  NetworkPkg/NetworkPkg.dec
+diff --git a/NetworkPkg/NetworkLibs.dsc.inc b/NetworkPkg/NetworkLibs.dsc.inc
+index 7cfc1a1..3d70ab7 100644
+--- a/NetworkPkg/NetworkLibs.dsc.inc
++++ b/NetworkPkg/NetworkLibs.dsc.inc
+@@ -21,3 +21,5 @@
+   # HTTP applications.
+   HttpLib|NetworkPkg/Library/DxeHttpLib/DxeHttpLib.inf
+   HttpIoLib|NetworkPkg/Library/DxeHttpIoLib/DxeHttpIoLib.inf
++  # The platform's iSCSI boot settings for IScsiDxe: none by default.
++  IScsiBootConfigLib|NetworkPkg/Library/IScsiBootConfigLibNull/IScsiBootConfigLibNull.inf
+diff --git a/NetworkPkg/NetworkPkg.dec b/NetworkPkg/NetworkPkg.dec
+index 6ff3848..a5d0108 100644
+--- a/NetworkPkg/NetworkPkg.dec
++++ b/NetworkPkg/NetworkPkg.dec
+@@ -23,6 +23,10 @@
+   Include
+ 
+ [LibraryClasses]
++  ##  @libraryclass  The platform's iSCSI boot settings, which IScsiDxe turns
++  #   into an attempt for the first NIC it starts on.
++  IScsiBootConfigLib|Include/Library/IScsiBootConfigLib.h
++
+   ##  @libraryclass  IpIo layer upon EFI IP4 Protocol.
+   #   This library is only intended to be used by UEFI network stack modules.
+   IpIoLib|Include/Library/IpIoLib.h
+diff --git a/NetworkPkg/NetworkPkg.dsc b/NetworkPkg/NetworkPkg.dsc
+index 96d1305..d4a832e 100644
+--- a/NetworkPkg/NetworkPkg.dsc
++++ b/NetworkPkg/NetworkPkg.dsc
+@@ -116,6 +116,7 @@
+   NetworkPkg/Library/DxeIpIoLib/DxeIpIoLib.inf
+   NetworkPkg/Library/DxeNetLib/DxeNetLib.inf
+   NetworkPkg/Library/DxeTcpIoLib/DxeTcpIoLib.inf
++  NetworkPkg/Library/IScsiBootConfigLibNull/IScsiBootConfigLibNull.inf
+   NetworkPkg/Library/DxeUdpIoLib/DxeUdpIoLib.inf
+ 
+   !include NetworkPkg/Network.dsc.inc
+diff --git a/OvmfPkg/CloudHv/CloudHvX64.dsc b/OvmfPkg/CloudHv/CloudHvX64.dsc
+index 88db973..6def026 100644
+--- a/OvmfPkg/CloudHv/CloudHvX64.dsc
++++ b/OvmfPkg/CloudHv/CloudHvX64.dsc
+@@ -781,6 +781,14 @@
+   OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+   OvmfPkg/VirtioScsiDxe/VirtioScsi.inf
+   OvmfPkg/VirtioRngDxe/VirtioRng.inf
++
++  #
++  # Hash2 Protocol producer: TcpDxe's dependency, so without it no TCP
++  # and no iSCSI (as OvmfPkgX64 has it).
++  #
++!if $(NETWORK_ENABLE) == TRUE
++  SecurityPkg/Hash2DxeCrypto/Hash2DxeCrypto.inf
++!endif
+   MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+   MdeModulePkg/Universal/TimestampDxe/TimestampDxe.inf
+   MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
+diff --git a/OvmfPkg/CloudHv/CloudHvX64.fdf b/OvmfPkg/CloudHv/CloudHvX64.fdf
+index f86ece1..13baf38 100644
+--- a/OvmfPkg/CloudHv/CloudHvX64.fdf
++++ b/OvmfPkg/CloudHv/CloudHvX64.fdf
+@@ -234,6 +234,13 @@ INF  OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+ INF  OvmfPkg/VirtioScsiDxe/VirtioScsi.inf
+ INF  OvmfPkg/VirtioRngDxe/VirtioRng.inf
+ 
++#
++# Hash2 Protocol producer: TcpDxe's dependency (as OvmfPkgX64 has it)
++#
++!if $(NETWORK_ENABLE) == TRUE
++  INF SecurityPkg/Hash2DxeCrypto/Hash2DxeCrypto.inf
++!endif
++
+ !if $(SECURE_BOOT_ENABLE) == TRUE
+   INF  SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
+ !endif
+diff --git a/OvmfPkg/Include/Dsc/NetworkComponents.dsc.inc b/OvmfPkg/Include/Dsc/NetworkComponents.dsc.inc
+index 2882163..6b9e4da 100644
+--- a/OvmfPkg/Include/Dsc/NetworkComponents.dsc.inc
++++ b/OvmfPkg/Include/Dsc/NetworkComponents.dsc.inc
+@@ -46,6 +46,13 @@
+     NetworkPkg/IScsiDxe/IScsiDxe.inf {
+       <LibraryClasses>
+         UefiDriverEntryPoint|OvmfPkg/Library/UefiDriverEntryPointFwCfgOverrideLib/UefiDriverEntryPointFwCfgOverrideLib.inf
++        #
++        # The VMM's iSCSI boot settings (opt/org.bit63.antikythera/iscsi-boot),
++        # read through fw_cfg even on a platform whose other drivers do not
++        # use it (Cloud Hypervisor's).
++        #
++        IScsiBootConfigLib|OvmfPkg/Library/IScsiBootConfigLibFwCfg/IScsiBootConfigLibFwCfg.inf
++        QemuFwCfgLib|OvmfPkg/Library/QemuFwCfgLib/QemuFwCfgDxeLib.inf
+       <PcdsFixedAtBuild>
+         gUefiOvmfPkgTokenSpaceGuid.PcdEntryPointOverrideFwCfgVarName|"opt/org.tianocore/ISCSISupport"
+         !if $(NETWORK_ISCSI_DEFAULT_ENABLE) == FALSE
+diff --git a/OvmfPkg/Library/IScsiBootConfigLibFwCfg/IScsiBootConfigLibFwCfg.c b/OvmfPkg/Library/IScsiBootConfigLibFwCfg/IScsiBootConfigLibFwCfg.c
+new file mode 100644
+index 0000000..155c5cb
+--- /dev/null
++++ b/OvmfPkg/Library/IScsiBootConfigLibFwCfg/IScsiBootConfigLibFwCfg.c
+@@ -0,0 +1,216 @@
++/** @file
++  The iSCSI boot settings a VMM gives through fw_cfg, in the file
++  "opt/org.bit63.antikythera/iscsi-boot". Antikythera's hull writes it for
++  a VM whose boot volume is an iSCSI LUN.
++
++  The file, all integers little-endian:
++
++    magic        4  "AKIB"
++    version      1  1
++    flags        1  bit 0: mutual CHAP; the other bits are zero
++    target port  2
++    target IPv4  4  network order
++    boot LUN     8  the SCSI LUN structure, as IScsiDxe keeps it
++    then six strings, each a length byte and that many characters from
++    0x21-0x7E, no NUL:
++      target name      1-223
++      initiator name   1-223
++      CHAP name        1-126
++      CHAP secret      12-16
++      reverse CHAP name    0-126, and 1-126 with mutual CHAP
++      reverse CHAP secret  0-16, and 12-16 with mutual CHAP
++    and nothing after them.
++
++  Anything else is refused whole, and the settings are wiped from memory
++  once copied.
++
++  Copyright (c) 2027, Clark Rawlins. All rights reserved.<BR>
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++
++**/
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/IScsiBootConfigLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/QemuFwCfgLib.h>
++
++#define AK_ISCSI_BOOT_FILE         "opt/org.bit63.antikythera/iscsi-boot"
++#define AK_ISCSI_BOOT_VERSION      1
++#define AK_ISCSI_BOOT_FLAG_MUTUAL  0x01
++#define AK_ISCSI_BOOT_FIXED_SIZE   20
++#define AK_ISCSI_BOOT_MAX_SIZE     1024
++#define AK_CHAP_SECRET_MIN         12
++
++/**
++  Take one length-prefixed string.
++
++  @param[in]      Blob    The file.
++  @param[in]      Size    Its size.
++  @param[in,out]  Offset  Where the string's length byte is; past the
++                          string on return.
++  @param[in]      Min     The shortest length allowed.
++  @param[in]      Max     The longest; Out holds Max + 1 bytes.
++  @param[out]     Out     The string, NUL-terminated.
++
++  @retval TRUE   Taken.
++  @retval FALSE  Out of bounds, a bad length or a bad character.
++**/
++STATIC
++BOOLEAN
++TakeString (
++  IN     CONST UINT8  *Blob,
++  IN     UINTN        Size,
++  IN OUT UINTN        *Offset,
++  IN     UINTN        Min,
++  IN     UINTN        Max,
++  OUT    CHAR8        *Out
++  )
++{
++  UINTN  Length;
++  UINTN  Index;
++
++  if (*Offset >= Size) {
++    return FALSE;
++  }
++
++  Length = Blob[*Offset];
++  *Offset += 1;
++  if ((Length < Min) || (Length > Max) || (Length > Size - *Offset)) {
++    return FALSE;
++  }
++
++  for (Index = 0; Index < Length; Index++) {
++    if ((Blob[*Offset + Index] < 0x21) || (Blob[*Offset + Index] > 0x7E)) {
++      return FALSE;
++    }
++
++    Out[Index] = (CHAR8)Blob[*Offset + Index];
++  }
++
++  Out[Length] = '\0';
++  *Offset    += Length;
++  return TRUE;
++}
++
++/**
++  Parse the file into Config.
++
++  @retval TRUE   Well formed.
++  @retval FALSE  Refused; Config may hold part of it, which the caller
++                 wipes.
++**/
++STATIC
++BOOLEAN
++ParseSettings (
++  IN  CONST UINT8        *Blob,
++  IN  UINTN              Size,
++  OUT ISCSI_BOOT_CONFIG  *Config
++  )
++{
++  UINTN    Offset;
++  UINT8    Flags;
++  BOOLEAN  Mutual;
++
++  if ((Size < AK_ISCSI_BOOT_FIXED_SIZE) ||
++      (Blob[0] != 'A') || (Blob[1] != 'K') || (Blob[2] != 'I') || (Blob[3] != 'B') ||
++      (Blob[4] != AK_ISCSI_BOOT_VERSION))
++  {
++    return FALSE;
++  }
++
++  Flags = Blob[5];
++  if ((Flags & ~AK_ISCSI_BOOT_FLAG_MUTUAL) != 0) {
++    return FALSE;
++  }
++
++  Mutual             = (BOOLEAN)((Flags & AK_ISCSI_BOOT_FLAG_MUTUAL) != 0);
++  Config->MutualChap = Mutual;
++  Config->TargetPort = (UINT16)(Blob[6] | (Blob[7] << 8));
++  if (Config->TargetPort == 0) {
++    return FALSE;
++  }
++
++  CopyMem (&Config->TargetIp, &Blob[8], sizeof (Config->TargetIp));
++  CopyMem (Config->BootLun, &Blob[12], sizeof (Config->BootLun));
++
++  Offset = AK_ISCSI_BOOT_FIXED_SIZE;
++  if (!TakeString (Blob, Size, &Offset, 1, ISCSI_BOOT_CONFIG_NAME_SIZE - 1, Config->TargetName) ||
++      !TakeString (Blob, Size, &Offset, 1, ISCSI_BOOT_CONFIG_NAME_SIZE - 1, Config->InitiatorName) ||
++      !TakeString (Blob, Size, &Offset, 1, ISCSI_BOOT_CONFIG_CHAP_NAME_SIZE - 1, Config->ChapName) ||
++      !TakeString (Blob, Size, &Offset, AK_CHAP_SECRET_MIN, ISCSI_BOOT_CONFIG_CHAP_SECRET_SIZE - 1, Config->ChapSecret) ||
++      !TakeString (Blob, Size, &Offset, Mutual ? 1 : 0, ISCSI_BOOT_CONFIG_CHAP_NAME_SIZE - 1, Config->ReverseChapName) ||
++      !TakeString (Blob, Size, &Offset, Mutual ? AK_CHAP_SECRET_MIN : 0, ISCSI_BOOT_CONFIG_CHAP_SECRET_SIZE - 1, Config->ReverseChapSecret))
++  {
++    return FALSE;
++  }
++
++  if (!Mutual && ((Config->ReverseChapName[0] != '\0') || (Config->ReverseChapSecret[0] != '\0'))) {
++    return FALSE;
++  }
++
++  return (BOOLEAN)(Offset == Size);
++}
++
++/**
++  Get the VMM's iSCSI boot settings from fw_cfg.
++
++  @param[out]  Config  The settings.
++
++  @retval EFI_SUCCESS            Config holds them.
++  @retval EFI_NOT_FOUND          No fw_cfg, no file, or an empty one.
++  @retval EFI_INVALID_PARAMETER  Config is NULL.
++  @retval EFI_OUT_OF_RESOURCES   No memory for the file.
++  @retval EFI_COMPROMISED_DATA   The file is not well formed.
++**/
++EFI_STATUS
++EFIAPI
++IScsiBootConfigGet (
++  OUT ISCSI_BOOT_CONFIG  *Config
++  )
++{
++  FIRMWARE_CONFIG_ITEM  Item;
++  UINTN                 Size;
++  UINT8                 *Blob;
++  BOOLEAN               Ok;
++
++  if (Config == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  ZeroMem (Config, sizeof (*Config));
++  if (!QemuFwCfgIsAvailable ()) {
++    DEBUG ((DEBUG_INFO, "%a: no fw_cfg\n", __func__));
++    return EFI_NOT_FOUND;
++  }
++
++  if (RETURN_ERROR (QemuFwCfgFindFile (AK_ISCSI_BOOT_FILE, &Item, &Size)) || (Size == 0)) {
++    DEBUG ((DEBUG_INFO, "%a: no %a (or it is empty)\n", __func__, AK_ISCSI_BOOT_FILE));
++    return EFI_NOT_FOUND;
++  }
++
++  if (Size > AK_ISCSI_BOOT_MAX_SIZE) {
++    DEBUG ((DEBUG_ERROR, "%a: %a is %Lu bytes\n", __func__, AK_ISCSI_BOOT_FILE, (UINT64)Size));
++    return EFI_COMPROMISED_DATA;
++  }
++
++  Blob = AllocatePool (Size);
++  if (Blob == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  QemuFwCfgSelectItem (Item);
++  QemuFwCfgReadBytes (Size, Blob);
++  Ok = ParseSettings (Blob, Size, Config);
++  ZeroMem (Blob, Size);
++  FreePool (Blob);
++  if (!Ok) {
++    ZeroMem (Config, sizeof (*Config));
++    DEBUG ((DEBUG_ERROR, "%a: %a is not well formed\n", __func__, AK_ISCSI_BOOT_FILE));
++    return EFI_COMPROMISED_DATA;
++  }
++
++  return EFI_SUCCESS;
++}
+diff --git a/OvmfPkg/Library/IScsiBootConfigLibFwCfg/IScsiBootConfigLibFwCfg.inf b/OvmfPkg/Library/IScsiBootConfigLibFwCfg/IScsiBootConfigLibFwCfg.inf
+new file mode 100644
+index 0000000..40e0c06
+--- /dev/null
++++ b/OvmfPkg/Library/IScsiBootConfigLibFwCfg/IScsiBootConfigLibFwCfg.inf
+@@ -0,0 +1,30 @@
++## @file
++#  The iSCSI boot settings a VMM gives through fw_cfg
++#  (opt/org.bit63.antikythera/iscsi-boot), for IScsiDxe.
++#
++#  Copyright (c) 2027, Clark Rawlins. All rights reserved.<BR>
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++
++[Defines]
++  INF_VERSION    = 0x00010005
++  BASE_NAME      = IScsiBootConfigLibFwCfg
++  FILE_GUID      = 8a1d4c6e-2f73-4b90-b5e1-7c9d0a3f4e28
++  MODULE_TYPE    = UEFI_DRIVER
++  VERSION_STRING = 1.0
++  LIBRARY_CLASS  = IScsiBootConfigLib|UEFI_DRIVER
++
++[Sources]
++  IScsiBootConfigLibFwCfg.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  NetworkPkg/NetworkPkg.dec
++  OvmfPkg/OvmfPkg.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  MemoryAllocationLib
++  QemuFwCfgLib

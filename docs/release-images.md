@@ -54,10 +54,14 @@ The hull image is the release form of `hull/build-image.sh`: no
 `AK_BAKED_HOST_CONFIG=OFF`. It is built `--unsigned` because the sign
 stage signs it, so the script passes the release form's arguments
 itself rather than `--release`, which refuses `--unsigned`. Tenants boot
-rust-hypervisor-firmware, and with `host-storage-vm` on, hull carries
-the patched Cloud Hypervisor storage VMs need. Downloads are pinned by
-SHA-256 in `release/pins`; SPDK, libvfio-user and the patched Cloud
-Hypervisor come from their pinned commits and patches.
+EDK2's CloudHvX64 with the iSCSI boot patch (`hull/guest-firmware/`,
+`docs/guest-firmware.md`), and hull carries the patched Cloud Hypervisor
+on every profile: its `fw_cfg` feature hands that firmware an iSCSI boot
+volume's settings, and storage VMs need its memory windows. Downloads
+are pinned by SHA-256 in `release/pins` (none at present); SPDK,
+libvfio-user, the firmware and the patched Cloud Hypervisor come from
+their pinned commits and patches, and the firmware and Cloud Hypervisor
+are held to pinned output digests in `harbor/lib.sh`.
 
 ## Nested images
 

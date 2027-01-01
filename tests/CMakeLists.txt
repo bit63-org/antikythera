@@ -638,6 +638,11 @@ if(AK_HAS_SPDK)
   ak_add_test(iscsi_target_test SOURCES iscsi_target_test.cpp
               LIBS ak::oar_blk_spdk OpenSSL::Crypto)
   target_compile_options(iscsi_target_test PRIVATE -Wno-pedantic)
+  # Task 17d: the target the guest firmware's iSCSI boot check logs in to
+  # (hull/guest-firmware/check.sh), not a test of its own.
+  add_executable(ak-iscsi-boot-target iscsi_boot_target.cpp)
+  target_link_libraries(ak-iscsi-boot-target PRIVATE ak::oar_blk_spdk)
+  target_compile_options(ak-iscsi-boot-target PRIVATE -Wno-pedantic)
   # Task 9: the storage VM's program as a service, helm on its sideband.
   ak_add_test(storage_vm_service_test STORAGE_VM SOURCES storage_vm_service_test.cpp
               LIBS ak::oar_blk_spdk_role)

@@ -1358,6 +1358,33 @@ card_wait() {
     fi
 }
 
+# Waits up to $1 seconds for hull-init to start on the host, resetting the
+# host through the BMC (a warm reset: the card stays up) each time its
+# firmware gives up with nothing to boot, at most $2 times. On a busy
+# harbor host the card's QEMU has stalled for minutes while the host's
+# firmware asked helm for its boot file (harbor runs 2-6 of the storage VM
+# case: QEMU and its QMP answered nothing, and everything went on once the
+# neighbours' jobs ended), and the firmware doesn't try again by itself.
+# helm keeps serving the image until hull's first mailbox frame, so a
+# second try finds it. Each reset is logged, so a pass says it needed one.
+host_boot_retrying() {
+    local timeout="$1" retries="$2" deadline seen=0 n
+    deadline=$((SECONDS + timeout))
+    while ! console_since host | grep -aq "hull-init: PCR 11 sha256 "; do
+        ((SECONDS < deadline)) || return 0  # hull_model_booted's wait reports it
+        n="$(console_since host | grep -ac "BdsDxe: No bootable option or device was found" || true)"
+        if ((n > seen)); then
+            seen="${n}"
+            ((retries > 0)) || return 0
+            retries=$((retries - 1))
+            log "host: the firmware found nothing to boot (helm's HTTP Boot didn't answer in time); resetting the host"
+            card_counters "the firmware gave up"
+            cmd_power restart
+        fi
+        sleep 5
+    done
+}
+
 # The host up on hull image $1 with model profile $2 (both SHA-256s), of
 # model $3 with $4 guest NIC functions, since the consoles' marks: helm
 # fetched both from the boot layer and served the image to the host's
@@ -1604,6 +1631,7 @@ cmd_storage_vm() {
     log "host-storage: the card runs helm and oar-net with the storage function on VLAN 30, and no oar-blk"
 
     card_counters "before the host boots"
+    host_boot_retrying 900 2
     hull_model_booted "${digest}" "${profile_digest}" harbor-bf2-storage 2
     host_wait "hull-init: storage VM 1 image version .* matches its descriptor" 60
     log "host: hull-storage carries storage VM 1's signed image, measured with hull"

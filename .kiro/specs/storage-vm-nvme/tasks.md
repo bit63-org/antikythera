@@ -629,6 +629,29 @@ oar-blk's block layer.
     scenarios with a Linux initiator (the first run will prove the kvm
     path end to end), hostile-PDU fuzzing, and the kythira controller
     sending ATTACH_VOLUME interface 3 or 4 at a target function.
+  - 17d built: iSCSI boot (Requirement 14.4, `docs/guest-firmware.md`).
+    Tenants boot EDK2's CloudHvX64 (`hull/guest-firmware/`, pinned
+    commit, reproducible, held to `FW_SHA256`) in place of
+    rust-hypervisor-firmware, with one patch: IScsiDxe takes one boot
+    attempt from a platform library, whose fw_cfg instance reads
+    `opt/org.bit63.antikythera/iscsi-boot` (`proto/iscsi_boot.hpp`).
+    hull's Cloud Hypervisor gains the `fw_cfg` feature, so release hull
+    images carry the patched build on every profile. hull gives every
+    firmware VM that file, empty, at vm.create (Cloud Hypervisor opens it
+    at boot), and a created VM whose first volume is an iSCSI
+    attachment at a target function waits for it instead of booting.
+    After committing such an attachment helm sends the new unsigned helm
+    command ISCSI_BOOT (0x0065: VM, volume, both CHAP secrets); hull
+    writes the settings (the target at 169.254.169.252:3260 LUN 0, the
+    VM's initiator name, mutual CHAP) and boots the VM, or answers
+    conflict for a data volume. The VM's NIC must be attached before its
+    boot volume. `hull/guest-firmware/check.sh` boots a disk from the
+    storage VM's own iSCSI target with mutual CHAP under QEMU and under
+    Cloud Hypervisor (hosted workflow `guest-firmware`). Left: the
+    harbor scenarios with a Linux initiator, hostile-PDU fuzzing, the
+    kythira controller's ATTACH_VOLUME interface 3 or 4, and the OS's
+    own login after the firmware's (Linux reads the firmware's iBFT
+    table).
 
 - [ ] 18. BlueField-2 NVMe front end (needs a BlueField-2 server)
   - storage VM on a `bluefield2` host with an NVMe/TCP initiator back end

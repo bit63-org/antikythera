@@ -431,9 +431,17 @@ the match at boot.
   0x08 and EID 8), the reactor on vCPU 1. It mounts hugetlbfs, hands
   every NVMe function to vfio-pci, writes SPDK's configuration attaching
   them (`nvme<i>`, bdev `nvme<i>n1`, in PCI address order), loads the
-  volume store on each drive that has one and leaves a blank drive
-  unassigned: formatting stays the controller's decision, sent once it
-  assigns the drive.
+  volume store on each drive that has one and makes one on a drive with
+  none only when the drive says it holds no data: its Sanitize Status log
+  has Global Data Erased set (nothing written since it was made or last
+  sanitized, as after metal's wipe) and no sanitize runs. hull gives it
+  only the drives hull.conf assigns it. Any other drive is held as it is,
+  never formatted (task 6d).
+- Image stores are not in the image either: helm.conf's `image-store`
+  lines name store files on helm's state partition, and helm sends the
+  table (`image_stores`, with each store's CA certificates) every time
+  the storage VM's sideband comes up. The storage VM keeps it only in
+  memory (task 6d).
 - SPDK is built for x86-64-v2, not the build host's CPU, because one
   image serves every server.
 - Delivery: in the helm disk's boot slot beside the hull UKI and the
@@ -906,6 +914,8 @@ on 2026-12-25 against `main` and `helm-kvm-guests` task 1 (which took
 | `GuestBlockInterface` (Requirement 20) | 5 `direct_drive` |
 | Mailbox `DeviceType` (Requirement 20) | 5 `nvme_drive` |
 | `hull.conf` directives (Requirement 20) | `direct-drive` |
+| oar vendor types (task 6d) | 0x2C `image_stores` |
+| helm.conf (task 6d) | `image-store ID PATH` |
 
 helm leaves `interface` unnamed until the controller chooses one per
 attachment, so a helm with this field still talks to an oar-blk without

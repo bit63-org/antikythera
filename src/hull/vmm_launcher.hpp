@@ -43,7 +43,9 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -92,6 +94,15 @@ public:
     // Sets the running VMM's RLIMIT_MEMLOCK (prlimit): a storage VM's
     // grows with every memory window, since VFIO pins window pages too.
     [[nodiscard]] virtual auto set_memlock(std::uint64_t /*bytes*/) -> bool { return false; }
+    // Writes `bytes` to the file `name` in the VM's run directory, which
+    // the jail lets the VMM read: mode 0400, owned by the VM's UID,
+    // replacing what was there. Its path, or none if it could not be
+    // written (or there is no run directory).
+    [[nodiscard]] virtual auto write_run_file(std::string_view /*name*/,
+                                              std::span<const std::byte> /*bytes*/)
+        -> std::optional<std::filesystem::path> {
+        return std::nullopt;
+    }
 };
 
 enum class LaunchError : std::uint8_t {

@@ -114,6 +114,12 @@ struct VmExtras {
     // mode) instead of off: a debug build's helm guest console
     // (hull-agent --vmm-stderr). Off everywhere else.
     bool serial_tty{false};
+    // A firmware payload's fw_cfg file of iSCSI boot settings
+    // (proto/iscsi_boot.hpp; storage-vm-nvme task 17d): Cloud Hypervisor
+    // reads it when the VM boots, so hull writes it (empty: no iSCSI
+    // boot) before vm.create and fills it in only if the boot volume is
+    // an iSCSI attachment. Needs Cloud Hypervisor's fw_cfg feature.
+    std::optional<std::filesystem::path> iscsi_boot_file{};
     friend auto operator==(const VmExtras&, const VmExtras&) -> bool = default;
 };
 

@@ -7,11 +7,25 @@
 #include <sys/wait.h>
 
 #include <algorithm>
+#include <array>
 #include <csignal>
+#include <string_view>
+
+#include "proto/iscsi_boot.hpp"
 
 namespace ak::hull {
 
 namespace mb = helm::mailbox;
+
+namespace {
+
+// The fw_cfg file of a firmware payload's iSCSI boot settings, in each
+// VM's run directory, and the storage target's IPv4 address
+// (proto::storage_target_ipv4_text) it names.
+constexpr std::string_view iscsi_boot_file_name = "iscsi-boot";
+constexpr std::array<std::uint8_t, 4> storage_target_ipv4{169, 254, 169, 252};
+
+}  // namespace
 
 auto exit_report(int wait_status) noexcept -> std::pair<mb::ExitReason, std::uint32_t> {
     if (WIFEXITED(wait_status)) {
@@ -77,6 +91,14 @@ auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
         }
         extras.memory_zones = zones;
     }
+    // A firmware payload's fw_cfg file of iSCSI boot settings (storage-vm-
+    // nvme task 17d): empty until iscsi_boot() fills it, because Cloud
+    // Hypervisor takes the path at vm.create and reads the file at boot.
+    std::optional<std::filesystem::path> iscsi_file;
+    if (!_payload.firmware.empty()) {
+        iscsi_file = (*vmm)->write_run_file(iscsi_boot_file_name, {});
+        extras.iscsi_boot_file = iscsi_file;
+    }
     if (auto r = (*vmm)->api().create(vm_config_json(*allocation, _payload, extras)); !r) {
         ++_stats.api_failures;
         vmm->reset();  // kills and reaps the VMM, frees its cgroup and UID
@@ -122,7 +144,9 @@ auto VmSupervisor::create(const mb::CreateVm& cmd) -> mb::Status {
                                .replugs = {},
                                .zones = std::move(zones),
                                .awaiting = {},
-                               .boot_waiting = false});
+                               .boot_waiting = false,
+                               .iscsi_boot_file = std::move(iscsi_file),
+                               .iscsi_boot_volume = std::nullopt});
     ++_stats.created;
     return mb::Status::ok;
 }
@@ -347,8 +371,9 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
     }
     vm.devices.push_back(ref);
     // A kernel payload (harbor) has no boot volume: its first function
-    // boots it.
-    if (vm.state == mb::VmRunState::created &&
+    // boots it. A VM waiting for its iSCSI boot volume's logins boots at
+    // iscsi_boot() instead.
+    if (vm.state == mb::VmRunState::created && !vm.iscsi_boot_volume &&
         (ref.type == mb::DeviceType::blk_fn || !_payload.kernel.empty())) {
         // A created VM's VMM only records the function, but its boot
         // opens every one: that waits for their controllers.
@@ -371,6 +396,83 @@ auto VmSupervisor::attach(std::uint64_t vm_id, const mb::DeviceRef& ref) -> mb::
     }
     ++_stats.attached;
     return mb::Status::ok;
+}
+
+auto VmSupervisor::attach_target(const mb::AttachVolume& cmd) -> mb::Status {
+    const auto it = _vms.find(cmd.vm_id);
+    if (it == _vms.end()) {
+        return mb::Status::unknown_vm;
+    }
+    auto& vm = it->second;
+    const bool first_storage = std::ranges::none_of(
+        vm.devices, [](const auto& d) { return d.type == mb::DeviceType::blk_fn; });
+    if (cmd.interface == mb::volume_interface_iscsi && vm.state == mb::VmRunState::created &&
+        vm.iscsi_boot_file && !vm.iscsi_boot_volume && first_storage) {
+        vm.iscsi_boot_volume = cmd.volume_id;
+    }
+    ++_stats.attached;
+    return mb::Status::ok;
+}
+
+auto VmSupervisor::detach_target(const mb::DetachVolume& cmd) -> mb::Status {
+    const auto it = _vms.find(cmd.vm_id);
+    if (it == _vms.end()) {
+        return mb::Status::unknown_vm;
+    }
+    auto& vm = it->second;
+    if (vm.iscsi_boot_volume == cmd.volume_id) {
+        vm.iscsi_boot_volume.reset();
+    }
+    return mb::Status::ok;
+}
+
+auto VmSupervisor::iscsi_boot(const mb::IScsiBoot& cmd) -> mb::Status {
+    const auto it = _vms.find(cmd.vm_id);
+    if (it == _vms.end()) {
+        return mb::Status::unknown_vm;
+    }
+    auto& vm = it->second;
+    if (vm.state != mb::VmRunState::created || vm.boot_waiting ||
+        vm.iscsi_boot_volume != cmd.volume_id || !vm.iscsi_boot_file) {
+        return mb::Status::conflict;
+    }
+    const std::string_view secret{cmd.secret.data(), cmd.secret.size()};
+    const std::string_view peer_secret{cmd.peer_secret.data(), cmd.peer_secret.size()};
+    auto settings = proto::encode_guest_iscsi_boot(cmd.vm_id, cmd.volume_id, secret, peer_secret,
+                                                   storage_target_ipv4);
+    if (!settings) {
+        return mb::Status::malformed;
+    }
+    const auto written = vm.vmm->write_run_file(iscsi_boot_file_name, *settings);
+    std::ranges::fill(*settings, std::byte{0});
+    if (!written || *written != *vm.iscsi_boot_file) {
+        _failure =
+            "iSCSI boot of VM " + std::to_string(cmd.vm_id) + ": writing its settings failed";
+        return mb::Status::internal_error;
+    }
+    vm.iscsi_boot_volume.reset();
+    if (auto booted = boot_or_wait(vm); !booted) {
+        ++_stats.api_failures;
+        // Empty again: nothing of the logins stays behind for a retry.
+        (void)vm.vmm->write_run_file(iscsi_boot_file_name, {});
+        vm.iscsi_boot_volume = cmd.volume_id;
+        _failure =
+            "iSCSI boot of VM " + std::to_string(cmd.vm_id) + ": boot " + describe(booted.error());
+        return mb::Status::internal_error;
+    }
+    return mb::Status::ok;
+}
+
+auto VmSupervisor::boot_or_wait(Vm& vm) -> std::expected<void, VmmApiFailure> {
+    if (!storage_serving(vm)) {
+        vm.boot_waiting = true;
+        return {};
+    }
+    if (auto booted = vm.vmm->api().boot(); !booted) {
+        return std::unexpected(booted.error());
+    }
+    vm.state = mb::VmRunState::running;
+    return {};
 }
 
 auto VmSupervisor::detach(std::uint64_t vm_id, const mb::DeviceRef& ref, std::uint16_t timeout_s,

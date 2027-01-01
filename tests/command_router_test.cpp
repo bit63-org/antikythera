@@ -19,6 +19,7 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -1003,6 +1004,26 @@ BOOST_AUTO_TEST_CASE(network_interfaces_attach_at_target_functions,
     BOOST_TEST(h.logins.back().second.at(0).volume == vol_one);
     BOOST_TEST(h.logins.back().second.at(0).target_fn == t0);
     BOOST_TEST(h.logins.back().second.at(1).credentials->secret() == b.secret);
+    // helm offers hull the iSCSI volume as the VM's boot volume, with the
+    // logins its firmware needs (storage-vm-nvme task 17d); hull says this
+    // one is not (the VM boots from elsewhere), and the queue goes on.
+    {
+        const auto msg = mb::decode(h.host.posted.back());
+        BOOST_REQUIRE(msg);
+        const auto body = mb::decode_body(*msg);
+        BOOST_REQUIRE(body);
+        const auto* boot = std::get_if<mb::IScsiBoot>(&*body);
+        BOOST_REQUIRE(boot != nullptr);
+        BOOST_TEST(boot->vm_id == vm_one);
+        BOOST_TEST(boot->volume_id == vol_two);
+        BOOST_TEST((std::string_view{boot->secret.data(), boot->secret.size()} == b.secret));
+        BOOST_TEST((std::string_view{boot->peer_secret.data(), boot->peer_secret.size()} ==
+                    b.peer_secret));
+        BOOST_TEST(h.router.busy());
+        h.answer(msg->header.seq, *body, mb::Status::conflict);
+        BOOST_TEST(h.router.stats().iscsi_not_boot == 1U);
+        BOOST_TEST(h.router.stats().iscsi_boots == 0U);
+    }
 
     // A role restart: the guest logs in again with the logins it has.
     h.blk_role.accesses.clear();

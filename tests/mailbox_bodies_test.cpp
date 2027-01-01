@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -729,4 +730,54 @@ BOOST_AUTO_TEST_CASE(direct_drive_events, *boost::unit_test::timeout(unit_timeou
     expect_invalid(e, mb::direct_drive_event_len - 1, zero);         // model
     // A non-printable in the text is '?' in the field.
     BOOST_TEST((e.model[5] == std::byte{'?'}));
+}
+
+// storage-vm-nvme task 17d: helm's logins of an iSCSI boot volume.
+BOOST_AUTO_TEST_CASE(iscsi_boot_body, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    BOOST_TEST(mb::is_helm_command(mb::Type::iscsi_boot));
+    BOOST_TEST(mb::is_command(mb::Type::iscsi_boot));
+    mb::IScsiBoot boot{.vm_id = 0x11, .volume_id = 0x51, .secret = {}, .peer_secret = {}};
+    std::ranges::copy(std::string_view{"Abcdefgh12345678"}, boot.secret.begin());
+    std::ranges::copy(std::string_view{"Zyxwvuts98765432"}, boot.peer_secret.begin());
+    const auto bytes = mb::encode_body(boot);
+    BOOST_REQUIRE(bytes.size() == mb::iscsi_boot_body_len);
+    BOOST_TEST((bytes[0] == std::byte{0x11}));
+    BOOST_TEST((bytes[8] == std::byte{0x51}));
+    BOOST_TEST((bytes[16] == std::byte{'A'}));
+    BOOST_TEST((bytes[47] == std::byte{'2'}));
+    const auto decode = [](std::span<const std::byte> b) {
+        mb::Message m;
+        m.header = {.type = mb::Type::iscsi_boot,
+                    .seq = 1,
+                    .body_len = static_cast<std::uint16_t>(b.size()),
+                    .key_id = mb::no_key_id,
+                    .server_id = 7};
+        std::ranges::copy(b, m.body.begin());
+        return mb::decode_body(m);
+    };
+    const auto body = decode(bytes);
+    BOOST_REQUIRE(body.has_value());
+    BOOST_TEST((std::get<mb::IScsiBoot>(*body) == boot));
+    BOOST_TEST((mb::type_of(*body) == mb::Type::iscsi_boot));
+
+    const auto refused = [&](std::size_t at, std::byte value) {
+        auto b = bytes;
+        b[at] = value;
+        const auto r = decode(b);
+        BOOST_TEST_INFO("byte " << at);
+        BOOST_TEST((!r && r.error() == mb::BodyError::invalid_field));
+    };
+    auto no_vm = bytes;
+    std::fill_n(no_vm.begin(), 8, std::byte{0});
+    BOOST_TEST(!decode(no_vm).has_value());
+    auto no_volume = bytes;
+    std::fill_n(no_volume.begin() + 8, 8, std::byte{0});
+    BOOST_TEST(!decode(no_volume).has_value());
+    refused(16, std::byte{'-'});  // outside [A-Za-z0-9]
+    refused(31, std::byte{0});
+    refused(32, std::byte{' '});
+    refused(47, std::byte{0x7F});
+    const std::span<const std::byte> all{bytes};
+    const auto short_body = decode(all.first(bytes.size() - 1));
+    BOOST_TEST((!short_body && short_body.error() == mb::BodyError::wrong_length));
 }

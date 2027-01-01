@@ -256,6 +256,14 @@ auto MailboxClient::service_helm_command(const mb::Message& msg) -> void {
         respond(msg.header.seq, msg.header.type, _handler->handle(msg, *body));
         return;
     }
+    // ISCSI_BOOT (storage-vm-nvme task 17d): helm's logins for a VM's
+    // iSCSI boot volume, which boots a VM the controller created and
+    // attached (mailbox.hpp, IScsiBoot).
+    if (std::holds_alternative<mb::IScsiBoot>(*body)) {
+        ++_stats.commands;
+        respond(msg.header.seq, msg.header.type, _handler->handle(msg, *body));
+        return;
+    }
     // HELM_DISK_BOOT (helm-kvm-guests task 5b): helm's own request, which
     // touches only the helm disk's two boot entries.
     if (const auto* boot = std::get_if<mb::HelmDiskBoot>(&*body)) {

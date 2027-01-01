@@ -4,6 +4,7 @@
 #include "hull/ch_config.hpp"
 
 #include "hull/json.hpp"
+#include "proto/iscsi_boot.hpp"
 
 namespace ak::hull {
 
@@ -56,6 +57,16 @@ auto vm_config_json(const Allocation& allocation, const BootPayload& payload,
     j += ",\"payload\":{";
     if (!payload.firmware.empty()) {
         j += "\"firmware\":" + json::quote(payload.firmware.native());
+        // The guest firmware's iSCSI boot settings (storage-vm-nvme task
+        // 17d): one fw_cfg file and nothing else the device could carry,
+        // since the firmware finds its ACPI tables and memory map where
+        // Cloud Hypervisor puts them without fw_cfg.
+        if (extras.iscsi_boot_file) {
+            j += ",\"fw_cfg_config\":{\"e820\":false,\"kernel\":false,\"cmdline\":false,"
+                 "\"initramfs\":false,\"acpi_tables\":false,\"items\":{\"item_list\":[{\"name\":" +
+                 json::quote(proto::iscsi_boot_fw_cfg_name) +
+                 ",\"file\":" + json::quote(extras.iscsi_boot_file->native()) + "}]}}";
+        }
     } else {
         j += "\"kernel\":" + json::quote(payload.kernel.native());
         if (!payload.cmdline.empty()) {

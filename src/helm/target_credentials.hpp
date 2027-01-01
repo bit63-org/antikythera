@@ -5,6 +5,7 @@
 
 #include "helm/oar_protocol.hpp"
 #include "proto/report.hpp"
+#include "proto/storage_target.hpp"
 
 #include <cstdint>
 #include <expected>
@@ -79,7 +80,7 @@ private:
 [[nodiscard]] auto host_nqn(std::uint64_t vm_id) -> std::string;
 [[nodiscard]] auto initiator_name(std::uint64_t vm_id) -> std::string;
 // The name the storage target answers mutual CHAP with.
-inline constexpr std::string_view target_chap_name = "ak-storage-target";
+inline constexpr std::string_view target_chap_name = proto::storage_target_chap_name;
 
 // `key` in the NVMe DH-HMAC-CHAP secret representation, with no hash
 // transformation: DHHC-1:00:base64(key | CRC-32(key), little-endian):.

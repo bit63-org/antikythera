@@ -2243,6 +2243,33 @@ auto parse_line(std::string_view line) -> std::expected<std::optional<Action>, s
         return std::optional<Action>{
             SendServiceVmLayout{.generation = *generation, .path = std::string{args[1]}}};
     }
+    if (verb == "helm-group") {
+        if (args.size() != 2) {
+            return std::unexpected("helm-group: want VERSION GUESTS");
+        }
+        auto version = number<std::uint64_t>(args[0], "helm-group version");
+        auto guests = number<std::uint8_t>(args[1], "helm-group guests");
+        if (!version || !guests) {
+            return std::unexpected(!version ? version.error() : guests.error());
+        }
+        if (*version == 0 || *guests == 0 || *guests > proto::max_helm_guests) {
+            return std::unexpected("helm-group: a non-zero version and 1 to 3 guests");
+        }
+        return std::optional<Action>{SendHelmGroup{.group_version = *version, .guests = *guests}};
+    }
+    if (verb == "wait-helm-group") {
+        if (args.size() != 1) {
+            return std::unexpected("wait-helm-group: want GUESTS");
+        }
+        auto guests = number<std::uint8_t>(args[0], "wait-helm-group guests");
+        if (!guests) {
+            return std::unexpected(guests.error());
+        }
+        if (*guests == 0 || *guests > proto::max_helm_guests) {
+            return std::unexpected("wait-helm-group: 1 to 3 guests");
+        }
+        return std::optional<Action>{WaitHelmGroup{.guests = *guests}};
+    }
     if (verb == "host-power") {
         const bool force = args.size() == 2 && args[1] == "force";
         if (args.empty() || args.size() > 2 || (args.size() == 2 && !force)) {
@@ -3090,6 +3117,41 @@ auto TestController::run(const Action& action) -> std::expected<void, std::strin
                 }
                 proto::set_service_vm_layout_signature(*frame, *sig);
                 return send(proto::RecordType::service_vm_layout, *frame);
+            } else if constexpr (std::is_same_v<T, SendHelmGroup>) {
+                auto frame =
+                    proto::encode_helm_group(proto::HelmGroup{.key_id = _options.key_id,
+                                                              .server_id = _options.server_id,
+                                                              .group_version = a.group_version,
+                                                              .guests = a.guests,
+                                                              .flags = 0,
+                                                              .standby_image = {},
+                                                              .signature = {}});
+                if (!frame) {
+                    return std::unexpected("helm-group: could not encode the record");
+                }
+                auto sig = _signer.sign(proto::helm_group_signed_bytes(*frame));
+                if (!sig) {
+                    return std::unexpected("helm-group: could not sign the record");
+                }
+                proto::set_helm_group_signature(*frame, *sig);
+                return send(proto::RecordType::helm_group, *frame);
+            } else if constexpr (std::is_same_v<T, WaitHelmGroup>) {
+                auto r = pump([want = a.guests](const proto::Report& rep) {
+                    const auto* s = std::get_if<proto::HelmGroupStatus>(&rep.body);
+                    if (s == nullptr || s->guests.size() != want) {
+                        return false;
+                    }
+                    const auto active = std::ranges::count(s->guests, proto::HelmGuestState::active,
+                                                           &proto::HelmGuest::state);
+                    const auto standby = std::ranges::count(
+                        s->guests, proto::HelmGuestState::standby, &proto::HelmGuest::state);
+                    return active == 1 && standby + 1 == static_cast<std::ptrdiff_t>(want);
+                });
+                if (!r) {
+                    return std::unexpected("wait-helm-group " + std::to_string(a.guests) + ": " +
+                                           r.error());
+                }
+                return {};
             } else if constexpr (std::is_same_v<T, SendHostPower>) {
                 // In the command sequence: helm claims it like an envelope.
                 const auto seq = _next_seq;

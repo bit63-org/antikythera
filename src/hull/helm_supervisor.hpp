@@ -61,6 +61,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -149,8 +150,11 @@ public:
     auto operator=(HelmGuestLauncher&&) -> HelmGuestLauncher& = delete;
     virtual ~HelmGuestLauncher() = default;
 
-    // A booting guest `guest` in `seat`.
-    [[nodiscard]] virtual auto launch(std::uint8_t guest, const HelmSeat& seat)
+    // A booting guest `guest` in `seat`, from the boot image, or from
+    // `image` (a helm guest image hull took by the image stream and
+    // verified, task 5b) when it is not empty.
+    [[nodiscard]] virtual auto launch(std::uint8_t guest, const HelmSeat& seat,
+                                      const std::filesystem::path& image)
         -> std::expected<std::unique_ptr<HelmGuestVm>, LaunchFailure> = 0;
 };
 
@@ -180,7 +184,8 @@ public:
           _tpm{std::move(tpm)},
           _serial_tty{serial_tty} {}
 
-    [[nodiscard]] auto launch(std::uint8_t guest, const HelmSeat& seat)
+    [[nodiscard]] auto launch(std::uint8_t guest, const HelmSeat& seat,
+                              const std::filesystem::path& image)
         -> std::expected<std::unique_ptr<HelmGuestVm>, LaunchFailure> override;
 
 private:
@@ -209,6 +214,9 @@ struct HelmSupervisorConfig {
     std::chrono::milliseconds heartbeat{std::chrono::seconds{5}};
     std::uint32_t misses{3};
     std::chrono::milliseconds heartbeat_grace{std::chrono::seconds{60}};
+    // The planned handover (task 5b): how long the active guest has to
+    // say it handed over before hull stops it anyway.
+    std::chrono::milliseconds handover_timeout{std::chrono::seconds{10}};
 };
 
 // What the agent acts on, in order.
@@ -231,6 +239,9 @@ struct HelmSupervisorStats {
     std::uint64_t fenced{0};
     std::uint64_t heartbeat_fences{0};  // fenced for missed heartbeats
     std::uint64_t groups_applied{0};
+    std::uint64_t images_staged{0};      // helm guest images taken by the image stream
+    std::uint64_t handovers{0};          // active guests stopped for a planned handover
+    std::uint64_t handover_timeouts{0};  // of those, stopped without their word
 };
 
 class HelmSupervisor final : public HelmGroupHandler {
@@ -293,12 +304,40 @@ public:
 
     // HELM_GROUP (Requirement 10.4, 10.6; MailboxClient has verified the
     // record): `stale_sequence` for a version not above the last applied,
-    // `insufficient_resources` for more guests than hull.conf has seats,
-    // `unsupported` for a standby image other than the boot image or a
-    // handover, which need the image streamed from the active guest
-    // (planned handover, not built yet); otherwise the group is resized
-    // and `ok`.
+    // `insufficient_resources` for more guests than hull.conf has seats;
+    // otherwise the group is resized, its standby image recorded, and
+    // `ok`. The rest follows in poll() (design "Planned handover"):
+    //   - A standby image hull does not hold is wanted_image() until the
+    //     agent stages it (the image stream, stage_image()); meanwhile
+    //     standbys keep the image they have.
+    //   - Once it is held, standbys on any other image are stopped and
+    //     started again on it (a standby holds nothing, so this costs only
+    //     its boot).
+    //   - With the handover flag, once a standby on it is up and the
+    //     active guest is on another image, hull asks the active guest to
+    //     hand over (handover_asked()); on its HELM_HANDOVER, or after
+    //     handover_timeout without it, the active guest is fenced and the
+    //     standby on the new image is promoted (change `handover`). From
+    //     then on the group restarts on the new image too.
+    // A group naming the image the active guest runs (or none) needs no
+    // stream; one naming the boot image again rolls a handover back the
+    // same way.
     [[nodiscard]] auto apply_group(const proto::HelmGroup& group) -> helm::mailbox::Status override;
+    // HELM_HANDOVER: the active guest handed over to a standby on `image`.
+    // `ok` if that handover is waiting (the guest is fenced at the next
+    // poll, not here: the agent is still answering it), else `conflict`.
+    [[nodiscard]] auto handover_ready(const proto::ImageDigest& image)
+        -> helm::mailbox::Status override;
+
+    // The standby image the group wants and hull does not hold yet, for
+    // the agent to ask the active guest for.
+    [[nodiscard]] auto wanted_image() const -> std::optional<proto::ImageDigest>;
+    // A verified helm guest image at `path` (the image stream's receiver
+    // checked it under the helm image keys): standbys may boot it.
+    auto stage_image(const proto::ImageDigest& image, std::filesystem::path path) -> void;
+    // The image of the standby the active guest has been asked to hand
+    // over to, while that handover waits.
+    [[nodiscard]] auto handover_asked() const -> std::optional<proto::ImageDigest>;
 
     // The active guest relayed something the controller signed.
     auto note_controller_signed() noexcept -> void { _signed = true; }
@@ -322,12 +361,20 @@ private:
         std::vector<const HelmFunction*> held;  // attached functions
         std::uint32_t restarts{0};              // earlier guests in this seat
         bool used{false};                       // the seat has had a guest
+        proto::ImageDigest image{};             // what it booted
     };
 
     auto reap(std::uint8_t guest, Guest& g) -> void;
     auto promote(std::uint8_t guest, Guest& g) -> bool;
     auto fill() -> bool;
+    auto step_handover() -> bool;
     [[nodiscard]] auto running() const noexcept -> std::size_t;
+    // The image a new guest boots: the active guest's (the boot image
+    // until a handover) when none runs, else the group's standby image
+    // once held.
+    [[nodiscard]] auto next_image() const -> proto::ImageDigest;
+    [[nodiscard]] auto holds(const proto::ImageDigest& image) const -> bool;
+    [[nodiscard]] auto group_image() const -> proto::ImageDigest;
 
     HelmSupervisorConfig _config;
     HelmGuestLauncher* _launcher;
@@ -340,6 +387,16 @@ private:
     bool _signed{false};
     bool _stopped{false};
     std::uint64_t _group_version{0};
+    // The planned handover (task 5b). Staged images by digest (the boot
+    // image is the launcher's own); the group's standby image (zero: the
+    // active guest's); the image the group restarts on; and a handover
+    // waiting for its standby, then for the active guest's word.
+    std::map<proto::ImageDigest, std::filesystem::path> _staged;
+    proto::ImageDigest _standby_image{};
+    proto::ImageDigest _active_image{};
+    bool _handover{false};
+    std::optional<Clock::time_point> _handover_asked;
+    bool _handover_ready{false};
     Clock::time_point _heard{};  // the last heartbeat, or the promotion plus grace
     std::optional<Clock::time_point> _retry_at;
     std::optional<LaunchFailure> _last_failure;

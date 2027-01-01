@@ -35,6 +35,7 @@
 
 #include "ed25519_test_support.hpp"
 #include "helm/mailbox.hpp"
+#include "helm/image_stream.hpp"
 #include "helm/mailbox_frame.hpp"
 #include "helm/vsock_link.hpp"
 #include "hull/agent_handler.hpp"
@@ -42,6 +43,7 @@
 #include "hull/device_inventory.hpp"
 #include "hull/helm_supervisor.hpp"
 #include "hull/kvm_host.hpp"
+#include "hull/measured_boot.hpp"
 #include "hull/resource_allocator.hpp"
 #include "hull/sequence_tracker.hpp"
 #include "hull/signature_verifier.hpp"
@@ -109,9 +111,11 @@ class FakeGuests final : public ak::hull::HelmGuestLauncher {
 public:
     explicit FakeGuests(fs::path dir) : _dir{std::move(dir)} {}
     std::map<std::uint8_t, FakeGuest*> live;
-    std::optional<LaunchFailure> fail;  // every launch fails so while set
-    auto launch(std::uint8_t guest, const HelmSeat& /*seat*/)
+    std::optional<LaunchFailure> fail;        // every launch fails so while set
+    std::map<std::uint8_t, fs::path> images;  // each seat's latest image (empty: boot)
+    auto launch(std::uint8_t guest, const HelmSeat& /*seat*/, const fs::path& image)
         -> std::expected<std::unique_ptr<HelmGuestVm>, LaunchFailure> override {
+        images[guest] = image;
         if (fail) {
             return std::unexpected(*fail);
         }
@@ -168,7 +172,10 @@ auto measured(bool reported) -> ak::proto::ImageDigest {
 }
 
 struct Harness {
-    explicit Harness(bool report_group = false)
+    // `image_keys`: the host takes streamed helm guest images (task 5b)
+    // into dir/images, verified under them.
+    explicit Harness(bool report_group = false,
+                     const ak::hull::SignatureVerifier* image_keys = nullptr)
         : guests{dir.path},
           helm{{.seats = {{.cpus = {0}, .memory_mib = 1024}, {.cpus = {1}, .memory_mib = 1024}},
                 .functions = {},
@@ -190,7 +197,9 @@ struct Harness {
                 .board_sidebands = {board_socket},
                 .log = [this](const std::string& line) { log.push_back(line); },
                 .boot_epoch = {},
-                .provisioned = {}},
+                .provisioned = {},
+                .image_dir = image_keys != nullptr ? image_dir() : fs::path{},
+                .image_keys = image_keys},
                helm,
                tenants,
                handler,
@@ -202,6 +211,10 @@ struct Harness {
     auto operator=(Harness&&) -> Harness& = delete;
     ~Harness() { ::close(board_listener); }
 
+    [[nodiscard]] auto image_dir() const -> fs::path {
+        fs::create_directories(dir.path / "images");
+        return dir.path / "images";
+    }
     [[nodiscard]] auto port(std::uint8_t guest, std::uint32_t p) const -> std::string {
         return (dir.path / ("vm-" + std::to_string(guest) + ".vsock")).string() + "_" +
                std::to_string(p);
@@ -697,7 +710,9 @@ BOOST_AUTO_TEST_CASE(the_host_adopts_the_guest_with_the_frames_epoch,
                   .board_sidebands = {},
                   .log = {},
                   .boot_epoch = boot_epoch,
-                  .provisioned = told},
+                  .provisioned = told,
+                  .image_dir = {},
+                  .image_keys = nullptr},
                  h.helm,
                  h.tenants,
                  h.handler,
@@ -844,4 +859,132 @@ BOOST_AUTO_TEST_CASE(an_unreportable_group_sends_nothing,
     h.host.step();
     BOOST_TEST(group_statuses(h.drain_events(**guest, 1)).empty());
     BOOST_TEST(h.host.stats().group_statuses == 0U);
+}
+
+// ---- The planned handover (task 5b, design "Planned handover") -----------
+
+namespace {
+
+constexpr ak::hull::KeyId image_key_id = 9;
+
+auto image_keys() -> ak::hull::SignatureVerifier {
+    const std::array k{ak::test::controller_key(image_key_id, ak::test::rfc_test1_public)};
+    return std::move(ak::hull::SignatureVerifier::create(k).value());
+}
+
+struct StreamedImage {
+    std::vector<std::byte> descriptor;
+    std::vector<std::byte> image;
+    ak::proto::ImageDigest digest{};
+};
+
+auto streamed_image() -> StreamedImage {
+    StreamedImage s;
+    for (int i = 0; i < 3000; ++i) {
+        s.image.push_back(static_cast<std::byte>(i * 5));
+    }
+    ak::proto::HostImage h;
+    h.key_id = image_key_id;
+    h.image_version = 2;
+    h.size = s.image.size();
+    h.kind = ak::proto::HostImageKind::helm_guest;
+    h.digest = ak::hull::sha256(s.image).value();
+    s.digest = h.digest;
+    s.descriptor = ak::proto::encode_host_image(h).value();
+    const ak::test::TestSigner signer{ak::test::rfc_test1_secret};
+    ak::proto::set_host_image_signature(
+        s.descriptor, signer.sign(ak::proto::host_image_signed_bytes(s.descriptor)));
+    return s;
+}
+
+auto asks(const std::vector<mb::Body>& events) -> std::vector<mb::HandoverAsked> {
+    std::vector<mb::HandoverAsked> out;
+    for (const auto& e : events) {
+        if (const auto* a = std::get_if<mb::HandoverAsked>(&e)) {
+            out.push_back(*a);
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_handover_streams_the_image_then_moves_the_mailbox,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    const auto keys = image_keys();
+    Harness h{true, &keys};
+    h.promote_first();
+    auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(guest.has_value());
+    h.host.step();
+    (void)h.drain_events(**guest, 1);
+
+    // The controller's group, as MailboxClient would apply it once verified.
+    const auto img = streamed_image();
+    BOOST_REQUIRE((h.helm.apply_group({.key_id = 1,
+                                       .server_id = this_server,
+                                       .group_version = 2,
+                                       .guests = 2,
+                                       .flags = ak::proto::helm_group_handover,
+                                       .standby_image = img.digest,
+                                       .signature = {}}) == mb::Status::ok));
+    h.host.step();
+    auto asked = asks(h.drain_events(**guest, 1));
+    BOOST_REQUIRE(asked.size() == 1U);
+    BOOST_TEST((asked[0].op == mb::HandoverAsk::send_image));
+    BOOST_TEST((asked[0].image == img.digest));
+    BOOST_TEST(h.host.stats().images_asked == 1U);
+
+    // helm streams it on the image port.
+    auto stream = VsockLink::connect_unix(h.port(1, ak::helm::image_stream::vsock_port));
+    BOOST_REQUIRE(stream.has_value());
+    ak::helm::image_stream::Sender sender{std::move(*stream), img.descriptor, img.image};
+    for (int i = 0; i < 200 && h.helm.wanted_image(); ++i) {
+        (void)sender.pump();
+        h.host.step();
+    }
+    BOOST_TEST_REQUIRE(!h.helm.wanted_image().has_value());
+    BOOST_TEST(h.host.stats().images_staged == 1U);
+    // The standby now boots the streamed image.
+    h.host.step();
+    BOOST_REQUIRE(h.guests.live.contains(2));
+    BOOST_TEST(h.guests.images.at(2) ==
+               h.image_dir() / (ak::proto::digest_hex(img.digest) + ".raw"));
+    h.guests.live.at(2)->up = true;
+    h.host.step();
+    asked = asks(h.drain_events(**guest, 1));
+    BOOST_REQUIRE(asked.size() == 1U);
+    BOOST_TEST((asked[0].op == mb::HandoverAsk::hand_over));
+    BOOST_TEST(h.host.stats().handovers_asked == 1U);
+
+    // helm's word: HELM_HANDOVER, unsigned, naming the image.
+    const auto body = mb::encode_body(mb::HelmHandover{.image = img.digest});
+    const std::array<std::byte, mb::signature_size> unsigned_sig{};
+    const auto slot = mb::encode({.type = mb::Type::helm_handover,
+                                  .seq = 5,
+                                  .body_len = static_cast<std::uint16_t>(body.size()),
+                                  .key_id = mb::no_key_id,
+                                  .server_id = this_server},
+                                 body, unsigned_sig);
+    BOOST_REQUIRE(slot.has_value());
+    Harness::send(**guest,
+                  {.kind = frame::FrameKind::command, .epoch = 1, .doorbell = 7, .slot = *slot});
+    std::optional<mb::Response> answer;
+    for (int i = 0; i < 50 && !answer; ++i) {
+        h.host.step();
+        for (const auto& f : Harness::frames(**guest)) {
+            if (f.kind == frame::FrameKind::response) {
+                answer =
+                    std::get<mb::Response>(mb::decode_body(mb::decode(f.slot).value()).value());
+            }
+        }
+    }
+    BOOST_REQUIRE(answer.has_value());
+    BOOST_TEST((answer->status == mb::Status::ok));
+    // The next pass fences guest 1 and promotes the standby on the new image.
+    h.host.step();
+    BOOST_TEST((h.helm.active() == std::optional<std::uint8_t>{2}));
+    BOOST_TEST(h.helm.stats().handovers == 1U);
+    BOOST_TEST(h.host.epoch() == 2U);
+    BOOST_TEST(std::ranges::count(h.log, "helm guest 2 active, mailbox epoch 2") == 1);
 }

@@ -41,6 +41,14 @@
 //     restarts) goes to helm as a helm_group_status body in
 //     HELM_GROUP_STATUS pieces after each connection and whenever it
 //     changes, for helm to report (Requirement 10.8).
+//   - The planned handover (Requirement 10.6, design "Planned handover"):
+//     while the supervisor wants a standby image it does not hold, the
+//     active guest is asked for it (HANDOVER_ASKED send_image) and its
+//     image port (helm/image_stream.hpp) is listened on; an image that
+//     arrives whole and verifies is staged with the supervisor. While a
+//     handover waits, the active guest is asked to hand over
+//     (HANDOVER_ASKED hand_over); its HELM_HANDOVER goes to the
+//     supervisor. Each is asked once per connection.
 //   - With storage VMs (set_storage_vms), they are stepped before the
 //     tenants, so a tenant's storage function finds its storage VM's
 //     latest state, and their sidebands follow promotion like the boards'
@@ -77,6 +85,7 @@
 #include "helm/vsock_link.hpp"
 #include "hull/drive_notes.hpp"
 #include "hull/ethernet_transport.hpp"
+#include "hull/helm_image_receiver.hpp"
 #include "hull/mailbox_client.hpp"
 #include "hull/sequence_tracker.hpp"
 #include "hull/sideband_relay.hpp"
@@ -110,6 +119,12 @@ struct KvmHostConfig {
     // agent_restarted. Unset: the promotion's epoch and no event.
     std::optional<std::uint64_t> boot_epoch;
     std::optional<helm::mailbox::Provisioned> provisioned;
+    // The planned handover (task 5b): where helm guest images taken by the
+    // image stream go (a directory the helm VMMs may read), and the helm
+    // image keys they must verify under. Either unset: a standby image
+    // hull does not hold is never asked for.
+    std::filesystem::path image_dir;
+    const SignatureVerifier* image_keys{nullptr};
 };
 
 struct KvmHostStats {
@@ -124,6 +139,10 @@ struct KvmHostStats {
     std::uint64_t storage_vm_restarts{0};  // exits, fences and planned restarts
     std::uint64_t service_vm_restarts{0};  // exits, fences and stops
     std::uint64_t group_statuses{0};       // helm_group_status bodies sent to helm
+    std::uint64_t images_asked{0};         // HANDOVER_ASKED send_image
+    std::uint64_t images_staged{0};        // images the stream delivered and that verified
+    std::uint64_t image_failures{0};       // streams that ended short or did not verify
+    std::uint64_t handovers_asked{0};      // HANDOVER_ASKED hand_over
 };
 
 class KvmHost {
@@ -189,6 +208,7 @@ private:
     auto service_mailbox() -> void;
     auto send_events() -> void;
     auto send_group_status() -> void;
+    auto step_images() -> void;
     auto note_launches() -> void;
 
     KvmHostConfig _config;
@@ -220,6 +240,14 @@ private:
     // The helm_group_status body the active guest's connection was last
     // sent; empty until this connection has been sent one.
     std::vector<std::byte> _group_status_sent;
+    // The planned handover (task 5b): the active guest's vsock socket, the
+    // image port's listener and the stream on it while an image is wanted,
+    // and what this connection has been asked already.
+    std::filesystem::path _active_vsock;
+    std::unique_ptr<helm::VsockListener> _image_listener;
+    std::unique_ptr<HelmImageReceiver> _image_receiver;
+    std::optional<proto::ImageDigest> _asked_image;
+    std::optional<proto::ImageDigest> _asked_handover;
     // What the log has said of the group's launches, so a seat retrying
     // every second logs each new kind of failure once.
     std::uint64_t _launches_noted{0};

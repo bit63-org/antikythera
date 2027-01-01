@@ -519,6 +519,18 @@ struct DaemonConfig {
     std::array<BootImageKeeper*, proto::max_service_vms> service_vm_images{};
     RelayedBootControl* disk_boot{nullptr};
     std::chrono::seconds card_fetch_timeout{300};
+    // The planned handover on kvm (helm-kvm-guests task 5b, design
+    // "Planned handover"). hull asks for a helm guest image by digest:
+    // when it is helm_guest_images' assignment, stream_helm_image gets
+    // that assignment's descriptor, to fetch the image and send it on
+    // hull's image port (helm/image_stream.hpp) off the daemon's thread.
+    // hull asks to hand over: before_handover runs (flush the controller
+    // link and the sealed store, as before a power-off), then
+    // HELM_HANDOVER goes to hull, which stops this guest. Either null:
+    // that ask is counted and ignored (hull stops the guest after its
+    // handover timeout anyway).
+    std::function<void(std::vector<std::byte> descriptor)> stream_helm_image;
+    std::function<void()> before_handover;
     // The card's health (bluefield2-control-card task 8): with
     // card_status, helm reports card_status (kind 40) on change and once
     // a minute; its slots default to card_updater's. card_watchdog is
@@ -656,6 +668,12 @@ struct DaemonStats {
     // kvm's helm disk (task 5b).
     std::uint64_t helm_disk_images{0};          // a pair written, re-armed, or already running
     std::uint64_t helm_disk_images_refused{0};  // refused by a keeper or the updater
+    // The planned handover (kvm, task 5b): images hull asked for that
+    // were streamed or unknown, and HELM_HANDOVER answers.
+    std::uint64_t helm_images_streamed{0};
+    std::uint64_t helm_images_unknown{0};
+    std::uint64_t handovers{0};
+    std::uint64_t handovers_refused{0};
     std::uint64_t helm_disk_promotions{0};
     std::uint64_t helm_disk_promotions_refused{0};
     std::uint64_t helm_disk_unread{0};   // hull's entries did not boot the updater
@@ -1210,6 +1228,7 @@ private:
     auto on_disk_boot(mailbox::Status status,
                       const std::optional<mailbox::HelmDiskBootState>& state, bool read) -> void;
     auto apply_helm_disk() -> void;
+    auto on_handover_asked(const mailbox::HandoverAsked& ask) -> void;
     // A host_firmware_apply record: verified, sequenced, staged, reported.
     auto apply_host_firmware(const proto::HostFirmwareApply& order,
                              std::span<const std::byte> frame) -> proto::CommandStatus;

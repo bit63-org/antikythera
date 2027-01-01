@@ -227,7 +227,43 @@ BOOST_AUTO_TEST_CASE(helm_drives_the_role_over_the_sideband) {
     BOOST_TEST_REQUIRE(s.has_value(), (s ? "" : s.error()));
     BOOST_TEST(((*s)->role().volumes() == std::vector<std::uint64_t>{volume}));
     BOOST_TEST_REQUIRE((*s)->unassigned_drives().size() == 1U);
-    BOOST_TEST((*s)->unassigned_drives().front().starts_with("Blank ("));
+    // A malloc bdev takes no NVMe admin commands, so it cannot say it is
+    // erased: held (task 6d).
+    BOOST_TEST((*s)->unassigned_drives().front() == "Blank (no volume store; no admin queue)");
+    BOOST_TEST((*s)->formatted_drives().empty());
+}
+
+// Task 6d: what a drive's Sanitize Status log says decides whether a
+// found drive with no store is formatted.
+BOOST_AUTO_TEST_CASE(only_a_drive_that_says_it_is_erased_is_formatted) {
+    using Status = std::expected<ak::oar::blk::SanitizeStatus, sb::DriveAdminFailure>;
+    const ak::oar::blk::SanitizeStatus erased{.progress = 0xFFFF,
+                                              .state = ak::oar::blk::SanitizeState::never,
+                                              .global_data_erased = true,
+                                              .command_dw10 = 0};
+    auto v = sb::erased_verdict(Status{erased});
+    BOOST_TEST(v.erased);
+    BOOST_TEST(v.why == "erased");
+    auto after = erased;
+    after.state = ak::oar::blk::SanitizeState::succeeded;  // metal's wipe
+    BOOST_TEST(sb::erased_verdict(Status{after}).erased);
+
+    auto written = erased;
+    written.global_data_erased = false;
+    v = sb::erased_verdict(Status{written});
+    BOOST_TEST(!v.erased);
+    BOOST_TEST(v.why == "holds data");
+    auto running = erased;
+    running.state = ak::oar::blk::SanitizeState::in_progress;
+    BOOST_TEST(!sb::erased_verdict(Status{running}).erased);
+    v = sb::erased_verdict(Status{
+        std::unexpect, sb::DriveAdminFailure{.kind = sb::DriveAdminFailure::Kind::command_failed}});
+    BOOST_TEST(!v.erased);
+    BOOST_TEST(v.why == "no sanitize status log");
+    v = sb::erased_verdict(
+        Status{std::unexpect, sb::DriveAdminFailure{.kind = sb::DriveAdminFailure::Kind::removed}});
+    BOOST_TEST(!v.erased);
+    BOOST_TEST(v.why == "sanitize status unreadable");
 }
 
 // ak.format_blank (harbor's latency comparison): a found drive with no
@@ -244,7 +280,8 @@ BOOST_AUTO_TEST_CASE(format_blank_gives_a_blank_drive_a_store) {
         auto s = sb::StorageVmService::start(std::move(c), app_thread());
         BOOST_TEST_REQUIRE(s.has_value(), (s ? "" : s.error()));
         BOOST_TEST((*s)->unassigned_drives().empty());
-        BOOST_TEST(((*s)->formatted_drives() == std::vector<std::string>{"Fresh"}));
+        BOOST_TEST(
+            ((*s)->formatted_drives() == std::vector<std::string>{"Fresh (ak.format_blank)"}));
         BOOST_TEST((*s)->store_count() == 1U);
         BOOST_TEST(((*s)->role().create_volume({.volume_id = volume + 1,
                                                 .owner_vm = owner,

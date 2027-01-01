@@ -14,8 +14,9 @@
 //             sanitizing it; a drive that should hold a store and does not
 //             is an error, never silently formatted), loads the store
 //             on each drive it was told it found (a found drive with no
-//             store is left alone and listed in unassigned_drives(), or
-//             with format_blank gets a new one if it has none), then
+//             store is left alone and listed in unassigned_drives() unless
+//             the drive says it holds no data, or format_blank is set, when
+//             it gets a new one: task 6d), then
 //             makes the endpoints and the StorageRole over them.
 //   serve()   helm's sideband: accepts stream connections on a listening
 //             socket (vsock port storage_vm_sideband_port in the storage
@@ -46,6 +47,8 @@
 #include "helm/oar_link.hpp"
 #include "helm/role_enrollment.hpp"
 #include "tls/role_identity.hpp"
+#include "oar/blk/drive_health.hpp"
+#include "oar/blk/spdk/drive_admin.hpp"
 #include "oar/blk/spdk/storage_role.hpp"
 #include "oar/blk/spdk/storage_transport.hpp"
 #include "oar/blk/spdk/storage_vm_endpoints.hpp"
@@ -60,12 +63,15 @@ struct StorageVmServiceConfig {
     std::uint16_t queue_cap{default_queue_cap};
     std::vector<std::string> drives;         // bdevs holding a volume store
     std::vector<std::string> format_drives;  // bdevs to make a new store on
-    // Bdevs the storage VM found on its own (ak-storage-vm --boot): each
-    // store is loaded; a drive without one is left as it is, unassigned.
+    // Bdevs the storage VM found on its own (ak-storage-vm --boot), the
+    // drives hull gives it: each store is loaded. A drive without one
+    // (-EILSEQ: no ak-volumes blobstore) gets a new one only when its
+    // Sanitize Status log says no user data was written since it was made
+    // or last sanitized (task 6d); any other is left as it is, held.
     std::vector<std::string> found_drives;
-    // ak.format_blank (harbor and the bench): a found drive whose store
-    // will not load because it has none (-EILSEQ: no ak-volumes blobstore)
-    // gets a new one, as if the controller had assigned it.
+    // ak.format_blank (harbor and the bench, whose emulated drives keep no
+    // sanitize status): a found drive with no store gets one without that
+    // check.
     bool format_blank{false};
     StorageVmEndpointsConfig endpoints{};
     helm::LinkConfig link{};
@@ -90,6 +96,19 @@ struct StorageVmServiceConfig {
     std::optional<std::uint8_t> ether_sideband{};
 };
 
+// Whether a found drive with no volume store may get one (task 6d): its
+// Sanitize Status log page says no user data has been written since it
+// was made or last sanitized (Global Data Erased) and no sanitize runs.
+// A drive that cannot say (no such log, as on QEMU's and SPDK's NVMe-oF
+// drives), or says otherwise, is not erased and keeps what is on it.
+struct Erased {
+    bool erased{false};
+    std::string why;  // for the log
+};
+
+[[nodiscard]] auto erased_verdict(const std::expected<SanitizeStatus, DriveAdminFailure>& status)
+    -> Erased;
+
 class StorageVmService {
 public:
     // What failed, for the log.
@@ -109,11 +128,11 @@ public:
     [[nodiscard]] auto role() -> StorageRole& { return *_role; }
     [[nodiscard]] auto endpoints() -> StorageVmEndpoints& { return *_endpoints; }
     [[nodiscard]] auto connections() const noexcept -> std::uint64_t { return _connections; }
-    // found_drives with no store, each with the load's error, for the log.
+    // found_drives held with no store, each with why, for the log.
     [[nodiscard]] auto unassigned_drives() const -> const std::vector<std::string>& {
         return _unassigned;
     }
-    // found_drives that format_blank gave a new store.
+    // found_drives given a new store, each with why, for the log.
     [[nodiscard]] auto formatted_drives() const -> const std::vector<std::string>& {
         return _formatted;
     }

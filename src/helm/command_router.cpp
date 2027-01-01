@@ -576,6 +576,46 @@ auto CommandRouter::on_disk_boot_response(mailbox::Status status,
     }
 }
 
+auto CommandRouter::iscsi_boot_step() -> bool {
+    if (_iscsi_boot.empty() || _iscsi_boot.front().posted) {
+        return false;
+    }
+    auto& front = _iscsi_boot.front();
+    const auto seq = post_helm_command(front.body);
+    if (!seq) {
+        on_iscsi_boot_response(mailbox::Status::internal_error);
+        return true;
+    }
+    front.posted = true;
+    _in_flight = InFlight{.seq = *seq,
+                          .body = mailbox::IScsiBoot{.vm_id = front.body.vm_id,
+                                                     .volume_id = front.body.volume_id,
+                                                     .secret = {},
+                                                     .peer_secret = {}},
+                          .undo = {},
+                          .deadline = now() + _config.command_timeout,
+                          .standing_entry = std::nullopt,
+                          .steps = {}};
+    return true;
+}
+
+auto CommandRouter::on_iscsi_boot_response(mailbox::Status status) -> void {
+    if (_iscsi_boot.empty()) {
+        return;
+    }
+    auto& front = _iscsi_boot.front().body;
+    if (status == mailbox::Status::ok) {
+        ++_stats.iscsi_boots;
+    } else if (status == mailbox::Status::conflict) {
+        ++_stats.iscsi_not_boot;  // a data volume: the guest logs in itself
+    } else {
+        ++_stats.iscsi_boot_failures;
+    }
+    std::ranges::fill(front.secret, '\0');
+    std::ranges::fill(front.peer_secret, '\0');
+    _iscsi_boot.pop_front();
+}
+
 auto CommandRouter::pump() -> void {
     while (!_in_flight && !_waiting) {
         // A power order goes first: nothing queued behind it would
@@ -584,6 +624,11 @@ auto CommandRouter::pump() -> void {
             continue;
         }
         if (disk_boot_step()) {
+            continue;
+        }
+        // Right after the attachment it belongs to, so the VM boots as soon
+        // as it can.
+        if (iscsi_boot_step()) {
             continue;
         }
         // Before any command: what an adopted VM's command finds is
@@ -1839,6 +1884,19 @@ auto CommandRouter::commit(std::uint64_t seq, const mailbox::Body& body, const U
         if (undo.target) {
             update_storage_ports(av->vm_id);
         }
+        // An iSCSI attachment may be the VM's boot volume: hull decides,
+        // and its firmware needs the logins (storage-vm-nvme task 17d).
+        if (undo.target && undo.target->interface() == proto::GuestBlockInterface::iscsi &&
+            undo.target->secret().size() == mailbox::iscsi_boot_secret_size &&
+            undo.target->peer_secret().size() == mailbox::iscsi_boot_secret_size) {
+            mailbox::IScsiBoot boot{
+                .vm_id = av->vm_id, .volume_id = av->volume_id, .secret = {}, .peer_secret = {}};
+            std::ranges::copy(undo.target->secret(), boot.secret.begin());
+            std::ranges::copy(undo.target->peer_secret(), boot.peer_secret.begin());
+            _iscsi_boot.push_back({.body = boot, .posted = false});
+            std::ranges::fill(boot.secret, '\0');
+            std::ranges::fill(boot.peer_secret, '\0');
+        }
     } else if (const auto* xv = std::get_if<mailbox::DetachVolume>(&body)) {
         if (!release(function_id(xv->device), xv->vm_id, std::chrono::seconds{xv->timeout_s})) {
             ++_stats.inconsistencies;
@@ -2197,6 +2255,11 @@ auto CommandRouter::on_response(const mailbox::Message& msg) -> void {
             pump();
             return;
         }
+        if (rsp.command == mailbox::Type::iscsi_boot) {
+            on_iscsi_boot_response(rsp.status);
+            pump();
+            return;
+        }
         if (mailbox::is_helm_command(rsp.command)) {
             on_standing_response(std::move(done), rsp.status);
             pump();
@@ -2415,6 +2478,9 @@ auto CommandRouter::poll() -> void {
             pump();
         } else if (std::holds_alternative<mailbox::VmCensus>(done.body)) {
             on_census_response(mailbox::Status::timed_out, {});
+            pump();
+        } else if (std::holds_alternative<mailbox::IScsiBoot>(done.body)) {
+            on_iscsi_boot_response(mailbox::Status::timed_out);
             pump();
         } else {
             on_standing_response(std::move(done), mailbox::Status::timed_out);

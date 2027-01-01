@@ -71,6 +71,39 @@ public:
         const rlimit limit{.rlim_cur = bytes, .rlim_max = bytes};
         return ::prlimit(_process->pid(), RLIMIT_MEMLOCK, &limit, nullptr) == 0;
     }
+    [[nodiscard]] auto write_run_file(std::string_view name, std::span<const std::byte> bytes)
+        -> std::optional<std::filesystem::path> override {
+        if (name.empty() || name.find('/') != std::string_view::npos || name == "." ||
+            name == "..") {
+            return std::nullopt;
+        }
+        auto path = _dir / name;
+        // Replaced whole: a new file renamed over the old, so the VMM
+        // never reads half of one. 0400 and the VM's own: the settings
+        // can hold the guest's secrets.
+        auto part = _dir / (std::string{name} + ".part");
+        const int fd =
+            ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, S_IRUSR);
+        if (fd < 0) {
+            return std::nullopt;
+        }
+        bool ok = ::fchown(fd, _ids.uid, _ids.gid) == 0 || ::geteuid() != 0;
+        std::size_t done = 0;
+        while (ok && done < bytes.size()) {
+            const auto n = ::write(fd, bytes.data() + done, bytes.size() - done);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            ok = n > 0;
+            done += ok ? static_cast<std::size_t>(n) : 0;
+        }
+        ok = ::close(fd) == 0 && ok;
+        if (!ok || ::rename(part.c_str(), path.c_str()) != 0) {
+            (void)::unlink(part.c_str());
+            return std::nullopt;
+        }
+        return path;
+    }
     [[nodiscard]] auto api() -> VmmApi& override { return _api; }
     [[nodiscard]] auto grant_group(std::uint32_t group) -> bool override {
         if (!_vfio_dir.empty() && !own(group, _ids.uid, _ids.gid)) {

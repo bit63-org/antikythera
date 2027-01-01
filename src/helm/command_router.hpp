@@ -602,6 +602,10 @@ struct RouterStats {
     std::uint64_t vms_gone{0};           // not in the census: forgotten, its functions cleaned
     std::uint64_t censuses{0};           // VM_CENSUS rounds hull answered whole
     std::uint64_t census_failures{0};    // refused, malformed or timed out
+    // ISCSI_BOOT (storage-vm-nvme task 17d), after each iSCSI attachment:
+    std::uint64_t iscsi_boots{0};          // hull booted the VM from it
+    std::uint64_t iscsi_not_boot{0};       // conflict: not the VM's boot volume
+    std::uint64_t iscsi_boot_failures{0};  // refused otherwise, timed out or not posted
 };
 
 class CommandRouter {
@@ -946,6 +950,8 @@ private:
     auto on_census_response(mailbox::Status status, std::span<const std::byte> payload) -> void;
     auto end_census(const std::vector<mailbox::CensusVm>& running) -> void;
     auto on_disk_boot_response(mailbox::Status status, std::span<const std::byte> payload) -> void;
+    auto iscsi_boot_step() -> bool;
+    auto on_iscsi_boot_response(mailbox::Status status) -> void;
     auto on_cell_key_response(const InFlight& done, mailbox::Status status) -> void;
     auto queue_cell_keys() -> void;
     // The first envelope is dispatched: whatever has not started is left
@@ -1040,6 +1046,13 @@ private:
         bool posted{false};
     };
     std::deque<DiskBootRequest> _disk_boot;
+    // The logins of each new iSCSI attachment, for hull to boot its VM
+    // from if it is the boot volume; wiped once sent.
+    struct IScsiBootRequest {
+        mailbox::IScsiBoot body;
+        bool posted{false};
+    };
+    std::deque<IScsiBootRequest> _iscsi_boot;
 
     RouterStats _stats;
 };

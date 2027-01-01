@@ -94,7 +94,7 @@ auto host_nqn(std::uint64_t vm_id) -> std::string {
 }
 
 auto initiator_name(std::uint64_t vm_id) -> std::string {
-    return std::format("iqn.2026-12.org.bit63.kythira:vm-{:016x}", vm_id);
+    return proto::storage_initiator_name(vm_id);
 }
 
 auto dhchap_secret(std::span<const std::byte> key) -> std::string {

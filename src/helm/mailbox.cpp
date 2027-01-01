@@ -86,6 +86,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::service_vm:
         case Type::helm_disk_boot:
         case Type::vm_census:
+        case Type::iscsi_boot:
         case Type::response:
         case Type::vm_exited:
         case Type::device_released:
@@ -661,6 +662,37 @@ auto decode_vm_census(const Message& msg) noexcept -> std::expected<VmCensus, Bo
     return VmCensus{.from_vm = *r->le64()};
 }
 
+// A CHAP secret as helm draws it: every byte one of [A-Za-z0-9].
+auto read_iscsi_secret(wire::Reader& r, std::array<char, iscsi_boot_secret_size>& out) noexcept
+    -> bool {
+    const auto alnum = [](unsigned char b) {
+        return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z');
+    };
+    for (auto& c : out) {
+        const auto b = static_cast<unsigned char>(*r.u8());
+        if (!alnum(b)) {
+            return false;
+        }
+        c = static_cast<char>(b);
+    }
+    return true;
+}
+
+auto decode_iscsi_boot(const Message& msg) noexcept -> std::expected<IScsiBoot, BodyError> {
+    auto r = check_shape(msg, Type::iscsi_boot, iscsi_boot_body_len);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    IScsiBoot out;
+    out.vm_id = *r->le64();
+    out.volume_id = *r->le64();
+    if (out.vm_id == 0 || out.volume_id == 0 || !read_iscsi_secret(*r, out.secret) ||
+        !read_iscsi_secret(*r, out.peer_secret)) {
+        return invalid();
+    }
+    return out;
+}
+
 auto decode_service_vm(const Message& msg) noexcept -> std::expected<ServiceVmCommand, BodyError> {
     auto r = check_shape(msg, Type::service_vm, service_vm_body_len);
     if (!r) {
@@ -801,7 +833,7 @@ auto is_command(Type t) noexcept -> bool {
 auto is_helm_command(Type t) noexcept -> bool {
     return t == Type::standing_chunk || t == Type::standing_start || t == Type::cell_key_chunk ||
            t == Type::host_power || t == Type::helm_group || t == Type::helm_disk_boot ||
-           t == Type::vm_census;
+           t == Type::vm_census || t == Type::iscsi_boot;
 }
 
 auto to_string(DecodeError e) noexcept -> const char* {
@@ -1033,6 +1065,8 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
             return to_body(decode_helm_disk_boot(msg));
         case Type::vm_census:
             return to_body(decode_vm_census(msg));
+        case Type::iscsi_boot:
+            return to_body(decode_iscsi_boot(msg));
         case Type::service_vm:
             return to_body(decode_service_vm(msg));
         case Type::drive_sanitized:
@@ -1090,6 +1124,7 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const HelmGroupRelay&) { return Type::helm_group; },
                           [](const HelmDiskBoot&) { return Type::helm_disk_boot; },
                           [](const VmCensus&) { return Type::vm_census; },
+                          [](const IScsiBoot&) { return Type::iscsi_boot; },
                           [](const ServiceVmCommand&) { return Type::service_vm; },
                           [](const DriveSanitized&) { return Type::drive_sanitized; },
                           [](const ServiceVmStateEvent&) { return Type::service_vm_state; },
@@ -1248,6 +1283,16 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                        }
                    },
                    [&](const VmCensus& b) { w.le64(b.from_vm); },
+                   [&](const IScsiBoot& b) {
+                       w.le64(b.vm_id);
+                       w.le64(b.volume_id);
+                       for (const char c : b.secret) {
+                           w.u8(static_cast<std::uint8_t>(c));
+                       }
+                       for (const char c : b.peer_secret) {
+                           w.u8(static_cast<std::uint8_t>(c));
+                       }
+                   },
                    [&](const ServiceVmCommand& b) {
                        w.u8(std::to_underlying(b.op));
                        w.u8(b.service);

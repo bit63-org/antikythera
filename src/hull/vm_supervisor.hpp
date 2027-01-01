@@ -212,6 +212,22 @@ public:
     [[nodiscard]] auto detach(std::uint64_t vm_id, const helm::mailbox::DeviceRef& ref,
                               std::uint16_t timeout_s, helm::mailbox::DetachPolicy policy)
         -> helm::mailbox::Status;
+    // ATTACH_VOLUME and DETACH_VOLUME at a target function (NVMe/TCP or
+    // iSCSI, storage-vm-nvme task 17): no device stands behind one, so
+    // nothing is plugged. An iSCSI attachment that is a created VM's first
+    // storage function, with a firmware payload, is its boot volume
+    // (task 17d): the VM boots only at iscsi_boot() for it, and the
+    // functions attached meanwhile are cold-plugged without booting it.
+    // Its detach before then leaves the VM without a boot volume again.
+    [[nodiscard]] auto attach_target(const helm::mailbox::AttachVolume& cmd)
+        -> helm::mailbox::Status;
+    [[nodiscard]] auto detach_target(const helm::mailbox::DetachVolume& cmd)
+        -> helm::mailbox::Status;
+    // ISCSI_BOOT (task 17d): the boot volume's logins. Writes the firmware's
+    // settings (proto/iscsi_boot.hpp) to the file the VM's fw_cfg device
+    // reads, then boots the VM, once its storage functions serve. conflict
+    // unless the VM is created and cmd.volume_id is its iSCSI boot volume.
+    [[nodiscard]] auto iscsi_boot(const helm::mailbox::IScsiBoot& cmd) -> helm::mailbox::Status;
     [[nodiscard]] auto list() const -> CommandOutcome;
     // Why the last create or attach answered internal_error (the step
     // and the VMM's reason), for the agent's log; take_failure() clears
@@ -332,6 +348,10 @@ private:
         // serving, to hot-add (running VM); and a boot waiting on them.
         std::vector<helm::mailbox::DeviceRef> awaiting;
         bool boot_waiting{false};
+        // Its fw_cfg file of iSCSI boot settings (a firmware payload only),
+        // and the iSCSI attachment it boots from, until it boots.
+        std::optional<std::filesystem::path> iscsi_boot_file{};
+        std::optional<std::uint64_t> iscsi_boot_volume{};
     };
 
     // Resets and releases every function `vm` held (DEVICE_RELEASED each),
@@ -346,6 +366,9 @@ private:
     [[nodiscard]] auto holder_of(const helm::mailbox::DeviceRef& ref) const -> const Vm*;
     // Whether every storage function `vm` holds is serving.
     [[nodiscard]] auto storage_serving(const Vm& vm) const -> bool;
+    // Boots a created VM now, or once its storage functions serve
+    // (boot_waiting). Errors: the VMM's refusal, for the caller's undo.
+    [[nodiscard]] auto boot_or_wait(Vm& vm) -> std::expected<void, VmmApiFailure>;
     [[nodiscard]] auto socket_of(const InventoryEntry& e) const -> std::filesystem::path;
     auto queue_event(helm::mailbox::Body event) -> void { _events.push_back(std::move(event)); }
 

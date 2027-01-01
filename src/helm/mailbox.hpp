@@ -125,6 +125,9 @@ enum class Type : std::uint16_t {
     // bluefield2-control-card task 12: the VMs hull runs, for a helm that
     // restarted in place (unsigned: it changes nothing).
     vm_census = 0x0064,
+    // storage-vm-nvme task 17d: the logins of a VM's iSCSI boot volume, for
+    // its firmware (unsigned: see IScsiBoot).
+    iscsi_boot = 0x0065,
 
     // Responses (host agent -> control plane).
     response = 0x0100,
@@ -830,6 +833,35 @@ struct VmCensusPage {
 [[nodiscard]] auto decode_vm_census_page(std::span<const std::byte> payload, std::uint64_t from_vm)
     -> std::expected<VmCensusPage, BodyError>;
 
+// ISCSI_BOOT: vm_id u64 | volume_id u64 | secret [16] | peer_secret [16]
+// (48 bytes; storage-vm-nvme task 17d, Requirement 14.4). helm's own
+// command, after the ATTACH_VOLUME that attached volume_id to vm_id as
+// iSCSI at a target function: the CHAP secret the guest logs in with and
+// the one the target answers mutual CHAP with, each 16 characters of
+// [A-Za-z0-9], as helm drew them (helm/target_credentials.hpp). Everything
+// else a login needs is fixed by the two IDs (proto/storage_target.hpp,
+// helm's initiator_name), so hull derives it. If that attachment was the
+// VM's first storage function and the VM has not booted, it is the boot
+// volume: hull hands the guest firmware its iSCSI settings
+// (proto/iscsi_boot.hpp) and boots the VM, answering ok. A VM that is
+// already running, or whose boot volume is another, is `conflict`, an
+// unknown VM `unknown_vm`; either way nothing changes.
+//
+// It needs no controller signature: it gives the guest only what helm
+// already decides, since helm draws the logins and tells the target
+// itself who may log in, and it can start no VM the controller did not
+// create and attach.
+inline constexpr std::size_t iscsi_boot_body_len = 48;
+inline constexpr std::size_t iscsi_boot_secret_size = 16;
+
+struct IScsiBoot {
+    std::uint64_t vm_id{0};
+    std::uint64_t volume_id{0};
+    std::array<char, iscsi_boot_secret_size> secret{};
+    std::array<char, iscsi_boot_secret_size> peer_secret{};
+    friend auto operator==(const IScsiBoot&, const IScsiBoot&) -> bool = default;
+};
+
 // ---- SERVICE_VM ------------------------------------------------------------
 //
 // A storage host's khold or S3 service VM (.kiro/specs/hull-host-agent/
@@ -1007,13 +1039,13 @@ template<std::size_t N>
 
 // ---- Any body -------------------------------------------------------------
 
-using Body =
-    std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice, CreateVolume,
-                 DeleteVolume, AttachVolume, DetachVolume, RewrapVolume, WithdrawDetach,
-                 CreateNetwork, DeleteNetwork, Response, VmExited, DeviceReleased, HostFault,
-                 ScrubDone, BootReleased, ConvertVolume, StandingChunk, StandingStart, CellKeyChunk,
-                 HostPowerRelay, HelmGroupRelay, HelmDiskBoot, VmCensus, ServiceVmCommand,
-                 DriveSanitized, ServiceVmStateEvent, Provisioned, DirectDriveEvent>;
+using Body = std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice,
+                          CreateVolume, DeleteVolume, AttachVolume, DetachVolume, RewrapVolume,
+                          WithdrawDetach, CreateNetwork, DeleteNetwork, Response, VmExited,
+                          DeviceReleased, HostFault, ScrubDone, BootReleased, ConvertVolume,
+                          StandingChunk, StandingStart, CellKeyChunk, HostPowerRelay,
+                          HelmGroupRelay, HelmDiskBoot, VmCensus, IScsiBoot, ServiceVmCommand,
+                          DriveSanitized, ServiceVmStateEvent, Provisioned, DirectDriveEvent>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

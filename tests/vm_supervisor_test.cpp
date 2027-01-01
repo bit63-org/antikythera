@@ -14,6 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <expected>
 #include <filesystem>
 #include <map>
@@ -22,6 +23,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -65,6 +67,7 @@ struct VmmLog {
     std::string config;
     bool killed{false};
     bool destroyed{false};
+    std::map<std::string, std::vector<std::byte>> run_files;  // the newest of each
 };
 
 class FakeApi final : public VmmApi {
@@ -184,6 +187,15 @@ public:
     }
     [[nodiscard]] auto uid() const noexcept -> uid_t override { return ::getuid(); }
     [[nodiscard]] auto gid() const noexcept -> gid_t override { return ::getgid(); }
+    auto write_run_file(std::string_view name, std::span<const std::byte> bytes)
+        -> std::optional<std::filesystem::path> override {
+        if (fail_run_files) {
+            return std::nullopt;
+        }
+        _log->run_files[std::string{name}].assign(bytes.begin(), bytes.end());
+        return std::filesystem::path{"/run/vm"} / name;
+    }
+    bool fail_run_files{false};
 
     auto exit_now(int wait_status) -> void {
         _status = wait_status;
@@ -651,6 +663,143 @@ BOOST_AUTO_TEST_CASE(a_kernel_payload_boots_on_the_first_function,
                                    "grant 12",
                                    "add ak-s4-blk-f0 /sys/bus/pci/devices/0000:04:00.0",
                                }));
+}
+
+// storage-vm-nvme task 17d: a firmware VM whose first volume is an iSCSI
+// attachment (a target function: nothing plugged) waits, created, for
+// helm's ISCSI_BOOT; hull then writes the firmware's fw_cfg file and
+// boots it. The file exists, empty, from vm.create on.
+namespace {
+
+constexpr std::uint64_t boot_volume = 0x51;
+constexpr mb::DeviceRef target_fn{.slot = 4, .type = mb::DeviceType::blk_fn, .function = 0x8000};
+
+auto iscsi_attach(std::uint64_t volume) -> mb::AttachVolume {
+    return {.volume_id = volume,
+            .vm_id = 1,
+            .device = target_fn,
+            .interface = mb::volume_interface_iscsi};
+}
+
+auto iscsi_boot(std::uint64_t volume) -> mb::IScsiBoot {
+    mb::IScsiBoot b{.vm_id = 1, .volume_id = volume, .secret = {}, .peer_secret = {}};
+    std::ranges::copy(std::string_view{"Abcdefgh12345678"}, b.secret.begin());
+    std::ranges::copy(std::string_view{"Zyxwvuts98765432"}, b.peer_secret.begin());
+    return b;
+}
+
+auto contains(const std::vector<std::byte>& bytes, std::string_view text) -> bool {
+    const std::string s{reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+    return s.find(text) != std::string::npos;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(an_iscsi_boot_volume_boots_with_its_logins,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    BOOST_TEST_REQUIRE(
+        (h.supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+    const auto& log = h.launcher.logs[1];
+    BOOST_TEST_REQUIRE(log.run_files.contains("iscsi-boot"));
+    BOOST_TEST(log.run_files.at("iscsi-boot").empty());
+    // The firmware reads the file through fw_cfg.
+    BOOST_TEST(
+        log.config.find(
+            R"("name":"opt/org.bit63.antikythera/iscsi-boot","file":"/run/vm/iscsi-boot")") !=
+        std::string::npos);
+    BOOST_TEST((h.supervisor.attach(1, Harness::nic) == mb::Status::ok));
+    BOOST_TEST((h.supervisor.attach_target(iscsi_attach(boot_volume)) == mb::Status::ok));
+    auto st = mb::decode_vm_status_payload(h.supervisor.status({.vm_id = 1}).payload).value();
+    BOOST_TEST((st.state == mb::VmRunState::created));
+    // A second iSCSI volume is a data volume: no boot for it.
+    BOOST_TEST((h.supervisor.attach_target(iscsi_attach(boot_volume + 1)) == mb::Status::ok));
+    BOOST_TEST((h.supervisor.iscsi_boot(iscsi_boot(boot_volume + 1)) == mb::Status::conflict));
+    BOOST_TEST((h.supervisor.iscsi_boot(iscsi_boot(boot_volume)) == mb::Status::ok));
+    st = mb::decode_vm_status_payload(h.supervisor.status({.vm_id = 1}).payload).value();
+    BOOST_TEST((st.state == mb::VmRunState::running));
+    BOOST_TEST(calls(h, 1).back() == "boot");
+    const auto& file = log.run_files.at("iscsi-boot");
+    BOOST_TEST_REQUIRE(file.size() > 20U);
+    BOOST_TEST(contains(file, "AKIB"));
+    BOOST_TEST(static_cast<unsigned>(file[5]) == 1U);  // mutual CHAP
+    BOOST_TEST(static_cast<unsigned>(file[6]) == 3260U % 256U);
+    BOOST_TEST(static_cast<unsigned>(file[8]) == 169U);
+    BOOST_TEST(static_cast<unsigned>(file[11]) == 252U);
+    BOOST_TEST(contains(file, "iqn.2026-12.org.bit63.kythira:vol-00000000000000051"));
+    BOOST_TEST(contains(file, "iqn.2026-12.org.bit63.kythira:vm-0000000000000001"));
+    BOOST_TEST(contains(file, "Abcdefgh12345678"));
+    BOOST_TEST(contains(file, "ak-storage-target"));
+    BOOST_TEST(contains(file, "Zyxwvuts98765432"));
+    // Once running there is nothing to boot.
+    BOOST_TEST((h.supervisor.iscsi_boot(iscsi_boot(boot_volume)) == mb::Status::conflict));
+}
+
+BOOST_AUTO_TEST_CASE(iscsi_boot_only_for_the_first_volume_of_a_firmware_vm,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    {
+        // A volume plugged first boots the VM; the iSCSI one is data.
+        Harness h;
+        BOOST_TEST_REQUIRE(
+            (h.supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+        BOOST_TEST((h.supervisor.attach(1, Harness::blk) == mb::Status::ok));
+        BOOST_TEST((h.supervisor.attach_target(iscsi_attach(boot_volume)) == mb::Status::ok));
+        BOOST_TEST((h.supervisor.iscsi_boot(iscsi_boot(boot_volume)) == mb::Status::conflict));
+        BOOST_TEST(h.launcher.logs[1].run_files.at("iscsi-boot").empty());
+    }
+    {
+        // A kernel payload has no firmware to read the settings.
+        Harness h{{.firmware = {}, .kernel = "/k", .cmdline = {}, .initramfs = "/i"}};
+        BOOST_TEST_REQUIRE(
+            (h.supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+        BOOST_TEST(!h.launcher.logs[1].run_files.contains("iscsi-boot"));
+        BOOST_TEST((h.supervisor.attach_target(iscsi_attach(boot_volume)) == mb::Status::ok));
+        BOOST_TEST((h.supervisor.iscsi_boot(iscsi_boot(boot_volume)) == mb::Status::conflict));
+    }
+    {
+        // Detached before its logins came: the VM waits for another.
+        Harness h;
+        BOOST_TEST_REQUIRE(
+            (h.supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+        BOOST_TEST((h.supervisor.attach_target(iscsi_attach(boot_volume)) == mb::Status::ok));
+        // The boot volume holds back a plugged volume's boot.
+        BOOST_TEST((h.supervisor.attach(1, Harness::blk) == mb::Status::ok));
+        auto st = mb::decode_vm_status_payload(h.supervisor.status({.vm_id = 1}).payload).value();
+        BOOST_TEST((st.state == mb::VmRunState::created));
+        BOOST_TEST(
+            (h.supervisor.detach_target({.volume_id = boot_volume,
+                                         .vm_id = 1,
+                                         .device = target_fn,
+                                         .timeout_s = 0,
+                                         .policy = mb::DetachPolicy::force}) == mb::Status::ok));
+        BOOST_TEST((h.supervisor.iscsi_boot(iscsi_boot(boot_volume)) == mb::Status::conflict));
+        BOOST_TEST((h.supervisor.iscsi_boot(iscsi_boot(0)) == mb::Status::conflict));
+        BOOST_TEST((h.supervisor.iscsi_boot(
+                        {.vm_id = 9, .volume_id = boot_volume, .secret = {}, .peer_secret = {}}) ==
+                    mb::Status::unknown_vm));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_failed_iscsi_boot_leaves_no_logins_behind,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    BOOST_TEST_REQUIRE(
+        (h.supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+    BOOST_TEST((h.supervisor.attach_target(iscsi_attach(boot_volume)) == mb::Status::ok));
+    h.launcher.live[1]->fake_api().fail_boot = true;
+    BOOST_TEST((h.supervisor.iscsi_boot(iscsi_boot(boot_volume)) == mb::Status::internal_error));
+    BOOST_TEST(h.launcher.logs[1].run_files.at("iscsi-boot").empty());
+    // helm's retry (a new ISCSI_BOOT) boots it.
+    h.launcher.live[1]->fake_api().fail_boot = false;
+    BOOST_TEST((h.supervisor.iscsi_boot(iscsi_boot(boot_volume)) == mb::Status::ok));
+    // Settings that cannot be written are not booted without.
+    Harness g;
+    BOOST_TEST_REQUIRE(
+        (g.supervisor.create({.vm_id = 1, .vcpus = 2, .memory_mib = 1024}) == mb::Status::ok));
+    BOOST_TEST((g.supervisor.attach_target(iscsi_attach(boot_volume)) == mb::Status::ok));
+    g.launcher.live[1]->fail_run_files = true;
+    BOOST_TEST((g.supervisor.iscsi_boot(iscsi_boot(boot_volume)) == mb::Status::internal_error));
+    BOOST_TEST(std::ranges::count(calls(g, 1), std::string{"boot"}) == 0);
 }
 
 BOOST_AUTO_TEST_CASE(attach_checks_vm_inventory_and_ownership,

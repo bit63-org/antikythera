@@ -221,6 +221,10 @@ card_args() {
     # card's init.conf names), on whichever card serves it.
     while read -r name; do
         if [[ "${vm}" == card ]] && on_card "${name}" || [[ "${vm}" == data && "${name}" == guest* ]]; then
+            # The card's end of the host port too, with --storage-vm: set
+            # against the host's end, it shows which side held a frame.
+            [[ "${vm}" == card && "${name}" == hostport ]] && storage_vm &&
+                printf '%s\n' -object "filter-dump,id=dump-${name},netdev=${name},file=${run}/card-${name}.pcap"
             printf '%s\n' -device "pcie-root-port,id=cf${i},chassis=$((64 + i)),slot=$((64 + i))" \
                 -netdev "stream,id=${name},server=on,addr.type=unix,addr.path=${run}/${name}.sock" \
                 -device "virtio-net-pci,netdev=${name},id=${name},bus=cf${i},disable-legacy=on,mac=$(mac "${i}" 0)"

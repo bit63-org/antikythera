@@ -329,7 +329,7 @@ cmd_prepare() {
     rm -rf "${run}/host-tpm"
     # Storage VM 1's drive: blank, so oar-blk formats it (the model's
     # blank-drives format).
-    rm -f "${run}/storage-drive.img" "${run}/storage.pcap" "${run}/hostport.pcap"
+    rm -f "${run}/storage-drive.img" "${run}/storage.pcap" "${run}/hostport.pcap" "${run}/card-hostport.pcap"
     [[ "${storage_vm}" == yes ]] && truncate -s 1G "${run}/storage-drive.img"
     install -m 0600 "${pki}/bmc.key" "${pki}/bmc.credentials" "${run}/"
     install -m 0644 "${pki}/bmc.crt" "${run}/"
@@ -1296,8 +1296,12 @@ host_wait() {
         console_since host | tr -d '\r' | grep -aE 'BdsDxe|HTTP|URI|Boot0|MAC:|Error' |
             tail -n 30 >&2 || true
         if [[ -f "${run}/hostport.pcap" ]]; then
-            log "host port (what crossed it, IPv4):"
+            log "host port, the host's end (IPv4):"
             python3 -I "${bf2}/ipv4_pcap.py" "${run}/hostport.pcap" 80 >&2 || true
+        fi
+        if [[ -f "${run}/card-hostport.pcap" ]]; then
+            log "host port, the card's end (IPv4):"
+            python3 -I "${bf2}/ipv4_pcap.py" "${run}/card-hostport.pcap" 80 >&2 || true
         fi
         log "card console (helm's mailbox and boot lines):"
         console_since card | tr -d '\r' | grep -aE 'mailbox|provision|boot function|http-boot' |

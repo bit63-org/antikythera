@@ -47,8 +47,12 @@
 # the host also has storage VM 1's two functions on its root bus, each
 # alone in its IOMMU group: a blank NVMe drive at 00:1a.0 (run/storage-
 # drive.img) and the storage network function at 00:1b.0, one more
-# host-side function of the card (run/storage.sock, the card's end
+# host-side function of the card (the card's end
 # pf0sv0), which oar-net bridges to the storage VLAN on its uplink p1.
+# Both ends of that link connect to harbor/bf2/link_relay.py (run/
+# storage-card.sock and run/storage-host.sock), which drops what a side
+# doesn't take: joined directly, the host's undrained function stalled
+# the card's QEMU.
 #
 # Usage: harbor/bf2/vm.sh RUN_DIR card|data|host start|stop|restart|cmdline
 #   RUN_DIR  written by `harbor/bluefield2.sh prepare` (its bf2.env)
@@ -233,7 +237,7 @@ card_args() {
     done < <(functions)
     if [[ "${vm}" == card ]] && storage_vm; then
         printf '%s\n' -device "pcie-root-port,id=cfsv,chassis=96,slot=96" \
-            -netdev "stream,id=storage,server=on,addr.type=unix,addr.path=${run}/storage.sock" \
+            -netdev "stream,id=storage,server=off,$(reconnect_opt),addr.type=unix,addr.path=${run}/storage-card.sock" \
             -device "virtio-net-pci,netdev=storage,id=storage,bus=cfsv,disable-legacy=on,mac=${storage_card_mac}"
     fi
 }
@@ -339,7 +343,7 @@ host_args() {
         printf '%s\n' -drive "file=${run}/storage-drive.img,format=raw,if=none,id=sv1d0" \
             -device "nvme,serial=akbf2svdrive0,drive=sv1d0,bus=pcie.0,addr=0x1a" \
             -object "filter-dump,id=dump-storage,netdev=storage,file=${run}/storage.pcap" \
-            -netdev "stream,id=storage,server=off,${reconnect},addr.type=unix,addr.path=${run}/storage.sock" \
+            -netdev "stream,id=storage,server=off,${reconnect},addr.type=unix,addr.path=${run}/storage-host.sock" \
             -device "virtio-net-pci,netdev=storage,id=storage,bus=pcie.0,addr=0x1b,disable-legacy=on,iommu_platform=on,ats=off,romfile=,mac=${storage_host_mac}"
     fi
 }

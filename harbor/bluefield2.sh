@@ -1360,13 +1360,12 @@ card_wait() {
 
 # Waits up to $1 seconds for hull-init to start on the host, resetting the
 # host through the BMC (a warm reset: the card stays up) each time its
-# firmware gives up with nothing to boot, at most $2 times. On a busy
-# harbor host the card's QEMU has stalled for minutes while the host's
-# firmware asked helm for its boot file (harbor runs 2-6 of the storage VM
-# case: QEMU and its QMP answered nothing, and everything went on once the
-# neighbours' jobs ended), and the firmware doesn't try again by itself.
-# helm keeps serving the image until hull's first mailbox frame, so a
-# second try finds it. Each reset is logged, so a pass says it needed one.
+# firmware gives up with nothing to boot, at most $2 times. The firmware
+# doesn't try again by itself, so one late answer from helm (the card's
+# QEMU stalled for minutes in harbor runs 2 to 6, until link_relay.py took
+# the storage link) would fail the case. helm keeps serving the image
+# until hull's first mailbox frame, so a second try finds it. Each reset
+# is logged, so a pass says it needed one.
 host_boot_retrying() {
     local timeout="$1" retries="$2" deadline seen=0 n
     deadline=$((SECONDS + timeout))
@@ -1561,6 +1560,13 @@ cmd_storage_vm() {
     [[ "${BF2_HOST_ACCEL}" == kvm ]] ||
         die "storage-vm: the storage VM and the tenant need nested KVM in the host (a KVM harbor host)"
     rm -f "${run}/storage.go" "${run}/storage.stop" "${run}/storage-net.log" "${run}/host.mark"
+    # The storage link's cable, before either VM starts (both reconnect
+    # to it): harbor/bf2/link_relay.py, which drops what the host's
+    # storage function doesn't take instead of stalling the card's QEMU.
+    stop_helper "${run}/storage-link.pid"
+    python3 -I "${bf2}/link_relay.py" --a "${run}/storage-card.sock" --b "${run}/storage-host.sock" \
+        --log "${run}/storage-link.log" >>"${run}/storage-link.stderr" 2>&1 &
+    printf '%s\n' "$!" >"${run}/storage-link.pid"
     # The fault agent, only to read the card's network counters when a
     # wait fails (card_counters).
     if [[ -z "${BF2_OOB_BRIDGE}" ]]; then
@@ -1706,6 +1712,7 @@ cmd_storage_vm() {
 cmd_down() {
     stop_helper "${run}/storage-net.pid"
     stop_helper "${run}/link-sampler.pid"
+    stop_helper "${run}/storage-link.pid"
     stop_helper "${run}/controller.pid"
     stop_helper "${run}/boot-layer.pid"
     if bmc_pid_running; then

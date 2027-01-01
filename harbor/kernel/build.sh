@@ -7,7 +7,7 @@
 # then checks the resolved .config with check-config.py.
 #
 # Usage: harbor/kernel/build.sh --src LINUX_TREE [--out DIR]
-#            [--variant hull|hull-packet|l1-debug|card|card-installer|host-installer|helm-guest|storage-vm]
+#            [--variant hull|hull-packet|hull-xdp|l1-debug|card|card-installer|host-installer|helm-guest|storage-vm]
 #            [--arch x86_64|arm64] [--initramfs CPIO] [--fragment FILE]... [--build]
 #            [-j N]
 #   --src      a Linux source tree (kernel.org tarball or Ubuntu's
@@ -17,6 +17,9 @@
 #   --variant  hull (strict, default) or hull-packet (hull plus IPv4 code
 #              and the mlx5 Ethernet driver, for the AF_PACKET mailbox on
 #              a card without virtio-net emulation; dpu-profiles task 3)
+#              or hull-xdp (hull-packet plus AF_XDP and the BPF syscall,
+#              for oar-net's XdpUplink on a kvm host whose NIC needs its
+#              kernel driver; helm-kvm-guests task 8)
 #              or l1-debug (hull plus IP, virtio
 #              disks and ext4, for booting harbor's L1 disk) or card (the
 #              BlueField card image's kernel, card.config plus
@@ -74,11 +77,13 @@ done
 [[ -n "${src}" ]] || die "--src LINUX_TREE is required"
 [[ -f "${src}/Makefile" && -d "${src}/scripts/kconfig" ]] || die "not a Linux source tree: ${src}"
 case "${variant}" in
-    hull | hull-packet | l1-debug)
+    hull | hull-packet | hull-xdp | l1-debug)
         [[ -f "${kernel_dir}/${arch}.config" ]] || die "no fragment for arch ${arch}"
         fragments=("${kernel_dir}/hull.config" "${kernel_dir}/${arch}.config")
         [[ "${variant}" == l1-debug ]] && fragments+=("${kernel_dir}/l1-debug.config")
-        [[ "${variant}" == hull-packet ]] && fragments+=("${kernel_dir}/hull-packet.config")
+        [[ "${variant}" == hull-packet || "${variant}" == hull-xdp ]] &&
+            fragments+=("${kernel_dir}/hull-packet.config")
+        [[ "${variant}" == hull-xdp ]] && fragments+=("${kernel_dir}/hull-xdp.config")
         ;;
     card | card-installer | host-installer | helm-guest)
         [[ -f "${kernel_dir}/card-${arch}.config" ]] || die "no card fragment for arch ${arch}"

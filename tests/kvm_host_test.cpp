@@ -48,6 +48,7 @@
 #include "hull/vm_supervisor.hpp"
 #include "hull/vmm_launcher.hpp"
 #include "proto/provisioning.hpp"
+#include "proto/report.hpp"
 #include "test_support.hpp"
 
 namespace fs = std::filesystem;
@@ -156,12 +157,22 @@ auto listen_seqpacket(const fs::path& path) -> int {
     return fd;
 }
 
+// The boot image's digest, when a test wants the group's state reported
+// (HelmGroupStatus needs a non-zero one).
+auto measured(bool reported) -> ak::proto::ImageDigest {
+    ak::proto::ImageDigest d{};
+    if (reported) {
+        d.fill(std::byte{0x11});
+    }
+    return d;
+}
+
 struct Harness {
-    Harness()
+    explicit Harness(bool report_group = false)
         : guests{dir.path},
           helm{{.seats = {{.cpus = {0}, .memory_mib = 1024}, {.cpus = {1}, .memory_mib = 1024}},
                 .functions = {},
-                .measured_image = {},
+                .measured_image = measured(report_group),
                 .retry = std::chrono::seconds{1}},
                guests},
           topo{ak::hull::CpuTopology::from_cores({{2, 3}}).value()},
@@ -215,6 +226,35 @@ struct Harness {
     }
     static auto send(VsockLink& link, const frame::Frame& f) -> void {
         BOOST_REQUIRE(link.send(frame::encode(f)));
+    }
+    // Acknowledges the hello and every event for `rounds` passes of the
+    // host (events go one at a time, each once the last is acknowledged)
+    // and returns the events in order.
+    auto drain_events(VsockLink& guest, std::uint32_t epoch, int rounds = 12)
+        -> std::vector<mb::Body> {
+        std::vector<mb::Body> events;
+        for (int round = 0; round < rounds; ++round) {
+            for (const auto& x : frames(guest)) {
+                if (x.kind == frame::FrameKind::hello) {
+                    send(guest, {.kind = frame::FrameKind::ack,
+                                 .epoch = epoch,
+                                 .doorbell = x.doorbell,
+                                 .acked = frame::FrameKind::hello});
+                }
+                if (x.kind != frame::FrameKind::event) {
+                    continue;
+                }
+                const auto msg = mb::decode(x.slot);
+                BOOST_REQUIRE(msg.has_value());
+                events.push_back(mb::decode_body(*msg).value());
+                send(guest, {.kind = frame::FrameKind::ack,
+                             .epoch = epoch,
+                             .doorbell = x.doorbell,
+                             .acked = frame::FrameKind::event});
+            }
+            host.step();
+        }
+        return events;
     }
 
     TempDir dir;
@@ -715,4 +755,93 @@ BOOST_AUTO_TEST_CASE(the_host_adopts_the_guest_with_the_frames_epoch,
     BOOST_TEST(std::ranges::count_if(second, [](const frame::Frame& x) {
                    return x.kind == frame::FrameKind::event;
                }) >= 1);
+}
+
+// ---- helm_group_status (task 5b, Requirement 10.8) ------------------------
+
+namespace {
+
+// The helm_group_status bodies in `events`, each put together from its
+// HELM_GROUP_STATUS pieces as helm does.
+auto group_statuses(const std::vector<mb::Body>& events)
+    -> std::vector<ak::proto::HelmGroupStatus> {
+    std::vector<ak::proto::HelmGroupStatus> out;
+    std::vector<std::byte> body;
+    for (const auto& e : events) {
+        const auto* c = std::get_if<mb::HelmGroupStatusChunk>(&e);
+        if (c == nullptr) {
+            continue;
+        }
+        if (c->offset == 0) {
+            body.clear();
+        }
+        BOOST_REQUIRE(c->offset == body.size());
+        const auto piece = c->chunk_bytes();
+        body.insert(body.end(), piece.begin(), piece.end());
+        if (body.size() == c->total) {
+            out.push_back(ak::proto::decode_helm_group_status_body(body).value());
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_group_state_goes_to_helm_after_connecting_and_on_change,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h{true};
+    h.promote_first();
+    auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(guest.has_value());
+    h.host.step();
+    auto events = h.drain_events(**guest, 1);
+    // agent_restarted first, then the group as it is.
+    BOOST_REQUIRE(!events.empty());
+    BOOST_TEST((std::get<mb::HostFault>(events[0]).code == mb::FaultCode::agent_restarted));
+    auto got = group_statuses(events);
+    BOOST_REQUIRE(got.size() == 1U);
+    BOOST_TEST(got[0].active == 1U);
+    BOOST_TEST(got[0].epoch == 1U);
+    BOOST_TEST((got[0].change == ak::proto::HelmGroupChange::boot));
+    BOOST_TEST((got[0].measured_image == measured(true)));
+    BOOST_REQUIRE(got[0].guests.size() == 1U);
+    BOOST_TEST((got[0].guests[0].state == ak::proto::HelmGuestState::active));
+    BOOST_TEST(h.host.stats().group_statuses == 1U);
+
+    // Nothing changed: nothing more is sent.
+    BOOST_TEST(group_statuses(h.drain_events(**guest, 1, 3)).empty());
+    BOOST_TEST(h.host.stats().group_statuses == 1U);
+
+    // A standby starting is a change: the group grows to two.
+    BOOST_REQUIRE(h.helm.resize(2));
+    h.host.step();
+    got = group_statuses(h.drain_events(**guest, 1));
+    BOOST_REQUIRE(!got.empty());
+    BOOST_REQUIRE(got.back().guests.size() == 2U);
+    BOOST_TEST((got.back().guests[1].state == ak::proto::HelmGuestState::starting));
+    h.guests.live.at(2)->up = true;
+    got = group_statuses(h.drain_events(**guest, 1));
+    BOOST_REQUIRE(!got.empty());
+    BOOST_TEST((got.back().guests[1].state == ak::proto::HelmGuestState::standby));
+
+    // helm reconnecting hears it again, unchanged as it is.
+    auto again = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(again.has_value());
+    h.host.step();
+    got = group_statuses(h.drain_events(**again, 1));
+    BOOST_REQUIRE(got.size() == 1U);
+    BOOST_TEST(got[0].guests.size() == 2U);
+}
+
+// No boot image digest means no reportable state: nothing is sent, and
+// nothing else changes (every earlier case runs so).
+BOOST_AUTO_TEST_CASE(an_unreportable_group_sends_nothing,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Harness h;
+    h.promote_first();
+    auto guest = VsockLink::connect_unix(h.port(1, ak::hull::helm_mailbox_vsock_port));
+    BOOST_REQUIRE(guest.has_value());
+    h.host.step();
+    BOOST_TEST(group_statuses(h.drain_events(**guest, 1)).empty());
+    BOOST_TEST(h.host.stats().group_statuses == 0U);
 }

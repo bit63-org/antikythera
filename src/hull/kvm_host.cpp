@@ -158,6 +158,7 @@ auto KvmHost::join_mailbox(std::unique_ptr<helm::VsockLink> link) -> void {
     _client.reset();
     _transport.reset();
     _link = std::move(link);
+    _group_status_sent.clear();  // a new connection hears the group's state again
     ++_stats.mailbox_connections;
     _transport = std::make_unique<EthernetTransport>(*_link, _epoch, _config.resend);
     _client = std::make_unique<MailboxClient>(*_transport, _config.server_id, *_verifier,
@@ -262,6 +263,24 @@ auto KvmHost::note_launches() -> void {
     }
 }
 
+auto KvmHost::send_group_status() -> void {
+    if (!_client) {
+        return;
+    }
+    auto body = proto::encode_helm_group_status_body(_helm->status(
+        _boards != nullptr ? _boards->status() : std::vector<proto::SoftwareBoardStatus>{}));
+    if (!body || *body == _group_status_sent) {
+        return;  // unchanged (or, between a fence and a promotion, not reportable)
+    }
+    for (const auto& piece : mb::helm_group_status_chunks(*body)) {
+        if (!_client->send_event(piece)) {
+            return;  // tried again next pass: the body still differs
+        }
+    }
+    _group_status_sent = std::move(*body);
+    ++_stats.group_statuses;
+}
+
 auto KvmHost::send_events() -> void {
     for (const auto& e : _tenants->take_events()) {
         if (auto line = _drive_notes.note(e)) {
@@ -361,6 +380,7 @@ auto KvmHost::step() -> void {
         note(why);
     }
     send_events();
+    send_group_status();
     if (_power != nullptr) {
         (void)_power->poll();
     }

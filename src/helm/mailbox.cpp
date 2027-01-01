@@ -13,6 +13,7 @@
 #include "helm/device_pool.hpp"
 #include "proto/helm_group.hpp"
 #include "proto/host_lifecycle.hpp"
+#include "proto/report.hpp"
 #include "proto/service_vm.hpp"
 
 namespace ak::helm::mailbox {
@@ -28,6 +29,7 @@ static_assert(std::to_underlying(DeviceType::gpu_vf) == std::to_underlying(Funct
 static_assert(std::to_underlying(DeviceType::nvme_drive) ==
               std::to_underlying(FunctionType::nvme_drive));
 static_assert(direct_drive_event_len == 84);
+static_assert(max_helm_group_status_transfer == proto::max_helm_group_status_size);
 static_assert(host_power_body_len == proto::host_power_size);
 static_assert(helm_group_body_len == proto::helm_group_size);
 static_assert(helm_group_body_len <= max_body);
@@ -96,6 +98,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::service_vm_state:
         case Type::provisioned:
         case Type::direct_drive:
+        case Type::helm_group_status:
             return true;
     }
     return false;
@@ -597,6 +600,12 @@ auto decode_standing_chunk(const Message& msg) noexcept -> std::expected<Standin
     return decode_chunk<StandingChunk>(msg, Type::standing_chunk, max_standing_transfer);
 }
 
+auto decode_helm_group_status_chunk(const Message& msg) noexcept
+    -> std::expected<HelmGroupStatusChunk, BodyError> {
+    return decode_chunk<HelmGroupStatusChunk>(msg, Type::helm_group_status,
+                                              max_helm_group_status_transfer);
+}
+
 auto decode_cell_key_chunk(const Message& msg) noexcept -> std::expected<CellKeyChunk, BodyError> {
     return decode_chunk<CellKeyChunk>(msg, Type::cell_key_chunk, max_cell_key_transfer);
 }
@@ -1055,6 +1064,8 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
             return to_body(decode_provisioned(msg));
         case Type::direct_drive:
             return to_body(decode_direct_drive(msg));
+        case Type::helm_group_status:
+            return to_body(decode_helm_group_status_chunk(msg));
     }
     // decode() admits only known types, but a hand-built Message may not.
     return std::unexpected(BodyError::wrong_type);
@@ -1095,6 +1106,7 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const ServiceVmStateEvent&) { return Type::service_vm_state; },
                           [](const Provisioned&) { return Type::provisioned; },
                           [](const DirectDriveEvent&) { return Type::direct_drive; },
+                          [](const HelmGroupStatusChunk&) { return Type::helm_group_status; },
                       },
                       body);
 }
@@ -1220,6 +1232,13 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                        w.bytes(b.sha256);
                    },
                    [&](const StandingChunk& b) {
+                       w.le32(b.total);
+                       w.le32(b.offset);
+                       w.le16(b.len);
+                       w.le16(0);
+                       w.bytes(b.chunk_bytes());
+                   },
+                   [&](const HelmGroupStatusChunk& b) {
                        w.le32(b.total);
                        w.le32(b.offset);
                        w.le16(b.len);
@@ -1504,6 +1523,25 @@ auto service_vm_network_field(std::string_view bdf)
     for (std::size_t i = 0; i < std::min(bdf.size(), service_vm_network_size); ++i) {
         const auto c = static_cast<unsigned char>(bdf[i]);
         out.at(i) = std::byte{c >= 0x20 && c <= 0x7E ? c : static_cast<unsigned char>('?')};
+    }
+    return out;
+}
+
+auto helm_group_status_chunks(std::span<const std::byte> body)
+    -> std::vector<HelmGroupStatusChunk> {
+    std::vector<HelmGroupStatusChunk> out;
+    if (body.empty() || body.size() > max_helm_group_status_transfer) {
+        return out;
+    }
+    const auto total = static_cast<std::uint32_t>(body.size());
+    for (std::size_t at = 0; at < body.size(); at += max_standing_chunk) {
+        const auto piece = body.subspan(at, std::min(max_standing_chunk, body.size() - at));
+        HelmGroupStatusChunk c{.total = total,
+                               .offset = static_cast<std::uint32_t>(at),
+                               .len = static_cast<std::uint16_t>(piece.size()),
+                               .bytes = {}};
+        std::ranges::copy(piece, c.bytes.begin());
+        out.push_back(c);
     }
     return out;
 }

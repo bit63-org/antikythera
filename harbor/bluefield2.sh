@@ -1291,6 +1291,10 @@ host_wait() {
         log "host console (last hull and kernel lines):"
         console_since host | tr -d '\r' | grep -aE 'hull-|vfio|VFIO|virtio|DMAR|panic|Kernel|Call Trace|error' |
             tail -n 60 >&2 || true
+        # The firmware's boot attempts, when hull never started.
+        log "host console (firmware boot lines):"
+        console_since host | tr -d '\r' | grep -aE 'BdsDxe|HTTP|URI|Boot0|MAC:|Error' |
+            tail -n 30 >&2 || true
         log "card console (helm's mailbox and boot lines):"
         console_since card | tr -d '\r' | grep -aE 'mailbox|provision|boot function|http-boot' |
             tail -n 30 >&2 || true
@@ -1506,10 +1510,15 @@ cmd_storage_vm() {
     # The placement first: helm keeps it for the card's next boot, which
     # the host power cycle below is. Then the image, once helm is back,
     # and VM 1 with its volume once the storage VM serves (storage.go);
-    # VM 1 goes when the tenant has timed its I/O (storage.stop).
+    # VM 1 goes when the tenant has timed its I/O (storage.stop). The
+    # image comes after that power cycle has started the host's firmware,
+    # which found nothing to boot (harbor run 2: "Unexpected network
+    # error" and no hull), so helm cycles the host once more to boot it,
+    # as hull-boot's second model does.
     {
         printf '%s\n' "card-placement 1 host-storage ${card_serial}" wait-reconnect
         printf 'boot-image 1 1 %s %s\n' "${image}" "${profile}"
+        printf 'host-power cycle force\nexpect ok\n'
         printf 'wait-file %s\n' "${run}/storage.go"
         printf '%s\nexpect ok\n' "create-vm 1 1 1024" "create-volume 0x51 1 1" \
             "attach-volume 0x51 1 4 0 nvme"

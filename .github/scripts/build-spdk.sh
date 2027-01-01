@@ -33,7 +33,15 @@ for v in spdk_ref dpdk_ref isal_ref lvu_ref; do
 done
 mapfile -t options < <(sed -nE 's/^[[:space:]]+"(--[^"]+)"[[:space:]]*$/\1/p' "${port}/configure-options.cmake")
 
-work="$(mktemp -d)"
+# The sources and build trees sit beside PREFIX, not in a mktemp
+# directory: SPDK and DPDK keep their paths (__FILE__ in asserts and log
+# lines), which ak-storage-vm links in. A random path made every release
+# build of the storage VM differ; a path derived from PREFIX is the same
+# wherever PREFIX is (release/build-images.sh's DEPS).
+prefix="${prefix%/}"
+work="${prefix}.src"
+rm -rf "${work}"
+mkdir -p "${work}"
 trap 'rm -rf "${work}"' EXIT
 fetch() {  # fetch URL COMMIT DIR
     git init -q "$3"

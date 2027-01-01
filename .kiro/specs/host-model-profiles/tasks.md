@@ -228,11 +228,12 @@ every kind for the test fleet only and refuses any other fleet until
     data card) services, and `card-helm.conf` helm's slot 1. oar-blk
     has no service: a card's storage runs in host storage VMs
     (storage-vm-nvme Requirement 19).
-  - [ ] 15b. The role's host values from outside the image: ak-oar-net
-    takes `--server-id` and `--vtep` on its command line, so the
-    card's services name the stand-in host (server 7, VTEP `::1`) as
-    `card-helm.conf` does, and its guest ports are harbor's veth
-    representors. Needs: helm, which learns its server ID at
-    enrollment (task 11), hands the ID and the VTEP address to the
-    roles it runs (over the sideband or a file under `/run`), and the
-    model profile's card section naming the guest ports.
+  - [x] 15b. The role's host values from outside the image: helm
+    (`identity-file /run/ak/identity` in `card-helm.conf`) writes the
+    server ID it runs as and the host section's `vtep` once it knows
+    them, and the combined card's `oar-net` service takes both with
+    `ak-oar-net --identity /run/ak/identity` (AK #400). Left:
+    `oar-net-data` on a split placement's data card has no local helm,
+    so it still names the stand-in host (server-provisioning task 8a);
+    the guest ports are still harbor's veth representors, not named by
+    the model profile's card section.

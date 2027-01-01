@@ -191,6 +191,40 @@ oar-blk's block layer.
   - Left (task 10/11): formatting a blank drive once the controller
     assigns it to the storage VM (no carrier yet; `--boot` leaves it
     unassigned); kythira metal assigning storage VM images.
+  - 6d done (2027-01-01, priority list item DP): boot mode's settings
+    come from outside the image.
+    - Image stores: helm.conf `image-store ID PATH` (repeatable, at most
+      16; PATH an image store file on helm's state partition, checked at
+      start as the boot layer's is, `helm/image_store_table.hpp`). helm
+      sends the table to every blk role each time its sideband comes up,
+      before any attachment: oar request `image_stores` (vendor type
+      0x2C, chunked, secret, both ends wipe it), each entry the file's
+      text as it is plus the certificates of the `ca_file` it names
+      (`S3Config::ca_pem`), since the storage VM has no file to open. The
+      storage VM's role keeps each store's SHA-256, not its text; a table
+      is checked whole before it replaces helm's stores (a bad one is
+      refused, the old one stays); an ID it names overrides a started
+      `--image-store`; volumes open from a store it changes or drops keep
+      theirs until they close (at most 64 kept, then `busy` until
+      restart). `--boot` makes a 256 MiB chunk cache under
+      /run/ak-storage-vm. A role that predates the request answers
+      `unsupported`, which helm counts (`image_stores_refused`) and goes
+      on. Later the controller could send the same table.
+    - Blank drives: a drive hull gives the storage VM (its storage-vm-drive
+      lines are the assignment) with no volume store gets one only when
+      its Sanitize Status log says no user data was written since it was
+      made or last sanitized (Global Data Erased) and no sanitize runs,
+      as a new drive or one metal just wiped does (`erased_verdict`). Any
+      other drive, one that cannot say included, is held: left as it is
+      and logged "held, not formatted". A drive with a store is loaded and
+      never formatted, and one whose store fails to read is held.
+      `ak.format_blank` still skips the check for harbor and the bench
+      (QEMU's NVMe drive keeps no sanitize log, so harbor's kvm smoke
+      now expects the drive held).
+    - The storage network function inside the image was already done
+      (10b).
+    - Left: kythira metal sending the storage VM image's `boot_image`
+      (kythira side only; helm takes kind `storage_vm` since 6b).
 
 - [x] 7. AK bdev
   - SPDK bdev module over oar-blk's `BlockBackend` chain with a worker
@@ -359,7 +393,8 @@ oar-blk's block layer.
     discard the overlay. ak-storage-vm takes `--image-cache`,
     `--image-cache-bytes`, `--image-store ID=PATH`. Left as a gap: boot
     mode has no image stores (the image carries no store configuration
-    or credentials; a later task must say where they come from).
+    or credentials; a later task must say where they come from). Closed
+    by 6d: helm sends them (`image_stores`).
 
 - [ ] 11. Restart and update
   - heartbeat and exit detection; fence and restart with the same drives

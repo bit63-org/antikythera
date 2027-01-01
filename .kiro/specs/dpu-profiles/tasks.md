@@ -109,9 +109,12 @@ harbor; task 10 needs a BlueField-2 server and Clark's typed go.
     metadata (`storage_login`), for any blk role with target functions.
     The card's target can be `ak-storage-vm --targets --target-address
     --target-address6` run in oar-blk's namespace beside `akst0`.
+  - Since built (storage-vm-nvme 17d): guest firmware with `IScsiDxe`
+    and its iSCSI boot settings (EDK2 CloudHvX64 with a patch, the
+    settings through fw_cfg after helm's ISCSI_BOOT).
   - Left: packaging that on the card (it needs SPDK's port on arm64,
-    and the card's init.conf has no data-role services yet); guest
-    firmware with `IScsiDxe` and its iSCSI boot settings.
+    a network namespace for oar-blk, and the card's init.conf services
+    for it).
 
 - [ ] 9. BlueField-3 checks (paper, before any BlueField-3 is bought)
   - DevEmu for a BAR-only mailbox; fTPM on the chosen card; SNAP-4

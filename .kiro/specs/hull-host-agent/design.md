@@ -102,7 +102,7 @@ exec `cloud-hypervisor` with:
 
 ```
 --cpus boot=N --memory size=M,hugepages=on,hugepage_size=1G
---firmware rust-hypervisor-firmware   (or --kernel in harbor)
+--firmware guest-firmware   (EDK2 CloudHvX64; or --kernel in harbor)
 --device path=/sys/bus/pci/devices/<bdf>   (one per function)
 --api-socket path=<jail>/api.sock --serial off --console off
 --seccomp true

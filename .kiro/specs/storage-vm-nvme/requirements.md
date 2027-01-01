@@ -436,7 +436,8 @@ every server (Clark, 2026-12-03).
    a per-attachment identity and secret (NVMe/TCP host NQN with
    DH-HMAC-CHAP, iSCSI initiator name with CHAP) that helm generates and
    the guest reads from its NIC's instance metadata (for an iSCSI boot
-   volume, from the firmware's iSCSI settings in its launch parameters).
+   volume, also from the firmware's iSCSI settings, which hull hands the
+   firmware through fw_cfg).
 4. iSCSI SHALL be usable as a boot volume through the guest firmware's
    iSCSI driver (`IScsiDxe`), as on `bluefield2` (`dpu-profiles`
    Requirement 7.1).

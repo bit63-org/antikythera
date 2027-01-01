@@ -107,9 +107,12 @@ passthrough only, so that the host never touches device data.
 
 1. `CREATE_VM` SHALL start one Cloud Hypervisor process in a fresh jail with
    dedicated whole cores (no SMT sibling shared with another VM), 1 GiB
-   huge-page memory, no emulated virtio devices, and no OVMF.
-2. The VM SHALL boot through `rust-hypervisor-firmware` (or direct kernel
-   boot in harbor) from an attached volume.
+   huge-page memory, no emulated virtio devices, and not QEMU's OVMF.
+2. The VM SHALL boot through EDK2's Cloud Hypervisor platform
+   (CloudHvX64, built with the iSCSI boot patch in `hull/guest-firmware/`;
+   it replaced `rust-hypervisor-firmware`, which has no iSCSI initiator,
+   for storage-vm-nvme Requirement 14.4) or direct kernel boot in harbor,
+   from an attached volume.
 3. `DESTROY_VM` SHALL kill the VMM, reset every function it held
    (secondary bus reset on the slot's downstream port, or VF FLR), and send
    one `DEVICE_RELEASED` event per function.

@@ -198,9 +198,10 @@ volume key, image volumes, the khold and hold initiators) is the one
 oar-blk already has; only the guest-facing front end changes from
 virtio-blk to iSCSI and NVMe/TCP. Boot volumes use iSCSI because
 EDK2's network stack has an iSCSI driver (`IScsiDxe`) and no NVMe/TCP
-boot. The guest firmware hull starts must be built with it, and the
-target's IQN and address reach the guest through the firmware's iSCSI
-configuration, set by hull from the launch parameters.
+boot. The guest firmware hull starts is built with it (EDK2 CloudHvX64,
+`hull/guest-firmware/`), and the target's IQN, address and the logins
+reach it as one fw_cfg file hull writes when helm sends ISCSI_BOOT
+(storage-vm-nvme task 17d, `docs/guest-firmware.md`).
 
 Built (task 8, `oar/blk/spdk/attach_keys`, `oar/blk/spdk/iscsi_target`,
 the storage target in `oar/net/vswitch.hpp`):

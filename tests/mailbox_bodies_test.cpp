@@ -781,3 +781,47 @@ BOOST_AUTO_TEST_CASE(iscsi_boot_body, *boost::unit_test::timeout(unit_timeout_se
     const auto short_body = decode(all.first(bytes.size() - 1));
     BOOST_TEST((!short_body && short_body.error() == mb::BodyError::wrong_length));
 }
+
+// HELM_GROUP_STATUS (helm-kvm-guests task 5b): an event in the
+// STANDING_CHUNK layout, carrying up to one whole helm_group_status body.
+BOOST_AUTO_TEST_CASE(helm_group_status_pieces, *boost::unit_test::timeout(unit_timeout_seconds)) {
+    BOOST_TEST(!mb::is_command(mb::Type::helm_group_status));
+    std::vector<std::byte> body(mb::max_helm_group_status_transfer);
+    for (std::size_t i = 0; i < body.size(); ++i) {
+        body[i] = static_cast<std::byte>(i);
+    }
+    const auto pieces = mb::helm_group_status_chunks(body);
+    BOOST_REQUIRE(pieces.size() == 2U);
+    BOOST_TEST(pieces[0].offset == 0U);
+    BOOST_TEST(pieces[0].len == mb::max_standing_chunk);
+    BOOST_TEST(pieces[1].offset == mb::max_standing_chunk);
+    BOOST_TEST(pieces[1].len == body.size() - mb::max_standing_chunk);
+    std::vector<std::byte> joined;
+    for (const auto& p : pieces) {
+        BOOST_TEST(p.total == body.size());
+        const auto round = mb::decode_body(message(p));
+        BOOST_REQUIRE(round.has_value());
+        BOOST_TEST((std::get<mb::HelmGroupStatusChunk>(*round) == p));
+        const auto bytes = p.chunk_bytes();
+        joined.insert(joined.end(), bytes.begin(), bytes.end());
+    }
+    BOOST_TEST((joined == body));
+    // A small body is one piece; an empty or oversized one none.
+    BOOST_TEST(mb::helm_group_status_chunks(std::span{body}.first(56)).size() == 1U);
+    BOOST_TEST(mb::helm_group_status_chunks({}).empty());
+    body.push_back(std::byte{0});
+    BOOST_TEST(mb::helm_group_status_chunks(body).empty());
+    // A total above the largest body, a piece past the total, or a
+    // non-zero reserved word is refused.
+    auto big = pieces[0];
+    big.total = mb::max_helm_group_status_transfer + 1;
+    BOOST_TEST((decode_error(mb::Type::helm_group_status, mb::encode_body(big)) ==
+                BodyError::invalid_field));
+    auto past = pieces[1];
+    past.total = past.offset;
+    BOOST_TEST((decode_error(mb::Type::helm_group_status, mb::encode_body(past)) ==
+                BodyError::invalid_field));
+    auto bytes = mb::encode_body(pieces[1]);
+    bytes[10] = std::byte{1};
+    BOOST_TEST((decode_error(mb::Type::helm_group_status, bytes) == BodyError::invalid_field));
+}

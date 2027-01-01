@@ -2367,6 +2367,8 @@ auto CommandRouter::on_event(const mailbox::Body& body) -> void {
             .serial = proto::identity_text(serial)});
     } else if (const auto* dd = std::get_if<mailbox::DirectDriveEvent>(&body)) {
         on_direct_drive(*dd);
+    } else if (const auto* gs = std::get_if<mailbox::HelmGroupStatusChunk>(&body)) {
+        on_helm_group_status(*gs);
     } else if (const auto* f = std::get_if<mailbox::HostFault>(&body)) {
         _reports->report(proto::HostFaultReport{
             .code = static_cast<proto::FaultCode>(f->code), .slot = f->slot, .detail = f->detail});
@@ -2585,6 +2587,34 @@ auto CommandRouter::start_cleaning(FunctionId id) -> void {
         (void)pool_event(id, ok.error().code == LinkErrc::timed_out ? PoolEvent::timed_out
                                                                     : PoolEvent::clean_failed);
     }
+}
+
+auto CommandRouter::on_helm_group_status(const mailbox::HelmGroupStatusChunk& c) -> void {
+    // hull sends a body's pieces back to back, offset 0 first; a piece
+    // that does not follow on drops what came before (a new connection
+    // starts again at offset 0).
+    if (c.offset == 0) {
+        _group_status.clear();
+        _group_status_total = c.total;
+    } else if (c.total != _group_status_total || c.offset != _group_status.size()) {
+        _group_status.clear();
+        ++_stats.helm_group_status_dropped;
+        return;
+    }
+    const auto piece = c.chunk_bytes();
+    _group_status.insert(_group_status.end(), piece.begin(), piece.end());
+    if (_group_status.size() < _group_status_total) {
+        return;
+    }
+    // hull's word, as it said it: helm adds only its own report header.
+    auto status = proto::decode_helm_group_status_body(_group_status);
+    _group_status.clear();
+    if (!status) {
+        ++_stats.helm_group_status_dropped;
+        return;
+    }
+    ++_stats.helm_group_statuses;
+    _reports->report(std::move(*status));
 }
 
 auto CommandRouter::on_direct_drive(const mailbox::DirectDriveEvent& e) -> void {

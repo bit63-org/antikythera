@@ -730,6 +730,26 @@ print(s.makefile().readline().strip())
     log "agent: $*: ${reply}"
 }
 
+# The card kernel's network counters, through the fault agent when this
+# case has one (run/agent.port): the virtio interrupts, NET_RX/NET_TX
+# softirqs, softnet_stat and each link's packets, for a job log that has
+# to say what the card did while a frame waited. Never fails.
+card_counters() {
+    [[ -f "${run}/agent.port" ]] || return 0
+    log "card counters ($1):"
+    local file reply
+    for file in interrupts softirqs softnet net-dev; do
+        reply="$(python3 -I -c '
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
+s.sendall(sys.argv[2].encode() + b"\n")
+print(s.makefile().readline().strip())
+' "$(cat "${run}/agent.port")" "proc ${file}" 2>&1)" || true
+        printf '%s\n' "${reply#ok }" | tr ';' '\n' |
+            grep -aE 'CPU|virtio|NET_RX|NET_TX|^[0-9a-f]{8} |pf0|p1:|oob0' >&2 || true
+    done
+}
+
 # The card's console since its mark shows no new kernel: the card VM
 # was not reset (a restarted service is not a card reboot).
 card_not_reset() {
@@ -1303,6 +1323,11 @@ host_wait() {
             log "host port, the card's end (IPv4):"
             python3 -I "${bf2}/ipv4_pcap.py" "${run}/card-hostport.pcap" 80 >&2 || true
         fi
+        card_counters "the host wait failed"
+        if [[ -f "${run}/link-sampler.log" ]]; then
+            log "host port's virtio queues, both ends (link-sampler.log, last samples):"
+            tail -n 200 "${run}/link-sampler.log" >&2 || true
+        fi
         log "card console (helm's mailbox and boot lines):"
         console_since card | tr -d '\r' | grep -aE 'mailbox|provision|boot function|http-boot' |
             tail -n 30 >&2 || true
@@ -1509,6 +1534,12 @@ cmd_storage_vm() {
     [[ "${BF2_HOST_ACCEL}" == kvm ]] ||
         die "storage-vm: the storage VM and the tenant need nested KVM in the host (a KVM harbor host)"
     rm -f "${run}/storage.go" "${run}/storage.stop" "${run}/storage-net.log" "${run}/host.mark"
+    # The fault agent, only to read the card's network counters when a
+    # wait fails (card_counters).
+    if [[ -z "${BF2_OOB_BRIDGE}" ]]; then
+        python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' \
+            >"${run}/agent.port"
+    fi
     cmd_install
 
     local digest profile_digest
@@ -1539,6 +1570,16 @@ cmd_storage_vm() {
     python3 -I "${bf2}/storage_net.py" --socket "${run}/dac.sock" --log "${run}/storage-net.log" \
         --vlan 30 --target 10.0.3.15 --source 10.0.3.2 >>"${run}/storage-net.stderr" 2>&1 &
     printf '%s\n' "$!" >"${run}/storage-net.pid"
+    # Both ends of the host port's virtio queues every 10 s, for a host
+    # that doesn't boot (harbor runs 4 and 5: the firmware's DHCP
+    # discovers reached the card minutes late, together).
+    rm -f "${run}/link-sampler.log"
+    local agent_port=()
+    [[ -f "${run}/agent.port" ]] && agent_port=(--agent-port "$(cat "${run}/agent.port")")
+    python3 -I "${bf2}/link_sampler.py" --card-qmp "${run}/card.qmp" --host-qmp "${run}/host.qmp" \
+        --device hostport --link pf0hpf "${agent_port[@]}" --interval 10 \
+        --log "${run}/link-sampler.log" >>"${run}/link-sampler.stderr" 2>&1 &
+    printf '%s\n' "$!" >"${run}/link-sampler.pid"
 
     cmd_up
     cmd_power on
@@ -1562,6 +1603,7 @@ cmd_storage_vm() {
         die "the host-storage card started a role of the combined placement"
     log "host-storage: the card runs helm and oar-net with the storage function on VLAN 30, and no oar-blk"
 
+    card_counters "before the host boots"
     hull_model_booted "${digest}" "${profile_digest}" harbor-bf2-storage 2
     host_wait "hull-init: storage VM 1 image version .* matches its descriptor" 60
     log "host: hull-storage carries storage VM 1's signed image, measured with hull"
@@ -1626,14 +1668,16 @@ cmd_storage_vm() {
     log "tenant: VM 1 destroyed"
 
     stop_helper "${run}/storage-net.pid"
+    stop_helper "${run}/link-sampler.pid"
     stop_helper "${run}/boot-layer.pid"
-    rm -f "${run}/controller.port" "${run}/boot-layer.port" "${run}/storage.go" "${run}/storage.stop"
+    rm -f "${run}/controller.port" "${run}/boot-layer.port" "${run}/storage.go" "${run}/storage.stop" "${run}/agent.port"
     cmd_down
     log "storage-vm PASS"
 }
 
 cmd_down() {
     stop_helper "${run}/storage-net.pid"
+    stop_helper "${run}/link-sampler.pid"
     stop_helper "${run}/controller.pid"
     stop_helper "${run}/boot-layer.pid"
     if bmc_pid_running; then

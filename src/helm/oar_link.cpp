@@ -58,6 +58,8 @@ constexpr auto frame_limit(mctp::VendorType type) noexcept -> std::size_t {
             return oar::max_group_policy_frame;
         case mctp::VendorType::instance_secrets:
             return oar::max_instance_secrets_frame;
+        case mctp::VendorType::image_stores:
+            return oar::max_image_stores_frame;
         case mctp::VendorType::security_policy:
             return oar::max_security_policy_frame;
         case mctp::VendorType::edge_mapping:
@@ -336,6 +338,16 @@ auto OarLink::instance_secrets(const oar::InstanceSecrets& secrets)
         return std::unexpected(bad_request());
     }
     auto sent = send_chunked(mctp::VendorType::instance_secrets, *frame, true);
+    wipe(*frame);
+    return sent;
+}
+
+auto OarLink::image_stores(const oar::ImageStores& stores) -> std::expected<void, LinkError> {
+    auto frame = oar::encode_image_stores(stores);
+    if (!frame) {
+        return std::unexpected(bad_request());
+    }
+    auto sent = send_chunked(mctp::VendorType::image_stores, *frame, true);
     wipe(*frame);
     return sent;
 }
@@ -1162,6 +1174,7 @@ auto OarEndpoint::dispatch(OarHandler& handler, mctp::VendorType type,
         case mctp::VendorType::group_policy:
         case mctp::VendorType::role_certificate:
         case mctp::VendorType::instance_secrets:
+        case mctp::VendorType::image_stores:
         case mctp::VendorType::security_policy:
         case mctp::VendorType::edge_mapping:
             return status_only(frame_chunk(handler, type, body));
@@ -1467,6 +1480,14 @@ auto OarEndpoint::deliver_frame(OarHandler& handler, mctp::VendorType type,
             }
             break;
         }
+        case mctp::VendorType::image_stores: {
+            auto stores = oar::decode_image_stores(frame);
+            status = stores ? handler.image_stores(*stores) : oar::Status::bad_request;
+            if (stores) {
+                oar::wipe(*stores);
+            }
+            break;
+        }
         default:
             status = handler.role_certificate(frame);
             break;
@@ -1476,8 +1497,8 @@ auto OarEndpoint::deliver_frame(OarHandler& handler, mctp::VendorType type,
 
 auto OarEndpoint::reset_frame() noexcept -> void {
     _frame_total = 0;
-    // An instance_secrets transfer holds plaintext secrets; wiping every
-    // transfer costs little and needs no type check.
+    // An instance_secrets or image_stores transfer holds plaintext
+    // secrets; wiping every transfer costs little and needs no type check.
     wipe(_frame);
     _frame.clear();
 }

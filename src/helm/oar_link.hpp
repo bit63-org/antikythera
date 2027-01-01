@@ -187,6 +187,10 @@ public:
     // Requirement 5.4), to a network role. Every buffer that held them is
     // wiped once sent, success or not; the caller wipes `secrets`.
     auto instance_secrets(const oar::InstanceSecrets& secrets) -> std::expected<void, LinkError>;
+    // The object stores a blk role's image volumes name (storage-vm-nvme
+    // task 6d), the role's whole table. Every buffer that held it is wiped
+    // once sent, success or not; the caller wipes `stores`.
+    auto image_stores(const oar::ImageStores& stores) -> std::expected<void, LinkError>;
     // Sends one controller VolumeLayout frame in chunks, like tunnel_peers,
     // to a blk role (khold volumes); fails without sending if it is empty
     // or larger than oar::max_volume_layout_frame.
@@ -584,6 +588,12 @@ public:
     // A standing instance's secrets for one NIC, which only the network
     // role serves. The values are wiped after the call: copy them.
     virtual auto instance_secrets(const oar::InstanceSecrets& /*secrets*/) -> oar::Status {
+        return oar::Status::unsupported;
+    }
+    // The image stores, which only a blk role that takes them from helm
+    // serves (the storage VM's). The texts are wiped after the call: copy
+    // them.
+    virtual auto image_stores(const oar::ImageStores& /*stores*/) -> oar::Status {
         return oar::Status::unsupported;
     }
     // Cooperative detach, which only the storage role (blk) implements.

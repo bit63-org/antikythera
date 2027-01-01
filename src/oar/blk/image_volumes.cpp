@@ -35,6 +35,20 @@ constexpr mode_t group_other_bits = 077;
 
 }  // namespace
 
+namespace {
+
+auto make_store(objstore::ImageStoreConfig cfg) -> std::expected<LoadedImageStore, std::string> {
+    auto store = objstore::S3ObjectStore::create(std::move(cfg.s3));
+    if (!store) {
+        return std::unexpected(std::string{objstore::to_string(store.error())});
+    }
+    LoadedImageStore out{.store = std::move(*store), .fetcher = nullptr, .prefix = cfg.prefix};
+    out.fetcher = objstore::Fetcher::create(*out.store, objstore::FetcherConfig{});
+    return out;
+}
+
+}  // namespace
+
 auto load_image_store(const std::filesystem::path& path)
     -> std::expected<LoadedImageStore, std::string> {
     struct stat st{};
@@ -54,14 +68,24 @@ auto load_image_store(const std::filesystem::path& path)
         return std::unexpected(std::format(
             "{}: holds a secret key but is readable by group or others", path.native()));
     }
-    auto store = objstore::S3ObjectStore::create(std::move(cfg->s3));
-    if (!store) {
-        return std::unexpected(
-            std::format("{}: {}", path.native(), objstore::to_string(store.error())));
+    auto out = make_store(std::move(*cfg));
+    if (!out) {
+        return std::unexpected(std::format("{}: {}", path.native(), out.error()));
     }
-    LoadedImageStore out{.store = std::move(*store), .fetcher = nullptr, .prefix = cfg->prefix};
-    out.fetcher = objstore::Fetcher::create(*out.store, objstore::FetcherConfig{});
     return out;
+}
+
+auto load_image_store_text(std::string_view text, std::string_view ca_pem)
+    -> std::expected<LoadedImageStore, std::string> {
+    auto cfg = objstore::parse_image_store_config(text);
+    if (!cfg) {
+        return std::unexpected(cfg.error());
+    }
+    if (!ca_pem.empty()) {
+        cfg->s3.ca_file.clear();  // helm's file: its certificates came with the text
+        cfg->s3.ca_pem = std::string{ca_pem};
+    }
+    return make_store(std::move(*cfg));
 }
 
 auto open_image(const ImageSources& sources, std::uint32_t store_id,

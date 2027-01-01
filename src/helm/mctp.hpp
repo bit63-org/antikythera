@@ -292,6 +292,9 @@ enum class VendorType : std::uint8_t {
     // storage-vm-nvme task 17: a guest's logins to its NVMe/TCP and iSCSI
     // attachments, served to it through its NIC's instance metadata.
     storage_login = 0x2B,
+    // storage-vm-nvme task 6d: the object stores a blk role's image
+    // volumes name, from helm (no store settings in the storage VM image).
+    image_stores = 0x2C,
     vpc_stream = 0x30,
     vtep_credential = 0x31,
     credential_revocations = 0x32,

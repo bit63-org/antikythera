@@ -7,17 +7,24 @@
 #define BOOST_TEST_MODULE helm_config_test
 #include <boost/test/unit_test.hpp>
 
+#include <unistd.h>
+
 #include <array>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <format>
 #include <string>
 #include <string_view>
 
 #include "common/build_options.hpp"
 #include "helm/helm_config.hpp"
+#include "helm/image_store_table.hpp"
 #include "helm/profile.hpp"
 #include "test_support.hpp"
 
 namespace helm = ak::helm;
+namespace oar = ak::helm::oar;
 namespace proto = ak::proto;
 using ak::test::unit_timeout_seconds;
 using namespace std::chrono_literals;
@@ -878,4 +885,82 @@ BOOST_AUTO_TEST_CASE(the_image_names_an_identity_file_and_the_host_its_vtep) {
         helm::parse_helm_config(base, std::nullopt, std::string{"identity-file /tmp/x\n"});
     BOOST_REQUIRE(!moved.has_value());
     BOOST_TEST(contains(moved.error(), "is not a host line"), moved.error());
+}
+
+// storage-vm-nvme task 6d: the image stores helm sends blk roles.
+BOOST_AUTO_TEST_CASE(image_stores_by_id) {
+    auto c = helm::parse_helm_config(base +
+                                     "image-store 7 /var/lib/ak/images-b.conf\n"
+                                     "image-store 1 /var/lib/ak/images-a.conf\n");
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_REQUIRE(c->image_stores.size() == 2U);
+    BOOST_TEST(c->image_stores.at(1).string() == "/var/lib/ak/images-a.conf");
+    BOOST_TEST(c->image_stores.at(7).string() == "/var/lib/ak/images-b.conf");
+    BOOST_TEST(helm::parse_helm_config(base)->image_stores.empty());
+
+    BOOST_TEST(contains(error_of(base + "image-store 1 /a\nimage-store 1 /b\n"),
+                        "duplicate image-store 1"));
+    BOOST_TEST(contains(error_of(base + "image-store 0 /a\n"), "1 to 65535"));
+    BOOST_TEST(contains(error_of(base + "image-store 65536 /a\n"), "1 to 65535"));
+    BOOST_TEST(contains(error_of(base + "image-store /a\n"), "an ID and a PATH"));
+    BOOST_TEST(contains(error_of(base + "image-store 1 /a b\n"), "an ID and a PATH"));
+    std::string many = base;
+    for (std::size_t id = 1; id <= helm::oar::max_image_stores + 1; ++id) {
+        many += std::format("image-store {} /s{}\n", id, id);
+    }
+    BOOST_TEST(contains(error_of(many), "at most 16 image stores"));
+}
+
+// load_image_stores: each file's text as it is, its CA file's certificates,
+// and the checks ak-oar-blk makes of its own store files.
+BOOST_AUTO_TEST_CASE(image_store_files_load_into_the_table) {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("ak-image-stores-" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto write = [&dir](const std::string& name, const std::string& text, fs::perms perms) {
+        const auto p = dir / name;
+        std::ofstream{p} << text;
+        fs::permissions(p, perms);
+        return p;
+    };
+    const auto owner = fs::perms::owner_read | fs::perms::owner_write;
+    const auto ca = write("ca.pem", "-----BEGIN CERTIFICATE-----\nAA==\n", owner);
+    const std::string keyed =
+        "endpoint = https://s3.example\nbucket = images\nca_file = " + ca.string() +
+        "\naccess_key = AK\nsecret_key = SK\n";
+    const std::string open = "endpoint = http://10.0.0.5:9000\nbucket = pub\n";
+    auto t = helm::load_image_stores(
+        {{2, write("a.conf", keyed, owner)}, {9, write("b.conf", open, fs::perms::all)}});
+    BOOST_REQUIRE_MESSAGE(t.has_value(), (t ? std::string{} : t.error()));
+    BOOST_REQUIRE(t->stores.size() == 2U);
+    BOOST_TEST(t->stores[0].id == 2U);
+    BOOST_TEST(t->stores[0].text == keyed);
+    BOOST_TEST(t->stores[0].ca_pem == "-----BEGIN CERTIFICATE-----\nAA==\n");
+    BOOST_TEST(t->stores[1].id == 9U);
+    BOOST_TEST(t->stores[1].text == open);
+    BOOST_TEST(t->stores[1].ca_pem.empty());
+    BOOST_TEST(oar::encode_image_stores(*t).has_value());
+    oar::wipe(*t);
+    BOOST_TEST(helm::load_image_stores({})->stores.empty());
+
+    const auto error = [](const std::map<std::uint16_t, fs::path>& files) {
+        auto r = helm::load_image_stores(files);
+        return r ? std::string{} : r.error();
+    };
+    // A key others can read, a file that does not parse or is missing, a
+    // CA file that is missing, and a file over the frame's limit.
+    BOOST_TEST(contains(error({{1, write("c.conf", keyed, fs::perms::all)}}),
+                        "readable by group or others"));
+    BOOST_TEST(contains(error({{1, write("d.conf", "nonsense\n", owner)}}), "image-store 1"));
+    BOOST_TEST(contains(error({{1, dir / "none.conf"}}), "cannot stat"));
+    BOOST_TEST(contains(
+        error({{1,
+                write("e.conf", open + "ca_file = " + (dir / "none.pem").string() + "\n", owner)}}),
+        "ca_file"));
+    BOOST_TEST(contains(
+        error({{1, write("f.conf", open + "# " + std::string(oar::max_image_store_text, 'x'),
+                         owner)}}),
+        "1 to 4096 bytes"));
+    fs::remove_all(dir);
 }

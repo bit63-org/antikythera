@@ -9,10 +9,12 @@
 #include <future>
 #include <limits>
 #include <optional>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
 
+#include <openssl/evp.h>
 #include <spdk/thread.h>
 
 #include "oar/blk/file_backend.hpp"
@@ -37,6 +39,33 @@ auto call(const SpdkRun& run, std::move_only_function<void(std::move_only_functi
         });
     });
     return std::move(*out);
+}
+
+// Image stores a newer helm table replaced that the role keeps (their
+// open volumes may still use them): a table that would pass this is
+// refused as busy until the storage VM restarts.
+constexpr std::size_t max_retired_stores = 64;
+
+// SHA-256 over a store's text and certificates, each length-prefixed, so
+// the role can tell an unchanged store without keeping its secret key.
+auto store_digest(std::string_view text, std::string_view ca, std::array<std::byte, 32>& out)
+    -> bool {
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (ctx == nullptr) {
+        return false;
+    }
+    const auto add = [ctx](std::string_view part) {
+        const auto n = static_cast<std::uint64_t>(part.size());
+        return EVP_DigestUpdate(ctx, &n, sizeof n) == 1 &&
+               EVP_DigestUpdate(ctx, part.data(), part.size()) == 1;
+    };
+    unsigned int len = 0;
+    const bool ok =
+        EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 && add(text) && add(ca) &&
+        EVP_DigestFinal_ex(ctx, reinterpret_cast<unsigned char*>(out.data()), &len) == 1 &&
+        len == out.size();
+    EVP_MD_CTX_free(ctx);
+    return ok;
 }
 
 // Calls `ready` from a poller until it is true, then `done`.
@@ -148,7 +177,8 @@ StorageRole::StorageRole(StorageRoleConfig config, std::vector<std::unique_ptr<V
       _worker{worker},
       _run{std::move(run)},
       _network{_config.server_id, _config.verify_config},
-      _reports{_config.server_id} {}
+      _reports{_config.server_id},
+      _started_stores{_config.images.stores} {}
 
 StorageRole::~StorageRole() {
     _run([this](std::move_only_function<void()> done) {
@@ -960,6 +990,59 @@ auto StorageRole::map_update(std::span<const std::byte> /*frame*/) -> oar::Statu
 
 auto StorageRole::health() -> std::expected<oar::Health, oar::Status> {
     return oar::Health{.state = oar::HealthState::ok, .fault_code = 0, .uptime_seconds = 0};
+}
+
+auto StorageRole::image_stores(const oar::ImageStores& table) -> oar::Status {
+    if (_config.images.cache == nullptr) {
+        return Status::unsupported;
+    }
+    // Every store first: a table that fails anywhere changes nothing.
+    std::map<std::uint16_t, HelmStore> next;
+    for (const auto& e : table.stores) {
+        std::array<std::byte, 32> digest{};
+        if (!store_digest(e.text, e.ca_pem, digest)) {
+            return Status::failed;
+        }
+        if (const auto kept = _helm_stores.find(e.id);
+            kept != _helm_stores.end() && kept->second.digest == digest) {
+            continue;  // unchanged: kept below, not made again
+        }
+        auto loaded = load_image_store_text(e.text, e.ca_pem);
+        if (!loaded) {
+            return Status::bad_request;
+        }
+        next.emplace(e.id, HelmStore{.loaded = std::move(*loaded), .digest = digest});
+    }
+    // A store the table changes or drops stays alive while the role
+    // does (open volumes use it); bound how many.
+    const auto replaced = [&](std::uint16_t id) {
+        return next.contains(id) ||
+               std::ranges::none_of(table.stores, [id](const auto& e) { return e.id == id; });
+    };
+    const auto retiring = static_cast<std::size_t>(
+        std::ranges::count_if(_helm_stores, [&](const auto& kv) { return replaced(kv.first); }));
+    if (_retired_stores.size() + retiring > max_retired_stores) {
+        return Status::busy;
+    }
+    for (auto it = _helm_stores.begin(); it != _helm_stores.end();) {
+        if (replaced(it->first)) {
+            _retired_stores.push_back(std::move(it->second.loaded));
+            it = _helm_stores.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto& [id, store] : next) {
+        _helm_stores.insert_or_assign(id, std::move(store));
+    }
+    auto merged = _started_stores;
+    for (const auto& [id, store] : _helm_stores) {
+        merged.insert_or_assign(id, ImageStore{.store = store.loaded.store.get(),
+                                               .fetcher = store.loaded.fetcher.get(),
+                                               .prefix = store.loaded.prefix});
+    }
+    _config.images.stores = std::move(merged);
+    return Status::ok;
 }
 
 auto StorageRole::create_volume(const oar::CreateVolume& request) -> oar::Status {

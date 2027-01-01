@@ -172,6 +172,9 @@ public:
             }
             return {};
         }
+        if (name == "image-store") {
+            return image_store(w);
+        }
         if (w.size() != 2) {
             return fail(std::string{name} + " takes one value");
         }
@@ -505,6 +508,28 @@ private:
     }
 
     auto once(std::string_view name) -> bool { return _seen.emplace(name).second; }
+
+    // image-store ID PATH: repeatable, one per ID (storage-vm-nvme task 6d).
+    auto image_store(const std::vector<std::string_view>& w) -> std::expected<void, std::string> {
+        if (w.size() != 3) {
+            return fail("image-store takes an ID and a PATH");
+        }
+        const auto id = parse_u64(w[1]);
+        if (!id || *id == 0 || *id > std::numeric_limits<std::uint16_t>::max()) {
+            return fail("image-store ID must be 1 to 65535");
+        }
+        if (_config.image_stores.size() >= oar::max_image_stores &&
+            !_config.image_stores.contains(static_cast<std::uint16_t>(*id))) {
+            return fail(std::format("at most {} image stores", oar::max_image_stores));
+        }
+        if (!_config.image_stores
+                 .emplace(static_cast<std::uint16_t>(*id), std::filesystem::path{w[2]})
+                 .second) {
+            return fail("duplicate image-store " + std::string{w[1]});
+        }
+        _seen.emplace("image-store");
+        return {};
+    }
 
     auto millis(std::string_view value, std::optional<std::chrono::milliseconds>& out)
         -> std::expected<void, std::string> {

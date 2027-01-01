@@ -89,6 +89,7 @@
 #include "helm/helm_daemon.hpp"
 #include "helm/host_boot.hpp"
 #include "helm/image_cache.hpp"
+#include "helm/image_store_table.hpp"
 #include "helm/image_keys.hpp"
 #include "helm/key_store.hpp"
 #include "helm/mailbox_transport.hpp"
@@ -1021,6 +1022,18 @@ auto run(helm::HelmConfig cfg) -> int {
     if (boot_layer) {
         boot_stores.push_back({.store = boot_layer.get(), .prefix = boot_layer_prefix});
     }
+    // The image stores blk roles are given (storage-vm-nvme task 6d). The
+    // table holds store keys: wiped when helm exits.
+    auto image_stores = helm::load_image_stores(cfg.image_stores);
+    if (!image_stores) {
+        std::println(stderr, "{}: {}", log_name, image_stores.error());
+        return exit_usage;
+    }
+    struct WipeStores {
+        helm::oar::ImageStores& table;
+        ~WipeStores() { helm::oar::wipe(table); }
+    } wipe_stores{*image_stores};
+    daemon_config.image_stores = &*image_stores;
     helm::ReleaseFetchStats fetch_stats;
     // The card's own image comes from the same stores (bluefield2-control-
     // card task 6); the host booter takes its list below.

@@ -85,6 +85,15 @@
 // thread, and the key steps for every function wait for the worker from
 // the sideband thread, never from the app thread.
 //
+// Image stores from helm (task 6d): image_stores replaces the stores
+// helm gave (the storage VM image carries none), on top of any the role
+// was started with, which a table entry of the same ID overrides. It needs
+// the chunk cache, and is checked whole before anything changes: a table
+// with a store that does not parse is refused and the old one stays.
+// Volumes already open from a store the table changes or drops keep
+// using it until they close; new prepares and create_volume see the new
+// table. The role keeps each store's digest, not its text.
+//
 // Mirror migrations (kythira .kiro/specs/khold-block-service/ task 19a,
 // Requirement 15.3): a network attachment's AK bdev sits on a
 // MirrorBackend, as a BlkRole slot's function does, and follows a move
@@ -109,6 +118,8 @@
 // the role makes them on the sideband thread, which also serialises the
 // handler's calls, so a function cannot be closed under them.
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -220,6 +231,7 @@ public:
     auto hold_reports(const helm::oar::ReportRequest& request)
         -> std::expected<helm::oar::ReportChunk, helm::oar::Status> override;
     auto target_access(const helm::oar::TargetAccess& access) -> helm::oar::Status override;
+    auto image_stores(const helm::oar::ImageStores& stores) -> helm::oar::Status override;
 
     // Enrollment through `enrollment` (must outlive the role); its Apply
     // should call set_storage_tls.
@@ -350,6 +362,17 @@ private:
     // The iSCSI portal on target_address, from the first iscsi target on
     // (app thread).
     std::unique_ptr<IscsiPortal> _portal;
+    // Image stores (sideband thread): those the role was started with,
+    // helm's by ID with the digest of what helm sent, and the ones a newer
+    // table replaced, kept because open image volumes still use their
+    // fetchers. _config.images.stores is the two tables merged.
+    struct HelmStore {
+        LoadedImageStore loaded;
+        std::array<std::byte, 32> digest{};
+    };
+    std::map<std::uint16_t, ImageStore> _started_stores;
+    std::map<std::uint16_t, HelmStore> _helm_stores;
+    std::vector<LoadedImageStore> _retired_stores;
 };
 
 }  // namespace ak::oar::blk::spdk

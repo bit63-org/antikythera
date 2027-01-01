@@ -12,13 +12,18 @@
 #include <format>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
+
+#include <spdk/thread.h>
 
 #include "helm/mctp.hpp"
 #include "helm/sideband_ethernet.hpp"
 #include "helm/sideband_frame.hpp"
 #include "helm/vsock_binding.hpp"
 #include "helm/vsock_link.hpp"
+#include "oar/blk/drive_health.hpp"
+#include "oar/blk/spdk/drive_admin.hpp"
 
 namespace ak::oar::blk::spdk {
 
@@ -40,7 +45,51 @@ template<typename T, typename Op> auto await(const SpdkRun& run, Op op) -> T {
 
 using StoreResult = std::expected<std::unique_ptr<VolumeStore>, int>;
 
+auto drive_erased(const SpdkRun& run, const std::string& bdev) -> Erased {
+    return await<Erased>(run, [&bdev](auto finish) {
+        auto admin = DriveAdmin::open(bdev);
+        if (!admin) {
+            finish(Erased{.erased = false, .why = "no admin queue"});
+            return;
+        }
+        DriveAdmin* a = admin->get();
+        auto held = std::make_shared<std::unique_ptr<DriveAdmin>>(std::move(*admin));
+        a->sanitize_status([held, finish = std::move(finish)](auto status) mutable {
+            Erased e = erased_verdict(status);
+            // Not destroyed inside its own callback: on the next message.
+            auto* keep = new std::shared_ptr<std::unique_ptr<DriveAdmin>>(std::move(held));
+            if (spdk_thread_send_msg(
+                    spdk_get_thread(),
+                    [](void* arg) {
+                        delete static_cast<std::shared_ptr<std::unique_ptr<DriveAdmin>>*>(arg);
+                    },
+                    keep) != 0) {
+                // Cannot happen on a live app thread; keep it rather than
+                // destroy it under its callback.
+                static_cast<void>(keep);
+            }
+            finish(std::move(e));
+        });
+    });
+}
+
 }  // namespace
+
+auto erased_verdict(const std::expected<SanitizeStatus, DriveAdminFailure>& status) -> Erased {
+    if (!status) {
+        return {.erased = false,
+                .why = status.error().kind == DriveAdminFailure::Kind::command_failed
+                           ? "no sanitize status log"
+                           : "sanitize status unreadable"};
+    }
+    if (status->state == SanitizeState::in_progress) {
+        return {.erased = false, .why = "a sanitize is running"};
+    }
+    if (!status->global_data_erased) {
+        return {.erased = false, .why = "holds data"};
+    }
+    return {.erased = true, .why = "erased"};
+}
 
 auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) -> Started {
     if (config.functions == 0 || config.functions > max_storage_functions) {
@@ -83,15 +132,23 @@ auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) ->
     }
     std::vector<std::string> unassigned;
     std::vector<std::string> formatted;
-    // Drives the storage VM found itself (ak-storage-vm --boot): a store is
-    // loaded, anything else is left alone for the controller to assign,
-    // unless format_blank says a drive with no store gets one. Only
-    // -EILSEQ (no ak-volumes blobstore there) counts as none: a drive
-    // that failed to read is never formatted.
+    // Drives the storage VM found itself (ak-storage-vm --boot), which are
+    // the drives hull's storage-vm-drive lines give this storage VM: a
+    // store is loaded. One with no store (-EILSEQ: no ak-volumes
+    // blobstore; a drive that failed to read is never formatted) gets a
+    // new one only when the drive itself says it holds no data (task 6d),
+    // or with format_blank; any other is held, left as it is and listed
+    // in unassigned_drives().
     for (const auto& drive : config.found_drives) {
         auto r = await<StoreResult>(
             run, [&drive](auto finish) { VolumeStore::load(drive, std::move(finish)); });
-        if (!r && config.format_blank && r.error() == -EILSEQ) {
+        if (!r && r.error() == -EILSEQ) {
+            const Erased e = config.format_blank ? Erased{.erased = true, .why = "ak.format_blank"}
+                                                 : drive_erased(run, drive);
+            if (!e.erased) {
+                unassigned.push_back(std::format("{} (no volume store; {})", drive, e.why));
+                continue;
+            }
             r = await<StoreResult>(run, [&drive](auto finish) {
                 VolumeStore::init(drive, default_cluster_bytes, std::move(finish));
             });
@@ -100,10 +157,10 @@ auto StorageVmService::start(StorageVmServiceConfig config, spdk_thread* app) ->
                 return std::unexpected(
                     std::format("drive {}: format failed ({})", drive, r.error()));
             }
-            formatted.push_back(drive);
+            formatted.push_back(std::format("{} ({})", drive, e.why));
         }
         if (!r) {
-            unassigned.push_back(std::format("{} ({})", drive, r.error()));
+            unassigned.push_back(std::format("{} (store unreadable: {})", drive, r.error()));
             continue;
         }
         stores.push_back(std::move(*r));

@@ -74,9 +74,11 @@
 // vfio-pci (oar/blk/storage_vm_drives.hpp) and writes SPDK's
 // configuration attaching them to /run/ak-storage-vm/spdk.json, and
 // points OpenSSL at the image's configuration. A drive
-// with a volume store is loaded; one without is left unassigned, never
-// formatted, unless the line has ak.format_blank (harbor and the bench),
-// which gives such a drive a new store. The storage network function (the VM's one Ethernet
+// with a volume store is loaded; one without gets a new store only when
+// its Sanitize Status log says no data was written to it since it was
+// made or last sanitized (task 6d), or when the line has ak.format_blank
+// (harbor and the bench); any other is held and never formatted. The
+// storage network function (the VM's one Ethernet
 // interface) comes up with ak.ip's addresses and ak.gw's routes; with
 // ak.server_id, and controller keys and a storage CA compiled into the
 // image (storage_vm_trust.hpp), the role takes network volumes, its
@@ -758,11 +760,10 @@ auto control(Context& ctx, spdk_thread* app) -> void {
         const int listener = service ? listen_sideband(o.sideband_unix) : -1;
         if (service) {
             for (const auto& d : (*service)->unassigned_drives()) {
-                std::println(stderr, "{}: drive {}: no volume store, unassigned", log_name, d);
+                std::println(stderr, "{}: drive {}: held, not formatted", log_name, d);
             }
             for (const auto& d : (*service)->formatted_drives()) {
-                std::println(stderr, "{}: drive {}: no volume store, formatted (ak.format_blank)",
-                             log_name, d);
+                std::println(stderr, "{}: drive {}: formatted", log_name, d);
             }
         }
         if (!service) {

@@ -358,8 +358,12 @@ private:
     // The BMC and the bluefield2 profile (dpu-profiles Requirements 2-4):
     // a BlueField-2's host has no process to release, its power is the
     // BMC's, its mailbox is frames and its boot is HTTP Boot from helm.
+    // On kvm a BMC is optional and only the power relay's fallback
+    // (helm-kvm-guests Requirement 9.3): hull powers the host, and the
+    // BMC cycles or stops it when hull does not answer.
     [[nodiscard]] auto check_bmc() const -> std::expected<void, std::string> {
         const bool bf2 = _config.profile == proto::Profile::bluefield2;
+        const bool kvm = _config.profile == proto::Profile::kvm;
         if (!_config.bmc_protocol) {
             for (const auto* needs :
                  {"bmc-ca", "bmc-pin", "bmc-system", "bmc-credentials", "bmc-timeout-ms",
@@ -373,10 +377,10 @@ private:
             }
             return {};
         }
-        if (!bf2) {
+        if (!bf2 && !kvm) {
             return std::unexpected("a BMC with profile " +
                                    std::string{profile_name(_config.profile)} +
-                                   " (it is a BlueField-2's)");
+                                   " (it is a BlueField-2's or a kvm host's)");
         }
         if (!_config.store) {
             return std::unexpected("a BMC without store (its credentials are sealed there)");
@@ -395,6 +399,16 @@ private:
                     return std::unexpected(std::string{redfish_only} + " with bmc-ipmi");
                 }
             }
+        }
+        if (kvm) {
+            // The firmware policy boots a card's host over HTTP from helm;
+            // a kvm host boots its own helm disk.
+            for (const auto* card_only : {"host-firmware-http", "host-firmware-boot"}) {
+                if (_seen.contains(card_only)) {
+                    return std::unexpected(std::string{card_only} + " with profile kvm");
+                }
+            }
+            return {};
         }
         if (_config.host_firmware_http.empty() != _config.host_firmware_boot.empty()) {
             return std::unexpected("host-firmware-http and host-firmware-boot go together");

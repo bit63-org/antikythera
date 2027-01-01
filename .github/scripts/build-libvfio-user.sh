@@ -40,7 +40,15 @@ mapfile -t patches < <(sed -nE 's/^[[:space:]]+([0-9]{4}-[^[:space:]]+\.patch)[[
                            "${port}/portfile.cmake")
 [[ "${#patches[@]}" -gt 0 ]] || { echo "build-libvfio-user: no PATCHES in the portfile" >&2; exit 1; }
 
-src="$(mktemp -d)"
+# The sources and build tree sit beside PREFIX, not in a mktemp directory:
+# their path ends up in the library (__FILE__, meson's build directory),
+# and from there in ak-helm and ak-storage-vm. A random path made every
+# release build of those images differ; a path derived from PREFIX is the
+# same wherever PREFIX is (release/build-images.sh's DEPS).
+prefix="${prefix%/}"
+src="${prefix}.src"
+rm -rf "${src}"
+mkdir -p "${src}"
 trap 'rm -rf "${src}"' EXIT
 git -C "${src}" init -q
 git -C "${src}" fetch -q --depth 1 https://github.com/nutanix/libvfio-user.git "${ref}"

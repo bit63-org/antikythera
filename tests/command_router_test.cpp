@@ -444,6 +444,7 @@ struct Helm {
     std::vector<std::pair<VmId, std::uint8_t>> storage_ports;            // on_storage_ports calls
     std::vector<std::pair<VmId, std::vector<helm::GuestLogin>>> logins;  // on_storage_logins
     std::vector<mb::DirectDriveEvent> direct_drives;                     // on_direct_drive
+    std::vector<mb::HandoverAsked> handover_asks;                        // on_handover_asked
     helm::CommandRouter router;
 
     explicit Helm(std::size_t max_queued = helm::RouterConfig{}.max_queued, bool with_blk = true,
@@ -468,7 +469,9 @@ struct Helm {
                              logins.emplace_back(vm, std::move(l));
                          },
                      .on_direct_drive =
-                         [this](const mb::DirectDriveEvent& e) { direct_drives.push_back(e); }},
+                         [this](const mb::DirectDriveEvent& e) { direct_drives.push_back(e); },
+                     .on_handover_asked =
+                         [this](const mb::HandoverAsked& a) { handover_asks.push_back(a); }},
                  pool,
                  keys,
                  host,
@@ -3244,4 +3247,37 @@ BOOST_AUTO_TEST_CASE(helm_group_status_pieces_become_one_report,
     h.router.on_host_slot(host_slot(pieces[1]));
     BOOST_TEST(h.reports.all.size() == before + 2);
     BOOST_TEST(h.router.stats().helm_group_statuses == 2U);
+}
+
+// helm-kvm-guests task 5b, design "Planned handover": hull's asks reach
+// the daemon, and HELM_HANDOVER goes to hull as a helm command whose
+// answer (or its absence) reaches the caller.
+BOOST_AUTO_TEST_CASE(handover_asks_and_the_handover_word,
+                     *boost::unit_test::timeout(unit_timeout_seconds)) {
+    Helm h;
+    hull_is_up(h);
+    mb::HandoverAsked ask{.op = mb::HandoverAsk::send_image, .image = {}};
+    ask.image.fill(std::byte{0x3C});
+    h.router.on_host_slot(host_slot(ask));
+    BOOST_REQUIRE(h.handover_asks.size() == 1U);
+    BOOST_TEST((h.handover_asks[0] == ask));
+    BOOST_TEST(h.router.stats().handovers_asked == 1U);
+
+    std::vector<mb::Status> answers;
+    h.router.relay_helm_handover(mb::HelmHandover{.image = ask.image},
+                                 [&answers](mb::Status s) { answers.push_back(s); });
+    const auto [header, body] = last_posted(h);
+    BOOST_TEST((header.type == mb::Type::helm_handover));
+    BOOST_TEST(header.key_id == mb::no_key_id);  // unsigned: helm's own
+    BOOST_TEST((std::get<mb::HelmHandover>(body).image == ask.image));
+    h.router.on_host_slot(response(header.seq, mb::Type::helm_handover, mb::Status::ok));
+    BOOST_TEST((answers == std::vector<mb::Status>{mb::Status::ok}));
+
+    // No answer: timed out, and the next helm command is not held up.
+    h.router.relay_helm_handover(mb::HelmHandover{.image = ask.image},
+                                 [&answers](mb::Status s) { answers.push_back(s); });
+    h.t += command_timeout + std::chrono::seconds{1};
+    h.router.poll();
+    BOOST_REQUIRE(answers.size() == 2U);
+    BOOST_TEST((answers[1] == mb::Status::timed_out));
 }

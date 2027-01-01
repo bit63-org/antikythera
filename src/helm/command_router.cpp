@@ -576,6 +576,43 @@ auto CommandRouter::on_disk_boot_response(mailbox::Status status,
     }
 }
 
+auto CommandRouter::relay_helm_handover(const mailbox::HelmHandover& request, HandoverDone done)
+    -> void {
+    _handover.push_back({.body = request, .done = std::move(done), .posted = false});
+    pump();
+}
+
+auto CommandRouter::handover_step() -> bool {
+    if (_handover.empty() || _handover.front().posted) {
+        return false;
+    }
+    auto& front = _handover.front();
+    const auto seq = post_helm_command(front.body);
+    if (!seq) {
+        on_handover_response(mailbox::Status::internal_error);
+        return true;
+    }
+    front.posted = true;
+    _in_flight = InFlight{.seq = *seq,
+                          .body = front.body,
+                          .undo = {},
+                          .deadline = now() + _config.command_timeout,
+                          .standing_entry = std::nullopt,
+                          .steps = {}};
+    return true;
+}
+
+auto CommandRouter::on_handover_response(mailbox::Status status) -> void {
+    if (_handover.empty()) {
+        return;
+    }
+    auto done = std::move(_handover.front().done);
+    _handover.pop_front();
+    if (done) {
+        done(status);
+    }
+}
+
 auto CommandRouter::pump() -> void {
     while (!_in_flight && !_waiting) {
         // A power order goes first: nothing queued behind it would
@@ -584,6 +621,9 @@ auto CommandRouter::pump() -> void {
             continue;
         }
         if (disk_boot_step()) {
+            continue;
+        }
+        if (handover_step()) {
             continue;
         }
         // Before any command: what an adopted VM's command finds is
@@ -2197,6 +2237,11 @@ auto CommandRouter::on_response(const mailbox::Message& msg) -> void {
             pump();
             return;
         }
+        if (rsp.command == mailbox::Type::helm_handover) {
+            on_handover_response(rsp.status);
+            pump();
+            return;
+        }
         if (mailbox::is_helm_command(rsp.command)) {
             on_standing_response(std::move(done), rsp.status);
             pump();
@@ -2306,6 +2351,11 @@ auto CommandRouter::on_event(const mailbox::Body& body) -> void {
         on_direct_drive(*dd);
     } else if (const auto* gs = std::get_if<mailbox::HelmGroupStatusChunk>(&body)) {
         on_helm_group_status(*gs);
+    } else if (const auto* ask = std::get_if<mailbox::HandoverAsked>(&body)) {
+        ++_stats.handovers_asked;
+        if (_config.on_handover_asked) {
+            _config.on_handover_asked(*ask);
+        }
     } else if (const auto* f = std::get_if<mailbox::HostFault>(&body)) {
         _reports->report(proto::HostFaultReport{
             .code = static_cast<proto::FaultCode>(f->code), .slot = f->slot, .detail = f->detail});
@@ -2417,6 +2467,9 @@ auto CommandRouter::poll() -> void {
             pump();
         } else if (std::holds_alternative<mailbox::VmCensus>(done.body)) {
             on_census_response(mailbox::Status::timed_out, {});
+            pump();
+        } else if (std::holds_alternative<mailbox::HelmHandover>(done.body)) {
+            on_handover_response(mailbox::Status::timed_out);
             pump();
         } else {
             on_standing_response(std::move(done), mailbox::Status::timed_out);

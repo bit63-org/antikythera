@@ -296,6 +296,9 @@ HelmDaemon::HelmDaemon(DaemonConfig config, KeyStore& keys, AuditLog& audit, Hos
                           _config.identity->set_direct_drive(e.slot, e.function);
                       }
                   };
+                  router.on_handover_asked = [this](const mailbox::HandoverAsked& a) {
+                      on_handover_asked(a);
+                  };
                   return router;
               }(),
               _pool,
@@ -436,6 +439,37 @@ auto HelmDaemon::apply_helm_disk() -> void {
     const std::scoped_lock lock{_inbox_mutex};
     ++(ok ? _stats.helm_disk_images : _stats.helm_disk_images_refused);
 #endif
+}
+
+auto HelmDaemon::on_handover_asked(const mailbox::HandoverAsked& ask) -> void {
+    if (ask.op == mailbox::HandoverAsk::send_image) {
+        // Only the image the controller assigned (and the image key
+        // signed): hull checks it again, but helm sends nothing else.
+        const auto descriptor = _config.helm_guest_images != nullptr
+                                    ? _config.helm_guest_images->descriptor()
+                                    : std::span<const std::byte>{};
+        const auto image = proto::decode_host_image(descriptor);
+        const bool known = image && image->digest == ask.image && _config.stream_helm_image;
+        if (known) {
+            _config.stream_helm_image({descriptor.begin(), descriptor.end()});
+        }
+        const std::scoped_lock lock{_inbox_mutex};
+        ++(known ? _stats.helm_images_streamed : _stats.helm_images_unknown);
+        return;
+    }
+    if (!_config.before_handover) {
+        const std::scoped_lock lock{_inbox_mutex};
+        ++_stats.handovers_refused;
+        return;
+    }
+    // What a restart in place would lose goes out first; hull stops this
+    // guest once it has the word.
+    _config.before_handover();
+    _router.relay_helm_handover(
+        mailbox::HelmHandover{.image = ask.image}, [this](mailbox::Status status) {
+            const std::scoped_lock lock{_inbox_mutex};
+            ++(status == mailbox::Status::ok ? _stats.handovers : _stats.handovers_refused);
+        });
 }
 
 auto HelmDaemon::now() const -> Clock::time_point {

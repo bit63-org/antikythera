@@ -282,6 +282,37 @@ the next host power cycle, so hull reports its digest in
 `helm_group_status` and the controller treats the server's attestation
 as covering the boot image only until then. A failed new image is rolled back the same way to the old one.
 
+As built (task 5b-5):
+
+- hull holds the images it may boot in `<run-dir>/helm-images`, named by
+  digest (`<hex>.raw` with its `.akhi.raw` descriptor), readable inside
+  the guest jail. The measured boot image is always held. When a
+  `helm_group` names a `standby_image` hull does not hold, `KvmHost`
+  listens on vsock port 1023 and sends the active guest mailbox event
+  `HANDOVER_ASKED` (0x020A, op `send_image`, the digest). helm's daemon
+  streams the image only if it is the `helm_guest` image it holds with
+  that digest: it connects to hull's port and sends the 0x80-byte
+  descriptor, then the image, then closes. The image is not sent through
+  the mailbox as the steps above said: slots are 160 bytes, and tens of
+  megabytes in STANDING_CHUNK pieces would hold up every other command.
+- hull (`HelmImageReceiver`) checks the descriptor before it takes any
+  image byte (kind `helm_guest`, the digest asked for, a sane size, a
+  signature by a helm image key), so a wrong or unsigned stream costs
+  nothing; then it checks length and digest at the end, and removes the
+  files on any failure. One stream at a time; a failed one is asked for
+  again.
+- Once hull holds the group's image, every standby on another image is
+  stopped (it holds no state) and its seat filled on the new image. A
+  standby on the group's image is promoted before any other.
+- With `handover` set, once a standby on the new image is up hull sends
+  `HANDOVER_ASKED` (op `hand_over`). helm flushes as before a host power
+  off, then answers with helm command `HELM_HANDOVER` (0x0065, the
+  digest). hull then stops the active guest and promotes the standby,
+  and the next `helm_group_status` follows `handover`. If helm does not
+  answer within 10 s (`handover_timeout`), hull hands over anyway and
+  counts a `handover_timeouts`: a wedged guest must not pin the old
+  image.
+
 ### Software boards
 
 oar-net and oar-blk run exactly as harbor's board processes do: vfio-user
@@ -676,8 +707,9 @@ hull image PRs):
 | Host image kinds | 6 `helm_guest` (5 is `card`) |
 | Link records | 27 `helm_group`. The 2026-12-01 pick, 41, was found taken on 2026-12-24 by `bluefield2-control-card` task 1: fleet-cells holds 40-49 (41 is `cell_key_revocations`), `card_placement` became 26 and `host_firmware_apply` 28 |
 | Report kinds | 41 `helm_group_status` (40 is `card_status`) |
-| Mailbox commands | 0x0060 `host_power`, 0x0061 `helm_group` |
-| Mailbox events | 0x0209 `helm_group_status` (task 5b; 0x0208 is storage-vm-nvme's `direct_drive`) |
+| Mailbox commands | 0x0060 `host_power`, 0x0061 `helm_group`, 0x0065 `helm_handover` (task 5b-5) |
+| Mailbox events | 0x0209 `helm_group_status` (task 5b; 0x0208 is storage-vm-nvme's `direct_drive`), 0x020A `handover_asked` (task 5b-5) |
+| vsock ports | 1023 helm guest image stream, guest to hull (task 5b-5) |
 | Mailbox frame kinds | 6 `heartbeat` |
 | Trust levels (kythira metal) | `hosted-tpm`, `hosted-software` |
 | Decode errors | `bad_helm_group` |

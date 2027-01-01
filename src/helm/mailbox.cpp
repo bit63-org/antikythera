@@ -88,6 +88,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::service_vm:
         case Type::helm_disk_boot:
         case Type::vm_census:
+        case Type::helm_handover:
         case Type::response:
         case Type::vm_exited:
         case Type::device_released:
@@ -99,6 +100,7 @@ constexpr auto known_type(std::uint16_t raw) noexcept -> bool {
         case Type::provisioned:
         case Type::direct_drive:
         case Type::helm_group_status:
+        case Type::handover_asked:
             return true;
     }
     return false;
@@ -662,6 +664,44 @@ auto decode_helm_disk_boot(const Message& msg) noexcept -> std::expected<HelmDis
     return HelmDiskBoot{.op = static_cast<HelmDiskBootOp>(op), .slot = slot};
 }
 
+// HANDOVER_ASKED and HELM_HANDOVER: op | rsvd [7] | image [32], the
+// image never all zero.
+auto read_handover(const Message& msg, Type type, std::uint8_t max_op)
+    -> std::expected<std::pair<std::uint8_t, std::array<std::byte, 32>>, BodyError> {
+    auto r = check_shape(msg, type, handover_body_len);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    const std::uint8_t op = *r->u8();
+    for (int i = 0; i < 7; ++i) {
+        if (*r->u8() != 0) {
+            return invalid();
+        }
+    }
+    std::array<std::byte, 32> image{};
+    std::ranges::copy(*r->bytes(image.size()), image.begin());
+    if (op == 0 || op > max_op || all_zero(image)) {
+        return invalid();
+    }
+    return std::pair{op, image};
+}
+
+auto decode_handover_asked(const Message& msg) noexcept -> std::expected<HandoverAsked, BodyError> {
+    auto r = read_handover(msg, Type::handover_asked, std::to_underlying(HandoverAsk::hand_over));
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    return HandoverAsked{.op = static_cast<HandoverAsk>(r->first), .image = r->second};
+}
+
+auto decode_helm_handover(const Message& msg) noexcept -> std::expected<HelmHandover, BodyError> {
+    auto r = read_handover(msg, Type::helm_handover, helm_handover_ready);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    return HelmHandover{.image = r->second};
+}
+
 auto decode_vm_census(const Message& msg) noexcept -> std::expected<VmCensus, BodyError> {
     auto r = check_shape(msg, Type::vm_census, vm_census_body_len);
     if (!r) {
@@ -810,7 +850,7 @@ auto is_command(Type t) noexcept -> bool {
 auto is_helm_command(Type t) noexcept -> bool {
     return t == Type::standing_chunk || t == Type::standing_start || t == Type::cell_key_chunk ||
            t == Type::host_power || t == Type::helm_group || t == Type::helm_disk_boot ||
-           t == Type::vm_census;
+           t == Type::vm_census || t == Type::helm_handover;
 }
 
 auto to_string(DecodeError e) noexcept -> const char* {
@@ -1066,6 +1106,10 @@ auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError> 
             return to_body(decode_direct_drive(msg));
         case Type::helm_group_status:
             return to_body(decode_helm_group_status_chunk(msg));
+        case Type::handover_asked:
+            return to_body(decode_handover_asked(msg));
+        case Type::helm_handover:
+            return to_body(decode_helm_handover(msg));
     }
     // decode() admits only known types, but a hand-built Message may not.
     return std::unexpected(BodyError::wrong_type);
@@ -1107,6 +1151,8 @@ auto type_of(const Body& body) noexcept -> Type {
                           [](const Provisioned&) { return Type::provisioned; },
                           [](const DirectDriveEvent&) { return Type::direct_drive; },
                           [](const HelmGroupStatusChunk&) { return Type::helm_group_status; },
+                          [](const HandoverAsked&) { return Type::handover_asked; },
+                          [](const HelmHandover&) { return Type::helm_handover; },
                       },
                       body);
 }
@@ -1237,6 +1283,16 @@ auto encode_body(const Body& body) -> std::vector<std::byte> {
                        w.le16(b.len);
                        w.le16(0);
                        w.bytes(b.chunk_bytes());
+                   },
+                   [&](const HandoverAsked& b) {
+                       w.u8(std::to_underlying(b.op));
+                       w.bytes(std::array<std::byte, 7>{});
+                       w.bytes(b.image);
+                   },
+                   [&](const HelmHandover& b) {
+                       w.u8(helm_handover_ready);
+                       w.bytes(std::array<std::byte, 7>{});
+                       w.bytes(b.image);
                    },
                    [&](const HelmGroupStatusChunk& b) {
                        w.le32(b.total);

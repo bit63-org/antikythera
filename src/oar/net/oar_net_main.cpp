@@ -1122,6 +1122,15 @@ auto open_underlay(const RoleOptions& opts)
             description = "DPDK poll-mode driver, polled every pass";
             port = std::move(*up);
         } else {
+            // helm's and the storage VMs' VLANs arrive tagged on the
+            // uplink, and no VLAN device registers their VIDs with the NIC
+            // (net::set_promiscuous). A BlueField's uplink representor
+            // filters no VLANs; a NIC that does passes them all this way.
+            if (opts.control_vlan || !opts.storage_ports.empty()) {
+                if (auto ok = net::set_promiscuous(*opts.uplink); !ok) {
+                    return std::unexpected(std::format("uplink {}: {}", *opts.uplink, ok.error()));
+                }
+            }
             auto opened = net::edge::open_frame_port(*opts.uplink, net::edge::EdgeIo::automatic, 0);
             if (!opened) {
                 return std::unexpected(std::format("uplink {}: {}", *opts.uplink, opened.error()));

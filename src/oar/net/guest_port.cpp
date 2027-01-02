@@ -359,6 +359,34 @@ auto prepare_representor(const std::string& interface, std::uint16_t mtu,
     return {};
 }
 
+auto set_promiscuous(const std::string& interface) -> std::expected<void, std::string> {
+    if (!valid_ifname(interface)) {
+        return std::unexpected(std::format("bad interface name '{}'", interface));
+    }
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return std::unexpected(std::format("socket: {}", std::strerror(errno)));
+    }
+    ifreq req{};
+    std::memcpy(static_cast<char*>(req.ifr_name), interface.data(), interface.size());
+    auto fail = [&](std::string_view step) {
+        const int err = errno;
+        ::close(fd);
+        return std::unexpected(std::format("{} {}: {}", step, interface, std::strerror(err)));
+    };
+    if (::ioctl(fd, SIOCGIFFLAGS, &req) != 0) {
+        return fail("flags");
+    }
+    if ((req.ifr_flags & IFF_PROMISC) == 0) {
+        req.ifr_flags = static_cast<short>(req.ifr_flags | IFF_PROMISC);
+        if (::ioctl(fd, SIOCSIFFLAGS, &req) != 0) {
+            return fail("promiscuous");
+        }
+    }
+    ::close(fd);
+    return {};
+}
+
 auto open_guest_port(const GuestPortSpec& spec, edge::EdgeIo io, std::uint16_t mtu,
                      helm::CommandRunner& runner) -> std::expected<OpenedGuestPort, std::string> {
     if (auto ok = prepare_representor(spec.representor, mtu); !ok) {

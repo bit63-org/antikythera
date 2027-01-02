@@ -220,7 +220,16 @@ card_args() {
     else
         printf '%s\n' -netdev "stream,id=dac,server=off,$(reconnect_opt),addr.type=unix,addr.path=${run}/dac.sock"
     fi
-    printf '%s\n' -device "virtio-net-pci,netdev=dac,id=dac,disable-legacy=on,mac=${dac_mac}"
+    # With --storage-vm the cable carries the storage VLAN, tagged, to
+    # oar-net's AF_XDP socket on p1. A virtio-net NIC whose driver takes
+    # VIRTIO_NET_F_CTRL_VLAN (Linux always does) has QEMU drop every tagged
+    # frame whose VID the driver never registered, and nothing registers
+    # 30 (no VLAN device: oar-net reads the raw port), so harbor run 11's
+    # ARP requests never reached the card. ctrl_vlan=off has QEMU pass
+    # every VID, as the card's uplink does.
+    local dac_opts=""
+    storage_vm && dac_opts=",ctrl_vlan=off"
+    printf '%s\n' -device "virtio-net-pci,netdev=dac,id=dac,disable-legacy=on,mac=${dac_mac}${dac_opts}"
     # Each function's representor, numbered as on the host (the MACs the
     # card's init.conf names), on whichever card serves it.
     while read -r name; do

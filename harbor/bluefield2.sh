@@ -1676,6 +1676,7 @@ cmd_storage_vm() {
     if ! grep -aq "arp reply: 10.0.3.15 is at" "${run}/storage-net.log" 2>/dev/null; then
         log "storage network log:"
         cat "${run}/storage-net.log" >&2 2>/dev/null || true
+        card_counters "no ARP reply"
         die "storage network: no ARP reply from the storage VM on VLAN 30 within 300 s"
     fi
     log "storage network: the storage VM answered on VLAN 30 through the card's uplink ($(grep -a 'arp reply' "${run}/storage-net.log" | head -1 | sed 's/.* is at //'))"

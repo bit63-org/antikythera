@@ -229,8 +229,16 @@ card_args() {
             # against the host's end, it shows which side held a frame.
             [[ "${vm}" == card && "${name}" == hostport ]] && storage_vm &&
                 printf '%s\n' -object "filter-dump,id=dump-${name},netdev=${name},file=${run}/card-${name}.pcap"
+            # With --storage-vm each function's cable is a link_relay.py
+            # between the two QEMUs (harbor/bluefield2.sh storage-vm), as
+            # the storage link's is: a host function nothing drives yet
+            # (the mailbox, until hull boots) otherwise fills the socket and
+            # stalls the card's QEMU in its write (harbor run 10).
+            local link="stream,id=${name},server=on,addr.type=unix,addr.path=${run}/${name}.sock"
+            storage_vm &&
+                link="stream,id=${name},server=off,$(reconnect_opt),addr.type=unix,addr.path=${run}/${name}-card.sock"
             printf '%s\n' -device "pcie-root-port,id=cf${i},chassis=$((64 + i)),slot=$((64 + i))" \
-                -netdev "stream,id=${name},server=on,addr.type=unix,addr.path=${run}/${name}.sock" \
+                -netdev "${link}" \
                 -device "virtio-net-pci,netdev=${name},id=${name},bus=cf${i},disable-legacy=on,mac=$(mac "${i}" 0)"
         fi
         i=$((i + 1))
@@ -330,7 +338,7 @@ host_args() {
             printf '%s\n' -object "filter-dump,id=dump-${name},netdev=${name},file=${run}/${name}.pcap"
         fi
         printf '%s\n' -device "pcie-root-port,id=hf${i},chassis=$((64 + i)),slot=$((64 + i))${addr}" \
-            -netdev "stream,id=${name},server=off,${reconnect},addr.type=unix,addr.path=${run}/${name}.sock" \
+            -netdev "stream,id=${name},server=off,${reconnect},addr.type=unix,addr.path=${run}/${name}$(storage_vm && printf -- -host).sock" \
             -device "${model},netdev=${name},id=${name},bus=hf${i}${nic_opts},mac=${mac}${boot}"
         i=$((i + 1))
     done < <(functions)

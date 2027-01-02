@@ -10,13 +10,14 @@
 
 namespace ak::oar::net::edge {
 
-auto open_frame_port(const std::string& interface, EdgeIo io, std::uint32_t queue)
+auto open_frame_port(const std::string& interface, EdgeIo io, std::uint32_t queue, bool take_tagged)
     -> std::expected<OpenedPort, std::string> {
     std::string fallback;
     if (io != EdgeIo::packet) {
         XdpPortConfig xdp;
         xdp.interface = interface;
         xdp.queue = queue;
+        xdp.take_tagged = take_tagged;
         auto port = XdpPort::create(xdp);
         if (port) {
             auto description = std::format("AF_XDP, queue {}, {}, {} mode", queue,

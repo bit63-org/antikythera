@@ -140,6 +140,11 @@ private:
 struct XdpPassList {
     std::vector<neighbor::Ipv4Address> ipv4;
     std::vector<Ipv6Address> ipv6;
+    // 802.1Q-tagged frames (the outer EtherType 0x8100) go to the socket
+    // as well, not to the kernel: an uplink whose role has VLAN ports
+    // (helm's, the storage VMs') and no VLAN device for the kernel to hand
+    // them to. Off, they stay with the kernel as any other EtherType does.
+    bool take_tagged{false};
 };
 
 class XdpProgram {

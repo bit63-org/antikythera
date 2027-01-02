@@ -423,7 +423,7 @@ if(Python3_Interpreter_FOUND)
                    $<TARGET_FILE:ak-model-profile> $<TARGET_FILE:ak-image-sign>
                    ${PROJECT_SOURCE_DIR}/models -v)
   set_tests_properties(model_profile_tool_test PROPERTIES TIMEOUT 60
-    ENVIRONMENT "AK_CARDLESS_HOSTS=$<BOOL:${AK_CARDLESS_HOSTS}>")
+    ENVIRONMENT "AK_CARDLESS_HOSTS=$<BOOL:${AK_CARDLESS_HOSTS}>;AK_HOST_STORAGE_VM=$<BOOL:${AK_HOST_STORAGE_VM}>")
   # hull/build-image.sh's release and baked-config rules (host-model-
   # profiles task 9); only its argument checks, which need no tools.
   add_test(NAME hull_build_image_test

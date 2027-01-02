@@ -209,6 +209,15 @@ struct GuestPortSpec {
                                        const std::filesystem::path& procfs = "/proc")
     -> std::expected<void, std::string>;
 
+// Sets a netdev promiscuous, leaving its other flags as they are. The
+// role's uplink needs it when it carries VLAN ports: a NIC that filters
+// received VLANs (virtio-net once its driver takes VIRTIO_NET_F_CTRL_VLAN,
+// mlx5e in NIC mode) drops tagged frames for any VID no VLAN device
+// registered, and the role reads the raw port with none. Both pass every
+// VID while promiscuous.
+[[nodiscard]] auto set_promiscuous(const std::string& interface)
+    -> std::expected<void, std::string>;
+
 struct OpenedGuestPort {
     std::unique_ptr<GuestPort> port;
     std::string description;

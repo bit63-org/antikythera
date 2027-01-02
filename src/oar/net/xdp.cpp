@@ -529,8 +529,9 @@ auto wire16(std::uint16_t v) -> std::int32_t {
 //   ARP: pass if the target address is in pass4, else redirect
 //   IPv6: pass if the destination, or a neighbor solicitation's target,
 //         is in pass6, else redirect
+//   802.1Q-tagged, when take_tagged: redirect
 //   anything else, or too short: pass
-auto outside_program(int xsks, int pass4, int pass6) -> std::vector<bpf_insn> {
+auto outside_program(int xsks, int pass4, int pass6, bool take_tagged) -> std::vector<bpf_insn> {
     Assembler a;
     const auto pass = a.label();
     const auto redirect = a.label();
@@ -551,6 +552,9 @@ auto outside_program(int xsks, int pass4, int pass6) -> std::vector<bpf_insn> {
     a.jump_imm(BPF_JEQ, r5, wire16(0x0800), ipv4);
     a.jump_imm(BPF_JEQ, r5, wire16(0x0806), arp);
     a.jump_imm(BPF_JEQ, r5, wire16(0x86DD), ipv6);
+    if (take_tagged) {
+        a.jump_imm(BPF_JEQ, r5, wire16(0x8100), redirect);
+    }
     a.jump(pass);
 
     a.bind(ipv4);
@@ -725,8 +729,9 @@ auto XdpProgram::attach_outside(int ifindex, const XdpPassList& pass)
             return std::unexpected(fail("pass6 map"));
         }
     }
-    if (auto loaded = p->load_and_attach(ifindex, "ak_outside",
-                                         as_words(outside_program(p->_xsks, p->_pass4, p->_pass6)));
+    if (auto loaded = p->load_and_attach(
+            ifindex, "ak_outside",
+            as_words(outside_program(p->_xsks, p->_pass4, p->_pass6, pass.take_tagged)));
         !loaded) {
         return std::unexpected(loaded.error());
     }

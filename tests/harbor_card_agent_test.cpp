@@ -77,6 +77,30 @@ BOOST_AUTO_TEST_CASE(commands_parse) {
     BOOST_TEST(std::get<harbor::AgentLoad>(*l).seconds == 120U);
 }
 
+BOOST_AUTO_TEST_CASE(proc_names_only_its_counters) {
+    const auto c = harbor::parse_agent_command("proc net-dev");
+    BOOST_REQUIRE(c.has_value());
+    BOOST_TEST(std::get<harbor::AgentProc>(*c).file == "net/dev");
+    BOOST_TEST(std::get<harbor::AgentProc>(*harbor::parse_agent_command("proc softnet")).file ==
+               "net/softnet_stat");
+    BOOST_TEST(!harbor::parse_agent_command("proc self/mem").has_value());
+    BOOST_TEST(!harbor::parse_agent_command("proc ../etc/shadow").has_value());
+    BOOST_TEST(!harbor::parse_agent_command("proc").has_value());
+}
+
+BOOST_AUTO_TEST_CASE(proc_answers_on_one_line) {
+    Card card;
+    card.paths.proc_root = card.dir.path / "proc";
+    std::filesystem::create_directories(card.paths.proc_root / "net");
+    std::ofstream{card.paths.proc_root / "net" / "dev"}
+        << "Inter-|   Receive\n  pf0hpf:    1234      5    0\n";
+    const auto answer =
+        harbor::run_agent_command(*harbor::parse_agent_command("proc net-dev"), card.paths);
+    BOOST_TEST(answer == "ok Inter-| Receive;pf0hpf: 1234 5 0;");
+    BOOST_TEST(harbor::run_agent_command(*harbor::parse_agent_command("proc softirqs"), card.paths)
+                   .starts_with("error cannot read "));
+}
+
 BOOST_AUTO_TEST_CASE(cpu_lists_parse) {
     BOOST_TEST((*harbor::parse_cpu_list("2-5\n") == std::vector<unsigned>{2, 3, 4, 5}));
     BOOST_TEST((*harbor::parse_cpu_list("0,3-4,7") == std::vector<unsigned>{0, 3, 4, 7}));

@@ -32,6 +32,7 @@ mailbox, task 7).
 | `harbor-kvm`     | harbor's kvm host (`harbor/kvm.sh`), built only with AK_CARDLESS_HOSTS |
 | `harbor-bf2`     | harbor's BlueField-2 host (`harbor/bluefield2.sh hull-boot`), two guest NIC functions |
 | `harbor-bf2-one` | the same host with one guest NIC function: hull-boot's second model on the same image |
+| `harbor-bf2-storage` | the same host with storage VM 1 (`harbor/bluefield2.sh storage-vm`), built only with AK_HOST_STORAGE_VM |
 
 Building and signing one (the release pipeline does the same, with the
 signer in AWS KMS):

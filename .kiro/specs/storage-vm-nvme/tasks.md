@@ -752,6 +752,23 @@ oar-blk's block layer.
       builds hull (docs/hull-image.md).
   - [ ] 19f. harbor `bluefield2` mode with a storage VM (runs need
     Clark's go), then the bench card when one exists.
+    - Built 2026-12-31 (Clark's go for up to 10 runs): `harbor/
+      bluefield2.sh storage-vm`, its own workflow
+      (`harbor-bluefield2-storage.yml`) and card image (`bf2/build.sh
+      --storage-vm`): the other cases must not see slot 4, which only
+      this placement opens. ak-test-controller's `card-placement V
+      host-storage CONTROL`; model `harbor-bf2-storage` (storage VM 1 on
+      cores 3-5, drive 00:1a.0, storage function 00:1b.0, both on the
+      host's root bus). The card's oar-net in this placement takes p1 as
+      its uplink and pf0sv0 as storage port 1 on VLAN 30;
+      `bf2/storage_net.py` on p1's far end checks the storage network
+      with an ARP request the storage VM answers. Writing it found that
+      the AF_PACKET port (`edge/packet_socket_port`) lost every VLAN tag
+      the kernel takes out before packet sockets see a frame, so a
+      VLAN on an AF_PACKET uplink never matched: it now puts the tag
+      back (AF_XDP already saw it). Left: an uplink NIC that strips tags
+      in hardware under AF_XDP (mlx5's default) needs rx-vlan-offload
+      off or XDP's VLAN hint; the bench card.
   - _Requirements: 19_
 
 - [x] 20. Direct-attached drives (design "Direct-attached drives"). Builds

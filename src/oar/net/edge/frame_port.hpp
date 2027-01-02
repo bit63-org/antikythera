@@ -45,8 +45,11 @@ struct OpenedPort {
 // Opens the outside port `io` asks for on `interface` (design "Packet
 // I/O"): AF_XDP on `queue` for xdp; AF_PACKET for packet; for automatic,
 // AF_XDP when this build has it and it attaches, else AF_PACKET with the
-// reason in the description.
-[[nodiscard]] auto open_frame_port(const std::string& interface, EdgeIo io, std::uint32_t queue)
+// reason in the description. `take_tagged` has AF_XDP hand the role
+// 802.1Q-tagged frames too (XdpPassList::take_tagged); AF_PACKET sees
+// every frame anyway.
+[[nodiscard]] auto open_frame_port(const std::string& interface, EdgeIo io, std::uint32_t queue,
+                                   bool take_tagged = false)
     -> std::expected<OpenedPort, std::string>;
 
 }  // namespace ak::oar::net::edge

@@ -19,6 +19,13 @@
 // see a flow-consistent share of the frames. The first build runs one
 // data-plane thread and one port.
 //
+// A frame's VLAN tag reaches the caller in the frame: the kernel takes it
+// out before packet sockets see the frame (in software on any device, in
+// hardware where the NIC strips tags) and reports it beside the frame,
+// so receive() puts it back after the MACs. A VLAN on an AF_PACKET
+// uplink (control_port.hpp: the kvm control port, a BlueField-2's
+// storage VLAN) depends on it.
+//
 // Frames the port itself sent are not delivered back
 // (PACKET_IGNORE_OUTGOING), so a port on a loopback-like device does not
 // read its own transmissions.
@@ -33,6 +40,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "oar/net/edge/frame_port.hpp"
 
@@ -58,6 +66,7 @@ struct PacketSocketCounters {
     std::uint64_t rx_bytes{0};
     std::uint64_t rx_truncated{0};        // the kernel cut a frame to fit (dropped)
     std::uint64_t rx_checksum_filled{0};  // a local sender's unfinished TCP/UDP checksum, completed
+    std::uint64_t rx_vlan_restored{0};    // an 802.1Q/802.1ad tag the kernel took out, put back
     std::uint64_t tx_frames{0};           // queued into the ring
     std::uint64_t tx_bytes{0};
     std::uint64_t tx_ring_full{0};  // no free slot
@@ -90,6 +99,11 @@ public:
     }
 
 private:
+    // `frame` (untagged by the kernel) with its tag after the MACs, in
+    // _retagged.
+    auto retag(std::span<const std::byte> frame, std::uint16_t tci, std::uint16_t tpid)
+        -> std::span<std::byte>;
+
     PacketSocketPort() = default;
 
     int _fd{-1};
@@ -108,6 +122,8 @@ private:
     std::uint32_t _tx_frames{0};
     std::uint32_t _tx_next{0};
     bool _tx_pending{false};
+    // A received frame with its VLAN tag put back (receive()).
+    std::vector<std::byte> _retagged;
     PacketSocketCounters _counters{};
 };
 

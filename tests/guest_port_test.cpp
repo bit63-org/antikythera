@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
@@ -22,6 +23,11 @@
 #include <span>
 #include <string>
 #include <vector>
+
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "ed25519_test_support.hpp"
 #include "hull/signature_verifier.hpp"
@@ -543,6 +549,31 @@ BOOST_AUTO_TEST_CASE(a_role_with_a_port_that_refuses_its_placeholder_does_not_st
     BOOST_TEST(r.error().find("placeholder MAC") != std::string::npos);
     BOOST_TEST(
         !net::NetRole::create(config(), {}, verifier(), wire, nullptr, {nullptr}).has_value());
+}
+
+// The role's uplink goes promiscuous so a NIC's VLAN filter passes its
+// VLAN ports' frames (net::set_promiscuous): the flag is set, setting it
+// again is a no-op, and a bad name is refused before any ioctl. Changing
+// a flag needs CAP_NET_ADMIN, so without it only the refusal is checked.
+BOOST_AUTO_TEST_CASE(the_uplink_goes_promiscuous) {
+    BOOST_TEST(!net::set_promiscuous("not/a name").has_value());
+    BOOST_TEST(!net::set_promiscuous("").has_value());
+    auto first = net::set_promiscuous("lo");
+    if (!first) {
+        BOOST_TEST_MESSAGE("no CAP_NET_ADMIN here: " << first.error());
+        return;
+    }
+    BOOST_TEST(net::set_promiscuous("lo").has_value());
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    BOOST_REQUIRE(fd >= 0);
+    ifreq req{};
+    std::memcpy(static_cast<char*>(req.ifr_name), "lo", 3);
+    BOOST_REQUIRE(::ioctl(fd, SIOCGIFFLAGS, &req) == 0);
+    BOOST_TEST((req.ifr_flags & IFF_PROMISC) != 0);
+    // Leave lo as it was for the tests after this one.
+    req.ifr_flags = static_cast<short>(req.ifr_flags & ~IFF_PROMISC);
+    BOOST_TEST(::ioctl(fd, SIOCSIFFLAGS, &req) == 0);
+    ::close(fd);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

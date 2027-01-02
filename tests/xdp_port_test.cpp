@@ -11,6 +11,7 @@
 #define BOOST_TEST_MODULE xdp_port_test
 #include <boost/test/unit_test.hpp>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -65,10 +66,12 @@ auto pass_list() -> net::XdpPassList {
     return {.ipv4 = {kernel4}, .ipv6 = {kernel6()}};
 }
 
-auto open_port(net::XdpMode mode = net::XdpMode::automatic) -> std::unique_ptr<edge::XdpPort> {
+auto open_port(net::XdpMode mode = net::XdpMode::automatic, bool take_tagged = false)
+    -> std::unique_ptr<edge::XdpPort> {
     edge::XdpPortConfig c;
     c.interface = port_if;
     c.mode = mode;
+    c.take_tagged = take_tagged;
     c.frames = 256;
     c.pass = pass_list();
     auto p = edge::XdpPort::create(c);
@@ -220,6 +223,34 @@ BOOST_AUTO_TEST_CASE(the_role_gets_its_frames_and_the_kernel_keeps_its_own) {
     send_all(*peer, {other});
     BOOST_TEST(drain(*port, std::chrono::milliseconds{300}).empty());
     BOOST_TEST(port->counters().rx_frames == mine.size());
+}
+
+// A frame tagged for one of the role's VLAN ports (the storage VLAN's
+// ARP, as harbor's switch sends it): the kernel's by default, as any
+// EtherType the program doesn't know, and the role's with take_tagged.
+BOOST_AUTO_TEST_CASE(tagged_frames_reach_the_role_when_it_takes_them) {
+    if (!veth()) {
+        return;
+    }
+    auto tagged = arp(role4);
+    const std::array<std::byte, 4> tag{std::byte{0x81}, std::byte{0x00}, std::byte{0x00},
+                                       std::byte{30}};
+    tagged.insert(tagged.begin() + 12, tag.begin(), tag.end());
+    {
+        auto port = open_port();
+        BOOST_TEST_REQUIRE(port != nullptr);
+        auto peer = open_peer();
+        send_all(*peer, {tagged});
+        BOOST_TEST(drain(*port, std::chrono::milliseconds{300}).empty());
+    }
+    auto port = open_port(net::XdpMode::automatic, true);
+    BOOST_TEST_REQUIRE(port != nullptr);
+    auto peer = open_peer();
+    // The kernel still keeps its own, untagged.
+    send_all(*peer, {arp(kernel4), tagged});
+    const auto got = drain(*port, std::chrono::seconds{3}, 1);
+    BOOST_TEST_REQUIRE(got.size() == 1U);
+    BOOST_TEST(got[0] == tagged);
 }
 
 BOOST_AUTO_TEST_CASE(frames_go_out_and_transmit_frames_come_back) {

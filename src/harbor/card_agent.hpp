@@ -26,6 +26,11 @@
 //                         (Requirement 6.7). CGROUP is one of init.conf's
 //                         cgroups, whether or not a service runs in it
 //   roles                 init's role status file, on one line
+//   proc FILE             one of the kernel's counters, on one line:
+//                         interrupts, softirqs, net-dev (/proc/net/dev) or
+//                         softnet (/proc/net/softnet_stat), for a failed
+//                         case's job log (what the card's network stack
+//                         did while a frame waited)
 //
 // The answer is `ok ...` or `error REASON`. SERVICE is a name of init's
 // role status file (/run/ak-card/roles), which names its cgroup.
@@ -52,7 +57,10 @@ struct AgentLoad {
     std::uint32_t seconds{0};
 };
 struct AgentRoles {};
-using AgentCommand = std::variant<AgentKill, AgentHog, AgentLoad, AgentRoles>;
+struct AgentProc {
+    std::string file;  // relative to AgentPaths::proc_root
+};
+using AgentCommand = std::variant<AgentKill, AgentHog, AgentLoad, AgentRoles, AgentProc>;
 
 inline constexpr std::uint32_t max_load_seconds = 3600;
 
@@ -70,6 +78,7 @@ inline constexpr std::size_t max_agent_line = 128;
 struct AgentPaths {
     std::filesystem::path roles{"/run/ak-card/roles"};
     std::filesystem::path cgroup_root{"/sys/fs/cgroup"};
+    std::filesystem::path proc_root{"/proc"};
 };
 
 // Runs `command` and returns the answer line, without its newline.

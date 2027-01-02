@@ -29,6 +29,11 @@ constexpr int packet_ignore_outgoing = 23;
 constexpr int packet_ignore_outgoing = PACKET_IGNORE_OUTGOING;
 #endif
 
+// The destination and source MACs, before which a VLAN tag goes back in,
+// and the tag's size (TPID and TCI).
+constexpr std::size_t macs_size = 12;
+constexpr std::size_t vlan_tag_bytes = 4;
+
 auto fail(std::string_view step) -> std::string {
     return std::format("{}: {}", step, std::strerror(errno));
 }
@@ -183,6 +188,20 @@ auto PacketSocketPort::flush() -> void {
     }
 }
 
+auto PacketSocketPort::retag(std::span<const std::byte> frame, std::uint16_t tci,
+                             std::uint16_t tpid) -> std::span<std::byte> {
+    _retagged.resize(frame.size() + vlan_tag_bytes);
+    std::memcpy(_retagged.data(), frame.data(), macs_size);
+    _retagged[macs_size] = std::byte(tpid >> 8U);
+    _retagged[macs_size + 1] = std::byte(tpid & 0xFFU);
+    _retagged[macs_size + 2] = std::byte(tci >> 8U);
+    _retagged[macs_size + 3] = std::byte(tci & 0xFFU);
+    std::memcpy(_retagged.data() + macs_size + vlan_tag_bytes, frame.data() + macs_size,
+                frame.size() - macs_size);
+    ++_counters.rx_vlan_restored;
+    return _retagged;
+}
+
 auto PacketSocketPort::receive(std::size_t budget,
                                const std::function<void(std::span<std::byte>)>& handle)
     -> std::size_t {
@@ -215,7 +234,15 @@ auto PacketSocketPort::receive(std::size_t budget,
                 packet::fill_transport_checksum(frame)) {
                 ++_counters.rx_checksum_filled;
             }
-            handle(frame);
+            if ((hdr->tp_status & TP_STATUS_VLAN_VALID) != 0 && frame.size() >= macs_size) {
+                const auto tpid = (hdr->tp_status & TP_STATUS_VLAN_TPID_VALID) != 0
+                                      ? hdr->hv1.tp_vlan_tpid
+                                      : std::uint32_t{ETH_P_8021Q};
+                handle(retag(frame, static_cast<std::uint16_t>(hdr->hv1.tp_vlan_tci & 0xFFFFU),
+                             static_cast<std::uint16_t>(tpid & 0xFFFFU)));
+            } else {
+                handle(frame);
+            }
         }
         ++handled;
         --_block_left;

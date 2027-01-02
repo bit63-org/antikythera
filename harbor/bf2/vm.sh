@@ -43,6 +43,17 @@
 # data p1 (run/dac.sock, the card's end listening), present on the card
 # whether or not a data card is installed.
 #
+# Prepared with --storage-vm (BF2_STORAGE_VM, storage-vm-nvme task 19f),
+# the host also has storage VM 1's two functions on its root bus, each
+# alone in its IOMMU group: a blank NVMe drive at 00:1a.0 (run/storage-
+# drive.img) and the storage network function at 00:1b.0, one more
+# host-side function of the card (the card's end
+# pf0sv0), which oar-net bridges to the storage VLAN on its uplink p1.
+# Both ends of that link connect to harbor/bf2/link_relay.py (run/
+# storage-card.sock and run/storage-host.sock), which drops what a side
+# doesn't take: joined directly, the host's undrained function stalled
+# the card's QEMU.
+#
 # Usage: harbor/bf2/vm.sh RUN_DIR card|data|host start|stop|restart|cmdline
 #   RUN_DIR  written by `harbor/bluefield2.sh prepare` (its bf2.env)
 #   start    run QEMU in the background (no-op when it is running)
@@ -88,6 +99,12 @@ on_card() { if split; then [[ "$1" != guest* ]]; else true; fi; }
 # The direct cable's MAC, the same at both ends (harbor/bf2/build.sh's
 # init.conf names it p1 on either card).
 dac_mac=52:54:bf:00:fe:00
+# The storage VM's network function (--storage-vm): its representor on the
+# card (pf0sv0 in build.sh's init.conf) and the host's end. Outside the
+# numbered functions, so the spare NICs' MACs stay as they are.
+storage_card_mac=52:54:bf:00:fd:00
+storage_host_mac=52:54:bf:01:fd:00
+storage_vm() { [[ "${BF2_STORAGE_VM:-no}" == yes ]]; }
 
 # QEMU 9.2 renamed the stream netdev's reconnect (seconds) to reconnect-ms.
 reconnect_opt() {
@@ -203,17 +220,39 @@ card_args() {
     else
         printf '%s\n' -netdev "stream,id=dac,server=off,$(reconnect_opt),addr.type=unix,addr.path=${run}/dac.sock"
     fi
+    # With --storage-vm the cable carries the storage VLAN, tagged. QEMU's
+    # virtio-net drops tagged frames whose VID the guest driver never
+    # registered (VIRTIO_NET_F_CTRL_VLAN), as a NIC with a VLAN filter
+    # does, unless the port is promiscuous: the default is kept on, so the
+    # case shows that oar-net sets its uplink promiscuous (harbor run 11).
     printf '%s\n' -device "virtio-net-pci,netdev=dac,id=dac,disable-legacy=on,mac=${dac_mac}"
     # Each function's representor, numbered as on the host (the MACs the
     # card's init.conf names), on whichever card serves it.
     while read -r name; do
         if [[ "${vm}" == card ]] && on_card "${name}" || [[ "${vm}" == data && "${name}" == guest* ]]; then
+            # The card's end of the host port too, with --storage-vm: set
+            # against the host's end, it shows which side held a frame.
+            [[ "${vm}" == card && "${name}" == hostport ]] && storage_vm &&
+                printf '%s\n' -object "filter-dump,id=dump-${name},netdev=${name},file=${run}/card-${name}.pcap"
+            # With --storage-vm each function's cable is a link_relay.py
+            # between the two QEMUs (harbor/bluefield2.sh storage-vm), as
+            # the storage link's is: a host function nothing drives yet
+            # (the mailbox, until hull boots) otherwise fills the socket and
+            # stalls the card's QEMU in its write (harbor run 10).
+            local link="stream,id=${name},server=on,addr.type=unix,addr.path=${run}/${name}.sock"
+            storage_vm &&
+                link="stream,id=${name},server=off,$(reconnect_opt),addr.type=unix,addr.path=${run}/${name}-card.sock"
             printf '%s\n' -device "pcie-root-port,id=cf${i},chassis=$((64 + i)),slot=$((64 + i))" \
-                -netdev "stream,id=${name},server=on,addr.type=unix,addr.path=${run}/${name}.sock" \
+                -netdev "${link}" \
                 -device "virtio-net-pci,netdev=${name},id=${name},bus=cf${i},disable-legacy=on,mac=$(mac "${i}" 0)"
         fi
         i=$((i + 1))
     done < <(functions)
+    if [[ "${vm}" == card ]] && storage_vm; then
+        printf '%s\n' -device "pcie-root-port,id=cfsv,chassis=96,slot=96" \
+            -netdev "stream,id=storage,server=off,$(reconnect_opt),addr.type=unix,addr.path=${run}/storage-card.sock" \
+            -device "virtio-net-pci,netdev=storage,id=storage,bus=cfsv,disable-legacy=on,mac=${storage_card_mac}"
+    fi
 }
 
 # The host's TPM: swtpm on a socket in the run directory, started with
@@ -298,12 +337,28 @@ host_args() {
         if [[ "${name}" == guest* ]]; then
             addr=",addr=0x$(printf '%x' $((0x18 + ${name#guest})))"
             printf '%s\n' -object "filter-dump,id=dump-${name},netdev=${name},file=${run}/${name}.pcap"
+        elif [[ "${name}" == hostport ]] && storage_vm; then
+            # The firmware's DHCP and HTTP Boot with helm, for a failed
+            # boot's log (harbor/bf2/ipv4_pcap.py).
+            printf '%s\n' -object "filter-dump,id=dump-${name},netdev=${name},file=${run}/${name}.pcap"
         fi
         printf '%s\n' -device "pcie-root-port,id=hf${i},chassis=$((64 + i)),slot=$((64 + i))${addr}" \
-            -netdev "stream,id=${name},server=off,${reconnect},addr.type=unix,addr.path=${run}/${name}.sock" \
+            -netdev "stream,id=${name},server=off,${reconnect},addr.type=unix,addr.path=${run}/${name}$(storage_vm && printf -- -host).sock" \
             -device "${model},netdev=${name},id=${name},bus=hf${i}${nic_opts},mac=${mac}${boot}"
         i=$((i + 1))
     done < <(functions)
+    if storage_vm; then
+        # Storage VM 1's drive and network function, passed through by
+        # VFIO: an emulated NVMe honours the vIOMMU on its own, the
+        # virtio-net function needs iommu_platform=on (harbor/kvm.sh's
+        # storage VM functions are the same). No option ROM on the NIC:
+        # the host's firmware must not try to boot from it.
+        printf '%s\n' -drive "file=${run}/storage-drive.img,format=raw,if=none,id=sv1d0" \
+            -device "nvme,serial=akbf2svdrive0,drive=sv1d0,bus=pcie.0,addr=0x1a" \
+            -object "filter-dump,id=dump-storage,netdev=storage,file=${run}/storage.pcap" \
+            -netdev "stream,id=storage,server=off,${reconnect},addr.type=unix,addr.path=${run}/storage-host.sock" \
+            -device "virtio-net-pci,netdev=storage,id=storage,bus=pcie.0,addr=0x1b,disable-legacy=on,iommu_platform=on,ats=off,romfile=,mac=${storage_host_mac}"
+    fi
 }
 
 args() {

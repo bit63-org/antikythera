@@ -15,8 +15,9 @@ auto XdpPort::create(const XdpPortConfig& config)
     if (!socket) {
         return std::unexpected(socket.error());
     }
-    auto program = XdpProgram::attach_outside(
-        (*socket)->ifindex(), config.pass ? *config.pass : interface_addresses(config.interface));
+    auto pass = config.pass ? *config.pass : interface_addresses(config.interface);
+    pass.take_tagged = pass.take_tagged || config.take_tagged;
+    auto program = XdpProgram::attach_outside((*socket)->ifindex(), pass);
     if (!program) {
         return std::unexpected(program.error());
     }

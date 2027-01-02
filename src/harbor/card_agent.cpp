@@ -18,6 +18,8 @@
 #include <iterator>
 #include <optional>
 #include <sstream>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "helm/card_status.hpp"
@@ -204,6 +206,25 @@ auto parse_agent_command(std::string_view line) -> std::expected<AgentCommand, s
         }
         return AgentRoles{};
     }
+    if (w[0] == "proc") {
+        // The names the agent answers, and the files they are: nothing
+        // else under /proc, so the agent reads no process's memory.
+        constexpr std::array<std::pair<std::string_view, std::string_view>, 4> files{{
+            {"interrupts", "interrupts"},
+            {"softirqs", "softirqs"},
+            {"net-dev", "net/dev"},
+            {"softnet", "net/softnet_stat"},
+        }};
+        if (w.size() != 2) {
+            return std::unexpected("want proc FILE");
+        }
+        for (const auto& [name, file] : files) {
+            if (w[1] == name) {
+                return AgentProc{.file = std::string{file}};
+            }
+        }
+        return std::unexpected("FILE is interrupts, softirqs, net-dev or softnet");
+    }
     if (w[0] == "kill") {
         if (w.size() != 3) {
             return std::unexpected("want kill SERVICE SIGNAL");
@@ -252,6 +273,24 @@ auto run_agent_command(const AgentCommand& command, const AgentPaths& paths) -> 
         }
         std::ranges::replace(*text, '\n', ';');
         return "ok " + *text;
+    }
+    if (const auto* p = std::get_if<AgentProc>(&command)) {
+        const auto path = paths.proc_root / p->file;
+        auto text = read_text(path);
+        if (!text) {
+            return "error cannot read " + path.string();
+        }
+        // One line: rows by ';', and runs of spaces as one.
+        std::string line;
+        line.reserve(text->size());
+        for (const char c : *text) {
+            const char out = c == '\n' ? ';' : c;
+            if (out == ' ' && (line.empty() || line.back() == ' ' || line.back() == ';')) {
+                continue;
+            }
+            line.push_back(out);
+        }
+        return "ok " + line;
     }
     if (const auto* k = std::get_if<AgentKill>(&command)) {
         auto cgroup = cgroup_of(k->service, paths);

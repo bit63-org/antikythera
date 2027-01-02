@@ -44,6 +44,9 @@ struct XdpPortConfig {
     std::uint32_t frames{4096};
     // What the kernel keeps; the netdev's own addresses when unset.
     std::optional<XdpPassList> pass;
+    // 802.1Q-tagged frames to the role too (XdpPassList::take_tagged),
+    // whichever pass list applies.
+    bool take_tagged{false};
 };
 
 class XdpPort final : public FramePort {

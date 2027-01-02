@@ -75,6 +75,25 @@
 //       the pool (hull/direct_drives.hpp). The port, and every drive
 //       found below it, may be no storage VM's, service VM's or kvm
 //       profile function; any profile may have them;
+//   hugepages <n> | hugepages keep <GiB>
+//       the 1 GiB pages hull-init reserves before the agent starts
+//       (.kiro/specs/host-model-profiles/ Requirement 7, task 12): exactly
+//       n, split evenly over the NUMA nodes that have memory (the lowest
+//       nodes take the remainder), and the boot stops if the kernel gives
+//       fewer; or, with keep, all of each such node's free memory but
+//       <GiB> (as many as the kernel gives). At most one line; without
+//       one hull-init reserves nothing and the agent uses what the command
+//       line's hugepages= gave (harbor, development);
+//   guest-cpus <cpulist>
+//       the CPUs guests run on, in the kernel's cpulist form ("2-15,18-
+//       31"): the agent's tenant pool, from which the helm seats and
+//       storage VMs' CPUs are also taken, so it must hold theirs. Every
+//       other online CPU is the host's: hull-init moves itself (and so
+//       the agent and every VMM until it joins its VM's cgroup) into a
+//       `host` cgroup holding only those, and points unbound workqueues
+//       and new interrupts at them. It stands in for isolcpus=, which a
+//       release hull's command line cannot carry. At most one line; it
+//       must leave at least one online CPU to the host;
 //
 // `#` starts a comment; blank lines are ignored; anything else is an
 // error. The parser is strict and fuzzed (fuzz/fuzz_host_config.cpp).
@@ -109,6 +128,7 @@
 
 #include "helm/mailbox.hpp"
 #include "proto/provisioning.hpp"
+#include "hull/cpu_topology.hpp"
 #include "hull/device_inventory.hpp"
 #include "hull/kvm_config.hpp"
 #include "hull/storage_vm_config.hpp"
@@ -144,6 +164,22 @@ enum class ServerIdSource : std::uint8_t {
     mailbox,    // helm over the mailbox link, measured (an HTTP-booted BlueField-2 host)
 };
 
+// The `hugepages` line (Requirement 7.1).
+struct HugepageRule {
+    enum class Kind : std::uint8_t {
+        count,  // exactly `value` pages, split evenly over the nodes
+        keep,   // all but `value` GiB of each node's free memory
+    };
+    Kind kind{Kind::count};
+    std::uint32_t value{0};
+    friend auto operator==(const HugepageRule&, const HugepageRule&) -> bool = default;
+};
+
+// Bounds on the line's numbers: no host has 16 Mi pages (16 PiB), and a
+// node keeps at most 1 TiB for hull.
+inline constexpr std::uint32_t max_hugepage_count = 1U << 24U;
+inline constexpr std::uint32_t max_hugepage_keep_gib = 1U << 10U;
+
 struct HostConfig {
     std::optional<PciId> mailbox;  // the `mailbox` line; unset = the mailbox table
     bool mailbox_packet{false};    // `packet`: the kernel's NIC, not vfio-pci's
@@ -155,6 +191,8 @@ struct HostConfig {
     bool bluefield2{false};                // `profile bluefield2`
     // profile bluefield2's storage VMs (kvm's are kvm->storage_vms).
     std::vector<StorageVmRule> storage_vms;
+    std::optional<HugepageRule> hugepages;         // the `hugepages` line
+    std::optional<std::vector<CpuId>> guest_cpus;  // `guest-cpus`, ascending, non-empty
     friend auto operator==(const HostConfig&, const HostConfig&) -> bool = default;
 };
 

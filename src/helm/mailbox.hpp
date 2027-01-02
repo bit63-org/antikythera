@@ -128,6 +128,9 @@ enum class Type : std::uint16_t {
     // storage-vm-nvme task 17d: the logins of a VM's iSCSI boot volume, for
     // its firmware (unsigned: see IScsiBoot).
     iscsi_boot = 0x0065,
+    // helm-kvm-guests task 5b: the active helm guest says it has handed
+    // over (unsigned: it only lets hull stop the guest that sent it).
+    helm_handover = 0x0066,
 
     // Responses (host agent -> control plane).
     response = 0x0100,
@@ -136,12 +139,14 @@ enum class Type : std::uint16_t {
     vm_exited = 0x0200,
     device_released = 0x0201,  // slot/function reset done; control plane wipes or scrubs next
     host_fault = 0x0202,
-    scrub_done = 0x0203,        // reserved for GPU scrub
-    boot_released = 0x0204,     // hull is done with the boot function
-    drive_sanitized = 0x0205,   // one service VM drive's sanitize finished
-    service_vm_state = 0x0206,  // a service VM's state, on each change and each connect
-    provisioned = 0x0207,       // kvm: the frame hull measured this boot (epoch, SHA-256)
-    direct_drive = 0x0208,      // one direct drive's state (storage-vm-nvme Requirement 20)
+    scrub_done = 0x0203,         // reserved for GPU scrub
+    boot_released = 0x0204,      // hull is done with the boot function
+    drive_sanitized = 0x0205,    // one service VM drive's sanitize finished
+    service_vm_state = 0x0206,   // a service VM's state, on each change and each connect
+    provisioned = 0x0207,        // kvm: the frame hull measured this boot (epoch, SHA-256)
+    direct_drive = 0x0208,       // one direct drive's state (storage-vm-nvme Requirement 20)
+    helm_group_status = 0x0209,  // kvm: one piece of a helm_group_status report body
+    handover_asked = 0x020A,     // kvm: hull wants a helm guest image, or the handover
 };
 
 [[nodiscard]] auto is_command(Type t) noexcept -> bool;
@@ -180,6 +185,11 @@ enum class Type : std::uint16_t {
 // helm nothing it lacks: helm already writes both slots' images, and the
 // host's firmware and hull check those images' signatures before running
 // them. Taken at any time, on kvm only.
+//
+// HELM_HANDOVER (task 5b) is the active guest's word that it has handed
+// over to a standby hull started on the named image: it lets hull stop
+// only the guest that sent it, which a guest can always bring about by
+// exiting, so it needs no signature either. On kvm only.
 [[nodiscard]] auto is_helm_command(Type t) noexcept -> bool;
 
 struct Header {
@@ -774,6 +784,42 @@ struct HelmDiskBoot {
     friend auto operator==(const HelmDiskBoot&, const HelmDiskBoot&) -> bool = default;
 };
 
+// The planned handover (helm-kvm-guests Requirement 10.6, task 5b;
+// design "Planned handover"). hull cannot read the helm disk, so a
+// helm_group record naming a standby image hull does not hold has hull
+// ask the active guest for it, and once a standby runs on it hull asks
+// the active guest to hand over:
+//
+// HANDOVER_ASKED (event): op u8 (HandoverAsk) | rsvd [7] | image [32]
+// (40 bytes). `send_image`: stream the helm_guest image with this digest
+// to hull on vsock port helm_image_vsock_port (helm/image_stream.hpp).
+// `hand_over`: a standby on `image` is up; flush the store, close the
+// links and send HELM_HANDOVER.
+//
+// HELM_HANDOVER (helm command): op u8 (1 ready) | rsvd [7] | image [32]
+// (40 bytes), the image of the standby it hands to. hull answers `ok`
+// and stops the guest that sent it; `conflict` if no handover to that
+// image is waiting; `unsupported` off kvm.
+inline constexpr std::size_t handover_body_len = 40;
+
+enum class HandoverAsk : std::uint8_t {
+    send_image = 1,
+    hand_over = 2,
+};
+
+struct HandoverAsked {
+    HandoverAsk op{HandoverAsk::send_image};
+    std::array<std::byte, 32> image{};
+    friend auto operator==(const HandoverAsked&, const HandoverAsked&) -> bool = default;
+};
+
+inline constexpr std::uint8_t helm_handover_ready = 1;
+
+struct HelmHandover {
+    std::array<std::byte, 32> image{};
+    friend auto operator==(const HelmHandover&, const HelmHandover&) -> bool = default;
+};
+
 // running u8 (BootCurrent's slot) | primary u8 | next u8 (0: no
 // BootNext, or one naming neither slot) | rsvd u8 (zero).
 // Slots as above.
@@ -1024,6 +1070,35 @@ struct DirectDriveEvent {
     friend auto operator==(const DirectDriveEvent&, const DirectDriveEvent&) -> bool = default;
 };
 
+// HELM_GROUP_STATUS (helm-kvm-guests Requirement 10.8, task 5b): the
+// STANDING_CHUNK layout and chunk rules, carrying one helm_group_status
+// report body (proto/report.hpp, kind 41) of up to
+// proto::max_helm_group_status_size (192) bytes, more than one slot
+// holds, so it takes two pieces at most. hull sends the whole body,
+// offset 0 first and each piece right after the last, whenever the
+// group's state changes and after each connection of the active guest;
+// helm reports it once the last piece arrives and drops a body whose
+// pieces do not follow on. An event: nothing answers it.
+inline constexpr std::uint32_t max_helm_group_status_transfer = 192;
+
+struct HelmGroupStatusChunk {
+    std::uint32_t total{0};
+    std::uint32_t offset{0};
+    std::uint16_t len{0};
+    std::array<std::byte, max_standing_chunk> bytes{};
+
+    [[nodiscard]] auto chunk_bytes() const noexcept -> std::span<const std::byte> {
+        return std::span{bytes}.first(std::min<std::size_t>(len, max_standing_chunk));
+    }
+    friend auto operator==(const HelmGroupStatusChunk&, const HelmGroupStatusChunk&)
+        -> bool = default;
+};
+
+// The pieces of `body` (1 to max_helm_group_status_transfer bytes) in
+// the order hull sends them; empty for a body outside those sizes.
+[[nodiscard]] auto helm_group_status_chunks(std::span<const std::byte> body)
+    -> std::vector<HelmGroupStatusChunk>;
+
 // A space-padded NVMe text field of N bytes: the first N characters of
 // `text`, non-printables as '?'.
 template<std::size_t N>
@@ -1039,13 +1114,14 @@ template<std::size_t N>
 
 // ---- Any body -------------------------------------------------------------
 
-using Body = std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice,
-                          CreateVolume, DeleteVolume, AttachVolume, DetachVolume, RewrapVolume,
-                          WithdrawDetach, CreateNetwork, DeleteNetwork, Response, VmExited,
-                          DeviceReleased, HostFault, ScrubDone, BootReleased, ConvertVolume,
-                          StandingChunk, StandingStart, CellKeyChunk, HostPowerRelay,
-                          HelmGroupRelay, HelmDiskBoot, VmCensus, IScsiBoot, ServiceVmCommand,
-                          DriveSanitized, ServiceVmStateEvent, Provisioned, DirectDriveEvent>;
+using Body =
+    std::variant<ListVms, VmStatus, CreateVm, DestroyVm, AttachDevice, DetachDevice, CreateVolume,
+                 DeleteVolume, AttachVolume, DetachVolume, RewrapVolume, WithdrawDetach,
+                 CreateNetwork, DeleteNetwork, Response, VmExited, DeviceReleased, HostFault,
+                 ScrubDone, BootReleased, ConvertVolume, StandingChunk, StandingStart, CellKeyChunk,
+                 HostPowerRelay, HelmGroupRelay, HelmDiskBoot, VmCensus, IScsiBoot,
+                 ServiceVmCommand, DriveSanitized, ServiceVmStateEvent, Provisioned,
+                 DirectDriveEvent, HelmGroupStatusChunk, HandoverAsked, HelmHandover>;
 
 // Decodes and validates the body of any message according to its type.
 [[nodiscard]] auto decode_body(const Message& msg) noexcept -> std::expected<Body, BodyError>;

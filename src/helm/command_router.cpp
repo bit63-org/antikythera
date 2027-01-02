@@ -616,6 +616,54 @@ auto CommandRouter::on_iscsi_boot_response(mailbox::Status status) -> void {
     _iscsi_boot.pop_front();
 }
 
+auto CommandRouter::relay_helm_handover(const mailbox::HelmHandover& request, HandoverDone done)
+    -> void {
+    _relays.push_back({.body = request, .done = std::move(done), .posted = false});
+    pump();
+}
+
+auto CommandRouter::relay_helm_group(std::span<const std::byte> frame, HandoverDone done) -> bool {
+    if (frame.size() != mailbox::helm_group_body_len) {
+        return false;
+    }
+    mailbox::HelmGroupRelay body;
+    std::ranges::copy(frame, body.frame.begin());
+    _relays.push_back({.body = body, .done = std::move(done), .posted = false});
+    pump();
+    return true;
+}
+
+auto CommandRouter::relay_step() -> bool {
+    if (_relays.empty() || _relays.front().posted) {
+        return false;
+    }
+    auto& front = _relays.front();
+    const auto seq = post_helm_command(front.body);
+    if (!seq) {
+        on_relay_response(mailbox::Status::internal_error);
+        return true;
+    }
+    front.posted = true;
+    _in_flight = InFlight{.seq = *seq,
+                          .body = front.body,
+                          .undo = {},
+                          .deadline = now() + _config.command_timeout,
+                          .standing_entry = std::nullopt,
+                          .steps = {}};
+    return true;
+}
+
+auto CommandRouter::on_relay_response(mailbox::Status status) -> void {
+    if (_relays.empty()) {
+        return;
+    }
+    auto done = std::move(_relays.front().done);
+    _relays.pop_front();
+    if (done) {
+        done(status);
+    }
+}
+
 auto CommandRouter::pump() -> void {
     while (!_in_flight && !_waiting) {
         // A power order goes first: nothing queued behind it would
@@ -629,6 +677,9 @@ auto CommandRouter::pump() -> void {
         // Right after the attachment it belongs to, so the VM boots as soon
         // as it can.
         if (iscsi_boot_step()) {
+            continue;
+        }
+        if (relay_step()) {
             continue;
         }
         // Before any command: what an adopted VM's command finds is
@@ -2260,6 +2311,12 @@ auto CommandRouter::on_response(const mailbox::Message& msg) -> void {
             pump();
             return;
         }
+        if (rsp.command == mailbox::Type::helm_handover ||
+            rsp.command == mailbox::Type::helm_group) {
+            on_relay_response(rsp.status);
+            pump();
+            return;
+        }
         if (mailbox::is_helm_command(rsp.command)) {
             on_standing_response(std::move(done), rsp.status);
             pump();
@@ -2367,6 +2424,13 @@ auto CommandRouter::on_event(const mailbox::Body& body) -> void {
             .serial = proto::identity_text(serial)});
     } else if (const auto* dd = std::get_if<mailbox::DirectDriveEvent>(&body)) {
         on_direct_drive(*dd);
+    } else if (const auto* gs = std::get_if<mailbox::HelmGroupStatusChunk>(&body)) {
+        on_helm_group_status(*gs);
+    } else if (const auto* ask = std::get_if<mailbox::HandoverAsked>(&body)) {
+        ++_stats.handovers_asked;
+        if (_config.on_handover_asked) {
+            _config.on_handover_asked(*ask);
+        }
     } else if (const auto* f = std::get_if<mailbox::HostFault>(&body)) {
         _reports->report(proto::HostFaultReport{
             .code = static_cast<proto::FaultCode>(f->code), .slot = f->slot, .detail = f->detail});
@@ -2482,6 +2546,10 @@ auto CommandRouter::poll() -> void {
         } else if (std::holds_alternative<mailbox::IScsiBoot>(done.body)) {
             on_iscsi_boot_response(mailbox::Status::timed_out);
             pump();
+        } else if (std::holds_alternative<mailbox::HelmHandover>(done.body) ||
+                   std::holds_alternative<mailbox::HelmGroupRelay>(done.body)) {
+            on_relay_response(mailbox::Status::timed_out);
+            pump();
         } else {
             on_standing_response(std::move(done), mailbox::Status::timed_out);
         }
@@ -2585,6 +2653,34 @@ auto CommandRouter::start_cleaning(FunctionId id) -> void {
         (void)pool_event(id, ok.error().code == LinkErrc::timed_out ? PoolEvent::timed_out
                                                                     : PoolEvent::clean_failed);
     }
+}
+
+auto CommandRouter::on_helm_group_status(const mailbox::HelmGroupStatusChunk& c) -> void {
+    // hull sends a body's pieces back to back, offset 0 first; a piece
+    // that does not follow on drops what came before (a new connection
+    // starts again at offset 0).
+    if (c.offset == 0) {
+        _group_status.clear();
+        _group_status_total = c.total;
+    } else if (c.total != _group_status_total || c.offset != _group_status.size()) {
+        _group_status.clear();
+        ++_stats.helm_group_status_dropped;
+        return;
+    }
+    const auto piece = c.chunk_bytes();
+    _group_status.insert(_group_status.end(), piece.begin(), piece.end());
+    if (_group_status.size() < _group_status_total) {
+        return;
+    }
+    // hull's word, as it said it: helm adds only its own report header.
+    auto status = proto::decode_helm_group_status_body(_group_status);
+    _group_status.clear();
+    if (!status) {
+        ++_stats.helm_group_status_dropped;
+        return;
+    }
+    ++_stats.helm_group_statuses;
+    _reports->report(std::move(*status));
 }
 
 auto CommandRouter::on_direct_drive(const mailbox::DirectDriveEvent& e) -> void {

@@ -338,7 +338,7 @@ if [[ -n "${hull_bin}" ]]; then
     "${REPO_DIR}/hull/build-image.sh" --bin-dir "${hull_bin}" \
         --kernel "${out}/kernel-hull/arch/x86/boot/bzImage" \
         --guest-kernel "${out}/kernel-tenant/vmlinux" --guest-initramfs "${out}/tenant.cpio" \
-        --cmdline-extra "hugepages=2 isolcpus=2-3" --vmm-stderr \
+        --vmm-stderr \
         --key "${out}/db.key" --cert "${out}/db.crt" --out "${out}/hull"
     rm -rf "${out}/hull/profiles"
     for model in harbor-bf2 harbor-bf2-one; do

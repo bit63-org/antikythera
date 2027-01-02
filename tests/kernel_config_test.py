@@ -23,7 +23,10 @@ _spec.loader.exec_module(cc)
 
 # Selected by other options, with no prompt of their own: a fragment cannot
 # set them, so only the resolved-.config check can see them.
-HIDDEN = {"CONFIG_IRQ_BYPASS_MANAGER"}
+# Options no fragment can set: selected or derived by Kconfig from ones
+# that are (CONTIG_ALLOC from COMPACTION and CMA, ACPI_NUMA from
+# X86_64_ACPI_NUMA); check-config.py checks them in the resolved config.
+HIDDEN = {"CONFIG_IRQ_BYPASS_MANAGER", "CONFIG_CONTIG_ALLOC", "CONFIG_ACPI_NUMA"}
 
 
 def full_config(**overrides):
@@ -182,6 +185,18 @@ class CheckTest(unittest.TestCase):
             self.assertEqual(len(problems), 1, name)
             self.assertIn(f"{name}: forbidden in hull-packet", problems[0])
 
+    def test_hull_xdp_adds_only_af_xdp_to_hull_packet(self):
+        # helm-kvm-guests task 8: XdpUplink's socket and the BPF syscall.
+        extra = {name: "y" for name in cc.REQUIRED_HULL_XDP + cc.HULL_PACKET_ALLOWED}
+        self.assertEqual(cc.check(full_config(**extra), [], "hull-xdp", "x86_64"), [])
+        packet_only = {name: "y" for name in cc.REQUIRED_HULL_PACKET + cc.HULL_PACKET_ALLOWED}
+        missing = cc.check(full_config(**packet_only), [], "hull-xdp", "x86_64")
+        self.assertTrue(any("CONFIG_XDP_SOCKETS: required" in p for p in missing))
+        for name in ("CONFIG_IPV6", "CONFIG_TUN", "CONFIG_MODULES"):
+            problems = cc.check(full_config(**extra, **{name: "y"}), [], "hull-xdp", "x86_64")
+            self.assertEqual(len(problems), 1, name)
+            self.assertIn(f"{name}: forbidden in hull-xdp", problems[0])
+
     def test_unknown_variant_or_arch(self):
         with self.assertRaises(ValueError):
             cc.check({}, [], "lax", "x86_64")
@@ -227,6 +242,15 @@ class FragmentTest(unittest.TestCase):
             self.assertEqual(merged.get(name, "n"), "n", name)
         for name in cc.REQUIRED + cc.REQUIRED_ARCH["x86_64"]:
             self.assertEqual(merged.get(name), self.hull.get(name), name)
+
+    def test_hull_xdp_fragment_adds_af_xdp_and_no_ipv6(self):
+        merged = dict(self.hull)
+        merged.update(load("hull-packet.config"))
+        merged.update(load("hull-xdp.config"))
+        for name in cc.REQUIRED_HULL_XDP:
+            self.assertEqual(merged.get(name), "y", name)
+        for name in cc.FORBIDDEN_HULL_PACKET + ["CONFIG_MODULES"]:
+            self.assertEqual(merged.get(name, "n"), "n", name)
 
     def test_l1_debug_keeps_hull_device_paths(self):
         for name in cc.REQUIRED + cc.REQUIRED_ARCH["x86_64"]:

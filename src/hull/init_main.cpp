@@ -11,7 +11,9 @@
 //   2. read the allow-list (host_setup.hpp): from the signed model profile
 //      the measured provisioning frame names (.kiro/specs/host-model-
 //      profiles/), or in a build with AK_BAKED_HOST_CONFIG from the
-//      image's /etc/hull/hull.conf when it has one; then for each SR-IOV
+//      image's /etc/hull/hull.conf when it has one; reserve its 1 GiB
+//      pages and keep hull's own work off its guest CPUs (host-model-
+//      profiles Requirement 7, hull/host_reserve.hpp); then for each SR-IOV
 //      board bind its PF to vfio-pci and set its VF count (Requirement
 //      5.3), so the VFs exist before step 3 looks for them;
 //   3. find the mailbox and every slot's functions, bind each to vfio-pci
@@ -29,7 +31,8 @@
 // For harbor and tests, --no-mount skips step 1 and the paths can be moved
 // with --sysfs, --procfs, --config, --cmdline, --dev (where the provisioning
 // partition's device node is), --tpm (the TPM, default /dev/tpmrm0),
-// --run-dir and --agent; --provision-timeout-ms (default 30000) bounds the
+// --run-dir, --cgroup (the cgroup v2 root `guest-cpus` makes its host
+// cgroup in) and --agent; --provision-timeout-ms (default 30000) bounds the
 // wait for helm's answer with `server-id mailbox`; arguments after "--" go
 // to the agent unchanged, and so do --firmware, --kernel, --initramfs and
 // --vmm-stderr, which a UKI's command line can carry.
@@ -62,6 +65,7 @@
 #include "helm/mailbox_frame.hpp"
 #include "hull/cell_keys.hpp"
 #include "hull/helm_supervisor.hpp"
+#include "hull/host_reserve.hpp"
 #include "hull/host_setup.hpp"
 #include "hull/kvm_config.hpp"
 #include "hull/measured_boot.hpp"
@@ -87,6 +91,7 @@ struct Options {
     fs::path dev{"/dev"};
     fs::path tpm{"/dev/tpmrm0"};
     fs::path run_dir{"/run/hull"};
+    fs::path cgroup{"/sys/fs/cgroup"};
     fs::path agent{"/usr/bin/hull-agent"};
     // server-id mailbox: how long helm has to answer (it answers once it
     // has chosen this boot's image, before releasing the host).
@@ -198,6 +203,8 @@ auto parse_args(int argc, char** argv) -> Options {
             o.tpm = value();
         } else if (a == "--run-dir") {
             o.run_dir = value();
+        } else if (a == "--cgroup") {
+            o.cgroup = value();
         } else if (a == "--agent") {
             o.agent = value();
         } else if (a == "--provision-timeout-ms") {
@@ -520,6 +527,36 @@ auto main(int argc, char** argv) -> int {
 
     const auto allow_list = load_allow_list(opt);
     const auto* const config = &allow_list.config;
+
+    // Guest memory and cores (host-model-profiles Requirement 7, task 12):
+    // a release hull's command line has no per-machine hugepages= or
+    // isolcpus=, so the profile's lines do it here, before the agent
+    // starts any VM, and the pages first, while memory is least
+    // fragmented.
+    if (config->hugepages) {
+        auto got = reserve_hugepages(*config->hugepages, opt.sysfs, opt.procfs);
+        if (!got) {
+            die(got.error());
+        }
+        for (const auto& n : *got) {
+            std::printf("hull-init: node %u: %u of %u 1 GiB pages reserved\n", unsigned{n.node},
+                        unsigned{n.got}, unsigned{n.asked});
+        }
+    }
+    std::string guest_cpu_list;
+    if (config->guest_cpus) {
+        const auto host = host_cpus(*config->guest_cpus, opt.sysfs);
+        if (!host) {
+            die(host.error());
+        }
+        if (auto c = confine_host(*host, opt.sysfs, opt.procfs, opt.cgroup); !c) {
+            die(c.error());
+        }
+        guest_cpu_list = format_cpu_list(*config->guest_cpus).value_or("");
+        std::printf("hull-init: guest CPUs %s, host CPUs %s\n", guest_cpu_list.c_str(),
+                    format_cpu_list(*host).value_or("").c_str());
+    }
+    std::fflush(stdout);
 #if AK_CARDLESS_HOSTS
     if (config->kvm) {
         // The slot's helm guest image (helm-kvm-guests task 10c): the boot
@@ -951,6 +988,9 @@ auto main(int argc, char** argv) -> int {
     }
     if (!mailbox_interface.empty()) {
         args.insert(args.end(), {"--mailbox-interface", mailbox_interface});
+    }
+    if (!guest_cpu_list.empty()) {
+        args.insert(args.end(), {"--guest-cpus", guest_cpu_list});
     }
     if (!boot_function.empty()) {
         args.insert(args.end(), {"--boot-function", boot_function});

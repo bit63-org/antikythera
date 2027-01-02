@@ -268,7 +268,7 @@ target_link_libraries(ak_helm
 # task 9), so built with either CONFIG_AK_CARDLESS_HOSTS or
 # CONFIG_AK_HOST_STORAGE_VM (.kiro/specs/cardless-host-option/).
 if(AK_CARDLESS_HOSTS OR AK_HOST_STORAGE_VM)
-  add_library(ak_vsock helm/vsock_link.cpp helm/vsock_binding.cpp)
+  add_library(ak_vsock helm/vsock_link.cpp helm/vsock_binding.cpp helm/image_stream.cpp)
   add_library(ak::vsock ALIAS ak_vsock)
   target_link_libraries(ak_vsock
     PUBLIC ak::helm
@@ -357,6 +357,7 @@ add_library(ak_hull
   hull/drive_notes.cpp
   hull/drive_sanitize.cpp
   hull/host_image.cpp
+  hull/host_reserve.cpp
   hull/host_setup.cpp
   hull/packet_port.cpp
   hull/provision_fetch.cpp
@@ -450,6 +451,7 @@ endif()
 if(AK_CARDLESS_HOSTS)
   set(_ak_hull_kvm_sources
     hull/helm_disk_boot.cpp
+    hull/helm_image_receiver.cpp
     hull/helm_supervisor.cpp
     hull/hull_power.cpp
     hull/kvm_config.cpp

@@ -246,6 +246,49 @@ BOOST_AUTO_TEST_CASE(rejects_a_bad_allow_list) {
     BOOST_TEST(r.error().line == 4U);
 }
 
+// host-model-profiles Requirement 7.1-7.2 (task 12): a release hull's
+// guest memory and cores come from the allow-list, not the command line.
+BOOST_AUTO_TEST_CASE(parses_hugepages_and_guest_cpus) {
+    const std::string head = "mailbox 1af4:10ff\nserver-id cmdline\n";
+    const auto none = parse_host_config(head);
+    BOOST_TEST_REQUIRE(none.has_value());
+    BOOST_TEST(!none->hugepages.has_value());
+    BOOST_TEST(!none->guest_cpus.has_value());
+
+    const auto count = parse_host_config(head + "hugepages 48\nguest-cpus 2-15,18-31\n");
+    BOOST_TEST_REQUIRE(count.has_value(), count.error().reason);
+    BOOST_TEST_REQUIRE(count->hugepages.has_value());
+    BOOST_TEST((count->hugepages->kind == HugepageRule::Kind::count));
+    BOOST_TEST(count->hugepages->value == 48U);
+    BOOST_TEST_REQUIRE(count->guest_cpus.has_value());
+    BOOST_TEST(count->guest_cpus->size() == 28U);
+    BOOST_TEST(count->guest_cpus->front() == 2U);
+    BOOST_TEST(count->guest_cpus->back() == 31U);
+
+    const auto keep = parse_host_config(head + "hugepages keep 0\n");
+    BOOST_TEST_REQUIRE(keep.has_value(), keep.error().reason);
+    BOOST_TEST((keep->hugepages->kind == HugepageRule::Kind::keep));
+    BOOST_TEST(keep->hugepages->value == 0U);
+    BOOST_TEST(parse_host_config(head + "hugepages keep 1024\n").has_value());
+    BOOST_TEST(parse_host_config(head + "hugepages 16777216\n").has_value());
+
+    BOOST_TEST(reason(head + "hugepages 0\n") == "bad 1 GiB page count");
+    BOOST_TEST(reason(head + "hugepages 16777217\n") == "bad 1 GiB page count");
+    BOOST_TEST(reason(head + "hugepages 08\n") == "bad 1 GiB page count");
+    BOOST_TEST(reason(head + "hugepages -1\n") == "bad 1 GiB page count");
+    BOOST_TEST(reason(head + "hugepages keep 1025\n") == "bad GiB to keep");
+    BOOST_TEST(reason(head + "hugepages keep\n") == "bad 1 GiB page count");
+    BOOST_TEST(reason(head + "hugepages\n") == "hugepages <n> | hugepages keep <GiB>");
+    BOOST_TEST(reason(head + "hugepages all 4\n") == "hugepages <n> | hugepages keep <GiB>");
+    BOOST_TEST(reason(head + "hugepages 4\nhugepages keep 2\n") == "second hugepages line");
+    BOOST_TEST(reason(head + "guest-cpus\n") == "guest-cpus <cpulist>");
+    BOOST_TEST(reason(head + "guest-cpus 2 3\n") == "guest-cpus <cpulist>");
+    BOOST_TEST(reason(head + "guest-cpus 3-2\n").starts_with("guest-cpus: "));
+    BOOST_TEST(reason(head + "guest-cpus 2,,3\n").starts_with("guest-cpus: "));
+    BOOST_TEST(reason(head + "guest-cpus 4,2\n").starts_with("guest-cpus: "));
+    BOOST_TEST(reason(head + "guest-cpus 2\nguest-cpus 3\n") == "second guest-cpus line");
+}
+
 BOOST_AUTO_TEST_CASE(parses_sriov_boards) {
     const std::string head = "mailbox 1af4:10ff\nserver-id cmdline\n";
     const auto c = parse_host_config(head + "sriov port 0000:00:01.0 pf 8086:1592 vfs 16\n" +
@@ -814,7 +857,8 @@ BOOST_AUTO_TEST_SUITE(init_binary, *boost::unit_test::timeout(unit_timeout_secon
 
 namespace {
 
-auto run_init(const FakeSysfs& sys, std::string_view config, std::string_view cmdline) -> int {
+auto run_init(const FakeSysfs& sys, std::string_view config, std::string_view cmdline,
+              const std::vector<std::string>& extra = {}) -> int {
     const auto dir = sys.root() / "init";
     fs::create_directories(dir);
     std::ofstream{dir / "hull.conf"} << config;
@@ -829,12 +873,14 @@ auto run_init(const FakeSysfs& sys, std::string_view config, std::string_view cm
                                         "--config",  (dir / "hull.conf").string(),
                                         "--cmdline", (dir / "cmdline").string(),
                                         "--run-dir", (dir / "run").string(),
-                                        "--agent",   agent.string(),
-                                        "--",        "--vmm-stderr"};
+                                        "--agent",   agent.string()};
+    std::vector<std::string> all = args;
+    all.insert(all.end(), extra.begin(), extra.end());
+    all.insert(all.end(), {"--", "--vmm-stderr"});
     const pid_t pid = ::fork();
     if (pid == 0) {
         std::vector<char*> argv;
-        for (const auto& a : args) {
+        for (const auto& a : all) {
             argv.push_back(const_cast<char*>(a.c_str()));
         }
         argv.push_back(nullptr);
@@ -861,6 +907,56 @@ BOOST_AUTO_TEST_CASE(writes_the_inventory_and_execs_the_agent) {
                    (dir / "run/inventory").string() +
                    "\n--server-id\n77\n--boot-epoch\n0\n"
                    "--sequence-floor\n0\n--vmm-stderr\n");
+}
+
+// host-model-profiles Requirement 7 (task 12): hull-init reserves the
+// allow-list's 1 GiB pages on each NUMA node, moves itself into a host
+// cgroup holding every CPU but the guest CPUs, points workqueues and new
+// interrupts at those, and hands the agent the guest CPUs.
+BOOST_AUTO_TEST_CASE(reserves_pages_and_keeps_off_guest_cpus) {
+    FakeSysfs sys;
+    sys.standard_host();
+    const auto& r = sys.root();
+    for (const auto* node : {"node0", "node1"}) {
+        const auto dir = r / "devices/system/node" / node;
+        fs::create_directories(dir / "hugepages/hugepages-1048576kB");
+        std::ofstream{dir / "hugepages/hugepages-1048576kB/nr_hugepages"} << "0\n";
+        std::ofstream{dir / "meminfo"} << "Node 0 MemTotal:  33554432 kB\n"
+                                       << "Node 0 MemFree:   30000000 kB\n";
+    }
+    fs::create_directories(r / "devices/system/cpu");
+    std::ofstream{r / "devices/system/cpu/online"} << "0-7\n";
+    std::ofstream{r / "devices/system/cpu/isolated"} << "\n";
+    fs::create_directories(r / "devices/virtual/workqueue");
+    fs::create_directories(r / "proc/irq");
+    fs::create_directories(r / "cgroup");
+    const std::vector<std::string> extra{"--procfs", (r / "proc").string(), "--cgroup",
+                                         (r / "cgroup").string()};
+    const std::string config = std::string{good_config} + "hugepages 5\nguest-cpus 2-5,7\n";
+    BOOST_TEST_REQUIRE(run_init(sys, config, "hull.server_id=9\n", extra) == 0);
+    // 5 pages over two nodes: node 0 takes the remainder.
+    BOOST_TEST(slurp(r / "devices/system/node/node0/hugepages/hugepages-1048576kB/nr_hugepages") ==
+               "3\n");
+    BOOST_TEST(slurp(r / "devices/system/node/node1/hugepages/hugepages-1048576kB/nr_hugepages") ==
+               "2\n");
+    BOOST_TEST(slurp(r / "cgroup/host/cpuset.cpus") == "0-1,6\n");
+    BOOST_TEST(!slurp(r / "cgroup/host/cgroup.procs").empty());
+    BOOST_TEST(slurp(r / "devices/virtual/workqueue/cpumask") == "00000043\n");
+    BOOST_TEST(slurp(r / "proc/irq/default_smp_affinity") == "00000043\n");
+    BOOST_TEST(slurp(r / "init/args").find("--guest-cpus\n2-5,7\n") != std::string::npos);
+
+    // A guest CPU that is not online, or no CPU left to the host, stops
+    // the boot before the agent runs.
+    fs::remove(r / "init/args");
+    BOOST_TEST(run_init(sys, std::string{good_config} + "guest-cpus 2-8\n", "hull.server_id=9\n",
+                        extra) == 1);
+    BOOST_TEST(run_init(sys, std::string{good_config} + "guest-cpus 0-7\n", "hull.server_id=9\n",
+                        extra) == 1);
+    // isolcpus= naming other CPUs disagrees with the line.
+    std::ofstream{r / "devices/system/cpu/isolated"} << "2-3\n";
+    BOOST_TEST(run_init(sys, std::string{good_config} + "guest-cpus 2-5\n", "hull.server_id=9\n",
+                        extra) == 1);
+    BOOST_TEST(!fs::exists(r / "init/args"));
 }
 
 // cold-start Requirement 6.1-6.2: helm's provisioning frame gives the
@@ -1149,6 +1245,13 @@ BOOST_AUTO_TEST_CASE(storage_vms_keep_off_the_slot_lines) {
                       "storage-vm-net 1 pci 0000:06:00.1\n") ==
                "a storage VM's function is also a slot line's port");
     BOOST_TEST(reason(std::string{bf2_head} + "profile bluefield2\n") == "second profile line");
+    // host-model-profiles Requirement 7.2: the storage VMs' CPUs are
+    // guest CPUs.
+    const std::string vm_lines = vm + "storage-vm-net 1 pci 0000:06:00.1\n";
+    BOOST_TEST(
+        parse_host_config(std::string{bf2_head} + vm_lines + "guest-cpus 2-11\n").has_value());
+    BOOST_TEST(reason(std::string{bf2_head} + vm_lines + "guest-cpus 2-7\n") ==
+               "CPU 8 is a helm seat's or storage VM's but not in guest-cpus");
     // Without a profile, a host has no storage VMs.
     BOOST_TEST(reason(std::string{good_config} + vm + "storage-vm-net 1 pci 0000:06:00.1\n") ==
                "storage-vm lines need profile kvm or profile bluefield2");

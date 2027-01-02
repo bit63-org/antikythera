@@ -282,6 +282,37 @@ the next host power cycle, so hull reports its digest in
 `helm_group_status` and the controller treats the server's attestation
 as covering the boot image only until then. A failed new image is rolled back the same way to the old one.
 
+As built (task 5b-5):
+
+- hull holds the images it may boot in `<run-dir>/helm-images`, named by
+  digest (`<hex>.raw` with its `.akhi.raw` descriptor), readable inside
+  the guest jail. The measured boot image is always held. When a
+  `helm_group` names a `standby_image` hull does not hold, `KvmHost`
+  listens on vsock port 1023 and sends the active guest mailbox event
+  `HANDOVER_ASKED` (0x020A, op `send_image`, the digest). helm's daemon
+  streams the image only if it is the `helm_guest` image it holds with
+  that digest: it connects to hull's port and sends the 0x80-byte
+  descriptor, then the image, then closes. The image is not sent through
+  the mailbox as the steps above said: slots are 160 bytes, and tens of
+  megabytes in STANDING_CHUNK pieces would hold up every other command.
+- hull (`HelmImageReceiver`) checks the descriptor before it takes any
+  image byte (kind `helm_guest`, the digest asked for, a sane size, a
+  signature by a helm image key), so a wrong or unsigned stream costs
+  nothing; then it checks length and digest at the end, and removes the
+  files on any failure. One stream at a time; a failed one is asked for
+  again.
+- Once hull holds the group's image, every standby on another image is
+  stopped (it holds no state) and its seat filled on the new image. A
+  standby on the group's image is promoted before any other.
+- With `handover` set, once a standby on the new image is up hull sends
+  `HANDOVER_ASKED` (op `hand_over`). helm flushes as before a host power
+  off, then answers with helm command `HELM_HANDOVER` (0x0066, the
+  digest). hull then stops the active guest and promotes the standby,
+  and the next `helm_group_status` follows `handover`. If helm does not
+  answer within 10 s (`handover_timeout`), hull hands over anyway and
+  counts a `handover_timeouts`: a wedged guest must not pin the old
+  image.
+
 ### Software boards
 
 oar-net and oar-blk run exactly as harbor's board processes do: vfio-user
@@ -413,6 +444,13 @@ which implementation is built first (open question 1).
   hull kernel fragment for `XdpUplink` NIC drivers waits for the
   BlueField-2 kernel changes to land, and the first real NIC follows
   open question 1.
+- As built (task 8d, `harbor/kernel/hull-xdp.config`): the `XdpUplink`
+  kernel is `hull-packet` (the ConnectX mlx5 Ethernet driver and the
+  IPv4 code it depends on, no IPv6, so the port has no address and no
+  autoconfiguration) plus `BPF_SYSCALL` and `XDP_SOCKETS`. There is no
+  BPF JIT, which needs modules in Linux 6.8; the redirect program runs
+  in the interpreter, as on the card. The hull image takes it like
+  `hull-packet`'s kernel.
 
 ### Control port
 
@@ -547,6 +585,19 @@ helm disk (dedicated drive, e.g. a Dell BOSS or an M.2 NVMe; >= 32 GB)
   the disk is touched. The boot order is set through `efivars` on every
   host, since the installer runs on the host's own UEFI; Redfish
   `Boot.BootOrder` is left for firmware that rewrites it.
+- As built (task 10d): that Redfish step is helm's, not the installer's,
+  because the BMC's credentials live only in helm's sealed store. On a
+  kvm host with a Redfish BMC, whenever hull's HELM_DISK_BOOT answer
+  names a primary slot helm has not yet put first, helm reads the
+  system's `Boot.BootOrder` and its `BootOptions`, finds `ak-helm-a`
+  and `ak-helm-b` by DisplayName, and PATCHes the order with the
+  primary's entry, then the other's, in front of the rest (If-Match the
+  system's ETag). It writes nothing when they already lead, and tries a
+  failure again on hull's next answer. The BootOrder read with the
+  system is taken leniently (anything but a list of `Boot####` is
+  ignored) so a BMC's odd value cannot stop the power calls; each
+  BootOption is parsed strictly and fuzzed. The one-shot `BootNext`
+  stays hull's efivars write.
 - As built (task 10c, `hull/build-installer.sh`, `hull/install-smoke.sh`):
   the installer's kernel is a new `host-installer` variant, the x86_64
   card installer kernel plus the helm disk's controllers (NVMe, AHCI
@@ -608,6 +659,13 @@ store; tenants and the software boards stop at once. On `kvm`, `hold`
 needs no tenant VM even with `force` (helm cannot stop a tenant without
 hull) and only marks the host held. The BMC fallback reports and
 flushes first, because a reset or ForceOff ends helm with the host.
+As built (task 11b): the BMC is optional on `kvm` and named in helm.conf
+as on a BlueField-2 (`bmc-redfish` or `bmc-ipmi`, credentials sealed in
+the store). It is only the fallback: it sets no HTTP Boot override
+(the host boots its helm disk), is not helm's backplane, and does not
+set the cold start's stagger. A BMC that cannot be opened at start
+leaves helm running without a fallback, since hull still powers the
+host.
 
 Cold start: the stagger is the BMC's AC recovery delay, written by helm
 from each `power_policy` record (as `bluefield2-control-card` design
@@ -676,7 +734,9 @@ hull image PRs):
 | Host image kinds | 6 `helm_guest` (5 is `card`) |
 | Link records | 27 `helm_group`. The 2026-12-01 pick, 41, was found taken on 2026-12-24 by `bluefield2-control-card` task 1: fleet-cells holds 40-49 (41 is `cell_key_revocations`), `card_placement` became 26 and `host_firmware_apply` 28 |
 | Report kinds | 41 `helm_group_status` (40 is `card_status`) |
-| Mailbox commands | 0x0060 `host_power`, 0x0061 `helm_group` |
+| Mailbox commands | 0x0060 `host_power`, 0x0061 `helm_group`, 0x0065 `iscsi_boot` (storage-vm-nvme task 17d), 0x0066 `helm_handover` (task 5b-5) |
+| Mailbox events | 0x0209 `helm_group_status` (task 5b; 0x0208 is storage-vm-nvme's `direct_drive`), 0x020A `handover_asked` (task 5b-5) |
+| vsock ports | 1023 helm guest image stream, guest to hull (task 5b-5) |
 | Mailbox frame kinds | 6 `heartbeat` |
 | Trust levels (kythira metal) | `hosted-tpm`, `hosted-software` |
 | Decode errors | `bad_helm_group` |
@@ -692,6 +752,12 @@ hull image PRs):
   `handover` flag makes the controller's intent explicit instead of
   inferring it from a changed image. A handover needs `guests >= 2` and a
   non-zero image.
+- As built (task 5b-6): helm keeps the newest verified `helm_group` (in
+  the sealed store as `helm.helm-group`) and relays it to hull on
+  receipt, after each HOST_FAULT `agent_restarted` and at start, since
+  hull holds the applied group in memory only and a restarted agent
+  begins again from hull.conf's. An older or equal `group_version` is
+  refused by helm before hull sees it.
 - The mailbox commands carry whole records. `HOST_POWER` (0x0060) and
   `HELM_GROUP` (0x0061) are helm commands (unsigned slot, `key_id` 0, like
   `STANDING_CHUNK`) whose body is exactly the controller-signed
@@ -708,6 +774,18 @@ hull image PRs):
   entry per guest (id, `starting/standby/active/fenced`, restarts in
   place, image) and per software board (oar-net, oar-blk, restarts).
   Exactly the named guest is active.
+- As built (task 5b): hull's `KvmHost` sends the body to the active
+  guest as mailbox event `HELM_GROUP_STATUS` (0x0209), because a whole
+  body (up to 192 bytes with three guests and two boards) is more than
+  one slot's 160. The event has `STANDING_CHUNK`'s layout (total,
+  offset, length, piece) and its chunk rules, so the largest body is two
+  pieces sent back to back. hull sends it after each connection of the
+  active guest and whenever the encoded body changes (a guest starting,
+  going standby or active, a fence, a resize, a board restart); helm's
+  `CommandRouter` puts the pieces together, drops a body whose pieces do
+  not follow on, and reports hull's body unchanged under its own header.
+  A group with nothing to report (between a fence and the next
+  promotion there is no connection anyway) sends nothing.
 - `hardware_identity`: two of the fixed part's reserved bytes become
   `key_custody` (`tpm` or `software`, non-zero exactly with profile `kvm`)
   and `guest_flags` (bit 0 confidential guest, `kvm` only). Earlier

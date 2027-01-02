@@ -20,6 +20,11 @@ line, and the release builds one installer per kvm model
 for each function hull will need alone in its IOMMU group (repeatable);
 nothing else.
 
+A model's memory and cores are in its `hull.conf` too: `hugepages <n>`
+(or `hugepages keep <GiB>`) and `guest-cpus <cpulist>`, which a release
+hull applies at boot because its command line cannot carry
+`hugepages=` or `isolcpus=` (`src/hull/host_setup.hpp`).
+
 `<name>` is the model's name in the profile and in the controller's
 host records: 1 to 24 of `[a-z0-9-]`, not starting with `-`. A model
 whose hosts boot from a disk says `server-id partition` (the frame and

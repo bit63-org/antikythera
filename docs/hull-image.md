@@ -51,7 +51,11 @@ console, and on a kvm host each helm guest's serial console too. `--cmdline-extr
 the 1 GiB page count, the isolated guest cores and, for a host whose
 `hull.conf` says `server-id cmdline`, `hull.server_id=`. Under Secure
 Boot the stub ignores any command line from the boot loader, so this is
-all of it.
+all of it. A release image (`--release`, one image for every model)
+takes none of these: its model profile's `hugepages` and `guest-cpus`
+lines have hull-init reserve the pages and keep its own work off the
+guest cores at runtime (`.kiro/specs/host-model-profiles/` Requirement
+7), and the frame gives the server ID.
 
 Kernel lockdown in confidentiality mode and the TPM drivers are built
 into the kernel (`harbor/kernel/hull.config`), so no command line can

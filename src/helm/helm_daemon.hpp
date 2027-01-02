@@ -250,6 +250,7 @@
 #include "helm/time_floor.hpp"
 #include "helm/tunnel_keyring.hpp"
 #include "proto/envelope.hpp"
+#include "proto/helm_group.hpp"
 #include "proto/report.hpp"
 #include "proto/tunnel_peers.hpp"
 
@@ -483,6 +484,13 @@ struct DaemonConfig {
     // the outcome is reported and before_host_off called first, then a
     // GracefulShutdown (ForceOff with force) or a reset. Not owned.
     bool relay_host_power{false};
+    // On `kvm` (helm-kvm-guests Requirements 10.6 and 11.1): a verified
+    // helm_group record newer than the one kept is kept (in `store` as
+    // helm_group_object, when there is one) and relayed to hull as
+    // HELM_GROUP, again after each of hull's agent restarts and at start,
+    // because hull keeps the group it applied in memory only. Off: every
+    // helm_group is refused and counted.
+    bool relay_helm_group{false};
     HostPower* relay_fallback{nullptr};
     // The card's own image (bluefield2-control-card task 6): boot_image
     // records of kind card go to card_images (a keeper of kind card) and
@@ -518,7 +526,25 @@ struct DaemonConfig {
     const oar::ImageStores* image_stores{nullptr};
     std::array<BootImageKeeper*, proto::max_service_vms> service_vm_images{};
     RelayedBootControl* disk_boot{nullptr};
+    // A kvm host's BMC boot order (helm-kvm-guests task 10d): after each
+    // of hull's answers that names a new primary slot, helm puts that
+    // slot's entry, then the other's, first in the BMC's BootOrder too,
+    // for firmware that rebuilds its efivars from its own settings.
+    // Null: efivars only. Not owned.
+    HostBootOrder* boot_order{nullptr};
     std::chrono::seconds card_fetch_timeout{300};
+    // The planned handover on kvm (helm-kvm-guests task 5b, design
+    // "Planned handover"). hull asks for a helm guest image by digest:
+    // when it is helm_guest_images' assignment, stream_helm_image gets
+    // that assignment's descriptor, to fetch the image and send it on
+    // hull's image port (helm/image_stream.hpp) off the daemon's thread.
+    // hull asks to hand over: before_handover runs (flush the controller
+    // link and the sealed store, as before a power-off), then
+    // HELM_HANDOVER goes to hull, which stops this guest. Either null:
+    // that ask is counted and ignored (hull stops the guest after its
+    // handover timeout anyway).
+    std::function<void(std::vector<std::byte> descriptor)> stream_helm_image;
+    std::function<void()> before_handover;
     // The card's health (bluefield2-control-card task 8): with
     // card_status, helm reports card_status (kind 40) on change and once
     // a minute; its slots default to card_updater's. card_watchdog is
@@ -656,6 +682,12 @@ struct DaemonStats {
     // kvm's helm disk (task 5b).
     std::uint64_t helm_disk_images{0};          // a pair written, re-armed, or already running
     std::uint64_t helm_disk_images_refused{0};  // refused by a keeper or the updater
+    // The planned handover (kvm, task 5b): images hull asked for that
+    // were streamed or unknown, and HELM_HANDOVER answers.
+    std::uint64_t helm_images_streamed{0};
+    std::uint64_t helm_images_unknown{0};
+    std::uint64_t handovers{0};
+    std::uint64_t handovers_refused{0};
     std::uint64_t helm_disk_promotions{0};
     std::uint64_t helm_disk_promotions_refused{0};
     std::uint64_t helm_disk_unread{0};   // hull's entries did not boot the updater
@@ -701,6 +733,18 @@ struct DaemonStats {
     std::uint64_t edge_groups{0};
     std::uint64_t edge_groups_stale{0};
     std::uint64_t edge_groups_refused{0};
+    // The helm disk's entries first in the BMC's boot order (helm-kvm-
+    // guests task 10d): changed there, already first, and failed (asked
+    // again on hull's next answer).
+    std::uint64_t boot_orders_set{0};
+    std::uint64_t boot_orders_current{0};
+    std::uint64_t boot_orders_failed{0};
+    // helm_group records (kvm): kept, refused (off, unsigned, not newer),
+    // and hull's answers to the relay (ok, or anything else).
+    std::uint64_t helm_groups{0};
+    std::uint64_t helm_groups_refused{0};
+    std::uint64_t helm_groups_applied{0};
+    std::uint64_t helm_groups_not_applied{0};
 };
 
 class HelmDaemon final : public ControllerSink, public ReportSink, public SequencerObserver {
@@ -856,6 +900,8 @@ public:
     auto on_host_firmware_apply(const proto::HostFirmwareApply& order,
                                 std::span<const std::byte> frame) -> void override;
     auto on_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
+        -> void override;
+    auto on_helm_group(const proto::HelmGroup& group, std::span<const std::byte> frame)
         -> void override;
     auto on_decommission(const proto::Decommission& order, std::span<const std::byte> frame)
         -> void override;
@@ -1015,6 +1061,10 @@ private:
         proto::ServiceVmLayout layout;
         std::vector<std::byte> frame;
     };
+    struct HelmGroupFrame {
+        proto::HelmGroup group;
+        std::vector<std::byte> frame;
+    };
     // How one slot's media sanitize stands.
     enum class SanitizeStep : std::uint8_t {
         pending,
@@ -1034,7 +1084,7 @@ private:
         MetadataFrame, LayoutFrame, proto::SelfTest, PowerPolicyFrame, StandingSetFrame,
         BootImageFrame, HostPowerFrame, DecommissionFrame, proto::RotateVtepKey, CredentialFrame,
         RevocationsFrame, SecurityFrame, CellKeyFrame, EdgeFrame, proto::FrameNotice, StreamFrame,
-        EdgeGroupFrame, FirmwareApplyFrame, CardPlacementFrame, ServiceLayoutFrame>;
+        EdgeGroupFrame, FirmwareApplyFrame, CardPlacementFrame, ServiceLayoutFrame, HelmGroupFrame>;
     // Where a NIC with a kept record is plugged: its network role's slot
     // and function.
     struct MetadataHome {
@@ -1207,12 +1257,17 @@ private:
     auto on_power_relayed(const proto::HostPower& order, helm::mailbox::Status status) -> void;
     // kvm's helm disk (task 5b).
     auto read_disk_boot() -> void;
+    auto keep_boot_order() -> void;
     auto on_disk_boot(mailbox::Status status,
                       const std::optional<mailbox::HelmDiskBootState>& state, bool read) -> void;
     auto apply_helm_disk() -> void;
+    auto on_handover_asked(const mailbox::HandoverAsked& ask) -> void;
     // A host_firmware_apply record: verified, sequenced, staged, reported.
     auto apply_host_firmware(const proto::HostFirmwareApply& order,
                              std::span<const std::byte> frame) -> proto::CommandStatus;
+    auto apply_helm_group(const proto::HelmGroup& group, std::span<const std::byte> frame) -> bool;
+    auto relay_helm_group() -> void;
+    auto load_helm_group() -> void;
     auto apply_host_power(const proto::HostPower& order, std::span<const std::byte> frame)
         -> proto::CommandStatus;
     // host_power on: boots, or releases a held host onto a filled boot
@@ -1314,6 +1369,12 @@ private:
     bool _card_reported{false};
     bool _disk_read_pending{false};
     std::optional<Clock::time_point> _disk_read_at;
+    std::optional<std::uint8_t> _boot_order_primary;  // put first in the BMC's order
+    // The kept helm_group frame (kvm), and hull's agent restarts when it
+    // was last relayed.
+    std::vector<std::byte> _helm_group;
+    std::uint64_t _helm_group_version{0};
+    std::uint64_t _helm_group_restarts{0};
     // The card lets helm serve the host (or there is no card).
     [[nodiscard]] auto card_serves() const noexcept -> bool {
         return _config.card_gate == nullptr || _config.card_gate->serve();

@@ -18,6 +18,8 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <deque>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -3860,6 +3862,21 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
         return a;
     };
     helm::RelayedBootControl disk_boot;
+    // helm-kvm-guests task 10d: the BMC's boot order follows hull's
+    // primary slot; the first try fails and is made again on hull's next
+    // answer, and an unchanged primary is not sent again.
+    struct BootOrder final : helm::HostBootOrder {
+        std::vector<std::vector<std::string>> calls;
+        std::deque<std::expected<bool, helm::PowerError>> results;
+        auto put_first(std::span<const std::string_view> names)
+            -> std::expected<bool, helm::PowerError> override {
+            calls.emplace_back(names.begin(), names.end());
+            auto r = results.front();
+            results.pop_front();
+            return r;
+        }
+    } boot_order;
+    boot_order.results = {std::unexpected(helm::PowerError::unreachable), true};
     helm::HelmDiskUpdater updater{
         nullptr, disk_boot, storage,
         [&layer](const proto::HostImage& img,
@@ -3895,6 +3912,7 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
               c.service_vm_images = {&kholds, nullptr};
               c.helm_disk = &updater;
               c.disk_boot = &disk_boot;
+              c.boot_order = &boot_order;
           }};
     // The disk requests hull got, oldest first.
     std::size_t seen = 0;
@@ -3938,6 +3956,10 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
     BOOST_REQUIRE(updater.status().has_value());
     BOOST_TEST((updater.status()->running == helm::DiskSlot::a));
     BOOST_TEST(r.daemon.stats().helm_disk_unread == 0U);
+    const std::vector<std::string> a_first{"ak-helm-a", "ak-helm-b"};
+    BOOST_REQUIRE(boot_order.calls.size() == 1U);
+    BOOST_TEST((boot_order.calls[0] == a_first));
+    BOOST_TEST(r.daemon.stats().boot_orders_failed == 1U);
 
     // The hull image alone writes nothing; with its guest image, the pair
     // goes to slot B and hull is asked to arm it.
@@ -3956,6 +3978,9 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
     BOOST_TEST(arm.slot == 2U);
     answer(arm_seq, {.running = 1, .primary = 1, .next = 2});
     BOOST_TEST((disk_boot.state()->next == 2U));
+    BOOST_REQUIRE(boot_order.calls.size() == 2U);  // tried again
+    BOOST_TEST((boot_order.calls[1] == a_first));
+    BOOST_TEST(r.daemon.stats().boot_orders_set == 1U);
     BOOST_TEST(disk_boot.stats().refused == 0U);
     BOOST_TEST(r.backplane.host);  // nothing restarted
 
@@ -3973,6 +3998,7 @@ BOOST_AUTO_TEST_CASE(kvm_helm_disk_updates_go_through_hull) {
     BOOST_TEST((rearm.op == mb::HelmDiskBootOp::arm_next));
     answer(rearm_seq, {.running = 1, .primary = 1, .next = 2});
     BOOST_TEST(r.daemon.stats().helm_disk_images_refused == 0U);
+    BOOST_TEST(boot_order.calls.size() == 2U);  // same primary: not sent again
 
     // hull-host-agent task 12e-2: a service VM image joins the set too,
     // by its service's keeper; one for a service with no keeper is refused.
@@ -5516,6 +5542,113 @@ BOOST_AUTO_TEST_CASE(host_power_on_kvm_is_relayed_to_hull) {
     send(6, off, true);
     BOOST_TEST((outcome(6) == CommandStatus::stale_sequence));
     BOOST_TEST(r.host.posted.size() == before);
+}
+
+// helm-kvm-guests task 5b (Requirements 10.6, 11.1): on kvm a verified
+// helm_group newer than the one kept goes to hull as HELM_GROUP with the
+// controller's frame as its body, and again once hull's agent restarts
+// (it starts from hull.conf's group). Unsigned, foreign and not-newer
+// records are refused and never reach hull.
+BOOST_AUTO_TEST_CASE(a_helm_group_on_kvm_is_kept_and_relayed_to_hull) {
+    struct AcceptOnes final : helm::RecordVerifier {
+        [[nodiscard]] auto verify(std::span<const std::byte> /*message*/,
+                                  std::span<const std::byte, proto::ed25519_signature_size> sig,
+                                  std::uint16_t /*key_id*/) const -> bool override {
+            return sig[0] == std::byte{1};
+        }
+    } verifier;
+    Rig r{link_timeout,
+          nullptr,
+          false,
+          false,
+          nullptr,
+          nullptr,
+          {},
+          nullptr,
+          nullptr,
+          nullptr,
+          [&](helm::DaemonConfig& c) {
+              c.controller_keys = &verifier;
+              c.relay_helm_group = true;
+          }};
+    const auto group = [&](std::uint64_t version, std::uint8_t guests, std::byte sig = std::byte{1},
+                           std::uint64_t to = server) {
+        proto::HelmGroup g{.key_id = 1,
+                           .server_id = to,
+                           .group_version = version,
+                           .guests = guests,
+                           .flags = 0,
+                           .standby_image = {},
+                           .signature = {}};
+        g.signature.fill(sig);
+        auto f = proto::encode_helm_group(g);
+        BOOST_REQUIRE(f.has_value());
+        r.daemon.on_helm_group(g, *f);
+        r.daemon.run_once(0ms);
+        return *f;
+    };
+    // Every HELM_GROUP hull got, with its frame.
+    const auto relays = [&] {
+        std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> out;
+        for (const auto& slot : r.host.posted) {
+            const auto msg = mb::decode(slot);
+            BOOST_REQUIRE(msg.has_value());
+            if (msg->header.type != mb::Type::helm_group) {
+                continue;
+            }
+            BOOST_TEST(msg->header.key_id == mb::no_key_id);
+            const auto body = mb::decode_body(*msg);
+            BOOST_REQUIRE(body.has_value());
+            const auto& frame = std::get<mb::HelmGroupRelay>(*body).frame;
+            out.emplace_back(msg->header.seq, std::vector<std::byte>{frame.begin(), frame.end()});
+        }
+        return out;
+    };
+    const auto answer = [&](std::uint64_t seq, mb::Status status) {
+        const mb::Body body =
+            mb::Response{.in_reply_to = seq, .command = mb::Type::helm_group, .status = status};
+        const auto bytes = mb::encode_body(body);
+        const auto slot = mb::encode({.type = mb::Type::response,
+                                      .seq = 0,
+                                      .body_len = static_cast<std::uint16_t>(bytes.size()),
+                                      .key_id = mb::no_key_id},
+                                     bytes, std::array<std::byte, mb::signature_size>{});
+        BOOST_REQUIRE(slot.has_value());
+        r.daemon.post_host_slot(*slot);
+        r.daemon.run_once(0ms);
+    };
+    BOOST_REQUIRE(r.daemon.boot().host_released);
+
+    const auto grown = group(3, 2);
+    auto got = relays();
+    BOOST_REQUIRE(got.size() == 1U);
+    BOOST_TEST((got[0].second == grown));
+    answer(got[0].first, mb::Status::ok);
+    BOOST_TEST(r.daemon.stats().helm_groups == 1U);
+    BOOST_TEST(r.daemon.stats().helm_groups_applied == 1U);
+
+    (void)group(4, 3, std::byte{2});              // unsigned
+    (void)group(4, 3, std::byte{1}, server + 1);  // another server's
+    (void)group(3, 3);                            // not newer
+    BOOST_TEST(r.daemon.stats().helm_groups_refused == 3U);
+    BOOST_TEST(relays().size() == 1U);
+
+    // hull's agent restarts: the kept group goes to it again.
+    r.daemon.post_host_slot(
+        event(mb::HostFault{.code = mb::FaultCode::agent_restarted, .slot = 0, .detail = 0}));
+    r.daemon.run_once(0ms);
+    r.daemon.run_once(0ms);
+    got = relays();
+    BOOST_REQUIRE(got.size() == 2U);
+    BOOST_TEST((got[1].second == grown));
+    answer(got[1].first, mb::Status::stale_sequence);
+    BOOST_TEST(r.daemon.stats().helm_groups_not_applied == 1U);
+
+    // A newer one replaces it.
+    const auto shrunk = group(5, 1);
+    got = relays();
+    BOOST_REQUIRE(got.size() == 3U);
+    BOOST_TEST((got[2].second == shrunk));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

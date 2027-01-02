@@ -53,7 +53,9 @@ class BuildImageArgs(unittest.TestCase):
                             (["--unsigned"], "--unsigned"),
                             (["--vmm-stderr"], "--vmm-stderr"),
                             (["--cmdline-extra", "hugepages=1 hull.server_id=7"],
-                             "hull.server_id")]:
+                             "hull.server_id"),
+                            (["--cmdline-extra", "hugepages=1"], "hugepages="),
+                            (["--cmdline-extra", "isolcpus=2-3"], "isolcpus=")]:
             with self.subTest(word=word):
                 err = self.run_script("--release", *extra)
                 self.assertIn("--release:", err)

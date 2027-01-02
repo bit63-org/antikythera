@@ -485,6 +485,46 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
                 have_server_id = true;
                 return {};
             }
+            if (w[0] == "hugepages") {
+                if (cfg.hugepages) {
+                    return bad(n, "second hugepages line");
+                }
+                if (w.size() == 2) {
+                    const auto count = decimal<std::uint32_t>(w[1], max_hugepage_count);
+                    if (!count || *count == 0) {
+                        return bad(n, "bad 1 GiB page count");
+                    }
+                    cfg.hugepages =
+                        HugepageRule{.kind = HugepageRule::Kind::count, .value = *count};
+                    return {};
+                }
+                if (w.size() == 3 && w[1] == "keep") {
+                    const auto keep = decimal<std::uint32_t>(w[2], max_hugepage_keep_gib);
+                    if (!keep) {
+                        return bad(n, "bad GiB to keep");
+                    }
+                    cfg.hugepages = HugepageRule{.kind = HugepageRule::Kind::keep, .value = *keep};
+                    return {};
+                }
+                return bad(n, "hugepages <n> | hugepages keep <GiB>");
+            }
+            if (w[0] == "guest-cpus") {
+                if (cfg.guest_cpus) {
+                    return bad(n, "second guest-cpus line");
+                }
+                if (w.size() != 2) {
+                    return bad(n, "guest-cpus <cpulist>");
+                }
+                auto cpus = parse_cpu_list(w[1]);
+                if (!cpus) {
+                    return bad(n, std::string{"guest-cpus: "} + to_string(cpus.error()));
+                }
+                if (cpus->empty()) {
+                    return bad(n, "guest-cpus names no CPU");
+                }
+                cfg.guest_cpus = std::move(*cpus);
+                return {};
+            }
             if (w[0] == "profile" && w.size() == 2 && w[1] == "bluefield2") {
                 if (cfg.bluefield2) {
                     return bad(n, "second profile line");
@@ -571,6 +611,25 @@ auto parse_host_config(std::string_view text) -> std::expected<HostConfig, Parse
     }
     if (!have_server_id) {
         return std::unexpected(ParseFailure{.line = 0, .reason = "no server-id line"});
+    }
+    // Requirement 7.2: the helm seats' and storage VMs' CPUs come out of
+    // the guest pool, so none of them may be a host CPU.
+    if (cfg.guest_cpus) {
+        std::vector<CpuId> held = storage_vm_cpus(cfg.storage_vms);
+#if AK_CARDLESS_HOSTS
+        if (cfg.kvm) {
+            const auto k = kvm_reserved_cpus(*cfg.kvm);
+            held.insert(held.end(), k.begin(), k.end());
+        }
+#endif
+        for (const auto c : held) {
+            if (!std::ranges::binary_search(*cfg.guest_cpus, c)) {
+                return std::unexpected(ParseFailure{
+                    .line = 0,
+                    .reason = "CPU " + std::to_string(c) +
+                              " is a helm seat's or storage VM's but not in guest-cpus"});
+            }
+        }
     }
     // storage-vm-nvme Requirement 20.1: a direct drive's port is no other
     // part's function.

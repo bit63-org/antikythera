@@ -214,7 +214,9 @@ As built (`docs/hull-image.md`):
   hugepagesz=1G`; without `hugepagesz=1G` x86 registers no 1 GiB hstate
   and hull-init cannot mount `/dev/hugepages`. Per-machine words
   (`hugepages=N`, isolated cores, `hull.server_id=`) come from the
-  build. The agent's `--firmware` reaches it through the command line's
+  build; a release image has none of them, and takes its pages and
+  guest cores from the model profile's `hugepages` and `guest-cpus`
+  lines at runtime (host-model-profiles Requirement 7). The agent's `--firmware` reaches it through the command line's
   `--` (kernel to init) and hull-init's own `--` (init to agent).
 - Lockdown is `CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY`, not a
   command line word, so an unsigned command line (Secure Boot off) cannot

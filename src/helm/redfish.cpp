@@ -852,7 +852,98 @@ auto parse_system(std::string_view body) -> std::expected<RedfishSystem, Redfish
             sys.bios = std::string{*id};
         }
     }
+    // The boot order (helm-kvm-guests task 10d) only matters on a kvm host
+    // whose firmware rewrites its efivars, so an odd one is ignored here
+    // instead of failing the power calls that also read this resource.
+    if (const auto* boot = doc->find("Boot"); boot != nullptr) {
+        const auto* order = boot->find("BootOrder");
+        if (order != nullptr && order->kind == JsonValue::Kind::array &&
+            order->items.size() <= max_redfish_boot_order &&
+            std::ranges::all_of(order->items, [](const JsonValue& v) {
+                return v.kind == JsonValue::Kind::string && valid_boot_reference(v.text);
+            })) {
+            std::vector<std::string> refs;
+            refs.reserve(order->items.size());
+            for (const auto& v : order->items) {
+                refs.push_back(v.text);
+            }
+            sys.boot_order = std::move(refs);
+        }
+        if (const auto* options = boot->find("BootOptions"); options != nullptr) {
+            if (const auto id = options->string_at("@odata.id"); id && valid_redfish_path(*id)) {
+                sys.boot_options = std::string{*id};
+            }
+        }
+    }
     return sys;
+}
+
+auto valid_boot_reference(std::string_view ref) noexcept -> bool {
+    return ref.size() == 8 && ref.starts_with("Boot") &&
+           std::ranges::all_of(ref.substr(4), [](char c) { return hex_value(c) >= 0; });
+}
+
+auto parse_boot_option(std::string_view body) -> std::expected<RedfishBootOption, RedfishError> {
+    auto doc = parse_json(body);
+    if (!doc) {
+        return std::unexpected(doc.error());
+    }
+    if (doc->kind != JsonValue::Kind::object) {
+        return std::unexpected(RedfishError::missing_field);
+    }
+    const auto ref = doc->string_at("BootOptionReference");
+    if (!ref) {
+        return std::unexpected(RedfishError::missing_field);
+    }
+    if (!valid_boot_reference(*ref)) {
+        return std::unexpected(RedfishError::bad_value);
+    }
+    RedfishBootOption out{.reference = std::string{*ref}, .display_name = {}};
+    if (const auto name = doc->string_at("DisplayName"); name) {
+        if (name->size() > max_boot_display_name) {
+            return std::unexpected(RedfishError::bad_value);
+        }
+        out.display_name = std::string{*name};
+    }
+    return out;
+}
+
+auto helm_first_boot_order(std::span<const std::string> order,
+                           std::span<const RedfishBootOption> options,
+                           std::span<const std::string_view> first)
+    -> std::optional<std::vector<std::string>> {
+    std::vector<std::string> out;
+    for (const auto name : first) {
+        const auto option = std::ranges::find(options, name, &RedfishBootOption::display_name);
+        if (option == options.end() || !std::ranges::contains(order, option->reference) ||
+            std::ranges::contains(out, option->reference)) {
+            return std::nullopt;
+        }
+        out.push_back(option->reference);
+    }
+    for (const auto& ref : order) {
+        if (!std::ranges::contains(out, ref)) {
+            out.push_back(ref);
+        }
+    }
+    return out;
+}
+
+auto boot_order_body(std::span<const std::string> order) -> std::string {
+    std::string body = R"({"Boot":{"BootOrder":[)";
+    bool first = true;
+    for (const auto& ref : order) {
+        if (!valid_boot_reference(ref)) {
+            return {};
+        }
+        if (!first) {
+            body += ',';
+        }
+        first = false;
+        body.append("\"").append(ref).append("\"");
+    }
+    body += "]}}";
+    return body;
 }
 
 namespace {

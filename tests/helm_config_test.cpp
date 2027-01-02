@@ -412,6 +412,27 @@ BOOST_AUTO_TEST_CASE(kvm_profile_refuses_what_drives_a_host) {
                         "a vsock slot without profile kvm"));
 }
 
+// helm-kvm-guests Requirement 9.3: a kvm host's BMC, when it has one, is
+// the power relay's fallback. It needs the store for its credentials, and
+// the card's host firmware policy stays a BlueField-2's.
+BOOST_AUTO_TEST_CASE(a_kvm_host_may_name_its_bmc_for_the_power_fallback) {
+    const std::string mb = "mailbox-vsock 1024\n";
+    const std::string store = "store /s\nstore-anchor /a\n";
+    const std::string redfish = "bmc-redfish 10.0.0.2:443\nbmc-ca /etc/ak/bmc.pem\n";
+    const auto c = helm::parse_helm_config(kvm_base + mb + store + redfish);
+    BOOST_REQUIRE_MESSAGE(c.has_value(), (c ? std::string{} : c.error()));
+    BOOST_TEST((c->bmc_protocol == helm::HelmConfig::BmcProtocol::redfish));
+    BOOST_TEST(c->bmc_host == "10.0.0.2");
+    BOOST_TEST(
+        helm::parse_helm_config(kvm_base + mb + store + "bmc-ipmi 10.0.0.2:623\n").has_value());
+    BOOST_TEST(contains(error_of(kvm_base + mb + redfish), "a BMC without store"));
+    BOOST_TEST(contains(error_of(kvm_base + mb + store + "bmc-redfish 10.0.0.2:443\n"),
+                        "bmc-redfish without bmc-ca or bmc-pin"));
+    BOOST_TEST(contains(
+        error_of(kvm_base + mb + store + redfish + "host-firmware-http N\nhost-firmware-boot B\n"),
+        "host-firmware-http with profile kvm"));
+}
+
 // host-model-profiles task 6: a helm guest's model lines, from the model
 // profile's helm section, join the image's generic helm.conf.
 BOOST_AUTO_TEST_CASE(a_helm_guest_takes_its_slots_from_the_model_section) {

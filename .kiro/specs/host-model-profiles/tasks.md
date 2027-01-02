@@ -175,13 +175,19 @@ every kind for the test fleet only and refuses any other fleet until
     open question 2); the fleet profile's controller address and enroll
     endpoint (kythira `releases/fleet_profile.py`); the release
     stand-ins in `release/test-fleet/` dropping `server-id`.
-- [ ] 12. Huge pages on a release hull. `hugepages=N` and `isolcpus=`
+- [x] 12. Huge pages on a release hull. `hugepages=N` and `isolcpus=`
   are per machine and a release hull's command line has neither (the
   stub ignores the loader's), and hull-init reserves no 1 GiB pages at
   runtime, so a release hull cannot give a tenant, helm guest or
   storage VM memory. Needs: hull-init reserving pages (and isolating
   cores, or hull-agent pinning without `isolcpus=`) from the model
   profile's hull section, before any VM starts.
+  - Built as Requirement 7 (design "Huge pages and guest cores"): the
+    hull section's `hugepages <n>` / `hugepages keep <GiB>` and
+    `guest-cpus <cpulist>` lines, applied by hull-init
+    (`src/hull/host_reserve.hpp`); `--release` refuses `hugepages=` and
+    `isolcpus=`; the hull kernel gains CONTIG_ALLOC and ACPI NUMA;
+    harbor's BlueField-2 profiles use the lines.
 - [ ] 13. Images that hold signed images, signed in order. The kvm
   installer holds hull.efi and the helm guest's and storage VM's
   signed descriptors, the BlueField-2 hull-storage UKI holds the

@@ -37,6 +37,11 @@
 //              --kernel <path> [--cmdline <text>] [--initramfs <path>])
 //              [--run-dir <dir>] [--cgroup <dir>] [--uid-base <n>]
 //              [--uid-count <n>] [--sysfs <dir>] [--vmm-stderr] [--cell-id <n>]
+//              [--guest-cpus <cpulist>]
+//
+// --guest-cpus (hull-init passes the allow-list's guest-cpus line: host-
+// model-profiles Requirement 7.2) is the tenant pool in place of the
+// command line's isolated CPUs, which a release hull has none of.
 //
 // With --hull-conf naming a hull.conf with `profile kvm` (helm-kvm-guests
 // task 5b) there is no --mailbox: the agent starts the helm group from
@@ -189,6 +194,10 @@ struct Options {
     uid_t uid_base{100'000};
     std::uint32_t uid_count{4096};
     fs::path sysfs{"/sys"};
+    // The guest CPUs from the allow-list's guest-cpus line (host-model-
+    // profiles Requirement 7.2), which hull-init kept its own work off;
+    // unset = the command line's isolated CPUs.
+    std::optional<std::vector<CpuId>> guest_cpus;
     bool vmm_stderr{false};
     std::optional<std::uint32_t> cell_id;
     fs::path hull_conf;     // kvm
@@ -271,6 +280,12 @@ auto parse_args(int argc, char** argv) -> Options {
             o.uid_count = number<std::uint32_t>(value(), "--uid-count");
         } else if (a == "--sysfs") {
             o.sysfs = value();
+        } else if (a == "--guest-cpus") {
+            auto cpus = parse_cpu_list(value());
+            if (!cpus || cpus->empty()) {
+                die("--guest-cpus takes a non-empty cpulist");
+            }
+            o.guest_cpus = std::move(*cpus);
         } else if (a == "--hull-conf") {
             o.hull_conf = value();
         } else if (a == "--helm-model") {
@@ -348,6 +363,15 @@ auto slurp(const fs::path& p) -> std::string {
     std::ostringstream s;
     s << in.rdbuf();
     return s.str();
+}
+
+// The CPUs guests may run on: hull-init's --guest-cpus, else the ones the
+// command line isolated.
+auto guest_cpu_pool(const Options& opt) -> std::expected<std::vector<CpuId>, TopologyError> {
+    if (opt.guest_cpus) {
+        return *opt.guest_cpus;
+    }
+    return load_isolated_cpus(opt.sysfs);
 }
 
 // The agent's own cgroup for VMs: <root>/hull with the VM controllers on.
@@ -699,7 +723,7 @@ auto take_helm_frame(const Options& opt, const KvmConfig& kvm, std::span<const s
 
     // Tenants get what the helm seats and boards leave.
     const auto topology = load_cpu_topology(opt.sysfs);
-    const auto isolated = load_isolated_cpus(opt.sysfs);
+    const auto isolated = guest_cpu_pool(opt);
     const auto pages = load_free_1g_hugepages(opt.sysfs);
     if (!topology || !isolated || !pages) {
         die("cannot read the CPU topology, isolated CPUs or 1 GiB pages from sysfs");
@@ -742,6 +766,18 @@ auto take_helm_frame(const Options& opt, const KvmConfig& kvm, std::span<const s
         say("helm guests: the model profile's helm section as their initrd (" +
             std::to_string(text.size()) + " bytes)");
     }
+    // Helm guest images taken by the image stream for a planned handover
+    // (task 5b): a root-owned directory the helm VMMs may only read, whose
+    // files hull writes only once they verify under the helm image keys.
+    const auto helm_images = opt.run_dir / "helm-images";
+    if (std::error_code dir_ec;
+        !std::filesystem::create_directories(helm_images, dir_ec) && dir_ec) {
+        die("cannot make " + helm_images.string() + ": " + dir_ec.message());
+    }
+    if (::chmod(helm_images.c_str(), 0755) != 0) {
+        die("cannot open " + helm_images.string() + " to the helm guests' VMMs");
+    }
+    helm_launch.extra_paths.push_back({.path = helm_images, .access = PathAccess::read_only});
     helm_launch.mems = "0";
     helm_launch.payload = helm_payload;
     // --vmm-stderr (a debug image): each helm guest's serial console too
@@ -956,7 +992,9 @@ auto take_helm_frame(const Options& opt, const KvmConfig& kvm, std::span<const s
                           std::fprintf(stderr, "hull-agent: %s\n", line.c_str());
                       },
                   .boot_epoch = fetched ? std::optional{id.boot_epoch} : std::nullopt,
-                  .provisioned = fetched ? id.provisioned : std::nullopt},
+                  .provisioned = fetched ? id.provisioned : std::nullopt,
+                  .image_dir = helm_images,
+                  .image_keys = &*image_verifier},
                  helm,
                  tenants,
                  handler,
@@ -1060,7 +1098,7 @@ auto main(int argc, char** argv) -> int {
     const DeviceInventory inventory{*inventory_entries};
 
     const auto topology = load_cpu_topology(opt.sysfs);
-    const auto isolated = load_isolated_cpus(opt.sysfs);
+    const auto isolated = guest_cpu_pool(opt);
     const auto pages = load_free_1g_hugepages(opt.sysfs);
     if (!topology || !isolated || !pages) {
         die("cannot read the CPU topology, isolated CPUs or 1 GiB pages from sysfs");

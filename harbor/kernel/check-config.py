@@ -14,13 +14,14 @@ met, so a fragment alone proves nothing. This checks the .config that
 3. for the strict hull variant, nothing Requirement 2.3 forbids is
    enabled; hull-packet (.kiro/specs/dpu-profiles/ task 3's AF_PACKET
    mailbox) may add only IPv4 code, AF_PACKET and the host port's NIC
-   driver, and must leave IPv6 out.
+   driver, and must leave IPv6 out; hull-xdp (.kiro/specs/helm-kvm-guests/
+   task 8's XdpUplink) is hull-packet plus AF_XDP and the BPF syscall.
 
 The card variant (.kiro/specs/bluefield2-control-card/ task 5) has its own
 required and forbidden lists, for arm64 (the BlueField-2) and x86_64
 (harbor's native card VM).
 
-Usage: check-config.py --config .config --variant hull|hull-packet|l1-debug|card|card-installer|host-installer|helm-guest|storage-vm
+Usage: check-config.py --config .config --variant hull|hull-packet|hull-xdp|l1-debug|card|card-installer|host-installer|helm-guest|storage-vm
                        [--arch x86_64|arm64] FRAGMENT...
 Exits 0 when every check passes, 1 otherwise, listing every problem.
 """
@@ -51,6 +52,8 @@ REQUIRED = [
     "CONFIG_TTY",
     "CONFIG_UNIX",
     "CONFIG_HUGETLBFS",
+    # host-model-profiles task 12: hull-init reserves 1 GiB pages at runtime.
+    "CONFIG_CONTIG_ALLOC",
     "CONFIG_BLK_DEV_INITRD",
     # Requirement 1 (hull task 10): the TPM the UKI's measurements and
     # hull-init's PCR 15 extend go to, and lockdown in confidentiality
@@ -73,6 +76,9 @@ REQUIRED_ARCH = {
         "CONFIG_AMD_IOMMU",
         "CONFIG_SERIAL_8250_CONSOLE",
         "CONFIG_EFI_STUB",
+        # host-model-profiles task 12: NUMA nodes from the SRAT, so 1 GiB
+        # pages are reserved per socket.
+        "CONFIG_ACPI_NUMA",
     ],
 }
 
@@ -247,7 +253,11 @@ HULL_PACKET_ALLOWED = ["CONFIG_INET", "CONFIG_NETDEVICES", "CONFIG_ETHERNET"]
 REQUIRED_HULL_PACKET = ["CONFIG_INET", "CONFIG_PACKET", "CONFIG_MLX5_CORE", "CONFIG_MLX5_CORE_EN"]
 FORBIDDEN_HULL_PACKET = ["CONFIG_IPV6", "CONFIG_NETFILTER", "CONFIG_BRIDGE", "CONFIG_TUN"]
 
-VARIANTS = ("hull", "hull-packet", "l1-debug", "card", "card-installer", "host-installer",
+# oar-net's XdpUplink on a kvm host (helm-kvm-guests task 8): hull-packet
+# plus the XDP socket and the syscall that loads its redirect program.
+REQUIRED_HULL_XDP = REQUIRED_HULL_PACKET + ["CONFIG_BPF_SYSCALL", "CONFIG_XDP_SOCKETS"]
+
+VARIANTS = ("hull", "hull-packet", "hull-xdp", "l1-debug", "card", "card-installer", "host-installer",
             "helm-guest", "storage-vm")
 
 
@@ -324,6 +334,8 @@ def check(config, fragments, variant, arch):
         required = required + REQUIRED_HELM_GUEST
     if variant == "hull-packet":
         required = required + REQUIRED_HULL_PACKET
+    if variant == "hull-xdp":
+        required = required + REQUIRED_HULL_XDP
     for name in required:
         if config.get(name) != "y":
             problems.append(f"{name}: required built in ({variant}), "
@@ -335,12 +347,12 @@ def check(config, fragments, variant, arch):
             if is_enabled(config, name):
                 problems.append(f"{name}: forbidden on the card, resolved to {config[name]}")
 
-    if variant == "hull-packet":
+    if variant in ("hull-packet", "hull-xdp"):
         for name in FORBIDDEN_HULL + FORBIDDEN_HULL_PACKET:
             if name in HULL_PACKET_ALLOWED:
                 continue
             if is_enabled(config, name):
-                problems.append(f"{name}: forbidden in hull-packet, resolved to {config[name]}")
+                problems.append(f"{name}: forbidden in {variant}, resolved to {config[name]}")
     if variant == "hull":
         for name in FORBIDDEN_HULL:
             if is_enabled(config, name):

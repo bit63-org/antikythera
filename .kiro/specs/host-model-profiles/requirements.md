@@ -169,3 +169,39 @@ follow the same rule, so that nothing per model is left in an image.
 2. harbor's cases SHALL boot with profiles (signed with harbor's test
    key), so the release path is the tested path; a harbor build MAY
    keep a baked `hull.conf` for cases that test the fallback.
+
+### Requirement 7: Guest memory and cores from the profile
+
+Added 2026-12-31 (task 12): a release hull's command line is the UKI's
+own and the same for every model, so it carries neither `hugepages=N`
+nor `isolcpus=`, and a hull that reserves no 1 GiB pages cannot give a
+tenant, helm guest or storage VM memory.
+
+**User Story:** As the operator of a fleet with several server models,
+I want each model's guest memory and guest cores in its profile, so
+that one hull image gives every model's guests their memory.
+
+#### Acceptance Criteria
+
+1. The hull section SHALL be able to say how many 1 GiB pages hull
+   reserves: an exact count, split evenly over the NUMA nodes that have
+   memory, which stops the boot if the kernel gives fewer; or all of
+   each node's free memory but a stated number of GiB. hull-init SHALL
+   reserve them at runtime, before any VM starts.
+2. The hull section SHALL be able to name the guest CPUs. Every other
+   online CPU is the host's: hull-init SHALL keep its own work, the
+   agent's and the VMMs' outside a VM's cgroup, unbound workqueues and
+   newly requested interrupts on the host CPUs, and the agent SHALL use
+   the named CPUs as its guest pool in place of the command line's
+   isolated CPUs. A helm seat's or storage VM's CPU outside the named
+   CPUs, a guest CPU that is not online, a list that leaves the host no
+   CPU, or an `isolcpus=` naming other CPUs SHALL stop the boot.
+3. A release image (`hull/build-image.sh --release`) SHALL refuse
+   `hugepages=` and `isolcpus=` on its command line, so the profile is
+   the only source.
+4. The hull kernel SHALL be able to allocate 1 GiB pages after boot
+   (the contiguous allocator), and the kernel config check SHALL
+   require it.
+5. Without either line hull SHALL behave as before (pages and isolated
+   CPUs from the command line), so baked development images keep
+   working.
